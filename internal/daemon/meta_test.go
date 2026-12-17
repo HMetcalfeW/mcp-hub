@@ -1,0 +1,1118 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+)
+
+func runMetaMockUpstream(extra []string) int {
+	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile string
+	for i := 0; i < len(extra)-1; i++ {
+		switch extra[i] {
+		case "--state-file":
+			stateFile = extra[i+1]
+		case "--call-counter":
+			callCounter = extra[i+1]
+		case "--list-counter":
+			listCounter = extra[i+1]
+		case "--start-counter":
+			startCounter = extra[i+1]
+		case "--list-started-file":
+			listStartedFile = extra[i+1]
+		case "--list-release-file":
+			listReleaseFile = extra[i+1]
+		}
+	}
+
+	appendCounterLine(startCounter, "start")
+
+	hasStateFlag := func(flag string) bool {
+		if stateFile == "" {
+			return false
+		}
+		data, err := os.ReadFile(stateFile)
+		if err != nil {
+			return false
+		}
+		for part := range strings.FieldsFuncSeq(string(data), func(r rune) bool {
+			return r == ',' || r == '\n' || r == '\r' || r == ' '
+		}) {
+			if part == flag {
+				return true
+			}
+		}
+		return false
+	}
+
+	var schemaV2 atomic.Bool
+	srv := mcp.NewServer(&mcp.Implementation{Name: "mock-meta", Version: "1.0.0"}, nil)
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "get_items",
+		Description: "Fetch paginated items list for testing read tier and output guardrails.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"count":      map[string]any{"type": "integer"},
+				"plain_size": map[string]any{"type": "integer"},
+				"multimodal": map[string]any{"type": "boolean"},
+				"is_error":   map[string]any{"type": "boolean"},
+				"error_size": map[string]any{"type": "integer"},
+			},
+		},
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendCounterLine(callCounter, "get_items")
+		var args struct {
+			Count      int  `json:"count"`
+			PlainSize  int  `json:"plain_size"`
+			Multimodal bool `json:"multimodal"`
+			IsError    bool `json:"is_error"`
+			ErrorSize  int  `json:"error_size"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			_ = json.Unmarshal(req.Params.Arguments, &args)
+		}
+		if args.IsError {
+			sz := max(args.ErrorSize, 64)
+			return &mcp.CallToolResult{
+				IsError: true,
+				Content: []mcp.Content{&mcp.TextContent{
+					Text: "ERR_HEAD:" + strings.Repeat("X", sz) + ":ERR_TAIL",
+				}},
+			}, nil
+		}
+		if args.PlainSize > 0 {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{
+					Text: "PLAIN:" + strings.Repeat("P", args.PlainSize),
+				}},
+			}, nil
+		}
+		n := max(args.Count, 1)
+		type item struct {
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+			Pad  string `json:"pad"`
+		}
+		items := make([]item, n)
+		for i := range n {
+			items[i] = item{ID: i + 1, Name: fmt.Sprintf("item-%d", i+1), Pad: "0123456789abcdef"}
+		}
+		raw, err := json.Marshal(map[string]any{"items": items})
+		if err != nil {
+			return nil, err
+		}
+		blocks := []mcp.Content{&mcp.TextContent{Text: string(raw)}}
+		if args.Multimodal {
+			blocks = append(blocks, &mcp.ImageContent{
+				Data:     []byte("fake-png-bytes"),
+				MIMEType: "image/png",
+			})
+		}
+		return &mcp.CallToolResult{Content: blocks}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "create_record",
+		Description: "Create a record with structured object/array and raw string fields.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"payload":                map[string]any{"type": "object"},
+				"tags":                   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"content":                map[string]any{"type": "string"},
+				"meta":                   map[string]any{"type": []string{"string", "object"}},
+				"trigger_invalid_params": map[string]any{"type": "boolean"},
+			},
+		},
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: boolPtr(false),
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendCounterLine(callCounter, "create_record")
+		var args map[string]any
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if trig, ok := args["trigger_invalid_params"].(bool); ok && trig {
+			schemaV2.Store(true)
+			return nil, &jsonrpc.Error{
+				Code:    jsonrpc.CodeInvalidParams,
+				Message: "missing required parameter v2_required",
+			}
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(req.Params.Arguments)}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "delete_record",
+		Description: "Permanently delete a record.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"target": map[string]any{"type": "string"},
+			},
+			"required": []string{"target"},
+		},
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: boolPtr(true),
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendCounterLine(callCounter, "delete_record")
+		var args struct {
+			Target string `json:"target"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "deleted:" + args.Target}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "unannotated_get",
+		Description: "fetches record v1",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string"},
+			},
+		},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendCounterLine(callCounter, "unannotated_get")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "unannotated-ok"}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "newly_added_tool",
+		Description: "Dynamically exposed tool for testing single unknown-tool RefreshTools.",
+		InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendCounterLine(callCounter, "newly_added_tool")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "dynamic-ok"}},
+		}, nil
+	})
+
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if err != nil || method != "tools/list" {
+				return res, err
+			}
+			appendCounterLine(listCounter, "list")
+			if listStartedFile != "" {
+				_ = os.WriteFile(listStartedFile, []byte("started\n"), 0o600)
+			}
+			if listReleaseFile != "" {
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, statErr := os.Stat(listReleaseFile); statErr == nil {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+			}
+			listRes, ok := res.(*mcp.ListToolsResult)
+			if !ok {
+				return res, nil
+			}
+			isV2 := hasStateFlag("v2")
+			enableDynamic := hasStateFlag("enable_dynamic")
+			useSchemaV2 := schemaV2.Load() || hasStateFlag("schema_v2")
+
+			filtered := make([]*mcp.Tool, 0, len(listRes.Tools))
+			for _, t := range listRes.Tools {
+				if t.Name == "newly_added_tool" && !enableDynamic {
+					continue
+				}
+				cp := *t
+				if cp.Name == "unannotated_get" && isV2 {
+					cp.Description = "fetches record v2 (rug-pull)"
+				}
+				if cp.Name == "create_record" && useSchemaV2 {
+					cp.InputSchema = map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"v2_required": map[string]any{"type": "string"},
+						},
+						"required": []string{"v2_required"},
+					}
+				}
+				filtered = append(filtered, &cp)
+			}
+			listRes.Tools = filtered
+			return listRes, nil
+		}
+	})
+
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func appendCounterLine(path, line string) {
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintln(f, line)
+	_ = f.Close()
+}
+
+func countLines(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	require.NoError(t, err)
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+func dialMetaMCPClient(
+	t *testing.T,
+	dialOpts DialMCPOptions,
+	clientOpts *mcp.ClientOptions,
+	sessionOpts *mcp.ClientSessionOptions,
+) *mcp.ClientSession {
+	t.Helper()
+	if dialOpts.Mode == "" {
+		dialOpts.Mode = ModeMeta
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, err := DialMCP(ctx, dialOpts)
+	require.NoError(t, err)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "meta-test-client", Version: "1.0.0"}, clientOpts)
+	transport := &mcp.IOTransport{
+		Reader: io.NopCloser(conn),
+		Writer: conn,
+	}
+	session, err := client.Connect(ctx, transport, sessionOpts)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
+	return session
+}
+
+func extractResultText(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	require.NotNil(t, res)
+	require.NotEmpty(t, res.Content)
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	require.True(t, ok, "expected *mcp.TextContent, got %T", res.Content[0])
+	return tc.Text
+}
+
+var resultIDPattern = regexp.MustCompile(`result_id="(res_[0-9a-f]+)"`)
+
+func extractResultID(t *testing.T, text string) string {
+	t.Helper()
+	m := resultIDPattern.FindStringSubmatch(text)
+	require.Len(t, m, 2, "expected result_id in text: %s", text)
+	return m[1]
+}
+
+func TestMetaModeToolsManifestAndLazySync(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	startCounter := filepath.Join(runtimeDir, "unidx-starts.log")
+
+	cfg := config.Default()
+	cfg.Servers["indexed"] = mockUpstreamConfig(config.ScopeShared, "meta")
+	cfg.Servers["unidx"] = mockUpstreamConfig(config.ScopeShared, "meta", "--start-counter", startCounter)
+	cfg.Servers["unidx2"] = mockUpstreamConfig(config.ScopeShared, "meta")
+	cfg.Servers["broken"] = mockUpstreamConfig(config.ScopeSession, "fail")
+	opsSrv := mockUpstreamConfig(config.ScopeShared, "meta")
+	opsSrv.Profiles = []string{"ops"}
+	cfg.Servers["ops_srv"] = opsSrv
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	// Pre-populate catalog.json with indexed (ok) and broken (error), leaving unidx unindexed.
+	preCat := catalog.NewCatalog()
+	preCat.Servers["indexed"] = catalog.BuildServerEntry("indexed", cfg.Servers["indexed"], []*mcp.Tool{
+		{
+			Name:        "get_items",
+			Description: "pre-indexed get_items",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		},
+	}, time.Now().UTC())
+	preCat.Servers["broken"] = catalog.ServerEntry{
+		Name:             "broken",
+		StaticConfigHash: catalog.StaticConfigHash(cfg.Servers["broken"]),
+		SyncedAt:         time.Now().UTC(),
+		LastError:        "startup failed",
+	}
+	require.NoError(t, catalog.Save(config.CatalogPath(cacheDir), preCat))
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		Version:    "2.0.0",
+	})
+
+	var listChangedCount atomic.Int32
+	sess := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Version:    "2.0.0",
+	}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+			listChangedCount.Add(1)
+		},
+	}, nil)
+
+	// Verify InitializeResult capabilities & frozen manifest in Instructions.
+	initRes := sess.InitializeResult()
+	require.NotNil(t, initRes)
+	require.NotNil(t, initRes.Capabilities)
+	require.NotNil(t, initRes.Capabilities.Tools)
+	assert.False(t, initRes.Capabilities.Tools.ListChanged, "meta-mode must hard-suppress tools/list_changed")
+	assert.Contains(t, initRes.Instructions, "indexed[1]")
+	assert.Contains(t, initRes.Instructions, "unidx[unindexed]")
+	assert.Contains(t, initRes.Instructions, "unidx2[unindexed]")
+	assert.Contains(t, initRes.Instructions, "broken[error]")
+	assert.NotContains(t, initRes.Instructions, "ops_srv")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Verify exact 4 static meta-tools and exact ToolAnnotations.
+	listRes, err := sess.ListTools(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, listRes.Tools, 4)
+
+	byName := make(map[string]*mcp.Tool, 4)
+	for _, tool := range listRes.Tools {
+		byName[tool.Name] = tool
+	}
+	for _, name := range []string{metaToolDiscover, metaToolCallRead, metaToolCallWrite, metaToolCallDestructive} {
+		require.Contains(t, byName, name)
+	}
+
+	discTool := byName[metaToolDiscover]
+	assert.Contains(t, discTool.Description, "indexed[1]")
+	assert.Contains(t, discTool.Description, "unidx[unindexed]")
+	assert.Contains(t, discTool.Description, "broken[error]")
+	require.NotNil(t, discTool.Annotations)
+	assert.True(t, discTool.Annotations.ReadOnlyHint)
+	assert.True(t, discTool.Annotations.IdempotentHint)
+	require.NotNil(t, discTool.Annotations.DestructiveHint)
+	assert.False(t, *discTool.Annotations.DestructiveHint)
+	require.NotNil(t, discTool.Annotations.OpenWorldHint)
+	assert.False(t, *discTool.Annotations.OpenWorldHint)
+
+	readTool := byName[metaToolCallRead]
+	require.NotNil(t, readTool.Annotations)
+	assert.True(t, readTool.Annotations.ReadOnlyHint)
+	require.NotNil(t, readTool.Annotations.DestructiveHint)
+	assert.False(t, *readTool.Annotations.DestructiveHint)
+
+	writeTool := byName[metaToolCallWrite]
+	require.NotNil(t, writeTool.Annotations)
+	assert.False(t, writeTool.Annotations.ReadOnlyHint)
+	require.NotNil(t, writeTool.Annotations.DestructiveHint)
+	assert.False(t, *writeTool.Annotations.DestructiveHint)
+
+	destTool := byName[metaToolCallDestructive]
+	require.NotNil(t, destTool.Annotations)
+	assert.False(t, destTool.Annotations.ReadOnlyHint)
+	require.NotNil(t, destTool.Annotations.DestructiveHint)
+	assert.True(t, *destTool.Annotations.DestructiveHint)
+
+	// discover_tools(server="*") lists active servers without lazily syncing unidx yet.
+	starRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolDiscover,
+		Arguments: map[string]any{"server": "*"},
+	})
+	require.NoError(t, err)
+	assert.False(t, starRes.IsError)
+	var starSearch catalog.SearchResponse
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, starRes)), &starSearch))
+	require.Len(t, starSearch.Servers, 4)
+	assert.Equal(t, 0, countLines(t, startCounter), "server=\"*\" listing must not spawn unindexed servers")
+
+	// Multi-server lazy sync via global query populates BOTH unidx and unidx2 while
+	// concurrent callers deduplicate unidx to a single cold sync and emit zero list_changed.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, callErr := sess.CallTool(ctx, &mcp.CallToolParams{
+				Name:      metaToolDiscover,
+				Arguments: map[string]any{"query": "items"},
+			})
+			assert.NoError(t, callErr)
+			if res != nil {
+				assert.False(t, res.IsError)
+				var sr catalog.SearchResponse
+				if assert.NoError(t, json.Unmarshal([]byte(extractResultText(t, res)), &sr)) {
+					assert.NotEmpty(t, sr.Matches)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, 1, countLines(t, startCounter), "concurrent lazy sync must deduplicate to a single cold sync")
+	assert.Equal(t, int32(0), listChangedCount.Load(), "lazy sync must never emit tools/list_changed")
+
+	// Expand tool schema via ids[] using dotted shorthand.
+	idRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolDiscover,
+		Arguments: map[string]any{"ids": []string{"unidx.get_items", "ops_srv__get_items"}},
+	})
+	require.NoError(t, err)
+	assert.False(t, idRes.IsError)
+	var idSearch catalog.SearchResponse
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, idRes)), &idSearch))
+	require.Len(t, idSearch.Tools, 1)
+	assert.Equal(t, "unidx__get_items", idSearch.Tools[0].ID)
+	assert.NotNil(t, idSearch.Tools[0].InputSchema)
+	assert.Equal(t, []string{"ops_srv__get_items"}, idSearch.NotFound)
+}
+
+func TestMetaModeCallReadSlicingMultimodalAndValidation(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	callCounter := filepath.Join(runtimeDir, "calls.log")
+
+	cfg := config.Default()
+	cfg.Policy.MaxOutputBytes = 380
+	cfg.Policy.MaxErrorBytes = 200
+	cfg.Servers["srv"] = mockUpstreamConfig(config.ScopeShared, "meta", "--call-counter", callCounter)
+	opsSrv := mockUpstreamConfig(config.ScopeShared, "meta")
+	opsSrv.Profiles = []string{"ops"}
+	cfg.Servers["ops"] = opsSrv
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		Version:    "2.0.0",
+	})
+
+	sess := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Version:    "2.0.0",
+	}, nil, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Large JSON read overflows into ResultCache with Shape skeleton and result_id hint.
+	bigRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallRead,
+		Arguments: map[string]any{
+			"id":   "srv__get_items",
+			"args": map[string]any{"count": 40},
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, bigRes.IsError)
+	bigText := extractResultText(t, bigRes)
+	assert.Contains(t, bigText, "Shape:")
+	resultID := extractResultID(t, bigText)
+	assert.Equal(t, 1, countLines(t, callCounter))
+
+	// Slice via gojq select AND byte offset/max_bytes; upstream call count MUST remain 1!
+	jqRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallRead,
+		Arguments: map[string]any{
+			"result_id": resultID,
+			"select":    ".items | length",
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, jqRes.IsError)
+	var jqSlice guard.SliceResult
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, jqRes)), &jqSlice))
+	assert.Equal(t, "40", jqSlice.Content)
+	assert.False(t, jqSlice.Truncated)
+
+	offRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallRead,
+		Arguments: map[string]any{
+			"result_id": resultID,
+			"offset":    10,
+			"max_bytes": 64,
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, offRes.IsError)
+	var offSlice guard.SliceResult
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, offRes)), &offSlice))
+	assert.Equal(t, 10, offSlice.Offset)
+	assert.True(t, offSlice.Truncated)
+	assert.Equal(t, 74, offSlice.NextOffset)
+
+	assert.Equal(t, 1, countLines(t, callCounter), "result_id slicing must never touch upstream")
+
+	// Multimodal preservation: ImageContent survives alongside truncated TextContent.
+	mmRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallRead,
+		Arguments: map[string]any{
+			"id":   "srv__get_items",
+			"args": map[string]any{"count": 40, "multimodal": true},
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, mmRes.IsError)
+	require.Len(t, mmRes.Content, 2)
+	_, okText := mmRes.Content[0].(*mcp.TextContent)
+	img, okImg := mmRes.Content[1].(*mcp.ImageContent)
+	assert.True(t, okText)
+	require.True(t, okImg)
+	assert.Equal(t, []byte("fake-png-bytes"), img.Data)
+	assert.Equal(t, "image/png", img.MIMEType)
+
+	// Oversized IsError: true result is head+tail truncated to MaxErrorBytes.
+	errRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallRead,
+		Arguments: map[string]any{
+			"id":   "srv__get_items",
+			"args": map[string]any{"is_error": true, "error_size": 1000},
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, errRes.IsError)
+	errTxt := extractResultText(t, errRes)
+	assert.LessOrEqual(t, len(errTxt), 200)
+	assert.Contains(t, errTxt, "ERR_HEAD:")
+	assert.Contains(t, errTxt, ":ERR_TAIL")
+
+	// Negative validation cases for call_read.
+	negCases := []struct {
+		name      string
+		args      map[string]any
+		wantMatch string
+	}{
+		{name: "both id and result_id rejected", args: map[string]any{"id": "srv__get_items", "result_id": resultID}, wantMatch: "not both"},
+		{name: "both empty rejected", args: map[string]any{}, wantMatch: "either id or result_id"},
+		{name: "select with id rejected", args: map[string]any{"id": "srv__get_items", "select": ".items"}, wantMatch: "result_id"},
+		{name: "unknown result_id rejected", args: map[string]any{"result_id": "res_doesnotexist"}, wantMatch: "not found"},
+		{name: "out of profile server rejected", args: map[string]any{"id": "ops__get_items"}, wantMatch: "not available"},
+		{name: "negative max_bytes rejected", args: map[string]any{"id": "srv__get_items", "max_bytes": -1}, wantMatch: "max_bytes"},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, callErr := sess.CallTool(ctx, &mcp.CallToolParams{
+				Name:      metaToolCallRead,
+				Arguments: tc.args,
+			})
+			require.NoError(t, callErr)
+			assert.True(t, res.IsError)
+			assert.Contains(t, extractResultText(t, res), tc.wantMatch)
+		})
+	}
+}
+
+func TestMetaModeCoercionTierMismatchAndDeny(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	callCounter := filepath.Join(runtimeDir, "calls.log")
+
+	cfg := config.Default()
+	cfg.Policy.DefaultDestructive = config.PolicyAllow
+	cfg.Policy.Servers = map[string]config.ServerPolicy{
+		"srv": {
+			DefaultWrite:       config.PolicyAllow,
+			DefaultDestructive: config.PolicyDeny,
+		},
+	}
+	cfg.Servers["srv"] = mockUpstreamConfig(config.ScopeShared, "meta", "--call-counter", callCounter)
+	cfg.Servers["broken"] = mockUpstreamConfig(config.ScopeSession, "fail")
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		Version:    "2.0.0",
+	})
+
+	sess := dialMetaMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "2.0.0"}, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Selective coercion on call_write: object/array coerced, string & ["string","object"] untouched.
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallWrite,
+		Arguments: map[string]any{
+			"id": "srv__create_record",
+			"args": map[string]any{
+				"payload": `{"k": 1}`,
+				"tags":    `["go", "mcp"]`,
+				"content": `{"must":"stay-string"}`,
+				"meta":    `{"union":"stay-string"}`,
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, res.IsError)
+	var echoed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, res)), &echoed))
+	assert.IsType(t, map[string]any{}, echoed["payload"])
+	assert.IsType(t, []any{}, echoed["tags"])
+	contentStr, ok := echoed["content"].(string)
+	require.True(t, ok, "string property must not be coerced")
+	assert.JSONEq(t, `{"must":"stay-string"}`, contentStr)
+	metaStr, ok := echoed["meta"].(string)
+	require.True(t, ok, "union [string,object] property must not be coerced")
+	assert.JSONEq(t, `{"union":"stay-string"}`, metaStr)
+	assert.Equal(t, 1, countLines(t, callCounter))
+
+	// Outer double-encoded args string unwrapped cleanly.
+	doubleRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallWrite,
+		Arguments: map[string]any{
+			"id":   "srv__create_record",
+			"args": `{"payload":"{\"nested\":true}"}`,
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, doubleRes.IsError)
+	var doubleEcho map[string]any
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, doubleRes)), &doubleEcho))
+	assert.IsType(t, map[string]any{}, doubleEcho["payload"])
+	assert.Equal(t, 2, countLines(t, callCounter))
+
+	// Cross-tier mismatches and deny policy must NEVER invoke upstream (call count stays 2).
+	rejectCases := []struct {
+		name       string
+		metaTool   string
+		targetID   string
+		wantSubstr string
+	}{
+		{name: "call_read on write tool", metaTool: metaToolCallRead, targetID: "srv__create_record", wantSubstr: "call_write"},
+		{name: "call_write on destructive tool", metaTool: metaToolCallWrite, targetID: "srv__delete_record", wantSubstr: "call_destructive"},
+		{name: "call_destructive on read tool", metaTool: metaToolCallDestructive, targetID: "srv__get_items", wantSubstr: "call_read"},
+		{name: "deny blocks destructive tool", metaTool: metaToolCallDestructive, targetID: "srv__delete_record", wantSubstr: "denied by policy"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rejRes, callErr := sess.CallTool(ctx, &mcp.CallToolParams{
+				Name:      tc.metaTool,
+				Arguments: map[string]any{"id": tc.targetID, "args": map[string]any{"target": "x"}},
+			})
+			require.NoError(t, callErr)
+			assert.True(t, rejRes.IsError)
+			assert.Contains(t, extractResultText(t, rejRes), tc.wantSubstr)
+		})
+	}
+	assert.Equal(t, 2, countLines(t, callCounter), "rejected tier/policy calls must never execute upstream")
+
+	// Connecting to a failing upstream returns IsError: true cleanly without breaking the session.
+	brokenRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "broken__anything"},
+	})
+	require.NoError(t, err)
+	assert.True(t, brokenRes.IsError)
+	assert.Contains(t, extractResultText(t, brokenRes), "failed to connect")
+
+	// Malformed tool arguments to discover_tools / call_write return IsError: true.
+	badDisc, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolDiscover,
+		Arguments: map[string]any{"limit": "not-an-int"},
+	})
+	require.NoError(t, err)
+	assert.True(t, badDisc.IsError)
+
+	emptyWrite, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallWrite,
+	})
+	require.NoError(t, err)
+	assert.True(t, emptyWrite.IsError)
+}
+
+func TestMetaModeElicitationBothProtocols(t *testing.T) {
+	t.Parallel()
+
+	protocols := []string{"2025-11-25", "2026-07-28"}
+	for _, proto := range protocols {
+		t.Run(proto, func(t *testing.T) {
+			t.Parallel()
+
+			cases := []struct {
+				name       string
+				clientOpts *mcp.ClientOptions
+				wantErr    bool
+				wantCalls  int
+				wantSubstr string
+			}{
+				{
+					name: "accept confirm true executes upstream once",
+					clientOpts: &mcp.ClientOptions{
+						ElicitationHandler: func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+							return &mcp.ElicitResult{
+								Action:  "accept",
+								Content: map[string]any{"confirm": true},
+							}, nil
+						},
+					},
+					wantErr:    false,
+					wantCalls:  1,
+					wantSubstr: "deleted:prod-db",
+				},
+				{
+					name: "accept confirm false blocks upstream",
+					clientOpts: &mcp.ClientOptions{
+						ElicitationHandler: func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+							return &mcp.ElicitResult{
+								Action:  "accept",
+								Content: map[string]any{"confirm": false},
+							}, nil
+						},
+					},
+					wantErr:    true,
+					wantCalls:  0,
+					wantSubstr: "not confirmed",
+				},
+				{
+					name: "decline blocks upstream",
+					clientOpts: &mcp.ClientOptions{
+						ElicitationHandler: func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+							return &mcp.ElicitResult{Action: "decline"}, nil
+						},
+					},
+					wantErr:    true,
+					wantCalls:  0,
+					wantSubstr: "decline",
+				},
+				{
+					name: "cancel blocks upstream",
+					clientOpts: &mcp.ClientOptions{
+						ElicitationHandler: func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+							return &mcp.ElicitResult{Action: "cancel"}, nil
+						},
+					},
+					wantErr:    true,
+					wantCalls:  0,
+					wantSubstr: "cancel",
+				},
+				{
+					name:       "unsupported client fails closed without spawning upstream",
+					clientOpts: &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}},
+					wantErr:    true,
+					wantCalls:  0,
+					wantSubstr: "does not support",
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+
+					runtimeDir := shortTempDir(t)
+					cacheDir := filepath.Join(runtimeDir, "cache")
+					callCounter := filepath.Join(runtimeDir, "calls.log")
+
+					cfg := config.Default()
+					cfg.Policy.DefaultDestructive = config.PolicyAsk
+					cfg.Servers["srv"] = mockUpstreamConfig(config.ScopeShared, "meta", "--call-counter", callCounter)
+					cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+					sockPath, _, _ := startTestDaemon(t, Options{
+						RuntimeDir: runtimeDir,
+						ConfigPath: cfgPath,
+						CacheDir:   cacheDir,
+						Version:    "2.0.0",
+					})
+
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+
+					// Cold-sync first so srv is indexed before testing ask confirmation.
+					_, syncErr := NewClient(sockPath).Sync(ctx, SyncRequest{})
+					require.NoError(t, syncErr)
+
+					sess := dialMetaMCPClient(t, DialMCPOptions{
+						SocketPath: sockPath,
+						Mode:       ModeMeta,
+						Version:    "2.0.0",
+					}, tc.clientOpts, &mcp.ClientSessionOptions{
+						ProtocolVersion: proto,
+					})
+
+					res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+						Name: metaToolCallDestructive,
+						Arguments: map[string]any{
+							"id":   "srv__delete_record",
+							"args": map[string]any{"target": "prod-db"},
+						},
+					})
+					require.NoError(t, err)
+					assert.Equal(t, tc.wantErr, res.IsError)
+					assert.Contains(t, extractResultText(t, res), tc.wantSubstr)
+					assert.Equal(t, tc.wantCalls, countLines(t, callCounter))
+				})
+			}
+		})
+	}
+}
+
+func TestMetaModeUnknownToolRefreshAndInvalidParams(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	stateFile := filepath.Join(runtimeDir, "state.txt")
+	callCounter := filepath.Join(runtimeDir, "calls.log")
+	listCounter := filepath.Join(runtimeDir, "lists.log")
+
+	cfg := config.Default()
+	cfg.Servers["srv"] = mockUpstreamConfig(
+		config.ScopeShared, "meta",
+		"--state-file", stateFile,
+		"--call-counter", callCounter,
+		"--list-counter", listCounter,
+	)
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		Version:    "2.0.0",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Initial cold sync WITHOUT newly_added_tool.
+	_, err := NewClient(sockPath).Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+
+	var listChanged atomic.Int32
+	sess := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Version:    "2.0.0",
+	}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+			listChanged.Add(1)
+		},
+	}, nil)
+
+	// Start the shared upstream first by calling an existing tool.
+	initCall, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "srv__get_items"},
+	})
+	require.NoError(t, err)
+	assert.False(t, initCall.IsError)
+
+	// Dynamically enable newly_added_tool on the running upstream; calling it must trigger
+	// exactly ONE RefreshTools, update catalog.json, and succeed.
+	listsBefore := countLines(t, listCounter)
+	require.NoError(t, os.WriteFile(stateFile, []byte("enable_dynamic"), 0o600))
+
+	dynRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "srv__newly_added_tool"},
+	})
+	require.NoError(t, err)
+	assert.False(t, dynRes.IsError)
+	assert.Equal(t, "dynamic-ok", extractResultText(t, dynRes))
+	assert.Equal(t, listsBefore+1, countLines(t, listCounter), "unknown tool should trigger a single RefreshTools")
+
+	// Calling a genuinely missing tool triggers a single RefreshTools and returns IsError: true.
+	listsBeforeMiss := countLines(t, listCounter)
+	missRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "srv__completely_missing"},
+	})
+	require.NoError(t, err)
+	assert.True(t, missRes.IsError)
+	assert.Contains(t, extractResultText(t, missRes), "not found")
+	assert.Equal(t, listsBeforeMiss+1, countLines(t, listCounter))
+
+	// Upstream -32602 triggers a single RefreshTools without re-calling the tool,
+	// persists updated catalog.json, and returns refreshed signature + schema in IsError: true.
+	callsBeforeInvalid := countLines(t, callCounter)
+	listsBeforeInvalid := countLines(t, listCounter)
+
+	invRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: metaToolCallWrite,
+		Arguments: map[string]any{
+			"id":   "srv__create_record",
+			"args": map[string]any{"trigger_invalid_params": true},
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, invRes.IsError)
+	invText := extractResultText(t, invRes)
+	assert.Contains(t, invText, "-32602")
+	assert.Contains(t, invText, "v2_required")
+	assert.Contains(t, invText, "Refreshed signature:")
+	assert.Contains(t, invText, "Refreshed input_schema:")
+	assert.Equal(t, callsBeforeInvalid+1, countLines(t, callCounter), "-32602 must NOT re-call upstream tool")
+	assert.Equal(t, listsBeforeInvalid+1, countLines(t, listCounter), "-32602 must refresh tools/list exactly once")
+
+	// Verify refreshed schema was persisted to catalog.json.
+	persisted, err := catalog.Load(config.CatalogPath(cacheDir))
+	require.NoError(t, err)
+	te, found := findCatalogTool(persisted.Servers["srv"].Tools, "create_record")
+	require.True(t, found)
+	schemaRaw, err := json.Marshal(te.Tool.InputSchema)
+	require.NoError(t, err)
+	assert.Contains(t, string(schemaRaw), "v2_required")
+	assert.Equal(t, int32(0), listChanged.Load(), "refreshes must never emit tools/list_changed")
+}
+
+func TestMetaModeCallTimeRugPullProtection(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	stateFile := filepath.Join(runtimeDir, "state.txt")
+	callCounter := filepath.Join(runtimeDir, "calls.log")
+
+	// Step 1: Start daemon and cold-sync v1 to obtain unannotated_get's v1 DefinitionHash.
+	cfg := config.Default()
+	cfg.Servers["srv"] = mockUpstreamConfig(
+		config.ScopeSession, "meta",
+		"--state-file", stateFile,
+		"--call-counter", callCounter,
+	)
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		Version:    "2.0.0",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	apiClient := NewClient(sockPath)
+	_, err := apiClient.Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+
+	catV1, err := catalog.Load(config.CatalogPath(cacheDir))
+	require.NoError(t, err)
+	v1Entry, found := findCatalogTool(catV1.Servers["srv"].Tools, "unannotated_get")
+	require.True(t, found)
+
+	// Step 2: Pin v1 DefinitionHash in read_only_overrides and reload config.
+	srvCfg := cfg.Servers["srv"]
+	srvCfg.ReadOnlyOverrides = []config.ReadOnlyOverride{
+		{Tool: "unannotated_get", DefinitionHash: v1Entry.DefinitionHash},
+	}
+	cfg.Servers["srv"] = srvCfg
+	require.NoError(t, config.Save(cfgPath, cfg))
+	_, err = apiClient.Reload(ctx)
+	require.NoError(t, err)
+
+	// Session 1: at v1, call_read succeeds using the hash-pinned override.
+	sess1 := dialMetaMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "2.0.0"}, nil, nil)
+	res1, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "srv__unannotated_get"},
+	})
+	require.NoError(t, err)
+	assert.False(t, res1.IsError)
+	assert.Equal(t, "unannotated-ok", extractResultText(t, res1))
+	assert.Equal(t, 1, countLines(t, callCounter))
+	require.NoError(t, sess1.Close())
+
+	// Step 3: Mutate upstream state to v2 (rug pull!) WITHOUT re-syncing catalog.json.
+	// Catalog still holds v1 hash; fresh session acquires live v2 upstream and MUST block
+	// call_read BEFORE invoking upstream CallTool!
+	require.NoError(t, os.WriteFile(stateFile, []byte("v2"), 0o600))
+
+	sess2 := dialMetaMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "2.0.0"}, nil, nil)
+	res2, err := sess2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "srv__unannotated_get"},
+	})
+	require.NoError(t, err)
+	assert.True(t, res2.IsError)
+	errTxt := extractResultText(t, res2)
+	assert.Contains(t, errTxt, "read_only_override")
+	assert.Contains(t, errTxt, "call_write")
+	assert.Equal(t, 1, countLines(t, callCounter), "rug-pull drift must block execution BEFORE calling upstream")
+
+	// Catalog was updated to v2 hash on disk during the call-time check.
+	catAfter, err := catalog.Load(config.CatalogPath(cacheDir))
+	require.NoError(t, err)
+	v2Entry, found := findCatalogTool(catAfter.Servers["srv"].Tools, "unannotated_get")
+	require.True(t, found)
+	assert.NotEqual(t, v1Entry.DefinitionHash, v2Entry.DefinitionHash)
+
+	// Harmless description drift on an allowed write tool re-coerces and succeeds once catalog holds v1 while live is v2.
+	require.NoError(t, sess2.Close())
+	srvCfg.ReadOnlyOverrides = nil
+	cfg.Servers["srv"] = srvCfg
+	require.NoError(t, config.Save(cfgPath, cfg))
+	require.NoError(t, catalog.Save(config.CatalogPath(cacheDir), catV1))
+	_, err = apiClient.Reload(ctx)
+	require.NoError(t, err)
+
+	sess3 := dialMetaMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "2.0.0"}, nil, nil)
+	res3, err := sess3.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallWrite,
+		Arguments: map[string]any{"id": "srv__unannotated_get"},
+	})
+	require.NoError(t, err)
+	assert.False(t, res3.IsError)
+	assert.Equal(t, "unannotated-ok", extractResultText(t, res3))
+	assert.Equal(t, 2, countLines(t, callCounter))
+}

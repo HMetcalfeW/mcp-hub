@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -195,6 +196,7 @@ func TestEnsureRunningSlowPathStaleSocketAndAutostart(t *testing.T) {
 		d, err := New(Options{
 			RuntimeDir: runtimeDir,
 			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
 			Version:    "3.0.0",
 		})
 		if err != nil {
@@ -249,6 +251,7 @@ func TestEnsureRunningConcurrentRace(t *testing.T) {
 		d, err := New(Options{
 			RuntimeDir: runtimeDir,
 			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
 			Version:    "4.0.0",
 		})
 		if err != nil {
@@ -382,6 +385,7 @@ func TestEnsureRunningErrors(t *testing.T) {
 				d, newErr := New(Options{
 					RuntimeDir: runtimeDir,
 					ConfigPath: cfgPath,
+					CacheDir:   filepath.Join(runtimeDir, "cache"),
 					Version:    "1.0.0",
 				})
 				if newErr != nil {
@@ -428,11 +432,13 @@ func TestEnsureRunningErrors(t *testing.T) {
 func TestDefaultSpawnFunc(t *testing.T) {
 	t.Run("spawns detached daemon and writes 0600 hubd.log", func(t *testing.T) {
 		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
 		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
 
 		t.Setenv(testSpawnEnv, "1")
 		t.Setenv(config.EnvConfigPath, cfgPath)
 		t.Setenv(config.EnvRuntimeDir, runtimeDir)
+		t.Setenv(config.EnvCacheDir, cacheDir)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -440,6 +446,7 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		health, err := EnsureRunning(ctx, EnsureOptions{
 			RuntimeDir:    runtimeDir,
 			ConfigPath:    cfgPath,
+			CacheDir:      cacheDir,
 			ClientVersion: "test-spawn-1.0",
 			SpawnFunc:     DefaultSpawnFunc(runtimeDir),
 			StartTimeout:  4 * time.Second,
@@ -465,6 +472,40 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		assert.Contains(t, string(logBytes), "test detached daemon starting")
 	})
 
+	t.Run("default spawn path propagates CacheDir via MCP_HUB_CACHE_DIR", func(t *testing.T) {
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "isolated-cache")
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+
+		t.Setenv(testSpawnEnv, "1")
+		t.Setenv(config.EnvCacheDir, filepath.Join(runtimeDir, "other-cache"))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		health, err := EnsureRunning(ctx, EnsureOptions{
+			RuntimeDir:    runtimeDir,
+			ConfigPath:    cfgPath,
+			CacheDir:      cacheDir,
+			ClientVersion: "test-spawn-1.0",
+			StartTimeout:  4 * time.Second,
+			PollInterval:  25 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, health)
+		t.Cleanup(func() {
+			_ = syscall.Kill(health.PID, syscall.SIGTERM)
+			reapOrWaitProcessGone(t, health.PID)
+		})
+
+		// Triggering POST /v1/sync writes catalog.json into the propagated CacheDir.
+		c := NewClient(config.SocketPath(runtimeDir))
+		_, err = c.Sync(ctx, SyncRequest{})
+		require.NoError(t, err)
+		_, statErr := os.Stat(config.CatalogPath(cacheDir))
+		assert.NoError(t, statErr)
+	})
+
 	t.Run("negative cases for DefaultSpawnFunc", func(t *testing.T) {
 		t.Parallel()
 		canceledCtx, cancel := context.WithCancel(context.Background())
@@ -472,5 +513,154 @@ func TestDefaultSpawnFunc(t *testing.T) {
 
 		require.ErrorIs(t, DefaultSpawnFunc(shortTempDir(t))(canceledCtx), context.Canceled)
 		assert.Error(t, DefaultSpawnFunc("")(context.Background()))
+	})
+}
+
+func TestEnsureRunningF6ShutdownRaceAndRespawn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("re-acquires hubd.lock and spawns once shutting-down holder releases lock", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+
+		// Simulate a shutting-down daemon still holding hubd.lock with no healthy socket.
+		heldLock, err := AcquireDaemonLock(runtimeDir)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = heldLock.Release() })
+
+		dCtx, dCancel := context.WithCancel(context.Background())
+		doneCh := make(chan error, 1)
+		var spawned atomic.Int32
+		t.Cleanup(func() {
+			dCancel()
+			if spawned.Load() > 0 {
+				select {
+				case runErr := <-doneCh:
+					_ = runErr
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
+
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			_ = heldLock.Release()
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		health, err := EnsureRunning(ctx, EnsureOptions{
+			RuntimeDir:    runtimeDir,
+			ConfigPath:    cfgPath,
+			CacheDir:      cacheDir,
+			ClientVersion: "5.0.0",
+			StartTimeout:  3 * time.Second,
+			PollInterval:  20 * time.Millisecond,
+			SpawnFunc: func(_ context.Context) error {
+				d, newErr := New(Options{
+					RuntimeDir: runtimeDir,
+					ConfigPath: cfgPath,
+					CacheDir:   cacheDir,
+					Version:    "5.0.0",
+				})
+				if newErr != nil {
+					return newErr
+				}
+				spawned.Add(1)
+				go func() {
+					doneCh <- d.Run(dCtx)
+				}()
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, health)
+		assert.Equal(t, "5.0.0", health.Version)
+		assert.Equal(t, int32(1), spawned.Load())
+	})
+
+	t.Run("re-spawns after grace backoff when first spawned daemon fails before listening", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+
+		dCtx, dCancel := context.WithCancel(context.Background())
+		doneCh := make(chan error, 1)
+		var attempts atomic.Int32
+		t.Cleanup(func() {
+			dCancel()
+			if attempts.Load() >= 2 {
+				select {
+				case runErr := <-doneCh:
+					_ = runErr
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		health, err := EnsureRunning(ctx, EnsureOptions{
+			RuntimeDir:    runtimeDir,
+			ConfigPath:    cfgPath,
+			CacheDir:      cacheDir,
+			ClientVersion: "5.1.0",
+			StartTimeout:  3 * time.Second,
+			PollInterval:  20 * time.Millisecond,
+			SpawnFunc: func(_ context.Context) error {
+				n := attempts.Add(1)
+				if n == 1 {
+					// Simulate daemon crashing on boot before binding api.sock.
+					return nil
+				}
+				d, newErr := New(Options{
+					RuntimeDir: runtimeDir,
+					ConfigPath: cfgPath,
+					CacheDir:   cacheDir,
+					Version:    "5.1.0",
+				})
+				if newErr != nil {
+					return newErr
+				}
+				go func() {
+					doneCh <- d.Run(dCtx)
+				}()
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, health)
+		assert.Equal(t, "5.1.0", health.Version)
+		assert.GreaterOrEqual(t, attempts.Load(), int32(2))
+	})
+
+	t.Run("isUnreachableSocketErr distinguishes dial/socket errors from application and context errors", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "nil error", err: nil, want: false},
+			{name: "context canceled", err: context.Canceled, want: false},
+			{name: "context deadline", err: context.DeadlineExceeded, want: false},
+			{name: "generic http error", err: errors.New("GET /v1/health failed (status 500)"), want: false},
+			{name: "os.ErrNotExist", err: os.ErrNotExist, want: true},
+			{name: "syscall.ENOENT", err: syscall.ENOENT, want: true},
+			{name: "syscall.ECONNREFUSED", err: syscall.ECONNREFUSED, want: true},
+			{name: "net.OpError dial", err: &net.OpError{Op: "dial", Net: "unix", Err: errors.New("broken")}, want: true},
+			{name: "net.OpError read", err: &net.OpError{Op: "read", Net: "unix", Err: errors.New("eof")}, want: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				assert.Equal(t, tc.want, isUnreachableSocketErr(tc.err))
+			})
+		}
 	})
 }

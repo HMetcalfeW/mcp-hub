@@ -38,8 +38,10 @@ func setupIsolatedEnv(t *testing.T) (runtimeDir, cfgPath string) {
 	t.Helper()
 	runtimeDir = shortTempDir(t, "mcphub-unit-*")
 	cfgPath = filepath.Join(runtimeDir, "config.toml")
+	cacheDir := filepath.Join(runtimeDir, "cache")
 	t.Setenv(config.EnvRuntimeDir, runtimeDir)
 	t.Setenv(config.EnvConfigPath, cfgPath)
+	t.Setenv(config.EnvCacheDir, cacheDir)
 	return runtimeDir, cfgPath
 }
 
@@ -58,6 +60,7 @@ func startInProcessDaemon(t *testing.T, runtimeDir, cfgPath, version string) str
 	d, err := daemon.New(daemon.Options{
 		RuntimeDir: runtimeDir,
 		ConfigPath: cfgPath,
+		CacheDir:   filepath.Join(runtimeDir, "cache"),
 		Version:    version,
 		Logger:     slog.New(slog.DiscardHandler),
 	})
@@ -199,7 +202,14 @@ func TestRunHelpAndUnknown(t *testing.T) {
 			name:           "stdio --help",
 			args:           []string{"stdio", "--help"},
 			wantCode:       exitOK,
-			wantStdoutSub:  "Usage: hub stdio",
+			wantStdoutSub:  "Usage: hub stdio [--mode passthrough|meta]",
+			wantEmptyError: true,
+		},
+		{
+			name:           "sync --help",
+			args:           []string{"sync", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub sync",
 			wantEmptyError: true,
 		},
 		{
@@ -668,6 +678,63 @@ func TestRunLs(t *testing.T) {
 		}
 	})
 
+	t.Run("table collapses multiline LastError while json preserves raw text (F9)", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		rawMultiline := "start failed:\n\tline one\r\n\tline two\twith\ttabs"
+		longErr := "prefix: " + strings.Repeat("é", 150)
+
+		startStubUnixHTTPServer(t, config.SocketPath(runtimeDir), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/servers" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			resp := daemon.ServersResponse{
+				Servers: []daemon.ServerStatus{
+					{
+						Name:      "broken-multi",
+						Transport: config.TransportStdio,
+						Scope:     config.ScopeSession,
+						State:     "error",
+						LastError: rawMultiline,
+					},
+					{
+						Name:      "broken-long",
+						Transport: config.TransportStdio,
+						Scope:     config.ScopeShared,
+						State:     "error",
+						LastError: longErr,
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+
+		// Table output must stay single-line per row with collapsed whitespace and bounded length.
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+
+		lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+		require.Len(t, lines, 3, "expected header + 2 single-line rows, got:\n%s", stdout)
+		assert.Contains(t, lines[0], "ERROR")
+		assert.Contains(t, lines[1], "start failed: line one line two with tabs")
+		assert.NotContains(t, lines[1], "\t")
+		assert.NotContains(t, lines[1], "\r")
+		assert.Contains(t, lines[2], "...")
+		assert.Contains(t, lines[2], "prefix:", "expected bounded error row to keep prefix")
+
+		// JSON output must preserve exact raw newlines, carriage returns, tabs, and full length.
+		jsonOut, jsonErr, jsonCode := invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, jsonCode)
+		assert.Empty(t, jsonErr)
+
+		var decoded daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &decoded))
+		require.Len(t, decoded.Servers, 2)
+		assert.Equal(t, rawMultiline, decoded.Servers[0].LastError)
+		assert.Equal(t, longErr, decoded.Servers[1].LastError)
+	})
+
 	t.Run("table renders error column when server reports LastError", func(t *testing.T) {
 		var buf bytes.Buffer
 		err := writeServersTable(&buf, []daemon.ServerStatus{
@@ -820,6 +887,7 @@ func TestRunDaemon(t *testing.T) {
 		require.NoError(t, os.WriteFile(badCfg, []byte("broken = [toml"), 0o600))
 		t.Setenv(config.EnvRuntimeDir, badRuntime)
 		t.Setenv(config.EnvConfigPath, badCfg)
+		t.Setenv(config.EnvCacheDir, filepath.Join(badRuntime, "cache"))
 
 		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon"})
 		assert.Equal(t, exitError, code)
@@ -925,6 +993,60 @@ func TestRunStdio(t *testing.T) {
 			assert.Equal(t, exitOK, code)
 		case <-time.After(5 * time.Second):
 			require.FailNow(t, "timed out waiting for in-process hub stdio to exit")
+		}
+		assert.Empty(t, stderrBuf.String())
+	})
+
+	t.Run("in-process stdio --mode meta serves 4 meta-tools and exits cleanly on stdin EOF", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+
+		clientToHubR, clientToHubW := io.Pipe()
+		hubToClientR, hubToClientW := io.Pipe()
+		t.Cleanup(func() {
+			_ = clientToHubR.Close()
+			_ = clientToHubW.Close()
+			_ = hubToClientR.Close()
+			_ = hubToClientW.Close()
+		})
+
+		var stderrBuf bytes.Buffer
+		codeCh := make(chan int, 1)
+		go func() {
+			code := run(context.Background(), []string{"stdio", "--mode", "meta"}, appIO{
+				stdin:  clientToHubR,
+				stdout: hubToClientW,
+				stderr: &stderrBuf,
+			})
+			_ = hubToClientW.Close()
+			codeCh <- code
+		}()
+
+		client := mcp.NewClient(&mcp.Implementation{Name: "unit-meta-client", Version: "1.0"}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		session, err := client.Connect(ctx, &mcp.IOTransport{
+			Reader: hubToClientR,
+			Writer: clientToHubW,
+		}, nil)
+		require.NoError(t, err)
+
+		toolsRes, err := session.ListTools(ctx, nil)
+		require.NoError(t, err)
+		names := make([]string, 0, len(toolsRes.Tools))
+		for _, tool := range toolsRes.Tools {
+			names = append(names, tool.Name)
+		}
+		assert.ElementsMatch(t, []string{"discover_tools", "call_read", "call_write", "call_destructive"}, names)
+
+		require.NoError(t, session.Close())
+
+		select {
+		case code := <-codeCh:
+			assert.Equal(t, exitOK, code)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for in-process hub stdio --mode meta to exit")
 		}
 		assert.Empty(t, stderrBuf.String())
 	})

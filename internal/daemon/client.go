@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 )
 
 const (
@@ -47,7 +52,7 @@ func NewClient(socketPath string) *Client {
 // Health calls GET /v1/health on the daemon.
 func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 	var resp HealthResponse
-	if err := c.doJSON(ctx, http.MethodGet, "/v1/health", &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/health", nil, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -60,7 +65,7 @@ func (c *Client) Servers(ctx context.Context, profile string) (*ServersResponse,
 		path += "?profile=" + url.QueryEscape(profile)
 	}
 	var resp ServersResponse
-	if err := c.doJSON(ctx, http.MethodGet, path, &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -69,19 +74,84 @@ func (c *Client) Servers(ctx context.Context, profile string) (*ServersResponse,
 // Reload calls POST /v1/reload on the daemon to reload configuration from disk.
 func (c *Client) Reload(ctx context.Context) (*ReloadResponse, error) {
 	var resp ReloadResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/reload", &resp); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/reload", nil, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, out any) error {
+// Sync calls POST /v1/sync on the daemon to cold-sync configured servers into catalog.json.
+func (c *Client) Sync(ctx context.Context, req SyncRequest) (*catalog.SyncReport, error) {
+	var resp catalog.SyncReport
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/sync", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DiscoverTools calls POST /v1/tools/discover on the daemon.
+func (c *Client) DiscoverTools(ctx context.Context, req DiscoverRequest) (*catalog.SearchResponse, error) {
+	var resp catalog.SearchResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/tools/discover", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CallTool calls POST /v1/tools/call on the daemon.
+func (c *Client) CallTool(ctx context.Context, req ToolCallRequest) (*ToolCallResponse, error) {
+	var resp ToolCallResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/tools/call", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetResult calls GET /v1/results/{id} on the daemon to slice a cached oversized output.
+func (c *Client) GetResult(ctx context.Context, id, selectExpr string, offset, maxBytes int) (*guard.SliceResult, error) {
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return nil, errors.New("result id is required")
+	}
+	path := "/v1/results/" + url.PathEscape(trimmedID)
+	q := url.Values{}
+	if selectExpr != "" {
+		q.Set("select", selectExpr)
+	}
+	if offset != 0 {
+		q.Set("offset", strconv.Itoa(offset))
+	}
+	if maxBytes != 0 {
+		q.Set("max_bytes", strconv.Itoa(maxBytes))
+	}
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp guard.SliceResult
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, payload, out any) error {
 	if strings.TrimSpace(c.socketPath) == "" {
 		return errors.New("socket path is required")
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://unix"+path, http.NoBody)
+	var bodyReader io.Reader = http.NoBody
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("encode request %s %s: %w", method, path, err)
+		}
+		bodyReader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://unix"+path, bodyReader)
 	if err != nil {
 		return fmt.Errorf("build request %s %s: %w", method, path, err)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 
 	resp, err := c.httpClient.Do(req)

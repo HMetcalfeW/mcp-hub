@@ -3,6 +3,7 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -125,6 +126,110 @@ func TestClientHTTPMethods(t *testing.T) {
 		_, err = c.Reload(ctx)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "empty error response")
+	})
+}
+
+func TestClientCatalogAndToolMethods(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Policy.MaxOutputBytes = 400
+	cfg.Servers["meta"] = mockUpstreamConfig(config.ScopeShared, "meta")
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    "2.0.0",
+	})
+
+	client := NewClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	t.Run("Sync succeeds for all and single server and errors on unknown server", func(t *testing.T) {
+		rep, err := client.Sync(ctx, SyncRequest{})
+		require.NoError(t, err)
+		require.Len(t, rep.Servers, 1)
+		assert.Equal(t, "ok", rep.Servers[0].Status)
+		assert.Equal(t, 0, rep.Failed)
+
+		single, err := client.Sync(ctx, SyncRequest{Server: "meta"})
+		require.NoError(t, err)
+		require.Len(t, single.Servers, 1)
+		assert.Equal(t, "meta", single.Servers[0].Server)
+
+		_, err = client.Sync(ctx, SyncRequest{Server: "missing"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "404")
+	})
+
+	t.Run("DiscoverTools searches tools, lists servers, and expands IDs", func(t *testing.T) {
+		resp, err := client.DiscoverTools(ctx, DiscoverRequest{Query: "items"})
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.Matches)
+		assert.Equal(t, "meta__get_items", resp.Matches[0].ID)
+
+		srvList, err := client.DiscoverTools(ctx, DiscoverRequest{Server: "*"})
+		require.NoError(t, err)
+		require.Len(t, srvList.Servers, 1)
+		assert.Equal(t, "indexed", srvList.Servers[0].Status)
+
+		expanded, err := client.DiscoverTools(ctx, DiscoverRequest{IDs: []string{"meta.get_items"}})
+		require.NoError(t, err)
+		require.Len(t, expanded.Tools, 1)
+		assert.Equal(t, "meta__get_items", expanded.Tools[0].ID)
+	})
+
+	t.Run("CallTool overflows to result_id and GetResult slices with select and offset", func(t *testing.T) {
+		callResp, err := client.CallTool(ctx, ToolCallRequest{
+			ID:   "meta__get_items",
+			Args: json.RawMessage(`{"count":40}`),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "meta__get_items", callResp.ToolID)
+		assert.Equal(t, "read", callResp.Tier)
+		assert.False(t, callResp.IsError)
+		require.NotEmpty(t, callResp.ResultID)
+
+		jqSlice, err := client.GetResult(ctx, callResp.ResultID, ".items | length", 0, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "40", jqSlice.Content)
+		assert.False(t, jqSlice.Truncated)
+
+		page1, err := client.GetResult(ctx, callResp.ResultID, "", 0, 64)
+		require.NoError(t, err)
+		assert.True(t, page1.Truncated)
+		assert.Positive(t, page1.NextOffset)
+
+		page2, err := client.GetResult(ctx, callResp.ResultID, "", page1.NextOffset, 64)
+		require.NoError(t, err)
+		assert.Equal(t, page1.NextOffset, page2.Offset)
+		assert.NotEmpty(t, page2.Content)
+	})
+
+	t.Run("negative cases for Sync, DiscoverTools, CallTool, GetResult", func(t *testing.T) {
+		_, err := client.GetResult(ctx, "   ", "", 0, 0)
+		require.Error(t, err)
+
+		_, err = client.GetResult(ctx, "res_missing", "", 0, 0)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "404")
+
+		_, err = client.CallTool(ctx, ToolCallRequest{ID: "meta__delete_record"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "403")
+
+		badClient := NewClient(filepath.Join(shortTempDir(t), "nope.sock"))
+		_, err = badClient.Sync(ctx, SyncRequest{})
+		require.Error(t, err)
+		_, err = badClient.DiscoverTools(ctx, DiscoverRequest{})
+		require.Error(t, err)
+		_, err = badClient.CallTool(ctx, ToolCallRequest{ID: "a__b"})
+		require.Error(t, err)
+		_, err = badClient.GetResult(ctx, "res_1", "", 0, 0)
+		require.Error(t, err)
 	})
 }
 

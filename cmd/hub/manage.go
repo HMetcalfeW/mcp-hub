@@ -14,12 +14,16 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 )
 
-const daemonRPCClientTimeout = 3 * time.Second
+const (
+	daemonRPCClientTimeout = 3 * time.Second
+	maxTableErrorBytes     = 200
+)
 
 type stringSliceFlag []string
 
@@ -311,7 +315,7 @@ func writeServersTable(w io.Writer, servers []daemon.ServerStatus) error {
 		var err error
 		if hasErrors {
 			_, err = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
-				srv.Name, srv.Transport, srv.Scope, srv.State, srv.ToolCount, srv.Inflight, profiles, srv.LastError)
+				srv.Name, srv.Transport, srv.Scope, srv.State, srv.ToolCount, srv.Inflight, profiles, sanitizeTableError(srv.LastError))
 		} else {
 			_, err = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
 				srv.Name, srv.Transport, srv.Scope, srv.State, srv.ToolCount, srv.Inflight, profiles)
@@ -321,6 +325,22 @@ func writeServersTable(w io.Writer, servers []daemon.ServerStatus) error {
 		}
 	}
 	return tw.Flush()
+}
+
+// sanitizeTableError collapses embedded whitespace (including \r, \n, and \t)
+// into single spaces and bounds length on a UTF-8 boundary so multi-line errors
+// never corrupt tabwriter column alignment.
+func sanitizeTableError(raw string) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	if len(collapsed) <= maxTableErrorBytes {
+		return collapsed
+	}
+	const suffix = "..."
+	end := maxTableErrorBytes - len(suffix)
+	for end > 0 && !utf8.RuneStart(collapsed[end]) {
+		end--
+	}
+	return collapsed[:end] + suffix
 }
 
 func bestEffortReload(ctx context.Context, stderr io.Writer) {

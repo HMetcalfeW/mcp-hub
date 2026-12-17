@@ -23,7 +23,7 @@ type mcpBridgeConn interface {
 
 func runStdio(ctx context.Context, args []string, streams appIO) int {
 	fs := newFlagSet("stdio")
-	modeFlag := fs.String("mode", daemon.ModePassthrough, "proxy mode (passthrough)")
+	modeFlag := fs.String("mode", daemon.ModePassthrough, "proxy mode (passthrough|meta)")
 	profileFlag := fs.String("profile", "", "optional server profile filter")
 
 	if code, done := parseFlags(fs, args, streams, printStdioUsage); done {
@@ -36,8 +36,8 @@ func runStdio(ctx context.Context, args []string, streams appIO) int {
 	}
 
 	mode := strings.TrimSpace(*modeFlag)
-	if mode != daemon.ModePassthrough {
-		writef(streams.stderr, "error: unsupported --mode %q (Milestone 1 supports %q only)\n", mode, daemon.ModePassthrough)
+	if mode != daemon.ModePassthrough && mode != daemon.ModeMeta {
+		writef(streams.stderr, "error: unsupported --mode %q (must be %q or %q)\n", mode, daemon.ModePassthrough, daemon.ModeMeta)
 		return exitUsage
 	}
 
@@ -76,6 +76,10 @@ func connectStdioSession(
 	if err != nil {
 		return nil, fmt.Errorf("resolve config path: %w", err)
 	}
+	cacheDir, err := config.CacheDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve cache dir: %w", err)
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		logger.Warn("failed to resolve working directory", "func", "main.connectStdioSession", "error", err)
@@ -85,6 +89,7 @@ func connectStdioSession(
 	if _, err := daemon.EnsureRunning(ctx, daemon.EnsureOptions{
 		RuntimeDir:    runtimeDir,
 		ConfigPath:    configPath,
+		CacheDir:      cacheDir,
 		ClientVersion: Version,
 		Logger:        logger,
 	}); err != nil {
@@ -141,10 +146,10 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, conn mc
 }
 
 func printStdioUsage(w io.Writer) {
-	writeString(w, `Usage: hub stdio [--mode passthrough] [--profile <name>]
+	writeString(w, `Usage: hub stdio [--mode passthrough|meta] [--profile <name>]
 
 Options:
-  --mode       MCP proxy mode (default: passthrough)
+  --mode       MCP proxy mode: passthrough or meta (default: passthrough)
   --profile    Optional server profile filter
 `)
 }

@@ -80,6 +80,8 @@ func runMockUpstream(mode string, extra []string) int {
 	switch mode {
 	case "rich":
 		return runRichMockUpstream(extra)
+	case "meta":
+		return runMetaMockUpstream(extra)
 	case "fail":
 		fmt.Fprintln(os.Stderr, "intentional upstream startup failure")
 		return 1
@@ -169,11 +171,23 @@ func runRichMockUpstream(extra []string) int {
 	srv.AddTool(&mcp.Tool{
 		Name:        "error_tool",
 		Description: "returns a tool error with structured content",
-		InputSchema: map[string]any{"type": "object"},
-	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"size": map[string]any{"type": "integer"},
+			},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		msg := "tool failed cleanly"
+		var args struct {
+			Size int `json:"size"`
+		}
+		if len(req.Params.Arguments) > 0 && json.Unmarshal(req.Params.Arguments, &args) == nil && args.Size > 0 {
+			msg = "HEAD:" + strings.Repeat("E", args.Size) + ":TAIL"
+		}
 		return &mcp.CallToolResult{
 			IsError: true,
-			Content: []mcp.Content{&mcp.TextContent{Text: "tool failed cleanly"}},
+			Content: []mcp.Content{&mcp.TextContent{Text: msg}},
 			StructuredContent: map[string]any{
 				"code":      "E_FAIL",
 				"retryable": false,
@@ -278,6 +292,9 @@ func startTestDaemon(t *testing.T, opts Options) (string, context.CancelFunc, <-
 	}
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = filepath.Join(opts.RuntimeDir, "config.toml")
+	}
+	if opts.CacheDir == "" {
+		opts.CacheDir = filepath.Join(opts.RuntimeDir, "cache")
 	}
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
@@ -823,6 +840,58 @@ func TestPassthroughEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	sessPayload2 := decodeRichPayload(t, sessCall2)
 	assert.NotEqual(t, sessPayload.PID, sessPayload2.PID)
+}
+
+func TestPassthroughOutputGuardErrorCapAndSchemaPreservation(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Policy.MaxOutputBytes = 64
+	cfg.Policy.MaxErrorBytes = 200
+	cfg.Servers["rich"] = mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "passthrough-guard")
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    "1.0.0",
+	})
+
+	sess := dialTestMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModePassthrough,
+		Version:    "1.0.0",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Normal schema-backed result exceeds MaxOutputBytes (64), yet StructuredContent is preserved verbatim.
+	okRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "rich__valid_tool"})
+	require.NoError(t, err)
+	assert.False(t, okRes.IsError)
+	require.NotNil(t, okRes.StructuredContent)
+	payload := decodeRichPayload(t, okRes)
+	assert.Equal(t, "passthrough-guard", payload.Tag)
+
+	// Oversized IsError: true result is head+tail truncated to MaxErrorBytes while keeping StructuredContent.
+	errRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "rich__error_tool",
+		Arguments: map[string]any{"size": 1000},
+	})
+	require.NoError(t, err)
+	assert.True(t, errRes.IsError)
+	require.NotEmpty(t, errRes.Content)
+	txt, ok := errRes.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.LessOrEqual(t, len(txt.Text), 200)
+	assert.Contains(t, txt.Text, "HEAD:")
+	assert.Contains(t, txt.Text, ":TAIL")
+	assert.Contains(t, txt.Text, "[truncated ")
+	errStruct, ok := errRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "E_FAIL", errStruct["code"])
 }
 
 func decodeRichPayload(t *testing.T, res *mcp.CallToolResult) richToolPayload {

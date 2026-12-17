@@ -642,6 +642,286 @@ func TestPoolEvictShared(t *testing.T) {
 	})
 }
 
+func waitForPendingSharedPID(t *testing.T, p *Pool, serverName, startsFile string) (int, <-chan struct{}) {
+	t.Helper()
+	var (
+		spawnedPID int
+		pendDone   <-chan struct{}
+	)
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		pend := p.starting[serverName]
+		if pend != nil {
+			pendDone = pend.done
+		}
+		p.mu.Unlock()
+		if pend == nil {
+			return false
+		}
+		data, readErr := os.ReadFile(startsFile)
+		if readErr != nil || strings.TrimSpace(string(data)) == "" {
+			return false
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+		if convErr != nil || pid <= 0 {
+			return false
+		}
+		spawnedPID = pid
+		return true
+	}, 2*time.Second, 5*time.Millisecond)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+	})
+	return spawnedPID, pendDone
+}
+
+func TestPoolEvictSharedIfSpec(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unknown server is no-op", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		spec := mockSpec(t, "does-not-exist", ScopeShared, "normal")
+		assert.NoError(t, p.EvictSharedIfSpec(ctx, "does-not-exist", spec))
+	})
+
+	t.Run("running shared upstream", func(t *testing.T) {
+		exact := mockSpec(t, "srv-exact", ScopeShared, "normal")
+		exact.MaxInflight = 2
+
+		normRun := mockSpec(t, "srv-norm", ScopeShared, "normal")
+		normRun.MaxInflight = DefaultMaxInflight
+		normOld := normRun
+		normOld.MaxInflight = 0
+
+		diffInflightRun := mockSpec(t, "srv-diff-inflight", ScopeShared, "normal")
+		diffInflightRun.MaxInflight = 4
+		diffInflightOld := diffInflightRun
+		diffInflightOld.MaxInflight = 2
+
+		diffCmdRun := mockSpec(t, "srv-diff-cmd", ScopeShared, "normal")
+		diffCmdOld := diffCmdRun
+		diffCmdOld.Command = "/bin/echo"
+
+		tests := []struct {
+			name        string
+			runningSpec UpstreamSpec
+			oldSpec     UpstreamSpec
+			wantEvicted bool
+		}{
+			{
+				name:        "evicts when spec matches exactly",
+				runningSpec: exact,
+				oldSpec:     exact,
+				wantEvicted: true,
+			},
+			{
+				name:        "evicts when oldSpec matches after normalization",
+				runningSpec: normRun,
+				oldSpec:     normOld,
+				wantEvicted: true,
+			},
+			{
+				name:        "skips when running spec has different MaxInflight",
+				runningSpec: diffInflightRun,
+				oldSpec:     diffInflightOld,
+				wantEvicted: false,
+			},
+			{
+				name:        "skips when running spec has different Args",
+				runningSpec: mockSpec(t, "srv-diff-args", ScopeShared, "normal", "--start-delay-ms", "1"),
+				oldSpec:     mockSpec(t, "srv-diff-args", ScopeShared, "normal"),
+				wantEvicted: false,
+			},
+			{
+				name:        "skips when running spec has different Command",
+				runningSpec: diffCmdRun,
+				oldSpec:     diffCmdOld,
+				wantEvicted: false,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				p := newTestPool(t, Options{})
+
+				u, err := p.Acquire(ctx, "s1", "", tc.runningSpec)
+				require.NoError(t, err)
+				res, err := u.CallTool(ctx, "echo_info", nil)
+				require.NoError(t, err)
+				pidBefore := decodeTextJSON[echoInfoPayload](t, res).PID
+
+				require.NoError(t, p.EvictSharedIfSpec(ctx, tc.runningSpec.Name, tc.oldSpec))
+
+				if tc.wantEvicted {
+					assert.False(t, u.Healthy())
+					require.ErrorIs(t, syscall.Kill(pidBefore, 0), syscall.ESRCH)
+					p.mu.Lock()
+					_, present := p.shared[tc.runningSpec.Name]
+					p.mu.Unlock()
+					assert.False(t, present)
+					return
+				}
+
+				assert.True(t, u.Healthy())
+				uAgain, err := p.Acquire(ctx, "s2", "", tc.runningSpec)
+				require.NoError(t, err)
+				assert.Same(t, u, uAgain)
+
+				resAfter, err := uAgain.CallTool(ctx, "echo_info", nil)
+				require.NoError(t, err)
+				assert.Equal(t, pidBefore, decodeTextJSON[echoInfoPayload](t, resAfter).PID)
+			})
+		}
+	})
+
+	t.Run("pending shared start matching oldSpec is canceled and awaited", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		startsFile := filepath.Join(t.TempDir(), "pend-v1-starts.log")
+		v1 := mockSpec(t, "srv-pend-v1", ScopeShared, "normal",
+			"--starts-file", startsFile,
+			"--start-delay-ms", "400",
+		)
+		v1.MaxInflight = 2
+
+		acqErrCh := make(chan error, 1)
+		go func() {
+			_, acqErr := p.Acquire(ctx, "s1", "", v1)
+			acqErrCh <- acqErr
+		}()
+
+		spawnedPID, _ := waitForPendingSharedPID(t, p, "srv-pend-v1", startsFile)
+
+		require.NoError(t, p.EvictSharedIfSpec(ctx, "srv-pend-v1", v1))
+
+		p.mu.Lock()
+		_, stillStarting := p.starting["srv-pend-v1"]
+		_, stillShared := p.shared["srv-pend-v1"]
+		p.mu.Unlock()
+		assert.False(t, stillStarting)
+		assert.False(t, stillShared)
+		require.ErrorIs(t, <-acqErrCh, ErrUpstreamClosed)
+		assert.ErrorIs(t, syscall.Kill(spawnedPID, 0), syscall.ESRCH)
+	})
+
+	t.Run("pending shared start with different spec is left uninterrupted", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		startsFile := filepath.Join(t.TempDir(), "pend-v2-starts.log")
+		v2 := mockSpec(t, "srv-pend-v2", ScopeShared, "normal",
+			"--starts-file", startsFile,
+			"--start-delay-ms", "250",
+		)
+		v2.MaxInflight = 4
+
+		v1 := v2
+		v1.MaxInflight = 2
+
+		u2Ch := make(chan *Upstream, 1)
+		err2Ch := make(chan error, 1)
+		go func() {
+			u, acqErr := p.Acquire(ctx, "s1", "", v2)
+			u2Ch <- u
+			err2Ch <- acqErr
+		}()
+
+		waitForPendingSharedPID(t, p, "srv-pend-v2", startsFile)
+
+		require.NoError(t, p.EvictSharedIfSpec(ctx, "srv-pend-v2", v1))
+
+		require.NoError(t, <-err2Ch)
+		u2 := <-u2Ch
+		require.NotNil(t, u2)
+		assert.True(t, u2.Healthy())
+		assert.True(t, u2.SpecEqual(v2))
+
+		res, err := u2.CallTool(ctx, "echo_info", nil)
+		require.NoError(t, err)
+		assert.Positive(t, decodeTextJSON[echoInfoPayload](t, res).PID)
+
+		data, readErr := os.ReadFile(startsFile)
+		require.NoError(t, readErr)
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		assert.Len(t, lines, 1, "v2 start must complete without restarting")
+	})
+
+	t.Run("canceled context during slow close returns context.Canceled", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		v1 := mockSpec(t, "srv-slow-close", ScopeShared, "normal")
+		u := connectTestUpstream(t, v1)
+
+		var releaseOnce sync.Once
+		enteredKill := make(chan struct{})
+		releaseKill := make(chan struct{})
+		release := func() {
+			releaseOnce.Do(func() {
+				close(releaseKill)
+			})
+		}
+		t.Cleanup(func() {
+			release()
+			if u.monDone != nil {
+				<-u.monDone
+			}
+		})
+
+		u.killGroupFn = func(pgid int, d time.Duration, l *slog.Logger) {
+			close(enteredKill)
+			<-releaseKill
+			killProcessGroup(pgid, d, l)
+		}
+		u.startMonitor(p.onSharedExit)
+
+		p.mu.Lock()
+		p.shared[v1.Name] = u
+		p.mu.Unlock()
+
+		evictCtx, cancelEvict := context.WithCancel(ctx)
+		defer cancelEvict()
+
+		evictErrCh := make(chan error, 1)
+		go func() {
+			evictErrCh <- p.EvictSharedIfSpec(evictCtx, v1.Name, v1)
+		}()
+
+		select {
+		case <-enteredKill:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for slow close to enter killGroupFn")
+		}
+
+		cancelEvict()
+		require.ErrorIs(t, <-evictErrCh, context.Canceled)
+
+		release()
+		<-u.monDone
+	})
+
+	t.Run("canceled context while awaiting pending start returns context.Canceled", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		startsFile := filepath.Join(t.TempDir(), "pend-cancel-starts.log")
+		v1 := mockSpec(t, "srv-pend-cancel", ScopeShared, "normal",
+			"--starts-file", startsFile,
+			"--start-delay-ms", "400",
+		)
+
+		acqErrCh := make(chan error, 1)
+		go func() {
+			_, acqErr := p.Acquire(ctx, "s1", "", v1)
+			acqErrCh <- acqErr
+		}()
+
+		_, pendDone := waitForPendingSharedPID(t, p, "srv-pend-cancel", startsFile)
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		err := p.EvictSharedIfSpec(cancelCtx, "srv-pend-cancel", v1)
+		require.ErrorIs(t, err, context.Canceled)
+
+		<-pendDone
+		assert.ErrorIs(t, <-acqErrCh, ErrUpstreamClosed)
+	})
+}
+
 func TestPoolCrashNoRetryAndHealthyReplacement(t *testing.T) {
 	p := newTestPool(t, Options{})
 	ctx := context.Background()

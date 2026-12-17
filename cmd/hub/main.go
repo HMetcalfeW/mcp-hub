@@ -52,6 +52,8 @@ func run(ctx context.Context, args []string, streams appIO) int {
 		return runDaemon(ctx, args[1:], streams)
 	case "stdio":
 		return runStdio(ctx, args[1:], streams)
+	case "sync":
+		return runSync(ctx, args[1:], streams)
 	case "add":
 		return runAdd(ctx, args[1:], streams)
 	case "rm":
@@ -126,6 +128,7 @@ func printUsage(w io.Writer) {
 Subcommands:
   daemon    Run the mcp-hub Unix-socket daemon in the foreground
   stdio     Bridge MCP JSON-RPC over stdin/stdout to the local daemon
+  sync      Cold-sync configured upstream tool schemas into catalog.json
   add       Register an upstream MCP server in config.toml
   rm        Remove a configured upstream MCP server
   ls        List configured upstream MCP servers and runtime status

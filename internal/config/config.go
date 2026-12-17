@@ -5,9 +5,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
 )
 
 const (
@@ -26,6 +29,28 @@ const (
 	EnvConfigPath = "MCP_HUB_CONFIG"
 	// EnvRuntimeDir overrides the default daemon runtime directory when set.
 	EnvRuntimeDir = "MCP_HUB_RUNTIME_DIR"
+	// EnvCacheDir overrides the default cache directory when set.
+	EnvCacheDir = "MCP_HUB_CACHE_DIR"
+
+	// PolicyAllow permits matching tool calls without interactive confirmation.
+	PolicyAllow = "allow"
+	// PolicyAsk requires interactive confirmation before executing matching tool calls.
+	PolicyAsk = "ask"
+	// PolicyDeny blocks matching tool calls.
+	PolicyDeny = "deny"
+
+	// DefaultPolicyWrite is the default policy action for write-tier tools.
+	DefaultPolicyWrite = PolicyAllow
+	// DefaultPolicyDestructive is the default policy action for destructive-tier tools.
+	DefaultPolicyDestructive = PolicyDeny
+	// DefaultMaxOutputBytes is the default maximum byte budget for normal meta-mode outputs.
+	DefaultMaxOutputBytes = 16384
+	// DefaultMaxErrorBytes is the default maximum byte budget for error responses.
+	DefaultMaxErrorBytes = 32768
+	// DefaultResultCacheTTL is the default duration string for cached tool results.
+	DefaultResultCacheTTL = "10m"
+	// DefaultResultCacheTTLDuration is the default parsed duration for cached tool results.
+	DefaultResultCacheTTLDuration = 10 * time.Minute
 )
 
 var (
@@ -37,11 +62,14 @@ var (
 	ErrInvalidConfig = errors.New("invalid config")
 	// ErrInvalidServer reports an invalid server name or server definition.
 	ErrInvalidServer = errors.New("invalid server config")
+	// ErrInvalidPolicy reports an invalid policy configuration.
+	ErrInvalidPolicy = errors.New("invalid policy config")
 )
 
 var (
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 	envNamePattern    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	sha256HexPattern  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
 // Config is the root mcp-hub configuration decoded from config.toml.
@@ -50,27 +78,185 @@ type Config struct {
 	Servers map[string]ServerConfig `toml:"servers"`
 }
 
-// PolicyConfig is stubbed for Milestone 2 policy and budget controls.
-type PolicyConfig struct{}
+// ServerPolicy defines per-server default actions for write and destructive tools.
+type ServerPolicy struct {
+	DefaultWrite       string `toml:"default_write,omitempty"`
+	DefaultDestructive string `toml:"default_destructive,omitempty"`
+}
+
+// PolicyConfig defines tool execution policy and output budget settings.
+type PolicyConfig struct {
+	DefaultWrite       string                  `toml:"default_write,omitempty"`
+	DefaultDestructive string                  `toml:"default_destructive,omitempty"`
+	StrictDestructive  bool                    `toml:"strict_destructive,omitempty"`
+	MaxOutputBytes     int                     `toml:"max_output_bytes,omitempty"`
+	MaxErrorBytes      int                     `toml:"max_error_bytes,omitempty"`
+	ResultCacheTTL     string                  `toml:"result_cache_ttl,omitempty"`
+	Servers            map[string]ServerPolicy `toml:"servers,omitempty"`
+	Tools              map[string]string       `toml:"tools,omitempty"`
+}
+
+// ReadOnlyOverride pins a tool definition hash to classify the tool as read-only.
+type ReadOnlyOverride struct {
+	Tool           string `toml:"tool"`
+	DefinitionHash string `toml:"definition_hash"`
+}
 
 // ServerConfig describes a configured upstream MCP server.
 type ServerConfig struct {
-	Transport   string   `toml:"transport"`
-	Command     string   `toml:"command,omitempty"`
-	Args        []string `toml:"args,omitempty"`
-	URL         string   `toml:"url,omitempty"`
-	Scope       string   `toml:"scope,omitempty"`
-	Profiles    []string `toml:"profiles,omitempty"`
-	Tags        []string `toml:"tags,omitempty"`
-	Env         []string `toml:"env,omitempty"`
-	MaxInflight int      `toml:"max_inflight,omitempty"`
+	Transport         string             `toml:"transport"`
+	Command           string             `toml:"command,omitempty"`
+	Args              []string           `toml:"args,omitempty"`
+	URL               string             `toml:"url,omitempty"`
+	Scope             string             `toml:"scope,omitempty"`
+	Profiles          []string           `toml:"profiles,omitempty"`
+	Tags              []string           `toml:"tags,omitempty"`
+	Env               []string           `toml:"env,omitempty"`
+	MaxInflight       int                `toml:"max_inflight,omitempty"`
+	ReadOnlyOverrides []ReadOnlyOverride `toml:"read_only_overrides,omitempty"`
 }
 
-// Default returns a new empty Config with an initialized Servers map.
+// DefaultPolicy returns a PolicyConfig populated with default policy actions,
+// byte budgets, and result cache TTL.
+func DefaultPolicy() PolicyConfig {
+	return PolicyConfig{
+		DefaultWrite:       DefaultPolicyWrite,
+		DefaultDestructive: DefaultPolicyDestructive,
+		MaxOutputBytes:     DefaultMaxOutputBytes,
+		MaxErrorBytes:      DefaultMaxErrorBytes,
+		ResultCacheTTL:     DefaultResultCacheTTL,
+	}
+}
+
+// Default returns a new Config with default policy settings and an initialized Servers map.
 func Default() *Config {
 	return &Config{
+		Policy:  DefaultPolicy(),
 		Servers: make(map[string]ServerConfig),
 	}
+}
+
+// ValidatePolicy validates global policy settings, budgets, TTL, per-server
+// rules, and per-tool rules.
+func ValidatePolicy(p PolicyConfig) error {
+	if p.DefaultWrite != "" && !isValidPolicyAction(p.DefaultWrite) {
+		return fmt.Errorf("%w: invalid default_write %q (must be %q, %q, or %q)",
+			ErrInvalidPolicy, p.DefaultWrite, PolicyAllow, PolicyAsk, PolicyDeny)
+	}
+	if p.DefaultDestructive != "" && !isValidPolicyAction(p.DefaultDestructive) {
+		return fmt.Errorf("%w: invalid default_destructive %q (must be %q, %q, or %q)",
+			ErrInvalidPolicy, p.DefaultDestructive, PolicyAllow, PolicyAsk, PolicyDeny)
+	}
+	if p.MaxOutputBytes < 0 {
+		return fmt.Errorf("%w: max_output_bytes must be >= 0, got %d", ErrInvalidPolicy, p.MaxOutputBytes)
+	}
+	if p.MaxErrorBytes < 0 {
+		return fmt.Errorf("%w: max_error_bytes must be >= 0, got %d", ErrInvalidPolicy, p.MaxErrorBytes)
+	}
+	if p.ResultCacheTTL != "" {
+		d, err := time.ParseDuration(p.ResultCacheTTL)
+		if err != nil {
+			return fmt.Errorf("%w: invalid result_cache_ttl %q: %w", ErrInvalidPolicy, p.ResultCacheTTL, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("%w: result_cache_ttl must be > 0, got %q", ErrInvalidPolicy, p.ResultCacheTTL)
+		}
+	}
+	if err := validatePolicyServers(p.Servers); err != nil {
+		return err
+	}
+	return validatePolicyTools(p.Tools)
+}
+
+func validatePolicyServers(servers map[string]ServerPolicy) error {
+	for _, name := range slices.Sorted(maps.Keys(servers)) {
+		if err := ValidateServerName(name); err != nil {
+			return fmt.Errorf("%w: server %q: %w", ErrInvalidPolicy, name, err)
+		}
+		sp := servers[name]
+		if sp.DefaultWrite != "" && !isValidPolicyAction(sp.DefaultWrite) {
+			return fmt.Errorf("%w: server %q invalid default_write %q (must be %q, %q, or %q)",
+				ErrInvalidPolicy, name, sp.DefaultWrite, PolicyAllow, PolicyAsk, PolicyDeny)
+		}
+		if sp.DefaultDestructive != "" && !isValidPolicyAction(sp.DefaultDestructive) {
+			return fmt.Errorf("%w: server %q invalid default_destructive %q (must be %q, %q, or %q)",
+				ErrInvalidPolicy, name, sp.DefaultDestructive, PolicyAllow, PolicyAsk, PolicyDeny)
+		}
+	}
+	return nil
+}
+
+func validatePolicyTools(tools map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(tools)) {
+		serverName, toolName, ok := strings.Cut(key, "__")
+		if !ok {
+			return fmt.Errorf("%w: tool key %q must have form <server>__<tool>", ErrInvalidPolicy, key)
+		}
+		if err := ValidateServerName(serverName); err != nil {
+			return fmt.Errorf("%w: tool key %q: %w", ErrInvalidPolicy, key, err)
+		}
+		if toolName == "" || hasWhitespace(toolName) {
+			return fmt.Errorf("%w: tool key %q must have a non-empty tool name without whitespace", ErrInvalidPolicy, key)
+		}
+		action := tools[key]
+		if !isValidPolicyAction(action) {
+			return fmt.Errorf("%w: tool %q invalid action %q (must be %q, %q, or %q)",
+				ErrInvalidPolicy, key, action, PolicyAllow, PolicyAsk, PolicyDeny)
+		}
+	}
+	return nil
+}
+
+func isValidPolicyAction(action string) bool {
+	return action == PolicyAllow || action == PolicyAsk || action == PolicyDeny
+}
+
+func hasWhitespace(s string) bool {
+	return strings.IndexFunc(s, unicode.IsSpace) >= 0
+}
+
+// Clone returns a deep copy of the policy configuration.
+func (p PolicyConfig) Clone() PolicyConfig {
+	out := p
+	out.Servers = maps.Clone(p.Servers)
+	out.Tools = maps.Clone(p.Tools)
+	return out
+}
+
+// Normalized returns a deep-copied PolicyConfig with defaults populated for
+// omitted actions, byte budgets, and result cache TTL. Negative byte budgets
+// are preserved so validation still rejects them.
+func (p PolicyConfig) Normalized() PolicyConfig {
+	out := p.Clone()
+	if out.DefaultWrite == "" {
+		out.DefaultWrite = DefaultPolicyWrite
+	}
+	if out.DefaultDestructive == "" {
+		out.DefaultDestructive = DefaultPolicyDestructive
+	}
+	if out.MaxOutputBytes == 0 {
+		out.MaxOutputBytes = DefaultMaxOutputBytes
+	}
+	if out.MaxErrorBytes == 0 {
+		out.MaxErrorBytes = DefaultMaxErrorBytes
+	}
+	if out.ResultCacheTTL == "" {
+		out.ResultCacheTTL = DefaultResultCacheTTL
+	}
+	return out
+}
+
+// ResultCacheTTLDuration returns the parsed ResultCacheTTL duration, falling
+// back to DefaultResultCacheTTLDuration when empty, malformed, or non-positive.
+func (p PolicyConfig) ResultCacheTTLDuration() time.Duration {
+	if p.ResultCacheTTL == "" {
+		return DefaultResultCacheTTLDuration
+	}
+	d, err := time.ParseDuration(p.ResultCacheTTL)
+	if err != nil || d <= 0 {
+		return DefaultResultCacheTTLDuration
+	}
+	return d
 }
 
 // ValidateServerName checks that name is a valid MCP server identifier.
@@ -132,7 +318,33 @@ func ValidateServer(name string, srv ServerConfig) error {
 	if err := validateNonBlankList("profiles", srv.Profiles); err != nil {
 		return err
 	}
-	return validateNonBlankList("tags", srv.Tags)
+	if err := validateNonBlankList("tags", srv.Tags); err != nil {
+		return err
+	}
+	return validateReadOnlyOverrides(srv.ReadOnlyOverrides)
+}
+
+func validateReadOnlyOverrides(overrides []ReadOnlyOverride) error {
+	seen := make(map[string]struct{}, len(overrides))
+	for _, ov := range overrides {
+		if ov.Tool == "" {
+			return fmt.Errorf("%w: read_only_overrides tool name is required", ErrInvalidServer)
+		}
+		if hasWhitespace(ov.Tool) {
+			return fmt.Errorf("%w: read_only_overrides tool %q must not contain whitespace", ErrInvalidServer, ov.Tool)
+		}
+		if strings.Contains(ov.Tool, "__") {
+			return fmt.Errorf("%w: read_only_overrides tool %q must not contain \"__\"", ErrInvalidServer, ov.Tool)
+		}
+		if !sha256HexPattern.MatchString(ov.DefinitionHash) {
+			return fmt.Errorf("%w: read_only_overrides tool %q definition_hash must be 64 hex characters", ErrInvalidServer, ov.Tool)
+		}
+		if _, dup := seen[ov.Tool]; dup {
+			return fmt.Errorf("%w: duplicate read_only_overrides entry for tool %q", ErrInvalidServer, ov.Tool)
+		}
+		seen[ov.Tool] = struct{}{}
+	}
+	return nil
 }
 
 func validateEnvNames(env []string) error {
@@ -168,12 +380,13 @@ func (s ServerConfig) clone() ServerConfig {
 	out.Profiles = slices.Clone(s.Profiles)
 	out.Tags = slices.Clone(s.Tags)
 	out.Env = slices.Clone(s.Env)
+	out.ReadOnlyOverrides = slices.Clone(s.ReadOnlyOverrides)
 	return out
 }
 
 // Normalized returns a deep-copied ServerConfig with defaults populated for
-// transport, scope, and max_inflight. Negative max_inflight is preserved so
-// validation still rejects it.
+// transport, scope, and max_inflight, and read_only_overrides hashes lowercased.
+// Negative max_inflight is preserved so validation still rejects it.
 func (s ServerConfig) Normalized() ServerConfig {
 	out := s.clone()
 	if out.Transport == "" {
@@ -184,6 +397,9 @@ func (s ServerConfig) Normalized() ServerConfig {
 	}
 	if out.MaxInflight == 0 {
 		out.MaxInflight = DefaultMaxInflight
+	}
+	for i := range out.ReadOnlyOverrides {
+		out.ReadOnlyOverrides[i].DefinitionHash = strings.ToLower(out.ReadOnlyOverrides[i].DefinitionHash)
 	}
 	return out
 }
@@ -201,10 +417,13 @@ func (s ServerConfig) MatchesProfile(profile string) bool {
 	return slices.Contains(s.Profiles, profile)
 }
 
-// Validate checks all configured servers in deterministic name order.
+// Validate checks policy settings and all configured servers in deterministic name order.
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("%w: config is nil", ErrInvalidConfig)
+	}
+	if err := ValidatePolicy(c.Policy); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	for _, name := range c.SortedServerNames() {
 		if err := ValidateServer(name, c.Servers[name]); err != nil {
@@ -263,7 +482,7 @@ func (c *Config) Clone() *Config {
 		return nil
 	}
 	out := &Config{
-		Policy:  c.Policy,
+		Policy:  c.Policy.Clone(),
 		Servers: make(map[string]ServerConfig, len(c.Servers)),
 	}
 	for name, srv := range c.Servers {
@@ -274,7 +493,7 @@ func (c *Config) Clone() *Config {
 
 func normalizeConfig(c *Config) *Config {
 	out := &Config{
-		Policy:  c.Policy,
+		Policy:  c.Policy.Normalized(),
 		Servers: make(map[string]ServerConfig, len(c.Servers)),
 	}
 	for name, srv := range c.Servers {

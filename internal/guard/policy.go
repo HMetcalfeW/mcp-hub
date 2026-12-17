@@ -1,0 +1,480 @@
+// Package guard provides self-contained tool policy evaluation, unified MCP
+// elicitation confirmation, selective top-level JSON argument coercion,
+// multimodal-preserving output guardrails, and bounded TTL result caching.
+package guard
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Tier identifies the safety classification of an upstream tool.
+type Tier string
+
+const (
+	// TierRead denotes read-only tools invoked through call_read.
+	TierRead Tier = "read"
+	// TierWrite denotes state-mutating non-destructive tools invoked through call_write.
+	TierWrite Tier = "write"
+	// TierDestructive denotes destructive tools invoked through call_destructive.
+	TierDestructive Tier = "destructive"
+)
+
+// Action identifies the policy enforcement outcome for a tool invocation.
+type Action string
+
+const (
+	// ActionAllow permits execution without user confirmation.
+	ActionAllow Action = "allow"
+	// ActionAsk requires explicit user confirmation via MCP elicitation.
+	ActionAsk Action = "ask"
+	// ActionDeny blocks execution unconditionally.
+	ActionDeny Action = "deny"
+)
+
+const (
+	defaultConfirmTTL     = 5 * time.Minute
+	defaultMaxNonces      = 4096
+	confirmTokenVersion   = "v1"
+	confirmRequestKey     = "confirm"
+	confirmKeyBytes       = 32
+	confirmNonceBytes     = 16
+	confirmMsgArgsPreview = 512
+)
+
+// ServerRule overrides default write and destructive policy actions for a server.
+type ServerRule struct {
+	DefaultWrite       Action
+	DefaultDestructive Action
+}
+
+// Policy holds self-contained execution policy rules evaluated by the guard layer.
+type Policy struct {
+	DefaultWrite       Action
+	DefaultDestructive Action
+	StrictDestructive  bool
+	Servers            map[string]ServerRule
+	Tools              map[string]Action // canonical "<server>__<tool>"
+}
+
+// Decision captures the result of evaluating a tool call against Policy.
+type Decision struct {
+	Allowed        bool
+	Action         Action
+	TierMismatch   bool
+	RequiredCaller string
+	Reason         string
+}
+
+// CallerForTier returns the meta-mode caller tool name for the given Tier.
+func CallerForTier(t Tier) string {
+	switch t {
+	case TierRead:
+		return "call_read"
+	case TierWrite:
+		return "call_write"
+	case TierDestructive:
+		return "call_destructive"
+	default:
+		return ""
+	}
+}
+
+// Evaluate checks strict tier alignment and resolves policy precedence for a tool call.
+func (p Policy) Evaluate(toolID, serverName string, actualTier, calledTier Tier) Decision {
+	if actualTier != calledTier {
+		reqCaller := CallerForTier(actualTier)
+		calledCaller := CallerForTier(calledTier)
+		if calledCaller == "" {
+			calledCaller = string(calledTier)
+		}
+		return Decision{
+			Allowed:        false,
+			Action:         ActionDeny,
+			TierMismatch:   true,
+			RequiredCaller: reqCaller,
+			Reason:         fmt.Sprintf("tool %q is classified as %q; use %s instead of %s", toolID, actualTier, reqCaller, calledCaller),
+		}
+	}
+
+	action := p.resolveAction(toolID, serverName, actualTier)
+	switch action {
+	case ActionAllow:
+		return Decision{Allowed: true, Action: ActionAllow}
+	case ActionAsk:
+		return Decision{
+			Allowed: false,
+			Action:  ActionAsk,
+			Reason:  fmt.Sprintf("tool %q (%s) requires user confirmation", toolID, actualTier),
+		}
+	case ActionDeny:
+		return Decision{
+			Allowed: false,
+			Action:  ActionDeny,
+			Reason:  fmt.Sprintf("tool %q (%s) is denied by policy", toolID, actualTier),
+		}
+	default:
+		return Decision{
+			Allowed: false,
+			Action:  ActionDeny,
+			Reason:  fmt.Sprintf("tool %q denied due to unrecognized policy action %q", toolID, action),
+		}
+	}
+}
+
+func (p Policy) resolveAction(toolID, serverName string, tier Tier) Action {
+	if act, ok := p.Tools[toolID]; ok && act != "" {
+		return act
+	}
+	if tier == TierRead {
+		return ActionAllow
+	}
+	switch tier {
+	case TierWrite:
+		if rule, ok := p.Servers[serverName]; ok && rule.DefaultWrite != "" {
+			return rule.DefaultWrite
+		}
+		if p.DefaultWrite != "" {
+			return p.DefaultWrite
+		}
+		return ActionAllow
+	case TierDestructive:
+		if rule, ok := p.Servers[serverName]; ok && rule.DefaultDestructive != "" {
+			return rule.DefaultDestructive
+		}
+		if p.DefaultDestructive != "" {
+			return p.DefaultDestructive
+		}
+		return ActionDeny
+	default:
+		return ActionDeny
+	}
+}
+
+// ConfirmStatus describes the outcome of an elicitation confirmation check.
+type ConfirmStatus int
+
+const (
+	// ConfirmApproved indicates the user explicitly confirmed the tool call.
+	ConfirmApproved ConfirmStatus = iota
+	// ConfirmNeedsInput indicates the handler must return Outcome.Result to elicit confirmation.
+	ConfirmNeedsInput
+	// ConfirmDenied indicates confirmation was rejected, expired, invalid, or unsupported.
+	ConfirmDenied
+)
+
+// ConfirmOutcome pairs a confirmation status with an optional MCP CallToolResult.
+type ConfirmOutcome struct {
+	Status ConfirmStatus
+	Result *mcp.CallToolResult
+}
+
+// ConfirmerOptions configures HMAC token signing, expiry, and nonce tracking.
+type ConfirmerOptions struct {
+	SecretKey []byte        // optional 32-byte HMAC key; crypto/rand if empty
+	TTL       time.Duration // default 5m
+	MaxNonces int           // default 4096
+	Now       func() time.Time
+}
+
+// Confirmer manages HMAC-signed multi-round-trip elicitation confirmations.
+type Confirmer struct {
+	secretKey []byte
+	ttl       time.Duration
+	maxNonces int
+	now       func() time.Time
+
+	mu       sync.Mutex
+	consumed map[string]time.Time
+}
+
+// NewConfirmer constructs a Confirmer with random HMAC key fallback and safe defaults.
+func NewConfirmer(opts ConfirmerOptions) *Confirmer {
+	key := bytes.Clone(opts.SecretKey)
+	if len(key) == 0 {
+		key = mustRandomBytes(confirmKeyBytes)
+	}
+	ttl := opts.TTL
+	if ttl <= 0 {
+		ttl = defaultConfirmTTL
+	}
+	maxNonces := opts.MaxNonces
+	if maxNonces <= 0 {
+		maxNonces = defaultMaxNonces
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Confirmer{
+		secretKey: key,
+		ttl:       ttl,
+		maxNonces: maxNonces,
+		now:       now,
+		consumed:  make(map[string]time.Time),
+	}
+}
+
+// SupportsFormElicitation reports whether the calling MCP client advertises form elicitation.
+func SupportsFormElicitation(req *mcp.CallToolRequest) bool {
+	if req == nil {
+		return false
+	}
+	caps := req.ClientCapabilities()
+	if caps == nil || caps.Elicitation == nil {
+		return false
+	}
+	// Per MCP spec, empty ElicitationCapabilities implies form support; URL-only disables form.
+	return caps.Elicitation.Form != nil || caps.Elicitation.URL == nil
+}
+
+// CheckOrPrompt either emits an MRTR form-elicitation request (round 1) or verifies the
+// HMAC-signed RequestState and user response (round 2).
+func (c *Confirmer) CheckOrPrompt(req *mcp.CallToolRequest, tier Tier, toolID string, coercedArgs json.RawMessage) ConfirmOutcome {
+	if req == nil || req.Params == nil {
+		return deniedOutcome("confirmation failed: missing call tool request")
+	}
+	canonicalArgs, argsHash, err := canonicalArgsDigest(coercedArgs)
+	if err != nil {
+		return deniedOutcome("confirmation failed: invalid JSON arguments: " + err.Error())
+	}
+
+	hasState := req.Params.RequestState != ""
+	hasResponses := len(req.Params.InputResponses) > 0
+	if !hasState && !hasResponses {
+		return c.promptRound1(req, tier, toolID, canonicalArgs, argsHash)
+	}
+	return c.verifyRound2(req, tier, toolID, argsHash)
+}
+
+func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, tier Tier, toolID string, canonicalArgs []byte, argsHash string) ConfirmOutcome {
+	if !SupportsFormElicitation(req) {
+		return deniedOutcome(fmt.Sprintf(
+			"tool %q (%s) requires confirmation via MCP form elicitation, which this client does not support; to override, set %q = \"allow\" under [policy.tools] in config.toml",
+			toolID, tier, toolID,
+		))
+	}
+
+	token := c.mintToken(tier, toolID, argsHash)
+	params := &mcp.ElicitParams{
+		Mode:    "form",
+		Message: buildConfirmMessage(tier, toolID, canonicalArgs),
+		RequestedSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				confirmRequestKey: map[string]any{
+					"type":        "boolean",
+					"title":       "Confirm tool execution",
+					"description": fmt.Sprintf("Set to true to approve executing %s (%s).", toolID, tier),
+				},
+			},
+			"required": []string{confirmRequestKey},
+		},
+	}
+
+	// MRTR invariant: input-required CallToolResult MUST have empty Content, nil StructuredContent, IsError false.
+	return ConfirmOutcome{
+		Status: ConfirmNeedsInput,
+		Result: &mcp.CallToolResult{
+			InputRequests: mcp.InputRequestMap{
+				confirmRequestKey: params,
+			},
+			RequestState: token,
+		},
+	}
+}
+
+func (c *Confirmer) verifyRound2(req *mcp.CallToolRequest, tier Tier, toolID, argsHash string) ConfirmOutcome {
+	if req.Params.RequestState == "" || len(req.Params.InputResponses) == 0 {
+		return deniedOutcome("confirmation failed: incomplete confirmation response")
+	}
+	if err := c.verifyAndConsumeToken(req.Params.RequestState, tier, toolID, argsHash); err != nil {
+		return deniedOutcome("confirmation failed: " + err.Error())
+	}
+
+	rawResp, ok := req.Params.InputResponses[confirmRequestKey]
+	if !ok {
+		return deniedOutcome("confirmation failed: missing confirm response")
+	}
+	elicitRes, ok := rawResp.(*mcp.ElicitResult)
+	if !ok || elicitRes == nil {
+		return deniedOutcome("confirmation failed: unexpected confirmation response type")
+	}
+	if elicitRes.Action != "accept" {
+		return deniedOutcome(fmt.Sprintf("tool %q (%s) confirmation %s by user", toolID, tier, elicitRes.Action))
+	}
+	approved, ok := elicitRes.Content[confirmRequestKey].(bool)
+	if !ok || !approved {
+		return deniedOutcome(fmt.Sprintf("tool %q (%s) was not confirmed", toolID, tier))
+	}
+	return ConfirmOutcome{Status: ConfirmApproved}
+}
+
+func (c *Confirmer) mintToken(tier Tier, toolID, argsHash string) string {
+	expStr := strconv.FormatInt(c.now().Add(c.ttl).Unix(), 10)
+	nonce := hex.EncodeToString(mustRandomBytes(confirmNonceBytes))
+	sig := hex.EncodeToString(c.computeMAC(tier, toolID, argsHash, expStr, nonce))
+	return confirmTokenVersion + "." + expStr + "." + nonce + "." + sig
+}
+
+func (c *Confirmer) verifyAndConsumeToken(token string, tier Tier, toolID, argsHash string) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 4 || parts[0] != confirmTokenVersion {
+		return errors.New("malformed request state")
+	}
+	expStr, nonce, sigHex := parts[1], parts[2], parts[3]
+
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return errors.New("invalid request state expiration")
+	}
+	if len(nonce) != confirmNonceBytes*2 {
+		return errors.New("invalid request state nonce")
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return errors.New("invalid request state nonce")
+	}
+
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil || len(sigBytes) != sha256.Size {
+		return errors.New("invalid request state signature")
+	}
+	expectedMAC := c.computeMAC(tier, toolID, argsHash, expStr, nonce)
+	if !hmac.Equal(sigBytes, expectedMAC) {
+		return errors.New("request state signature mismatch")
+	}
+
+	now := c.now()
+	exp := time.Unix(expUnix, 0)
+	if !now.Before(exp) {
+		return errors.New("confirmation request expired")
+	}
+	return c.consumeNonce(nonce, now, exp)
+}
+
+func (c *Confirmer) consumeNonce(nonce string, now, exp time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for n, nExp := range c.consumed {
+		// Mirror verifyAndConsumeToken's !now.Before(exp) expiry boundary so an
+		// unexpired nonce can never be pruned and replayed within the same second.
+		if !now.Before(nExp) {
+			delete(c.consumed, n)
+		}
+	}
+	if _, exists := c.consumed[nonce]; exists {
+		return errors.New("confirmation request already used")
+	}
+	if len(c.consumed) >= c.maxNonces {
+		c.evictOldestNonceLocked()
+	}
+	c.consumed[nonce] = exp
+	return nil
+}
+
+func (c *Confirmer) evictOldestNonceLocked() {
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, exp := range c.consumed {
+		if first || exp.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = exp
+			first = false
+		}
+	}
+	if !first {
+		delete(c.consumed, oldestKey)
+	}
+}
+
+func (c *Confirmer) computeMAC(tier Tier, toolID, argsHash, expStr, nonce string) []byte {
+	payload := strings.Join([]string{confirmTokenVersion, string(tier), toolID, argsHash, expStr, nonce}, "|")
+	mac := hmac.New(sha256.New, c.secretKey)
+	_, _ = mac.Write([]byte(payload))
+	return mac.Sum(nil)
+}
+
+func canonicalArgsDigest(raw json.RawMessage) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		canonical := []byte("{}")
+		sum := sha256.Sum256(canonical)
+		return canonical, hex.EncodeToString(sum[:]), nil
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, "", err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, "", errors.New("trailing data after JSON value")
+	}
+
+	canonical, err := json.Marshal(v)
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return canonical, hex.EncodeToString(sum[:]), nil
+}
+
+func buildConfirmMessage(tier Tier, toolID string, canonicalArgs []byte) string {
+	preview := string(canonicalArgs)
+	if len(preview) > confirmMsgArgsPreview {
+		preview = utf8Prefix(preview, confirmMsgArgsPreview) + "..."
+	}
+	return fmt.Sprintf("Approve %s tool %q?\nArguments: %s", tier, toolID, preview)
+}
+
+func deniedOutcome(msg string) ConfirmOutcome {
+	return ConfirmOutcome{
+		Status: ConfirmDenied,
+		Result: &mcp.CallToolResult{
+			IsError: true,
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: msg},
+			},
+		},
+	}
+}
+
+func mustRandomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return b
+}
+
+func utf8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}

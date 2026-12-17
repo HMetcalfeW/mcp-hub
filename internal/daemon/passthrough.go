@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -55,8 +56,9 @@ func (d *Daemon) runPassthroughSession(
 	)
 
 	toolCount := 0
+	maxErrorBytes := func() int { return d.configSnapshot().Policy.MaxErrorBytes }
 	for _, entry := range upstreams {
-		toolCount += registerUpstreamTools(mcpServer, entry.name, entry.upstream, d.logger)
+		toolCount += registerUpstreamTools(mcpServer, entry.name, entry.upstream, maxErrorBytes, d.logger)
 	}
 
 	d.logger.Info("starting passthrough MCP session",
@@ -158,6 +160,7 @@ func registerUpstreamTools(
 	mcpServer *mcp.Server,
 	serverName string,
 	upstream *pool.Upstream,
+	maxErrorBytes func() int,
 	logger *slog.Logger,
 ) int {
 	registered := 0
@@ -167,12 +170,25 @@ func registerUpstreamTools(
 		}
 		proxied := buildProxiedTool(serverName, orig)
 		origName := orig.Name
+		toolID := proxied.Name
+		hasOutputSchema := proxied.OutputSchema != nil
 		handler := func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var rawArgs json.RawMessage
 			if req != nil && req.Params != nil {
 				rawArgs = req.Params.Arguments
 			}
-			return upstream.CallTool(callCtx, origName, rawArgs)
+			res, err := upstream.CallTool(callCtx, origName, rawArgs)
+			if err != nil || res == nil || !res.IsError {
+				return res, err
+			}
+			// Cap oversized upstream tool errors without mutating schema-backed StructuredContent.
+			guarded, _ := guard.GuardResult(res, guard.OutputOptions{
+				Mode:            ModePassthrough,
+				ToolID:          toolID,
+				MaxErrorBytes:   maxErrorBytes(),
+				HasOutputSchema: hasOutputSchema,
+			})
+			return guarded, nil
 		}
 		if safeAddTool(mcpServer, proxied, handler, logger) {
 			registered++
