@@ -1,0 +1,420 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func writeRawFile(t *testing.T, path, content string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+}
+
+func assertNoTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		assert.NotContains(t, entry.Name(), ".tmp-", "unexpected leftover temp file %q", entry.Name())
+	}
+}
+
+func TestLoad(t *testing.T) {
+	t.Run("missing file returns empty default config", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "does-not-exist", "config.toml")
+		cfg, err := Load(path)
+		require.NoError(t, err)
+		assert.Empty(t, cfg.Servers)
+	})
+
+	t.Run("empty file returns empty default config", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		writeRawFile(t, path, "")
+
+		cfg, err := Load(path)
+		require.NoError(t, err)
+		assert.Empty(t, cfg.Servers)
+	})
+
+	t.Run("applies defaults on load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		writeRawFile(t, path, `
+[policy]
+
+[servers."my.server_1"]
+command = "echo"
+args = ["hello"]
+`)
+
+		cfg, err := Load(path)
+		require.NoError(t, err)
+		require.Contains(t, cfg.Servers, "my.server_1")
+		assert.Equal(t, ServerConfig{
+			Transport:   TransportStdio,
+			Command:     "echo",
+			Args:        []string{"hello"},
+			Scope:       ScopeSession,
+			MaxInflight: DefaultMaxInflight,
+		}, cfg.Servers["my.server_1"])
+	})
+
+	negativeTests := []struct {
+		name      string
+		setupPath func(t *testing.T) string
+		wantErrIs []error
+	}{
+		{
+			name: "empty path",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				return "   "
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "path is directory",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				return t.TempDir()
+			},
+		},
+		{
+			name: "malformed TOML syntax",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs\ncommand = ")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "unknown top-level key",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "unexpected = true\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "unknown policy key",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy]\nfuture_flag = 1\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "unknown server key",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs]\ncommand = \"echo\"\nbogus = 1\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "invalid server negative max_inflight",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs]\ncommand = \"echo\"\nmax_inflight = -3\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
+		},
+		{
+			name: "invalid server shared with env",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs]\ncommand = \"echo\"\nscope = \"shared\"\nenv = [\"FOO\"]\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
+		},
+		{
+			name: "invalid server env with equals",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs]\ncommand = \"echo\"\nenv = [\"FOO=bar\"]\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
+		},
+		{
+			name: "invalid server unsupported transport",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs]\ntransport = \"http\"\ncommand = \"echo\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
+		},
+	}
+
+	for _, tc := range negativeTests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(tc.setupPath(t))
+			assert.Nil(t, cfg)
+			require.Error(t, err)
+			for _, target := range tc.wantErrIs {
+				assert.ErrorIs(t, err, target)
+			}
+		})
+	}
+}
+
+func TestSaveAndLoadRoundTrip(t *testing.T) {
+	parentDir := filepath.Join(t.TempDir(), "nested-config")
+	path := filepath.Join(parentDir, "config.toml")
+
+	cfg := Default()
+	require.NoError(t, cfg.AddServer("fs", ServerConfig{
+		Transport:   TransportStdio,
+		Command:     "npx",
+		Args:        []string{"-y", "@modelcontextprotocol/server-filesystem", "/workspace"},
+		Scope:       ScopeSession,
+		Profiles:    []string{"dev", "work"},
+		Tags:        []string{"files", "local"},
+		Env:         []string{"FS_ROOT", "LOG_LEVEL"},
+		MaxInflight: 12,
+	}))
+	require.NoError(t, cfg.AddServer("docs.shared_1", ServerConfig{
+		Command: "docs-mcp",
+		Scope:   ScopeShared,
+	}))
+
+	require.NoError(t, Save(path, cfg))
+
+	dirInfo, err := os.Stat(parentDir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+
+	fileInfo, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+	assertNoTempFiles(t, parentDir)
+
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, cfg, loaded)
+
+	// Verify atomic overwrite updates content and leaves no temp files.
+	require.NoError(t, cfg.RemoveServer("docs.shared_1"))
+	require.NoError(t, Save(path, cfg))
+	assertNoTempFiles(t, parentDir)
+
+	reloaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fs"}, reloaded.SortedServerNames())
+}
+
+func TestSaveNegative(t *testing.T) {
+	t.Run("empty path rejected", func(t *testing.T) {
+		assert.ErrorIs(t, Save("", Default()), ErrInvalidConfig)
+	})
+
+	t.Run("nil config rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		require.ErrorIs(t, Save(path, nil), ErrInvalidConfig)
+		_, statErr := os.Stat(path)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("invalid config rejected without writing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "should-not-exist", "config.toml")
+		cfg := Default()
+		cfg.Servers["bad"] = ServerConfig{Command: "echo", Scope: ScopeShared, Env: []string{"FOO"}}
+
+		err := Save(path, cfg)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorIs(t, err, ErrInvalidServer)
+
+		_, statErr := os.Stat(filepath.Dir(path))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("parent path is regular file", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "file-as-dir")
+		writeRawFile(t, blocker, "not a dir")
+
+		err := Save(filepath.Join(blocker, "config.toml"), Default())
+		assert.Error(t, err)
+	})
+
+	t.Run("target path is existing directory cleans up temp file", func(t *testing.T) {
+		root := t.TempDir()
+		targetDir := filepath.Join(root, "config.toml")
+		require.NoError(t, os.Mkdir(targetDir, 0o700))
+
+		err := Save(targetDir, Default())
+		require.Error(t, err)
+		assertNoTempFiles(t, root)
+	})
+
+	t.Run("read-only parent directory fails temp creation", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
+		roDir := filepath.Join(t.TempDir(), "readonly")
+		require.NoError(t, os.Mkdir(roDir, 0o500))
+		t.Cleanup(func() {
+			_ = os.Chmod(roDir, 0o700)
+		})
+
+		err := Save(filepath.Join(roDir, "config.toml"), Default())
+		assert.Error(t, err)
+	})
+}
+
+func TestUpdate(t *testing.T) {
+	t.Run("creates, updates, and persists config", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cfg", "config.toml")
+
+		updated, err := Update(path, func(cfg *Config) error {
+			return cfg.AddServer("alpha", ServerConfig{Command: "echo"})
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha"}, updated.SortedServerNames())
+		assert.Equal(t, DefaultMaxInflight, updated.Servers["alpha"].MaxInflight)
+
+		updated, err = Update(path, func(cfg *Config) error {
+			if err := cfg.AddServer("beta", ServerConfig{Command: "cat", Scope: ScopeShared}); err != nil {
+				return err
+			}
+			return cfg.RemoveServer("alpha")
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"beta"}, updated.SortedServerNames())
+
+		loaded, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, updated, loaded)
+	})
+
+	t.Run("negative cases leave existing file untouched", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		initial := Default()
+		require.NoError(t, initial.AddServer("keep", ServerConfig{Command: "echo"}))
+		require.NoError(t, Save(path, initial))
+
+		sentinel := errors.New("abort mutation")
+		cases := []struct {
+			name    string
+			target  string
+			fn      func(*Config) error
+			wantErr []error
+		}{
+			{
+				name:    "empty path",
+				target:  "",
+				fn:      func(*Config) error { return nil },
+				wantErr: []error{ErrInvalidConfig},
+			},
+			{
+				name:    "nil callback",
+				target:  path,
+				fn:      nil,
+				wantErr: []error{ErrInvalidConfig},
+			},
+			{
+				name:   "callback error aborts write",
+				target: path,
+				fn: func(cfg *Config) error {
+					_ = cfg.RemoveServer("keep")
+					return sentinel
+				},
+				wantErr: []error{sentinel},
+			},
+			{
+				name:   "invalid mutation rejected before write",
+				target: path,
+				fn: func(cfg *Config) error {
+					cfg.Servers["invalid"] = ServerConfig{Command: "echo", MaxInflight: -5}
+					return nil
+				},
+				wantErr: []error{ErrInvalidConfig, ErrInvalidServer},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Update(tc.target, tc.fn)
+				for _, target := range tc.wantErr {
+					require.ErrorIs(t, err, target)
+				}
+				loaded, loadErr := Load(path)
+				require.NoError(t, loadErr)
+				assert.Equal(t, []string{"keep"}, loaded.SortedServerNames())
+			})
+		}
+	})
+
+	t.Run("fails when parent path is a file", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		writeRawFile(t, blocker, "x")
+
+		_, err := Update(filepath.Join(blocker, "config.toml"), func(*Config) error { return nil })
+		assert.Error(t, err)
+	})
+
+	t.Run("fails when existing config is malformed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		writeRawFile(t, path, "[broken")
+
+		_, err := Update(path, func(*Config) error { return nil })
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
+}
+
+func TestUpdateConcurrentSerialization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent", "config.toml")
+	const workers = 16
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			name := fmt.Sprintf("srv-%02d", idx)
+			_, err := Update(path, func(cfg *Config) error {
+				return cfg.AddServer(name, ServerConfig{Command: "echo", Args: []string{name}})
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Len(t, loaded.Servers, workers)
+	for i := range workers {
+		name := fmt.Sprintf("srv-%02d", i)
+		assert.Contains(t, loaded.Servers, name)
+	}
+	assertNoTempFiles(t, filepath.Dir(path))
+}

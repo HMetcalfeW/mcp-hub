@@ -1,0 +1,1069 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+)
+
+func shortTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+	return dir
+}
+
+func setupIsolatedEnv(t *testing.T) (runtimeDir, cfgPath string) {
+	t.Helper()
+	runtimeDir = shortTempDir(t, "mcphub-unit-*")
+	cfgPath = filepath.Join(runtimeDir, "config.toml")
+	t.Setenv(config.EnvRuntimeDir, runtimeDir)
+	t.Setenv(config.EnvConfigPath, cfgPath)
+	return runtimeDir, cfgPath
+}
+
+func invokeRun(ctx context.Context, args []string) (stdout, stderr string, code int) {
+	var outBuf, errBuf bytes.Buffer
+	code = run(ctx, args, appIO{
+		stdin:  strings.NewReader(""),
+		stdout: &outBuf,
+		stderr: &errBuf,
+	})
+	return outBuf.String(), errBuf.String(), code
+}
+
+func startInProcessDaemon(t *testing.T, runtimeDir, cfgPath, version string) string {
+	t.Helper()
+	d, err := daemon.New(daemon.Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    version,
+		Logger:     slog.New(slog.DiscardHandler),
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+
+	select {
+	case <-d.Ready():
+	case err := <-errCh:
+		require.NoError(t, err, "in-process daemon exited before ready")
+	case <-time.After(5 * time.Second):
+		cancel()
+		require.FailNow(t, "timed out waiting for in-process daemon ready")
+	}
+
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for in-process daemon shutdown")
+		}
+	})
+	return config.SocketPath(runtimeDir)
+}
+
+func startStubUnixHTTPServer(t *testing.T, sockPath string, handler http.Handler) {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", sockPath)
+	require.NoError(t, err)
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if serveErr := <-errCh; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			t.Errorf("stub unix http server exited with unexpected error: %v", serveErr)
+		}
+	})
+}
+
+type failWriter struct {
+	err error
+}
+
+func (w failWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
+
+func TestRunHelpAndUnknown(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		args           []string
+		wantCode       int
+		wantStdoutSub  string
+		wantStderrSub  string
+		wantEmptyOut   bool
+		wantEmptyError bool
+	}{
+		{
+			name:           "help subcommand",
+			args:           []string{"help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub <subcommand>",
+			wantEmptyError: true,
+		},
+		{
+			name:           "-h flag",
+			args:           []string{"-h"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Subcommands:",
+			wantEmptyError: true,
+		},
+		{
+			name:           "--help flag",
+			args:           []string{"--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Subcommands:",
+			wantEmptyError: true,
+		},
+		{
+			name:          "missing subcommand",
+			args:          nil,
+			wantCode:      exitUsage,
+			wantEmptyOut:  true,
+			wantStderrSub: "subcommand is required",
+		},
+		{
+			name:          "unknown subcommand",
+			args:          []string{"bogus"},
+			wantCode:      exitUsage,
+			wantEmptyOut:  true,
+			wantStderrSub: `unknown subcommand "bogus"`,
+		},
+		{
+			name:           "add --help",
+			args:           []string{"add", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub add",
+			wantEmptyError: true,
+		},
+		{
+			name:           "rm --help",
+			args:           []string{"rm", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub rm",
+			wantEmptyError: true,
+		},
+		{
+			name:           "ls --help",
+			args:           []string{"ls", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub ls",
+			wantEmptyError: true,
+		},
+		{
+			name:           "daemon --help",
+			args:           []string{"daemon", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub daemon",
+			wantEmptyError: true,
+		},
+		{
+			name:           "stdio --help",
+			args:           []string{"stdio", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub stdio",
+			wantEmptyError: true,
+		},
+		{
+			name:           "version --help",
+			args:           []string{"version", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub version",
+			wantEmptyError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stdout, stderr, code := invokeRun(context.Background(), tc.args)
+			assert.Equal(t, tc.wantCode, code)
+			if tc.wantEmptyOut {
+				assert.Empty(t, stdout)
+			}
+			if tc.wantEmptyError {
+				assert.Empty(t, stderr)
+			}
+			if tc.wantStdoutSub != "" {
+				assert.Contains(t, stdout, tc.wantStdoutSub)
+			}
+			if tc.wantStderrSub != "" {
+				assert.Contains(t, stderr, tc.wantStderrSub)
+			}
+		})
+	}
+}
+
+func TestRunVersion(t *testing.T) {
+	orig := Version
+	Version = "1.2.3-test"
+	t.Cleanup(func() { Version = orig })
+
+	t.Run("text output", func(t *testing.T) {
+		stdout, stderr, code := invokeRun(context.Background(), []string{"version"})
+		assert.Equal(t, exitOK, code)
+		assert.Equal(t, "hub 1.2.3-test\n", stdout)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("json output", func(t *testing.T) {
+		stdout, stderr, code := invokeRun(context.Background(), []string{"version", "--json"})
+		assert.Equal(t, exitOK, code)
+		assert.JSONEq(t, `{"version":"1.2.3-test"}`, stdout)
+		assert.True(t, strings.HasSuffix(stdout, "\n"))
+		assert.Empty(t, stderr)
+
+		var resp versionResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &resp))
+		assert.Equal(t, "1.2.3-test", resp.Version)
+	})
+
+	t.Run("unknown flag returns exit 2", func(t *testing.T) {
+		stdout, stderr, code := invokeRun(context.Background(), []string{"version", "--unknown"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "flag provided but not defined")
+	})
+
+	t.Run("extra positional argument returns exit 2", func(t *testing.T) {
+		stdout, stderr, code := invokeRun(context.Background(), []string{"version", "extra"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, `unexpected argument "extra"`)
+	})
+
+	t.Run("write errors return exit 1", func(t *testing.T) {
+		for _, args := range [][]string{{"version"}, {"version", "--json"}} {
+			var errBuf bytes.Buffer
+			code := run(context.Background(), args, appIO{
+				stdin:  strings.NewReader(""),
+				stdout: failWriter{err: errors.New("broken pipe")},
+				stderr: &errBuf,
+			})
+			assert.Equal(t, exitError, code)
+			assert.Contains(t, errBuf.String(), "broken pipe")
+		}
+	})
+}
+
+func TestRunAdd(t *testing.T) {
+	t.Run("positive ordering and flags", func(t *testing.T) {
+		_, cfgPath := setupIsolatedEnv(t)
+
+		tests := []struct {
+			name       string
+			args       []string
+			wantStdout string
+			serverName string
+			wantCfg    config.ServerConfig
+		}{
+			{
+				name: "name before flags with repeatable options",
+				args: []string{
+					"add", "fs",
+					"--transport", "stdio",
+					"--scope", "session",
+					"--profile", "dev",
+					"--profile", "ops",
+					"--tag", "local",
+					"--tag", "files",
+					"--env", "MY_TOKEN",
+					"--env", "EXTRA_VAR",
+					"--max-inflight", "4",
+					"--", "/usr/bin/env", "node", "--flag",
+				},
+				wantStdout: "added server fs (stdio, scope=session)\n",
+				serverName: "fs",
+				wantCfg: config.ServerConfig{
+					Transport:   config.TransportStdio,
+					Command:     "/usr/bin/env",
+					Args:        []string{"node", "--flag"},
+					Scope:       config.ScopeSession,
+					Profiles:    []string{"dev", "ops"},
+					Tags:        []string{"local", "files"},
+					Env:         []string{"MY_TOKEN", "EXTRA_VAR"},
+					MaxInflight: 4,
+				},
+			},
+			{
+				name: "flags before name with shared scope",
+				args: []string{
+					"add",
+					"--scope", "shared",
+					"--tag", "docs",
+					"docs",
+					"--", "/usr/local/bin/docs-mcp",
+				},
+				wantStdout: "added server docs (stdio, scope=shared)\n",
+				serverName: "docs",
+				wantCfg: config.ServerConfig{
+					Transport:   config.TransportStdio,
+					Command:     "/usr/local/bin/docs-mcp",
+					Scope:       config.ScopeShared,
+					Tags:        []string{"docs"},
+					MaxInflight: config.DefaultMaxInflight,
+				},
+			},
+			{
+				name: "name between flags with defaults",
+				args: []string{
+					"add",
+					"--profile", "special",
+					"mid",
+					"--max-inflight", "2",
+					"--", "/bin/echo", "hello",
+				},
+				wantStdout: "added server mid (stdio, scope=session)\n",
+				serverName: "mid",
+				wantCfg: config.ServerConfig{
+					Transport:   config.TransportStdio,
+					Command:     "/bin/echo",
+					Args:        []string{"hello"},
+					Scope:       config.ScopeSession,
+					Profiles:    []string{"special"},
+					MaxInflight: 2,
+				},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code := invokeRun(context.Background(), tc.args)
+				assert.Equal(t, exitOK, code)
+				assert.Equal(t, tc.wantStdout, stdout)
+				assert.Empty(t, stderr)
+
+				cfg, err := config.Load(cfgPath)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantCfg, cfg.Servers[tc.serverName])
+			})
+		}
+	})
+
+	t.Run("negative cases", func(t *testing.T) {
+		_, _ = setupIsolatedEnv(t)
+
+		// Pre-seed one server so duplicate-name test can verify ErrAlreadyExists.
+		_, _, seedCode := invokeRun(context.Background(), []string{"add", "existing", "--", "/bin/echo"})
+		require.Equal(t, exitOK, seedCode)
+
+		tests := []struct {
+			name            string
+			args            []string
+			wantCode        int
+			wantStderrSub   string
+			forbidStderrSub string
+		}{
+			{
+				name:          "missing server name",
+				args:          []string{"add", "--scope", "session", "--", "/bin/echo"},
+				wantCode:      exitUsage,
+				wantStderrSub: "server name is required",
+			},
+			{
+				name:          "unexpected second positional arg",
+				args:          []string{"add", "one", "two", "--", "/bin/echo"},
+				wantCode:      exitUsage,
+				wantStderrSub: `unexpected argument "two"`,
+			},
+			{
+				name:          "missing double dash before command",
+				args:          []string{"add", "fs", "--scope", "session"},
+				wantCode:      exitUsage,
+				wantStderrSub: "command is required after --",
+			},
+			{
+				name:          "empty command after double dash",
+				args:          []string{"add", "fs", "--"},
+				wantCode:      exitUsage,
+				wantStderrSub: "command is required after --",
+			},
+			{
+				name:          "unknown flag",
+				args:          []string{"add", "fs", "--unknown", "--", "/bin/echo"},
+				wantCode:      exitUsage,
+				wantStderrSub: "flag provided but not defined",
+			},
+			{
+				name:            "env entry with plaintext secret rejected without leaking value",
+				args:            []string{"add", "secret-srv", "--env", "API_KEY=SUPER_SECRET_VALUE", "--", "/bin/echo"},
+				wantCode:        exitError,
+				wantStderrSub:   "variable name only",
+				forbidStderrSub: "SUPER_SECRET_VALUE",
+			},
+			{
+				name:          "shared scope with env rejected",
+				args:          []string{"add", "bad-shared", "--scope", "shared", "--env", "FOO", "--", "/bin/echo"},
+				wantCode:      exitError,
+				wantStderrSub: "forbids forwarded env vars",
+			},
+			{
+				name:          "unsupported transport rejected",
+				args:          []string{"add", "http-srv", "--transport", "http", "--", "/bin/echo"},
+				wantCode:      exitError,
+				wantStderrSub: "unsupported transport",
+			},
+			{
+				name:          "duplicate name rejected",
+				args:          []string{"add", "existing", "--", "/bin/echo"},
+				wantCode:      exitError,
+				wantStderrSub: "already exists",
+			},
+			{
+				name:          "negative max-inflight rejected",
+				args:          []string{"add", "neg-srv", "--max-inflight", "-1", "--", "/bin/echo"},
+				wantCode:      exitError,
+				wantStderrSub: "max_inflight",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code := invokeRun(context.Background(), tc.args)
+				assert.Equal(t, tc.wantCode, code)
+				assert.Empty(t, stdout)
+				assert.Contains(t, stderr, tc.wantStderrSub)
+				if tc.forbidStderrSub != "" {
+					assert.NotContains(t, stderr, tc.forbidStderrSub)
+				}
+			})
+		}
+	})
+
+	t.Run("best-effort reload updates running daemon", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		sockPath := startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"add", "live", "--", "/bin/echo"})
+		assert.Equal(t, exitOK, code)
+		assert.Equal(t, "added server live (stdio, scope=session)\n", stdout)
+		assert.Empty(t, stderr)
+
+		resp, err := daemon.NewClient(sockPath).Servers(context.Background(), "")
+		require.NoError(t, err)
+		require.Len(t, resp.Servers, 1)
+		assert.Equal(t, "live", resp.Servers[0].Name)
+	})
+
+	t.Run("best-effort reload warns without failing when daemon returns HTTP error", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		sockPath := config.SocketPath(runtimeDir)
+		startStubUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"simulated reload failure"}`))
+		}))
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"add", "warned", "--", "/bin/echo"})
+		assert.Equal(t, exitOK, code)
+		assert.Equal(t, "added server warned (stdio, scope=session)\n", stdout)
+		assert.Contains(t, stderr, "warning: daemon reload failed")
+		assert.Contains(t, stderr, "simulated reload failure")
+	})
+}
+
+func TestRunRm(t *testing.T) {
+	t.Run("positive remove offline and with running daemon", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		_, _, code := invokeRun(context.Background(), []string{"add", "alpha", "--", "/bin/echo"})
+		require.Equal(t, exitOK, code)
+		_, _, code = invokeRun(context.Background(), []string{"add", "beta", "--", "/bin/echo"})
+		require.Equal(t, exitOK, code)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"rm", "alpha"})
+		assert.Equal(t, exitOK, code)
+		assert.Equal(t, "removed server alpha\n", stdout)
+		assert.Empty(t, stderr)
+
+		sockPath := startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+		stdout, stderr, code = invokeRun(context.Background(), []string{"rm", "beta"})
+		assert.Equal(t, exitOK, code)
+		assert.Equal(t, "removed server beta\n", stdout)
+		assert.Empty(t, stderr)
+
+		resp, err := daemon.NewClient(sockPath).Servers(context.Background(), "")
+		require.NoError(t, err)
+		assert.Empty(t, resp.Servers)
+	})
+
+	t.Run("negative cases", func(t *testing.T) {
+		_, _ = setupIsolatedEnv(t)
+
+		tests := []struct {
+			name          string
+			args          []string
+			wantCode      int
+			wantStderrSub string
+		}{
+			{
+				name:          "missing server in config",
+				args:          []string{"rm", "missing"},
+				wantCode:      exitError,
+				wantStderrSub: "server not found",
+			},
+			{
+				name:          "missing name argument",
+				args:          []string{"rm"},
+				wantCode:      exitUsage,
+				wantStderrSub: "exactly one server name is required",
+			},
+			{
+				name:          "too many arguments",
+				args:          []string{"rm", "a", "b"},
+				wantCode:      exitUsage,
+				wantStderrSub: "exactly one server name is required",
+			},
+			{
+				name:          "unknown flag",
+				args:          []string{"rm", "--bad", "a"},
+				wantCode:      exitUsage,
+				wantStderrSub: "flag provided but not defined",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code := invokeRun(context.Background(), tc.args)
+				assert.Equal(t, tc.wantCode, code)
+				assert.Empty(t, stdout)
+				assert.Contains(t, stderr, tc.wantStderrSub)
+			})
+		}
+	})
+}
+
+func TestRunLs(t *testing.T) {
+	t.Run("empty config offline table and json", func(t *testing.T) {
+		_, _ = setupIsolatedEnv(t)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls"})
+		assert.Equal(t, exitOK, code)
+		assert.Equal(t, "no servers configured\n", stdout)
+		assert.Empty(t, stderr)
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+
+		var resp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &resp))
+		assert.NotNil(t, resp.Servers)
+		assert.Empty(t, resp.Servers)
+	})
+
+	t.Run("all four output paths across stopped and running daemon", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		_, _, code := invokeRun(context.Background(), []string{"add", "base", "--scope", "session", "--", "/bin/echo"})
+		require.Equal(t, exitOK, code)
+		_, _, code = invokeRun(context.Background(), []string{"add", "shared-srv", "--scope", "shared", "--", "/bin/echo"})
+		require.Equal(t, exitOK, code)
+		_, _, code = invokeRun(context.Background(), []string{"add", "ops-srv", "--profile", "ops", "--", "/bin/echo"})
+		require.Equal(t, exitOK, code)
+
+		// (a) daemon stopped + table
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "NAME")
+		assert.Contains(t, stdout, "PROFILES")
+		assert.Contains(t, stdout, "base")
+		assert.Contains(t, stdout, "shared-srv")
+		assert.Contains(t, stdout, "ops-srv")
+		assert.Contains(t, stdout, "stopped")
+		assert.Contains(t, stdout, "ops")
+
+		// (b) daemon stopped + --json (unfiltered and --profile)
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		var stoppedAll daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &stoppedAll))
+		require.Len(t, stoppedAll.Servers, 3)
+		for _, srv := range stoppedAll.Servers {
+			assert.Equal(t, "stopped", srv.State)
+		}
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--json", "--profile", "other"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		var stoppedFiltered daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &stoppedFiltered))
+		require.Len(t, stoppedFiltered.Servers, 2)
+		assert.Equal(t, []string{"base", "shared-srv"}, []string{stoppedFiltered.Servers[0].Name, stoppedFiltered.Servers[1].Name})
+
+		// Stale socket file falls back cleanly to stopped config load.
+		require.NoError(t, os.WriteFile(config.SocketPath(runtimeDir), []byte("stale"), 0o600))
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		var fallbackResp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &fallbackResp))
+		require.Len(t, fallbackResp.Servers, 3)
+		assert.Equal(t, "stopped", fallbackResp.Servers[0].State)
+		require.NoError(t, os.Remove(config.SocketPath(runtimeDir)))
+
+		// Start live in-process daemon.
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+
+		// (c) daemon running + table + --profile
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--profile", "ops"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "idle")
+		assert.Contains(t, stdout, "base")
+		assert.Contains(t, stdout, "ops-srv")
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--profile", "other"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "base")
+		assert.NotContains(t, stdout, "ops-srv")
+
+		// (d) daemon running + --json
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		var liveResp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &liveResp))
+		require.Len(t, liveResp.Servers, 3)
+		for _, srv := range liveResp.Servers {
+			assert.Equal(t, "idle", srv.State)
+		}
+	})
+
+	t.Run("table renders error column when server reports LastError", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := writeServersTable(&buf, []daemon.ServerStatus{
+			{
+				Name:      "broken",
+				Transport: config.TransportStdio,
+				Scope:     config.ScopeSession,
+				State:     "error",
+				LastError: "exec: binary not found",
+			},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "ERROR")
+		assert.Contains(t, buf.String(), "exec: binary not found")
+	})
+
+	t.Run("negative cases", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls", "--bad"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "flag provided but not defined")
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls", "extra"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, `unexpected argument "extra"`)
+
+		require.NoError(t, os.WriteFile(cfgPath, []byte("not = [valid"), 0o600))
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "invalid config")
+
+		// Running daemon returning 500 surfaces error instead of silently falling back.
+		startStubUnixHTTPServer(t, config.SocketPath(runtimeDir), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"daemon internal error"}`))
+		}))
+		stdout, stderr, code = invokeRun(context.Background(), []string{"ls"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "daemon internal error")
+	})
+}
+
+func TestParseLogLevel(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		raw     string
+		want    slog.Level
+		wantErr bool
+	}{
+		{raw: "debug", want: slog.LevelDebug},
+		{raw: "INFO", want: slog.LevelInfo},
+		{raw: " warn ", want: slog.LevelWarn},
+		{raw: "error", want: slog.LevelError},
+		{raw: "trace", wantErr: true},
+		{raw: "", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseLogLevel(tc.raw)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestRunDaemon(t *testing.T) {
+	t.Run("runs foreground daemon until context cancel", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var outBuf, errBuf bytes.Buffer
+		var mu sync.Mutex
+		codeCh := make(chan int, 1)
+		go func() {
+			var localOut, localErr bytes.Buffer
+			code := run(ctx, []string{"daemon", "--log-level", "debug"}, appIO{
+				stdin:  strings.NewReader(""),
+				stdout: &localOut,
+				stderr: &localErr,
+			})
+			mu.Lock()
+			outBuf.Write(localOut.Bytes())
+			errBuf.Write(localErr.Bytes())
+			mu.Unlock()
+			codeCh <- code
+		}()
+
+		client := daemon.NewClient(config.SocketPath(runtimeDir))
+		require.Eventually(t, func() bool {
+			health, err := client.Health(context.Background())
+			return err == nil && health.Status == "ok"
+		}, 5*time.Second, 25*time.Millisecond)
+
+		cancel()
+		select {
+		case code := <-codeCh:
+			assert.Equal(t, exitOK, code)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for runDaemon to exit")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Empty(t, outBuf.String())
+		assert.Contains(t, errBuf.String(), "func=main.runDaemon")
+		assert.Contains(t, errBuf.String(), "daemon stopped")
+	})
+
+	t.Run("negative cases", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"daemon", "--log-level", "verbose"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "invalid --log-level")
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon", "--unknown"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "flag provided but not defined")
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon", "extra"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, `unexpected argument "extra"`)
+
+		// Already-running daemon causes exit 1.
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "daemon already running")
+
+		// Invalid config fails daemon.New cleanly with exit 1.
+		badRuntime := shortTempDir(t, "mcphub-bad-*")
+		badCfg := filepath.Join(badRuntime, "bad.toml")
+		require.NoError(t, os.WriteFile(badCfg, []byte("broken = [toml"), 0o600))
+		t.Setenv(config.EnvRuntimeDir, badRuntime)
+		t.Setenv(config.EnvConfigPath, badCfg)
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "failed to initialize daemon")
+	})
+}
+
+func TestRunStdio(t *testing.T) {
+	t.Run("negative flags and mode fail fast with zero stdout output", func(t *testing.T) {
+		_, _ = setupIsolatedEnv(t)
+
+		tests := []struct {
+			name          string
+			args          []string
+			wantCode      int
+			wantStderrSub string
+		}{
+			{
+				name:          "unsupported mode",
+				args:          []string{"stdio", "--mode", "search"},
+				wantCode:      exitUsage,
+				wantStderrSub: `unsupported --mode "search"`,
+			},
+			{
+				name:          "unknown flag",
+				args:          []string{"stdio", "--bad"},
+				wantCode:      exitUsage,
+				wantStderrSub: "flag provided but not defined",
+			},
+			{
+				name:          "unexpected positional argument",
+				args:          []string{"stdio", "extra"},
+				wantCode:      exitUsage,
+				wantStderrSub: `unexpected argument "extra"`,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, code := invokeRun(context.Background(), tc.args)
+				assert.Equal(t, tc.wantCode, code)
+				assert.Empty(t, stdout, "hub stdio must never write errors to stdout")
+				assert.Contains(t, stderr, tc.wantStderrSub)
+			})
+		}
+	})
+
+	t.Run("version mismatch fails with zero stdout output", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, "other-version-9.9.9")
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"stdio", "--mode", "passthrough"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "does not match")
+	})
+
+	t.Run("in-process stdio bridges real MCP session and exits cleanly on stdin EOF", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+
+		clientToHubR, clientToHubW := io.Pipe()
+		hubToClientR, hubToClientW := io.Pipe()
+		t.Cleanup(func() {
+			_ = clientToHubR.Close()
+			_ = clientToHubW.Close()
+			_ = hubToClientR.Close()
+			_ = hubToClientW.Close()
+		})
+
+		var stderrBuf bytes.Buffer
+		codeCh := make(chan int, 1)
+		go func() {
+			code := run(context.Background(), []string{"stdio", "--mode", "passthrough"}, appIO{
+				stdin:  clientToHubR,
+				stdout: hubToClientW,
+				stderr: &stderrBuf,
+			})
+			_ = hubToClientW.Close()
+			codeCh <- code
+		}()
+
+		client := mcp.NewClient(&mcp.Implementation{Name: "unit-client", Version: "1.0"}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		session, err := client.Connect(ctx, &mcp.IOTransport{
+			Reader: hubToClientR,
+			Writer: clientToHubW,
+		}, nil)
+		require.NoError(t, err)
+
+		toolsRes, err := session.ListTools(ctx, nil)
+		require.NoError(t, err)
+		assert.Empty(t, toolsRes.Tools)
+
+		// Closing the client session closes clientToHubW, triggering stdin EOF and half-close.
+		require.NoError(t, session.Close())
+
+		select {
+		case code := <-codeCh:
+			assert.Equal(t, exitOK, code)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for in-process hub stdio to exit")
+		}
+		assert.Empty(t, stderrBuf.String())
+	})
+}
+
+type fakeBridgeConn struct {
+	readBuf        *io.PipeReader
+	readWriter     *io.PipeWriter
+	writeBuf       bytes.Buffer
+	writeMu        sync.Mutex
+	closeWriteHook func() error
+	readErr        error
+	writeErr       error
+	closeOnce      sync.Once
+	closed         chan struct{}
+}
+
+func newFakeBridgeConn(onCloseWrite func(respW *io.PipeWriter) error) *fakeBridgeConn {
+	r, w := io.Pipe()
+	c := &fakeBridgeConn{
+		readBuf:    r,
+		readWriter: w,
+		closed:     make(chan struct{}),
+	}
+	c.closeWriteHook = func() error {
+		if onCloseWrite != nil {
+			return onCloseWrite(w)
+		}
+		return w.Close()
+	}
+	return c
+}
+
+func (c *fakeBridgeConn) Read(p []byte) (int, error) {
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
+	return c.readBuf.Read(p)
+}
+
+func (c *fakeBridgeConn) Write(p []byte) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeBuf.Write(p)
+}
+
+func (c *fakeBridgeConn) CloseWrite() error {
+	return c.closeWriteHook()
+}
+
+func (c *fakeBridgeConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		_ = c.readWriter.Close()
+		_ = c.readBuf.Close()
+	})
+	return nil
+}
+
+func TestBridgeStdio(t *testing.T) {
+	t.Parallel()
+
+	t.Run("half-close flushes trailing daemon response after stdin EOF", func(t *testing.T) {
+		t.Parallel()
+		conn := newFakeBridgeConn(func(respW *io.PipeWriter) error {
+			go func() {
+				_, _ = io.WriteString(respW, "trailing-response\n")
+				_ = respW.Close()
+			}()
+			return nil
+		})
+
+		var stdout bytes.Buffer
+		err := bridgeStdio(context.Background(), strings.NewReader("request-payload\n"), &stdout, conn)
+		require.NoError(t, err)
+		assert.Equal(t, "trailing-response\n", stdout.String())
+		assert.Equal(t, "request-payload\n", conn.writeBuf.String())
+	})
+
+	t.Run("daemon read error returns wrapped error", func(t *testing.T) {
+		t.Parallel()
+		conn := newFakeBridgeConn(nil)
+		conn.readErr = errors.New("socket reset")
+
+		var stdout bytes.Buffer
+		err := bridgeStdio(context.Background(), strings.NewReader(""), &stdout, conn)
+		assert.ErrorContains(t, err, "socket reset")
+	})
+
+	t.Run("stdin write error returns wrapped error", func(t *testing.T) {
+		t.Parallel()
+		conn := newFakeBridgeConn(nil)
+		conn.writeErr = errors.New("broken upstream write")
+
+		var stdout bytes.Buffer
+		err := bridgeStdio(context.Background(), strings.NewReader("data"), &stdout, conn)
+		assert.ErrorContains(t, err, "broken upstream write")
+	})
+
+	t.Run("context cancellation exits cleanly", func(t *testing.T) {
+		t.Parallel()
+		conn := newFakeBridgeConn(func(_ *io.PipeWriter) error { return nil })
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdinW.Close()
+			_ = stdinR.Close()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- bridgeStdio(ctx, stdinR, io.Discard, conn)
+		}()
+
+		cancel()
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "timed out waiting for bridgeStdio cancellation")
+		}
+	})
+
+	t.Run("daemon EOF while stdin still open exits without blocking on stdin", func(t *testing.T) {
+		t.Parallel()
+		conn := newFakeBridgeConn(nil)
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdinW.Close()
+			_ = stdinR.Close()
+		})
+
+		require.NoError(t, conn.readWriter.Close())
+
+		var stdout bytes.Buffer
+		err := bridgeStdio(context.Background(), stdinR, &stdout, conn)
+		assert.NoError(t, err)
+	})
+}

@@ -1,0 +1,85 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+const (
+	appDirName     = "mcp-hub"
+	configFileName = "config.toml"
+	socketFileName = "api.sock"
+	lockFileName   = "hubd.lock"
+	logFileName    = "hubd.log"
+)
+
+// ConfigPath resolves the path to config.toml using MCP_HUB_CONFIG,
+// $XDG_CONFIG_HOME/mcp-hub/config.toml, or ~/.config/mcp-hub/config.toml.
+//
+//nolint:revive // ConfigPath is specified by the Milestone 1 API to distinguish it from SocketPath/LockPath/LogPath.
+func ConfigPath() (string, error) {
+	return resolveConfigPath(os.Getenv, os.UserHomeDir)
+}
+
+// RuntimeDir resolves the daemon runtime directory using MCP_HUB_RUNTIME_DIR,
+// $XDG_RUNTIME_DIR/mcp-hub, ~/Library/Caches/mcp-hub on darwin, or
+// $TMPDIR/mcp-hub-<uid> on other platforms.
+func RuntimeDir() (string, error) {
+	return resolveRuntimeDir(runtime.GOOS, os.Getenv, os.UserHomeDir, os.TempDir, os.Getuid)
+}
+
+// SocketPath returns the daemon Unix socket path inside runtimeDir.
+func SocketPath(runtimeDir string) string {
+	return filepath.Join(runtimeDir, socketFileName)
+}
+
+// LockPath returns the daemon lockfile path inside runtimeDir.
+func LockPath(runtimeDir string) string {
+	return filepath.Join(runtimeDir, lockFileName)
+}
+
+// LogPath returns the daemon log file path inside runtimeDir.
+func LogPath(runtimeDir string) string {
+	return filepath.Join(runtimeDir, logFileName)
+}
+
+func resolveConfigPath(getenv func(string) string, userHomeDir func() (string, error)) (string, error) {
+	if v := strings.TrimSpace(getenv(EnvConfigPath)); v != "" {
+		return filepath.Clean(v), nil
+	}
+	if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, appDirName, configFileName), nil
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".config", appDirName, configFileName), nil
+}
+
+func resolveRuntimeDir(
+	goos string,
+	getenv func(string) string,
+	userHomeDir func() (string, error),
+	tempDir func() string,
+	getUID func() int,
+) (string, error) {
+	if v := strings.TrimSpace(getenv(EnvRuntimeDir)); v != "" {
+		return filepath.Clean(v), nil
+	}
+	if xdg := strings.TrimSpace(getenv("XDG_RUNTIME_DIR")); xdg != "" {
+		return filepath.Join(xdg, appDirName), nil
+	}
+	if goos == "darwin" {
+		home, err := userHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		return filepath.Join(home, "Library", "Caches", appDirName), nil
+	}
+	return filepath.Join(tempDir(), appDirName+"-"+strconv.Itoa(getUID())), nil
+}

@@ -1,0 +1,819 @@
+package pool
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestPoolSharedReuseCapabilitiesPaginationAndRefresh(t *testing.T) {
+	var stderrBuf syncBuffer
+	p := newTestPool(t, Options{
+		ClientInfo: &mcp.Implementation{Name: "hub-test", Version: "9.9.9"},
+		StderrWriter: func(string) io.Writer {
+			return &stderrBuf
+		},
+	})
+
+	ctx := context.Background()
+	sessionDir := t.TempDir()
+	spec := mockSpec(t, "shared-norm", ScopeShared, "normal")
+
+	u1, err := p.Acquire(ctx, "sess-1", sessionDir, spec)
+	require.NoError(t, err)
+	u2, err := p.Acquire(ctx, "sess-2", sessionDir, spec)
+	require.NoError(t, err)
+
+	assert.Same(t, u1, u2)
+	assert.Equal(t, "shared-norm", u1.Name())
+	assert.Equal(t, ScopeShared, u1.Scope())
+	assert.True(t, u1.Healthy())
+	assert.True(t, u1.SpecEqual(spec))
+	assert.False(t, u1.SpecEqual(mockSpec(t, "shared-norm", ScopeSession, "normal")))
+
+	// PageSize is 2 on the mock server; 5 tools proves 3-page drain succeeded.
+	tools := u1.Tools()
+	assert.Len(t, tools, 5)
+
+	res1, err := u1.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+	res2, err := u2.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+
+	info1 := decodeTextJSON[echoInfoPayload](t, res1)
+	info2 := decodeTextJSON[echoInfoPayload](t, res2)
+	assert.Equal(t, info1.PID, info2.PID)
+	assert.Equal(t, "hub-test", info1.ClientName)
+	assert.Equal(t, "9.9.9", info1.ClientVersion)
+	assert.False(t, info1.HasRootsV2, "shared upstream must not advertise roots capability")
+	assert.False(t, info1.RootsListChanged)
+	assert.False(t, info1.HasSampling)
+	assert.False(t, info1.HasElicitation)
+
+	realSessionDir, err := filepath.EvalSymlinks(sessionDir)
+	require.NoError(t, err)
+	realServerCwd, err := filepath.EvalSymlinks(info1.Cwd)
+	require.NoError(t, err)
+	assert.NotEqual(t, realSessionDir, realServerCwd, "shared upstream must not inherit session cwd")
+
+	// Dynamically register a 6th tool and verify RefreshTools picks it up.
+	_, err = u1.CallTool(ctx, "tool_5", json.RawMessage(`{"add_tool":"tool_6"}`))
+	require.NoError(t, err)
+	refreshed, err := u1.RefreshTools(ctx)
+	require.NoError(t, err)
+	assert.Len(t, refreshed, 6)
+	assert.Len(t, u1.Tools(), 6)
+
+	// Cancelled RefreshTools fails without poisoning the healthy upstream.
+	cancelledCtx, cancelRefresh := context.WithCancel(ctx)
+	cancelRefresh()
+	_, err = u1.RefreshTools(cancelledCtx)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, u1.Healthy())
+
+	statuses := p.Status()
+	require.Len(t, statuses, 1)
+	assert.Equal(t, "shared-norm", statuses[0].Name)
+	assert.Equal(t, ScopeShared, statuses[0].Scope)
+	assert.Equal(t, StateRunning, statuses[0].State)
+	assert.Equal(t, 6, statuses[0].ToolCount)
+	assert.Equal(t, 0, statuses[0].Inflight)
+	require.Eventually(t, func() bool {
+		return strings.Contains(stderrBuf.String(), "mock-normal ready")
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestPoolSharedSingleflight(t *testing.T) {
+	p := newTestPool(t, Options{})
+	startsFile := filepath.Join(t.TempDir(), "starts.log")
+	spec := mockSpec(t, "sf-srv", ScopeShared, "normal",
+		"--starts-file", startsFile,
+		"--start-delay-ms", "80",
+	)
+
+	const callers = 8
+	var wg sync.WaitGroup
+	results := make([]*Upstream, callers)
+	errs := make([]error, callers)
+
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = p.Acquire(context.Background(), "s-"+strconv.Itoa(idx), "", spec)
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range callers {
+		require.NoError(t, errs[i])
+		require.NotNil(t, results[i])
+		assert.Same(t, results[0], results[i])
+	}
+
+	raw, err := os.ReadFile(startsFile)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	assert.Len(t, lines, 1, "singleflight must spawn exactly one shared subprocess")
+
+	t.Run("caller-1 timeout does not abort shared start for concurrent waiter", func(t *testing.T) {
+		timeoutStarts := filepath.Join(t.TempDir(), "timeout-starts.log")
+		slowSpec := mockSpec(t, "sf-timeout", ScopeShared, "normal",
+			"--starts-file", timeoutStarts,
+			"--start-delay-ms", "250",
+		)
+
+		shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelShort()
+
+		c1Err := make(chan error, 1)
+		go func() {
+			_, err := p.Acquire(shortCtx, "s-short", "", slowSpec)
+			c1Err <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			p.mu.Lock()
+			_, inFlight := p.starting["sf-timeout"]
+			p.mu.Unlock()
+			return inFlight
+		}, 2*time.Second, 5*time.Millisecond)
+
+		c2Up := make(chan *Upstream, 1)
+		c2Err := make(chan error, 1)
+		go func() {
+			u, err := p.Acquire(context.Background(), "s-long", "", slowSpec)
+			c2Up <- u
+			c2Err <- err
+		}()
+
+		require.ErrorIs(t, <-c1Err, context.DeadlineExceeded)
+		require.NoError(t, <-c2Err)
+		u := <-c2Up
+		require.NotNil(t, u)
+		assert.True(t, u.Healthy())
+
+		data, readErr := os.ReadFile(timeoutStarts)
+		require.NoError(t, readErr)
+		startedLines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		assert.Len(t, startedLines, 1, "shared start should complete once without restarting")
+	})
+}
+
+func TestPoolSharedSpecChangeReplacesStale(t *testing.T) {
+	t.Run("replaces running shared upstream when spec changes", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		ctx := context.Background()
+
+		spec1 := mockSpec(t, "shared-spec", ScopeShared, "normal")
+		spec1.MaxInflight = 2
+		u1, err := p.Acquire(ctx, "s1", "", spec1)
+		require.NoError(t, err)
+		res1, err := u1.CallTool(ctx, "echo_info", nil)
+		require.NoError(t, err)
+		pid1 := decodeTextJSON[echoInfoPayload](t, res1).PID
+
+		spec2 := mockSpec(t, "shared-spec", ScopeShared, "normal")
+		spec2.MaxInflight = 4
+		u2, err := p.Acquire(ctx, "s2", "", spec2)
+		require.NoError(t, err)
+		res2, err := u2.CallTool(ctx, "echo_info", nil)
+		require.NoError(t, err)
+		pid2 := decodeTextJSON[echoInfoPayload](t, res2).PID
+
+		assert.NotSame(t, u1, u2)
+		assert.False(t, u1.Healthy())
+		assert.True(t, u2.Healthy())
+		assert.True(t, u2.SpecEqual(spec2))
+		assert.NotEqual(t, pid1, pid2)
+		assert.ErrorIs(t, syscall.Kill(pid1, 0), syscall.ESRCH)
+	})
+
+	t.Run("concurrent acquire with differing spec waits and replaces in-flight start", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		ctx := context.Background()
+
+		spec1 := mockSpec(t, "spec-race", ScopeShared, "normal", "--start-delay-ms", "150")
+		spec1.MaxInflight = 2
+		spec2 := mockSpec(t, "spec-race", ScopeShared, "normal")
+		spec2.MaxInflight = 5
+
+		u1Ch := make(chan *Upstream, 1)
+		err1Ch := make(chan error, 1)
+		go func() {
+			u, err := p.Acquire(ctx, "s1", "", spec1)
+			u1Ch <- u
+			err1Ch <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			p.mu.Lock()
+			_, inFlight := p.starting["spec-race"]
+			p.mu.Unlock()
+			return inFlight
+		}, 2*time.Second, 5*time.Millisecond)
+
+		u2, err := p.Acquire(ctx, "s2", "", spec2)
+		require.NoError(t, err)
+		require.NoError(t, <-err1Ch)
+		u1 := <-u1Ch
+
+		assert.NotSame(t, u1, u2)
+		assert.False(t, u1.Healthy())
+		assert.True(t, u2.Healthy())
+		assert.True(t, u2.SpecEqual(spec2))
+	})
+}
+
+func TestPoolSessionIsolationCwdAndEnv(t *testing.T) {
+	t.Setenv("ALLOWED_VAR", "allowed-value")
+	t.Setenv("UNLISTED_SECRET", "top-secret-value")
+
+	p := newTestPool(t, Options{})
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+
+	spec := mockSpec(t, "sess-srv", ScopeSession, "normal")
+	spec.Env = []string{"ALLOWED_VAR"}
+
+	ctx := context.Background()
+	u1, err := p.Acquire(ctx, "sess-a", dir1, spec)
+	require.NoError(t, err)
+	u1Again, err := p.Acquire(ctx, "sess-a", dir1, spec)
+	require.NoError(t, err)
+	assert.Same(t, u1, u1Again)
+
+	u2, err := p.Acquire(ctx, "sess-b", dir2, spec)
+	require.NoError(t, err)
+	assert.NotSame(t, u1, u2)
+
+	res1, err := u1.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+	res2, err := u2.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+
+	info1 := decodeTextJSON[echoInfoPayload](t, res1)
+	info2 := decodeTextJSON[echoInfoPayload](t, res2)
+
+	assert.NotEqual(t, info1.PID, info2.PID)
+
+	wantDir1, err := filepath.EvalSymlinks(dir1)
+	require.NoError(t, err)
+	gotDir1, err := filepath.EvalSymlinks(info1.Cwd)
+	require.NoError(t, err)
+	assert.Equal(t, wantDir1, gotDir1)
+
+	wantDir2, err := filepath.EvalSymlinks(dir2)
+	require.NoError(t, err)
+	gotDir2, err := filepath.EvalSymlinks(info2.Cwd)
+	require.NoError(t, err)
+	assert.Equal(t, wantDir2, gotDir2)
+
+	assert.Equal(t, "allowed-value", info1.Env["ALLOWED_VAR"])
+	_, hasSecret := info1.Env["UNLISTED_SECRET"]
+	assert.False(t, hasSecret, "unlisted host secret must never leak to session upstream")
+}
+
+func TestPoolCallToolArgsNormalization(t *testing.T) {
+	p := newTestPool(t, Options{})
+	spec := mockSpec(t, "args-srv", ScopeShared, "normal")
+
+	u, err := p.Acquire(context.Background(), "s1", "", spec)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		rawArgs  json.RawMessage
+		wantJSON string
+	}{
+		{name: "typed nil raw message", rawArgs: nil, wantJSON: "{}"},
+		{name: "empty raw message", rawArgs: json.RawMessage{}, wantJSON: "{}"},
+		{name: "whitespace only", rawArgs: json.RawMessage("  \t\n "), wantJSON: "{}"},
+		{name: "literal null", rawArgs: json.RawMessage("null"), wantJSON: "{}"},
+		{name: "padded null", rawArgs: json.RawMessage("  null \n"), wantJSON: "{}"},
+		{name: "valid object", rawArgs: json.RawMessage(`{"hello":"world"}`), wantJSON: `{"hello":"world"}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := u.CallTool(context.Background(), "echo_info", tc.rawArgs)
+			require.NoError(t, err)
+			info := decodeTextJSON[echoInfoPayload](t, res)
+			assert.NotEqual(t, "null", strings.TrimSpace(info.RawArgs))
+			assert.JSONEq(t, tc.wantJSON, info.RawArgs)
+		})
+	}
+}
+
+func TestPoolConcurrencySemaphoreAndCancellation(t *testing.T) {
+	p := newTestPool(t, Options{})
+	spec := mockSpec(t, "slow-srv", ScopeShared, "slow")
+	spec.MaxInflight = 2
+
+	u, err := p.Acquire(context.Background(), "s1", "", spec)
+	require.NoError(t, err)
+
+	// Pre-cancelled context fails immediately.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	_, err = u.CallTool(cancelledCtx, "sleep", json.RawMessage(`{"ms":50}`))
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Launch 2 parallel calls occupying both semaphore slots.
+	const sleepMS = 250
+	var wg sync.WaitGroup
+	slowRes := make([]*mcp.CallToolResult, 2)
+	slowErr := make([]error, 2)
+	start := time.Now()
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			slowRes[idx], slowErr[idx] = u.CallTool(context.Background(), "sleep", json.RawMessage(`{"ms":250}`))
+		}(i)
+	}
+
+	// Wait until both slots are visibly in-flight.
+	require.Eventually(t, func() bool {
+		return u.Inflight() == 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	statuses := p.Status()
+	require.Len(t, statuses, 1)
+	assert.Equal(t, 2, statuses[0].Inflight)
+	assert.Equal(t, 1, statuses[0].ToolCount)
+
+	// Caller 3 times out waiting on the full semaphore.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelWait()
+	_, err = u.CallTool(waitCtx, "sleep", json.RawMessage(`{"ms":10}`))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// Caller 4 waits for a slot to free and succeeds once one completes.
+	queuedDone := make(chan error, 1)
+	go func() {
+		_, callErr := u.CallTool(context.Background(), "sleep", json.RawMessage(`{"ms":20}`))
+		queuedDone <- callErr
+	}()
+
+	wg.Wait()
+	parallelElapsed := time.Since(start)
+	for i := range 2 {
+		require.NoError(t, slowErr[i])
+	}
+	p0 := decodeTextJSON[slowCallPayload](t, slowRes[0])
+	p1 := decodeTextJSON[slowCallPayload](t, slowRes[1])
+	assert.Equal(t, int64(2), max(p0.MaxConcurrent, p1.MaxConcurrent), "2 calls should execute in parallel")
+	assert.Less(t, parallelElapsed, time.Duration(sleepMS*2)*time.Millisecond, "calls must not serialize head-of-line")
+
+	require.NoError(t, <-queuedDone)
+	assert.Equal(t, 0, u.Inflight())
+}
+
+func TestPoolLegacyProtocolFallbackAndFailureCases(t *testing.T) {
+	t.Run("legacy server falls back to 2025-11-25", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		p := newTestPool(t, Options{Logger: logger})
+
+		u, err := p.Acquire(context.Background(), "s1", "", mockSpec(t, "legacy-srv", ScopeShared, "legacy"))
+		require.NoError(t, err)
+		assert.True(t, u.Healthy())
+
+		res, err := u.CallTool(context.Background(), "echo_info", nil)
+		require.NoError(t, err)
+		info := decodeTextJSON[echoInfoPayload](t, res)
+		assert.Equal(t, LegacyProtocolVersion, info.ProtocolVersion)
+		assert.Contains(t, logBuf.String(), `func=pool.connectUpstream`)
+	})
+
+	t.Run("nonexistent binary fails fast without legacy retry", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		p := newTestPool(t, Options{Logger: logger})
+
+		spec := UpstreamSpec{
+			Name:    "missing-bin",
+			Command: filepath.Join(t.TempDir(), "does-not-exist"),
+			Scope:   ScopeShared,
+		}
+		_, err := p.Acquire(context.Background(), "s1", "", spec)
+		require.Error(t, err)
+		assert.NotContains(t, logBuf.String(), "retrying with legacy protocol version")
+	})
+
+	t.Run("handshake failure on both attempts returns stderr tail", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		_, err := p.Acquire(context.Background(), "s1", "", mockSpec(t, "broken", ScopeShared, "fail-handshake"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "fatal handshake failure")
+	})
+
+	t.Run("connect timeout does not retry", func(t *testing.T) {
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		p := newTestPool(t, Options{
+			Logger:            logger,
+			ConnectTimeout:    150 * time.Millisecond,
+			TerminateDuration: 100 * time.Millisecond,
+		})
+		_, err := p.Acquire(context.Background(), "s1", "", mockSpec(t, "hang-hs", ScopeShared, "hang-handshake"))
+		require.Error(t, err)
+		assert.NotContains(t, logBuf.String(), "retrying with legacy protocol version")
+	})
+}
+
+func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
+	p := newTestPool(t, Options{TerminateDuration: 150 * time.Millisecond})
+	ctx := context.Background()
+
+	// Empty or unknown ReleaseSession is a no-op.
+	require.NoError(t, p.ReleaseSession(ctx, ""))
+	require.NoError(t, p.ReleaseSession(ctx, "unknown-session"))
+
+	sharedUp, err := p.Acquire(ctx, "sess-1", "", mockSpec(t, "shared-keep", ScopeShared, "normal"))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		sessionID string
+		extraArgs []string
+	}{
+		{name: "detached stdout grandchild", sessionID: "sess-gc-1"},
+		{name: "inherited stdout grandchild", sessionID: "sess-gc-2", extraArgs: []string{"--inherit-stdout"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sessUp, err := p.Acquire(ctx, tc.sessionID, t.TempDir(), mockSpec(t, "gc-srv", ScopeSession, "grandchild", tc.extraArgs...))
+			require.NoError(t, err)
+
+			res, err := sessUp.CallTool(ctx, "grandchild_pid", nil)
+			require.NoError(t, err)
+			info := decodeTextJSON[grandchildPayload](t, res)
+			require.Positive(t, info.GrandchildPID)
+			t.Cleanup(func() {
+				_ = syscall.Kill(info.GrandchildPID, syscall.SIGKILL)
+			})
+			require.NoError(t, syscall.Kill(info.GrandchildPID, 0), "grandchild should be alive before release")
+
+			require.NoError(t, p.ReleaseSession(ctx, tc.sessionID))
+			assert.False(t, sessUp.Healthy())
+			assert.ErrorIs(t, syscall.Kill(info.GrandchildPID, 0), syscall.ESRCH, "grandchild must be dead after ReleaseSession")
+		})
+	}
+
+	// Shared upstream must remain alive and responsive after session releases.
+	assert.True(t, sharedUp.Healthy())
+	_, err = sharedUp.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+
+	t.Run("release session racing with in-flight acquire leaks nothing", func(t *testing.T) {
+		startsFile := filepath.Join(t.TempDir(), "sess-race-starts.log")
+		slowSpec := mockSpec(t, "sess-inflight-srv", ScopeSession, "normal",
+			"--starts-file", startsFile,
+			"--start-delay-ms", "400",
+		)
+
+		acqErrCh := make(chan error, 1)
+		go func() {
+			_, acqErr := p.Acquire(ctx, "sess-race", t.TempDir(), slowSpec)
+			acqErrCh <- acqErr
+		}()
+
+		var spawnedPID int
+		require.Eventually(t, func() bool {
+			p.mu.Lock()
+			inFlight := len(p.sessionStarts["sess-race"]) > 0
+			p.mu.Unlock()
+			if !inFlight {
+				return false
+			}
+			data, readErr := os.ReadFile(startsFile)
+			if readErr != nil || strings.TrimSpace(string(data)) == "" {
+				return false
+			}
+			pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if convErr != nil || pid <= 0 {
+				return false
+			}
+			spawnedPID = pid
+			return true
+		}, 2*time.Second, 5*time.Millisecond)
+		t.Cleanup(func() {
+			_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+		})
+
+		require.NoError(t, p.ReleaseSession(ctx, "sess-race"))
+		require.ErrorIs(t, <-acqErrCh, ErrUpstreamClosed)
+
+		p.mu.Lock()
+		_, hasSession := p.sessions["sess-race"]
+		_, hasStarts := p.sessionStarts["sess-race"]
+		p.mu.Unlock()
+		assert.False(t, hasSession)
+		assert.False(t, hasStarts)
+		for _, st := range p.Status() {
+			assert.NotEqual(t, "sess-inflight-srv", st.Name)
+		}
+		assert.ErrorIs(t, syscall.Kill(spawnedPID, 0), syscall.ESRCH)
+	})
+}
+
+func TestPoolEvictShared(t *testing.T) {
+	p := newTestPool(t, Options{})
+	ctx := context.Background()
+
+	// Evicting a non-existent shared server is a no-op.
+	require.NoError(t, p.EvictShared(ctx, "does-not-exist"))
+
+	spec := mockSpec(t, "evict-me", ScopeShared, "normal")
+	u1, err := p.Acquire(ctx, "s1", "", spec)
+	require.NoError(t, err)
+	res1, err := u1.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+	pid1 := decodeTextJSON[echoInfoPayload](t, res1).PID
+
+	require.NoError(t, p.EvictShared(ctx, "evict-me"))
+	assert.False(t, u1.Healthy())
+	require.ErrorIs(t, syscall.Kill(pid1, 0), syscall.ESRCH)
+
+	u2, err := p.Acquire(ctx, "s1", "", spec)
+	require.NoError(t, err)
+	assert.NotSame(t, u1, u2)
+	res2, err := u2.CallTool(ctx, "echo_info", nil)
+	require.NoError(t, err)
+	pid2 := decodeTextJSON[echoInfoPayload](t, res2).PID
+	assert.NotEqual(t, pid1, pid2)
+
+	t.Run("evict cancels in-flight shared start and awaits teardown", func(t *testing.T) {
+		startsFile := filepath.Join(t.TempDir(), "evict-starts.log")
+		slowStartSpec := mockSpec(t, "evict-inflight", ScopeShared, "normal",
+			"--starts-file", startsFile,
+			"--start-delay-ms", "400",
+		)
+
+		errCh1 := make(chan error, 1)
+		go func() {
+			_, acqErr := p.Acquire(ctx, "s1", "", slowStartSpec)
+			errCh1 <- acqErr
+		}()
+
+		var spawnedPID int
+		require.Eventually(t, func() bool {
+			p.mu.Lock()
+			_, inFlight := p.starting["evict-inflight"]
+			p.mu.Unlock()
+			if !inFlight {
+				return false
+			}
+			data, readErr := os.ReadFile(startsFile)
+			if readErr != nil || strings.TrimSpace(string(data)) == "" {
+				return false
+			}
+			pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if convErr != nil || pid <= 0 {
+				return false
+			}
+			spawnedPID = pid
+			return true
+		}, 2*time.Second, 5*time.Millisecond)
+		t.Cleanup(func() {
+			_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+		})
+
+		// Second waiter joins the same in-flight start and must also get ErrUpstreamClosed without respawning.
+		errCh2 := make(chan error, 1)
+		go func() {
+			_, acqErr := p.Acquire(ctx, "s2", "", slowStartSpec)
+			errCh2 <- acqErr
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		require.NoError(t, p.EvictShared(ctx, "evict-inflight"))
+
+		// EvictShared must wait for teardown completion before returning.
+		p.mu.Lock()
+		_, stillStarting := p.starting["evict-inflight"]
+		_, stillShared := p.shared["evict-inflight"]
+		p.mu.Unlock()
+		assert.False(t, stillStarting)
+		assert.False(t, stillShared)
+
+		require.ErrorIs(t, <-errCh1, ErrUpstreamClosed)
+		require.ErrorIs(t, <-errCh2, ErrUpstreamClosed)
+
+		data, readErr := os.ReadFile(startsFile)
+		require.NoError(t, readErr)
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		assert.Len(t, lines, 1, "waiters must not respawn evicted shared server")
+		assert.ErrorIs(t, syscall.Kill(spawnedPID, 0), syscall.ESRCH)
+	})
+}
+
+func TestPoolCrashNoRetryAndHealthyReplacement(t *testing.T) {
+	p := newTestPool(t, Options{})
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	counterFile := filepath.Join(dir, "calls.log")
+	crashOnceFile := filepath.Join(dir, "crashed.marker")
+
+	spec := mockSpec(t, "crashy", ScopeShared, "crash",
+		"--counter", counterFile,
+		"--crash-once", crashOnceFile,
+	)
+
+	u1, err := p.Acquire(ctx, "s1", "", spec)
+	require.NoError(t, err)
+
+	_, err = u1.CallTool(ctx, "boom", nil)
+	require.Error(t, err)
+
+	// Verify CallTool never auto-retried after crash.
+	raw, err := os.ReadFile(counterFile)
+	require.NoError(t, err)
+	calls := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	assert.Len(t, calls, 1, "crashed CallTool must NEVER auto-retry")
+
+	assert.False(t, u1.Healthy())
+	_, err = u1.CallTool(ctx, "boom", nil)
+	require.ErrorIs(t, err, ErrUpstreamClosed)
+	_, err = u1.RefreshTools(ctx)
+	require.ErrorIs(t, err, ErrUpstreamClosed)
+
+	// Next Acquire must spawn a fresh healthy replacement.
+	u2, err := p.Acquire(ctx, "s1", "", spec)
+	require.NoError(t, err)
+	assert.NotSame(t, u1, u2)
+	assert.True(t, u2.Healthy())
+
+	res, err := u2.CallTool(ctx, "boom", nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, res.Content)
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	require.True(t, ok)
+	assert.Equal(t, "recovered", tc.Text)
+
+	t.Run("session upstream crash evicts session entry and recovers on re-acquire", func(t *testing.T) {
+		sessDir := t.TempDir()
+		sessCrashOnce := filepath.Join(sessDir, "sess-crashed.marker")
+		sessSpec := mockSpec(t, "crashy-sess", ScopeSession, "crash", "--crash-once", sessCrashOnce)
+
+		su1, err := p.Acquire(ctx, "sess-crash", sessDir, sessSpec)
+		require.NoError(t, err)
+		_, err = su1.CallTool(ctx, "boom", nil)
+		require.Error(t, err)
+
+		require.Eventually(t, func() bool {
+			p.mu.Lock()
+			_, stillPresent := p.sessions["sess-crash"]
+			p.mu.Unlock()
+			return !stillPresent
+		}, 2*time.Second, 10*time.Millisecond)
+
+		su2, err := p.Acquire(ctx, "sess-crash", sessDir, sessSpec)
+		require.NoError(t, err)
+		assert.NotSame(t, su1, su2)
+		res, err := su2.CallTool(ctx, "boom", nil)
+		require.NoError(t, err)
+		require.NotEmpty(t, res.Content)
+	})
+}
+
+func TestPoolListToolsTimeoutAndNoToolsServer(t *testing.T) {
+	t.Run("ListToolsTimeout cancels hanging tools/list and kills process group", func(t *testing.T) {
+		p := newTestPool(t, Options{
+			ListToolsTimeout:  150 * time.Millisecond,
+			TerminateDuration: 150 * time.Millisecond,
+		})
+		pidFile := filepath.Join(t.TempDir(), "gc.pid")
+
+		_, err := p.Acquire(context.Background(), "s1", "", mockSpec(t, "hang-tools", ScopeShared, "hang-tools", "--pid-file", pidFile))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		raw, readErr := os.ReadFile(pidFile)
+		require.NoError(t, readErr)
+		gcPID, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		require.NoError(t, parseErr)
+		t.Cleanup(func() {
+			_ = syscall.Kill(gcPID, syscall.SIGKILL)
+		})
+		assert.ErrorIs(t, syscall.Kill(gcPID, 0), syscall.ESRCH, "grandchild must be killed when ListToolsTimeout fires")
+	})
+
+	t.Run("server without tools capability acquires with empty tools", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		u, err := p.Acquire(context.Background(), "s1", "", mockSpec(t, "no-tools", ScopeShared, "no-tools"))
+		require.NoError(t, err)
+		assert.Empty(t, u.Tools())
+	})
+}
+
+func TestPoolAcquireErrorsAndClose(t *testing.T) {
+	// Verify New applies safe defaults when given zero Options.
+	defaultPool := New(Options{})
+	assert.Equal(t, defaultConnectTimeout, defaultPool.opts.connectTimeout)
+	assert.Equal(t, defaultListToolsTimeout, defaultPool.opts.listToolsTimeout)
+	assert.Equal(t, defaultTerminateDuration, defaultPool.opts.terminateDuration)
+	require.NoError(t, defaultPool.Close(context.Background()))
+
+	p := newTestPool(t, Options{})
+	ctx := context.Background()
+
+	assert.Empty(t, p.Status())
+
+	tests := []struct {
+		name      string
+		sessionID string
+		spec      UpstreamSpec
+		wantErr   error
+	}{
+		{
+			name:      "shared with env forbidden",
+			sessionID: "s1",
+			spec:      UpstreamSpec{Name: "sh", Command: "echo", Scope: ScopeShared, Env: []string{"TOKEN"}},
+			wantErr:   ErrSharedEnvForbidden,
+		},
+		{
+			name:      "invalid spec missing command",
+			sessionID: "s1",
+			spec:      UpstreamSpec{Name: "bad"},
+			wantErr:   ErrInvalidSpec,
+		},
+		{
+			name:      "empty sessionID for session scope",
+			sessionID: "",
+			spec:      UpstreamSpec{Name: "sess", Command: "echo", Scope: ScopeSession},
+			wantErr:   ErrInvalidSpec,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.Acquire(ctx, tc.sessionID, "", tc.spec)
+			assert.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+
+	uShared, err := p.Acquire(ctx, "s1", "", mockSpec(t, "b-shared", ScopeShared, "normal"))
+	require.NoError(t, err)
+	uSess, err := p.Acquire(ctx, "s1", t.TempDir(), mockSpec(t, "a-sess", ScopeSession, "normal"))
+	require.NoError(t, err)
+
+	// Verify deterministic sorting in Status.
+	statuses := p.Status()
+	require.Len(t, statuses, 2)
+	assert.Equal(t, "a-sess", statuses[0].Name)
+	assert.Equal(t, "b-shared", statuses[1].Name)
+
+	// Close tears down both shared and session upstreams cleanly and is idempotent.
+	require.NoError(t, p.Close(ctx))
+	require.NoError(t, p.Close(ctx))
+	assert.Empty(t, p.Status())
+	assert.False(t, uShared.Healthy())
+	assert.False(t, uSess.Healthy())
+
+	// Acquire after Pool.Close fails with ErrPoolClosed.
+	_, err = p.Acquire(ctx, "s1", "", mockSpec(t, "after-close", ScopeShared, "normal"))
+	require.ErrorIs(t, err, ErrPoolClosed)
+	_, err = p.Acquire(ctx, "s1", t.TempDir(), mockSpec(t, "after-close-s", ScopeSession, "normal"))
+	require.ErrorIs(t, err, ErrPoolClosed)
+
+	// CallTool and RefreshTools on closed upstream return ErrUpstreamClosed.
+	_, err = uShared.CallTool(ctx, "echo_info", nil)
+	require.ErrorIs(t, err, ErrUpstreamClosed)
+	_, err = uShared.RefreshTools(ctx)
+	require.ErrorIs(t, err, ErrUpstreamClosed)
+}

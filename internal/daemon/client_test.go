@@ -1,0 +1,338 @@
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+)
+
+func TestClientHTTPMethods(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfg := &config.Config{
+		Servers: map[string]config.ServerConfig{
+			"alpha": mockUpstreamConfig(config.ScopeSession, "rich"),
+			"beta": {
+				Transport: config.TransportStdio,
+				Command:   "/bin/echo",
+				Scope:     config.ScopeSession,
+				Profiles:  []string{"ops"},
+			},
+		},
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    "1.5.0",
+	})
+
+	client := NewClient(sockPath)
+	transport, ok := client.httpClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.True(t, transport.DisableKeepAlives)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	t.Run("Health succeeds", func(t *testing.T) {
+		health, err := client.Health(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "ok", health.Status)
+		assert.Equal(t, "1.5.0", health.Version)
+	})
+
+	t.Run("Servers unfiltered and filtered", func(t *testing.T) {
+		all, err := client.Servers(ctx, "")
+		require.NoError(t, err)
+		assert.Len(t, all.Servers, 2)
+
+		ops, err := client.Servers(ctx, "ops")
+		require.NoError(t, err)
+		assert.Len(t, ops.Servers, 2)
+
+		other, err := client.Servers(ctx, "other")
+		require.NoError(t, err)
+		require.Len(t, other.Servers, 1)
+		assert.Equal(t, "alpha", other.Servers[0].Name)
+	})
+
+	t.Run("Reload succeeds", func(t *testing.T) {
+		resp, err := client.Reload(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "ok", resp.Status)
+		assert.Equal(t, 2, resp.ServerCount)
+	})
+
+	t.Run("unreachable socket and empty socket path return errors", func(t *testing.T) {
+		badClient := NewClient(filepath.Join(shortTempDir(t), "missing.sock"))
+		_, err := badClient.Health(ctx)
+		require.Error(t, err)
+		_, err = badClient.Servers(ctx, "")
+		require.Error(t, err)
+		_, err = badClient.Reload(ctx)
+		require.Error(t, err)
+
+		emptyClient := NewClient("")
+		_, err = emptyClient.Health(ctx)
+		require.Error(t, err)
+	})
+
+	t.Run("invalid JSON, plain-text error, and empty error responses", func(t *testing.T) {
+		badDir := shortTempDir(t)
+		badSock := filepath.Join(badDir, "bad.sock")
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "unix", badSock)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/health":
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("not-json"))
+				case "/v1/servers":
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte("plain failure"))
+				case "/v1/reload":
+					w.WriteHeader(http.StatusBadGateway)
+				}
+			}),
+			ReadHeaderTimeout: time.Second,
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		c := NewClient(badSock)
+		_, err = c.Health(ctx)
+		require.Error(t, err)
+
+		_, err = c.Servers(ctx, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "plain failure")
+
+		_, err = c.Reload(ctx)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty error response")
+	})
+}
+
+func TestDialMCPBufferedBytesAndHalfClose(t *testing.T) {
+	t.Parallel()
+
+	dir := shortTempDir(t)
+	sockPath := filepath.Join(dir, "raw.sock")
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	serverSawEOF := make(chan string, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		br := bufio.NewReader(conn)
+		_, _ = http.ReadRequest(br)
+
+		// Send HTTP 101 headers AND the first MCP frame in one write so client's bufio.Reader buffers it.
+		_, _ = conn.Write([]byte(
+			"HTTP/1.1 101 Switching Protocols\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Upgrade: mcp-jsonrpc\r\n\r\n" +
+				"first-buffered-frame\n",
+		))
+
+		// Read until client calls CloseWrite() (EOF on server read side), then write final frame.
+		clientData, _ := io.ReadAll(br)
+		serverSawEOF <- string(clientData)
+		_, _ = conn.Write([]byte("second-direct-frame\n"))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	mcpConn, err := DialMCP(ctx, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModePassthrough,
+		Profile:    "ops",
+		Cwd:        "/tmp",
+		Version:    "1.0.0",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mcpConn.Close() })
+
+	// First read must drain the buffered frame.
+	buf := make([]byte, 64)
+	n, err := mcpConn.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "first-buffered-frame\n", string(buf[:n]))
+
+	// Write payload and half-close write side; server must observe EOF and send second frame.
+	_, err = mcpConn.Write([]byte("hello-from-client"))
+	require.NoError(t, err)
+	require.NoError(t, mcpConn.CloseWrite())
+
+	select {
+	case got := <-serverSawEOF:
+		assert.Equal(t, "hello-from-client", got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to observe CloseWrite EOF")
+	}
+
+	rest, err := io.ReadAll(mcpConn)
+	require.NoError(t, err)
+	assert.Equal(t, "second-direct-frame\n", string(rest))
+}
+
+func TestMCPConnCloseWriteNonUnixConn(t *testing.T) {
+	t.Parallel()
+
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	})
+	mc := &MCPConn{conn: c1}
+	assert.NoError(t, mc.CloseWrite())
+	assert.NoError(t, mc.Close())
+}
+
+func TestDialMCPErrors(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    "2.0.0",
+	})
+
+	t.Run("empty socket path", func(t *testing.T) {
+		t.Parallel()
+		_, err := DialMCP(context.Background(), DialMCPOptions{})
+		assert.ErrorIs(t, err, ErrUpgradeFailed)
+	})
+
+	t.Run("missing socket", func(t *testing.T) {
+		t.Parallel()
+		_, err := DialMCP(context.Background(), DialMCPOptions{
+			SocketPath: filepath.Join(shortTempDir(t), "nope.sock"),
+		})
+		assert.Error(t, err)
+	})
+
+	t.Run("unknown mode returns 400 ErrUpgradeFailed", func(t *testing.T) {
+		t.Parallel()
+		_, err := DialMCP(context.Background(), DialMCPOptions{
+			SocketPath: sockPath,
+			Mode:       "bogus",
+		})
+		require.ErrorIs(t, err, ErrUpgradeFailed)
+		assert.Contains(t, err.Error(), "400")
+	})
+
+	t.Run("version mismatch returns 409 wrapping ErrVersionMismatch", func(t *testing.T) {
+		t.Parallel()
+		_, err := DialMCP(context.Background(), DialMCPOptions{
+			SocketPath: sockPath,
+			Mode:       ModePassthrough,
+			Version:    "9.9.9",
+		})
+		require.ErrorIs(t, err, ErrUpgradeFailed)
+		require.ErrorIs(t, err, ErrVersionMismatch)
+	})
+
+	t.Run("wrong upgrade protocol in 101 rejected", func(t *testing.T) {
+		t.Parallel()
+		dir := shortTempDir(t)
+		rawSock := filepath.Join(dir, "badproto.sock")
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", rawSock)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		go func() {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = http.ReadRequest(bufio.NewReader(conn))
+			_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"))
+		}()
+
+		_, err = DialMCP(context.Background(), DialMCPOptions{SocketPath: rawSock})
+		require.ErrorIs(t, err, ErrUpgradeFailed)
+		assert.Contains(t, err.Error(), "websocket")
+	})
+
+	t.Run("handshake timeout respects ctx deadline", func(t *testing.T) {
+		t.Parallel()
+		dir := shortTempDir(t)
+		hangSock := filepath.Join(dir, "hang.sock")
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", hangSock)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		go func() {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			<-done
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err = DialMCP(ctx, DialMCPOptions{SocketPath: hangSock})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("handshake cancellation respects ctx cancel", func(t *testing.T) {
+		t.Parallel()
+		dir := shortTempDir(t)
+		hangSock := filepath.Join(dir, "cancel.sock")
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", hangSock)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		accepted := make(chan struct{})
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		go func() {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			close(accepted)
+			<-done
+		}()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-accepted
+			cancel()
+		}()
+		_, err = DialMCP(ctx, DialMCPOptions{SocketPath: hangSock})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
