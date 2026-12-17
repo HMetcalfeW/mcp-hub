@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -295,10 +297,19 @@ func TestKillProcessGroup(t *testing.T) {
 			close(done)
 		}()
 
-		err := closeSessionAndGroup(nil, pgid, 500*time.Millisecond, logger)
+		err := closeSessionAndGroup(nil, pgid, 500*time.Millisecond, logger, nil)
 		require.NoError(t, err)
 		<-done
 		assert.ErrorIs(t, syscall.Kill(-pgid, 0), syscall.ESRCH)
+	})
+
+	t.Run("custom killGroup hook invoked once when session is nil", func(t *testing.T) {
+		var calls atomic.Int32
+		err := closeSessionAndGroup(nil, 12345, 50*time.Millisecond, logger, func() {
+			calls.Add(1)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), calls.Load())
 	})
 
 	t.Run("escalates to SIGKILL when SIGTERM is trapped", func(t *testing.T) {
@@ -323,5 +334,168 @@ func TestKillProcessGroup(t *testing.T) {
 		killProcessGroup(pgid, 100*time.Millisecond, logger)
 		<-done
 		assert.ErrorIs(t, syscall.Kill(-pgid, 0), syscall.ESRCH)
+	})
+}
+
+func connectTestUpstream(t *testing.T, spec UpstreamSpec) *Upstream {
+	t.Helper()
+	opts := resolveOptions(Options{
+		ConnectTimeout:    5 * time.Second,
+		ListToolsTimeout:  5 * time.Second,
+		TerminateDuration: 300 * time.Millisecond,
+	})
+	u, err := connectUpstream(context.Background(), spec, "", opts)
+	require.NoError(t, err)
+	pgid := u.pgid
+	t.Cleanup(func() {
+		_ = u.Close()
+		if pgid > 0 {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+	})
+	return u
+}
+
+func TestUpstreamKillProcessGroupOnce(t *testing.T) {
+	t.Run("repeated concurrent calls execute once", func(t *testing.T) {
+		var (
+			killCount atomic.Int32
+			gotPGID   atomic.Int64
+			gotDur    atomic.Int64
+		)
+		u := &Upstream{
+			pgid:              424242,
+			terminateDuration: 50 * time.Millisecond,
+			logger:            slog.New(slog.DiscardHandler),
+			killGroupFn: func(pgid int, d time.Duration, _ *slog.Logger) {
+				killCount.Add(1)
+				gotPGID.Store(int64(pgid))
+				gotDur.Store(int64(d))
+			},
+		}
+
+		const workers = 16
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				u.killProcessGroupOnce()
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		assert.Equal(t, int32(1), killCount.Load())
+		assert.Equal(t, int64(424242), gotPGID.Load())
+		assert.Equal(t, int64(50*time.Millisecond), gotDur.Load())
+	})
+
+	t.Run("monitor exit racing concurrently with Close signals once", func(t *testing.T) {
+		u := connectTestUpstream(t, mockSpec(t, "f8-race", ScopeShared, "crash"))
+
+		var (
+			killCount   atomic.Int32
+			releaseOnce sync.Once
+		)
+		enteredKill := make(chan struct{})
+		releaseKill := make(chan struct{})
+		release := func() {
+			releaseOnce.Do(func() {
+				close(releaseKill)
+			})
+		}
+		t.Cleanup(release)
+
+		u.killGroupFn = func(pgid int, d time.Duration, l *slog.Logger) {
+			if killCount.Add(1) == 1 {
+				close(enteredKill)
+				<-releaseKill
+			}
+			killProcessGroup(pgid, d, l)
+		}
+		u.startMonitor(nil)
+
+		_, callErr := u.CallTool(context.Background(), "boom", nil)
+		require.Error(t, callErr)
+
+		select {
+		case <-enteredKill:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for monitor to enter killProcessGroupOnce")
+		}
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- u.Close()
+		}()
+
+		require.Eventually(t, u.closed.Load, 2*time.Second, time.Millisecond)
+		release()
+
+		require.NoError(t, <-closeErrCh)
+		<-u.monDone
+
+		// Subsequent Close and direct calls must still not re-signal -pgid.
+		require.NoError(t, u.Close())
+		u.killProcessGroupOnce()
+
+		assert.Equal(t, int32(1), killCount.Load())
+		assert.False(t, u.Healthy())
+	})
+
+	t.Run("simultaneous external kill and Close signal once", func(t *testing.T) {
+		for range 5 {
+			u := connectTestUpstream(t, mockSpec(t, "f8-simultaneous", ScopeShared, "normal"))
+
+			var killCount atomic.Int32
+			u.killGroupFn = func(pgid int, d time.Duration, l *slog.Logger) {
+				killCount.Add(1)
+				killProcessGroup(pgid, d, l)
+			}
+			u.startMonitor(nil)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = syscall.Kill(u.pgid, syscall.SIGKILL)
+			}()
+			closeErrCh := make(chan error, 1)
+			go func() {
+				defer wg.Done()
+				<-start
+				closeErrCh <- u.Close()
+			}()
+			close(start)
+			wg.Wait()
+			<-u.monDone
+
+			require.NoError(t, <-closeErrCh)
+			assert.Equal(t, int32(1), killCount.Load())
+		}
+	})
+
+	t.Run("Close after unexpected monitor exit does not re-signal", func(t *testing.T) {
+		u := connectTestUpstream(t, mockSpec(t, "f8-after-exit", ScopeShared, "crash"))
+
+		var killCount atomic.Int32
+		u.killGroupFn = func(pgid int, d time.Duration, l *slog.Logger) {
+			killCount.Add(1)
+			killProcessGroup(pgid, d, l)
+		}
+		u.startMonitor(nil)
+
+		_, callErr := u.CallTool(context.Background(), "boom", nil)
+		require.Error(t, callErr)
+		<-u.monDone
+		assert.Equal(t, int32(1), killCount.Load())
+
+		require.NoError(t, u.Close())
+		assert.Equal(t, int32(1), killCount.Load())
 	})
 }

@@ -3,17 +3,326 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	testHashLower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testHashUpper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+	testHashAlt   = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+)
+
 func TestDefault(t *testing.T) {
 	cfg := Default()
 	require.NotNil(t, cfg)
+	assert.Equal(t, DefaultPolicy(), cfg.Policy)
 	assert.NotNil(t, cfg.Servers)
 	assert.Empty(t, cfg.Servers)
 	assert.NoError(t, cfg.Validate())
+}
+
+func TestDefaultPolicy(t *testing.T) {
+	p := DefaultPolicy()
+	assert.Equal(t, DefaultPolicyWrite, p.DefaultWrite)
+	assert.Equal(t, DefaultPolicyDestructive, p.DefaultDestructive)
+	assert.False(t, p.StrictDestructive)
+	assert.Equal(t, DefaultMaxOutputBytes, p.MaxOutputBytes)
+	assert.Equal(t, DefaultMaxErrorBytes, p.MaxErrorBytes)
+	assert.Equal(t, DefaultResultCacheTTL, p.ResultCacheTTL)
+	assert.Nil(t, p.Servers)
+	assert.Nil(t, p.Tools)
+	assert.NoError(t, ValidatePolicy(p))
+}
+
+func TestValidatePolicy(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      PolicyConfig
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name:   "zero value policy is valid",
+			policy: PolicyConfig{},
+		},
+		{
+			name:   "default policy is valid",
+			policy: DefaultPolicy(),
+		},
+		{
+			name: "full valid policy with servers and tools",
+			policy: PolicyConfig{
+				DefaultWrite:       PolicyAsk,
+				DefaultDestructive: PolicyDeny,
+				StrictDestructive:  true,
+				MaxOutputBytes:     8192,
+				MaxErrorBytes:      16384,
+				ResultCacheTTL:     "15m",
+				Servers: map[string]ServerPolicy{
+					"fs":   {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAsk},
+					"docs": {},
+				},
+				Tools: map[string]string{
+					"fs__write_file":  PolicyAllow,
+					"fs__delete_file": PolicyAsk,
+					"fs__drop_all":    PolicyDeny,
+				},
+			},
+		},
+		{
+			name:        "invalid default_write",
+			policy:      PolicyConfig{DefaultWrite: "yolo"},
+			wantErr:     true,
+			errContains: "default_write",
+		},
+		{
+			name:        "invalid default_destructive",
+			policy:      PolicyConfig{DefaultDestructive: "yolo"},
+			wantErr:     true,
+			errContains: "default_destructive",
+		},
+		{
+			name:        "negative max_output_bytes",
+			policy:      PolicyConfig{MaxOutputBytes: -1},
+			wantErr:     true,
+			errContains: "max_output_bytes",
+		},
+		{
+			name:        "negative max_error_bytes",
+			policy:      PolicyConfig{MaxErrorBytes: -1},
+			wantErr:     true,
+			errContains: "max_error_bytes",
+		},
+		{
+			name:        "malformed result_cache_ttl",
+			policy:      PolicyConfig{ResultCacheTTL: "bad"},
+			wantErr:     true,
+			errContains: "result_cache_ttl",
+		},
+		{
+			name:        "whitespace result_cache_ttl",
+			policy:      PolicyConfig{ResultCacheTTL: "   "},
+			wantErr:     true,
+			errContains: "result_cache_ttl",
+		},
+		{
+			name:        "zero result_cache_ttl",
+			policy:      PolicyConfig{ResultCacheTTL: "0s"},
+			wantErr:     true,
+			errContains: "result_cache_ttl",
+		},
+		{
+			name:        "negative result_cache_ttl",
+			policy:      PolicyConfig{ResultCacheTTL: "-5m"},
+			wantErr:     true,
+			errContains: "result_cache_ttl",
+		},
+		{
+			name: "invalid server name in policy.servers",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{
+					"bad__server": {DefaultWrite: PolicyAllow},
+				},
+			},
+			wantErr:     true,
+			errContains: "bad__server",
+		},
+		{
+			name: "invalid default_write in policy.servers",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{
+					"fs": {DefaultWrite: "yolo"},
+				},
+			},
+			wantErr:     true,
+			errContains: "default_write",
+		},
+		{
+			name: "invalid default_destructive in policy.servers",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{
+					"fs": {DefaultDestructive: "yolo"},
+				},
+			},
+			wantErr:     true,
+			errContains: "default_destructive",
+		},
+		{
+			name: "tool key missing separator",
+			policy: PolicyConfig{
+				Tools: map[string]string{"fs.read": PolicyAllow},
+			},
+			wantErr:     true,
+			errContains: "<server>__<tool>",
+		},
+		{
+			name: "tool key empty server prefix",
+			policy: PolicyConfig{
+				Tools: map[string]string{"__read": PolicyAllow},
+			},
+			wantErr:     true,
+			errContains: "__read",
+		},
+		{
+			name: "tool key invalid server prefix",
+			policy: PolicyConfig{
+				Tools: map[string]string{"-bad__read": PolicyAllow},
+			},
+			wantErr:     true,
+			errContains: "-bad__read",
+		},
+		{
+			name: "tool key empty tool name",
+			policy: PolicyConfig{
+				Tools: map[string]string{"fs__": PolicyAllow},
+			},
+			wantErr:     true,
+			errContains: "fs__",
+		},
+		{
+			name: "tool key whitespace in tool name",
+			policy: PolicyConfig{
+				Tools: map[string]string{"fs__read file": PolicyAllow},
+			},
+			wantErr:     true,
+			errContains: "whitespace",
+		},
+		{
+			name: "tool key tab in tool name",
+			policy: PolicyConfig{
+				Tools: map[string]string{"fs__read\tfile": PolicyAllow},
+			},
+			wantErr:     true,
+			errContains: "whitespace",
+		},
+		{
+			name: "tool invalid action",
+			policy: PolicyConfig{
+				Tools: map[string]string{"fs__read": "yolo"},
+			},
+			wantErr:     true,
+			errContains: "yolo",
+		},
+		{
+			name: "tool empty action",
+			policy: PolicyConfig{
+				Tools: map[string]string{"fs__read": ""},
+			},
+			wantErr:     true,
+			errContains: "invalid action",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidatePolicy(tc.policy)
+			if !tc.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidPolicy)
+			if tc.errContains != "" {
+				assert.ErrorContains(t, err, tc.errContains)
+			}
+		})
+	}
+}
+
+func TestPolicyConfigNormalizedAndClone(t *testing.T) {
+	tests := []struct {
+		name string
+		in   PolicyConfig
+		want PolicyConfig
+	}{
+		{
+			name: "fills all defaults",
+			in:   PolicyConfig{},
+			want: DefaultPolicy(),
+		},
+		{
+			name: "preserves explicit values",
+			in: PolicyConfig{
+				DefaultWrite:       PolicyAsk,
+				DefaultDestructive: PolicyAllow,
+				StrictDestructive:  true,
+				MaxOutputBytes:     4096,
+				MaxErrorBytes:      8192,
+				ResultCacheTTL:     "30s",
+				Servers:            map[string]ServerPolicy{"fs": {DefaultWrite: PolicyDeny}},
+				Tools:              map[string]string{"fs__rm": PolicyAsk},
+			},
+			want: PolicyConfig{
+				DefaultWrite:       PolicyAsk,
+				DefaultDestructive: PolicyAllow,
+				StrictDestructive:  true,
+				MaxOutputBytes:     4096,
+				MaxErrorBytes:      8192,
+				ResultCacheTTL:     "30s",
+				Servers:            map[string]ServerPolicy{"fs": {DefaultWrite: PolicyDeny}},
+				Tools:              map[string]string{"fs__rm": PolicyAsk},
+			},
+		},
+		{
+			name: "preserves negative byte budgets for validation",
+			in:   PolicyConfig{MaxOutputBytes: -10, MaxErrorBytes: -20},
+			want: PolicyConfig{
+				DefaultWrite:       DefaultPolicyWrite,
+				DefaultDestructive: DefaultPolicyDestructive,
+				MaxOutputBytes:     -10,
+				MaxErrorBytes:      -20,
+				ResultCacheTTL:     DefaultResultCacheTTL,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.in.Normalized())
+		})
+	}
+
+	t.Run("clone isolates maps", func(t *testing.T) {
+		orig := PolicyConfig{
+			DefaultWrite: PolicyAsk,
+			Servers:      map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}},
+			Tools:        map[string]string{"fs__rm": PolicyDeny},
+		}
+		cloned := orig.Clone()
+		assert.Equal(t, orig, cloned)
+
+		cloned.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyDeny}
+		cloned.Servers["new"] = ServerPolicy{DefaultDestructive: PolicyAsk}
+		cloned.Tools["fs__rm"] = PolicyAllow
+		cloned.Tools["fs__new"] = PolicyAsk
+
+		assert.Equal(t, map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}}, orig.Servers)
+		assert.Equal(t, map[string]string{"fs__rm": PolicyDeny}, orig.Tools)
+	})
+}
+
+func TestPolicyResultCacheTTLDuration(t *testing.T) {
+	tests := []struct {
+		name string
+		ttl  string
+		want time.Duration
+	}{
+		{name: "valid minutes", ttl: "5m", want: 5 * time.Minute},
+		{name: "valid compound duration", ttl: "1h30m", want: 90 * time.Minute},
+		{name: "empty falls back to default", ttl: "", want: DefaultResultCacheTTLDuration},
+		{name: "invalid falls back to default", ttl: "not-a-duration", want: DefaultResultCacheTTLDuration},
+		{name: "zero falls back to default", ttl: "0s", want: DefaultResultCacheTTLDuration},
+		{name: "negative falls back to default", ttl: "-5m", want: DefaultResultCacheTTLDuration},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := PolicyConfig{ResultCacheTTL: tc.ttl}
+			assert.Equal(t, tc.want, p.ResultCacheTTLDuration())
+		})
+	}
 }
 
 func TestValidateServerName(t *testing.T) {
@@ -87,6 +396,72 @@ func TestValidateServer(t *testing.T) {
 				Scope:       ScopeShared,
 				MaxInflight: 16,
 			},
+		},
+		{
+			name:       "valid read_only_overrides with lowercase and uppercase hex",
+			serverName: "git",
+			srv: ServerConfig{
+				Command: "uvx",
+				ReadOnlyOverrides: []ReadOnlyOverride{
+					{Tool: "git_status", DefinitionHash: testHashLower},
+					{Tool: "git_log", DefinitionHash: testHashUpper},
+				},
+			},
+		},
+		{
+			name:        "read_only_overrides empty tool",
+			serverName:  "git",
+			srv:         ServerConfig{Command: "uvx", ReadOnlyOverrides: []ReadOnlyOverride{{Tool: "", DefinitionHash: testHashLower}}},
+			wantErr:     true,
+			errContains: "read_only_overrides",
+		},
+		{
+			name:        "read_only_overrides tool with whitespace",
+			serverName:  "git",
+			srv:         ServerConfig{Command: "uvx", ReadOnlyOverrides: []ReadOnlyOverride{{Tool: "git status", DefinitionHash: testHashLower}}},
+			wantErr:     true,
+			errContains: "whitespace",
+		},
+		{
+			name:        "read_only_overrides tool with double underscore",
+			serverName:  "git",
+			srv:         ServerConfig{Command: "uvx", ReadOnlyOverrides: []ReadOnlyOverride{{Tool: "git__status", DefinitionHash: testHashLower}}},
+			wantErr:     true,
+			errContains: "__",
+		},
+		{
+			name:        "read_only_overrides hash too short (63 chars)",
+			serverName:  "git",
+			srv:         ServerConfig{Command: "uvx", ReadOnlyOverrides: []ReadOnlyOverride{{Tool: "git_status", DefinitionHash: testHashLower[:63]}}},
+			wantErr:     true,
+			errContains: "64 hex",
+		},
+		{
+			name:        "read_only_overrides hash too long (65 chars)",
+			serverName:  "git",
+			srv:         ServerConfig{Command: "uvx", ReadOnlyOverrides: []ReadOnlyOverride{{Tool: "git_status", DefinitionHash: testHashLower + "a"}}},
+			wantErr:     true,
+			errContains: "64 hex",
+		},
+		{
+			name:        "read_only_overrides non-hex hash",
+			serverName:  "git",
+			srv:         ServerConfig{Command: "uvx", ReadOnlyOverrides: []ReadOnlyOverride{{Tool: "git_status", DefinitionHash: testHashLower[:63] + "g"}}},
+			wantErr:     true,
+			errContains: "64 hex",
+		},
+		{
+			name:       "read_only_overrides duplicate tool",
+			serverName: "git",
+			srv: ServerConfig{
+				Command: "uvx",
+				ReadOnlyOverrides: []ReadOnlyOverride{
+					{Tool: "git_status", DefinitionHash: testHashLower},
+					{Tool: "git_status", DefinitionHash: testHashAlt},
+				},
+			},
+			wantErr:     true,
+			errContains: "duplicate",
 		},
 		{
 			name:       "invalid server name",
@@ -283,6 +658,24 @@ func TestServerConfigNormalized(t *testing.T) {
 				MaxInflight: -2,
 			},
 		},
+		{
+			name: "lowercases read_only_overrides definition hashes",
+			in: ServerConfig{
+				Command: "echo",
+				ReadOnlyOverrides: []ReadOnlyOverride{
+					{Tool: "search", DefinitionHash: testHashUpper},
+				},
+			},
+			want: ServerConfig{
+				Transport:   TransportStdio,
+				Command:     "echo",
+				Scope:       ScopeSession,
+				MaxInflight: DefaultMaxInflight,
+				ReadOnlyOverrides: []ReadOnlyOverride{
+					{Tool: "search", DefinitionHash: testHashLower},
+				},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -299,17 +692,22 @@ func TestServerConfigNormalized(t *testing.T) {
 			Profiles: []string{"p1"},
 			Tags:     []string{"t1"},
 			Env:      []string{"VAR_A"},
+			ReadOnlyOverrides: []ReadOnlyOverride{
+				{Tool: "search", DefinitionHash: testHashUpper},
+			},
 		}
 		norm := orig.Normalized()
 		norm.Args[0] = "changed"
 		norm.Profiles[0] = "changed"
 		norm.Tags[0] = "changed"
 		norm.Env[0] = "CHANGED"
+		norm.ReadOnlyOverrides[0].Tool = "mutated"
 
 		assert.Equal(t, []string{"a"}, orig.Args)
 		assert.Equal(t, []string{"p1"}, orig.Profiles)
 		assert.Equal(t, []string{"t1"}, orig.Tags)
 		assert.Equal(t, []string{"VAR_A"}, orig.Env)
+		assert.Equal(t, []ReadOnlyOverride{{Tool: "search", DefinitionHash: testHashUpper}}, orig.ReadOnlyOverrides)
 	})
 }
 
@@ -348,6 +746,15 @@ func TestConfigValidate(t *testing.T) {
 		cfg.Servers["alpha"] = ServerConfig{Command: "echo"}
 		cfg.Servers["beta"] = ServerConfig{Command: "cat", Scope: ScopeShared}
 		assert.NoError(t, cfg.Validate())
+	})
+
+	t.Run("invalid policy wraps ErrInvalidConfig and ErrInvalidPolicy", func(t *testing.T) {
+		cfg := Default()
+		cfg.Policy.DefaultDestructive = "yolo"
+
+		err := cfg.Validate()
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.ErrorIs(t, err, ErrInvalidPolicy)
 	})
 
 	t.Run("invalid server wraps ErrInvalidConfig and ErrInvalidServer", func(t *testing.T) {
@@ -440,30 +847,48 @@ func TestConfigClone(t *testing.T) {
 
 	t.Run("deep copy isolates mutations", func(t *testing.T) {
 		orig := Default()
+		orig.Policy.Servers = map[string]ServerPolicy{
+			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny},
+		}
+		orig.Policy.Tools = map[string]string{
+			"fs__delete": PolicyDeny,
+		}
 		require.NoError(t, orig.AddServer("fs", ServerConfig{
 			Command:  "npx",
 			Args:     []string{"-y", "srv"},
 			Profiles: []string{"work"},
 			Tags:     []string{"files"},
 			Env:      []string{"HOME_EXTRA"},
+			ReadOnlyOverrides: []ReadOnlyOverride{
+				{Tool: "list_dir", DefinitionHash: testHashLower},
+			},
 		}))
 
 		cloned := orig.Clone()
 		require.NotNil(t, cloned)
 		assert.Equal(t, orig, cloned)
 
+		cloned.Policy.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyAllow}
+		cloned.Policy.Servers["extra"] = ServerPolicy{DefaultDestructive: PolicyAsk}
+		cloned.Policy.Tools["fs__delete"] = PolicyAllow
+		cloned.Policy.Tools["fs__extra"] = PolicyAsk
+
 		srv := cloned.Servers["fs"]
 		srv.Args[0] = "changed"
 		srv.Profiles[0] = "changed"
 		srv.Tags[0] = "changed"
 		srv.Env[0] = "CHANGED"
+		srv.ReadOnlyOverrides[0].Tool = "mutated"
 		cloned.Servers["fs"] = srv
 		cloned.Servers["extra"] = ServerConfig{Command: "cat"}
 
+		assert.Equal(t, map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny}}, orig.Policy.Servers)
+		assert.Equal(t, map[string]string{"fs__delete": PolicyDeny}, orig.Policy.Tools)
 		assert.Len(t, orig.Servers, 1)
 		assert.Equal(t, []string{"-y", "srv"}, orig.Servers["fs"].Args)
 		assert.Equal(t, []string{"work"}, orig.Servers["fs"].Profiles)
 		assert.Equal(t, []string{"files"}, orig.Servers["fs"].Tags)
 		assert.Equal(t, []string{"HOME_EXTRA"}, orig.Servers["fs"].Env)
+		assert.Equal(t, []ReadOnlyOverride{{Tool: "list_dir", DefinitionHash: testHashLower}}, orig.Servers["fs"].ReadOnlyOverrides)
 	})
 }

@@ -248,9 +248,15 @@ func closeSessionAndGroup(
 	pgid int,
 	terminateDuration time.Duration,
 	logger *slog.Logger,
+	killGroup func(),
 ) error {
+	if killGroup == nil {
+		killGroup = func() {
+			killProcessGroup(pgid, terminateDuration, logger)
+		}
+	}
 	if session == nil {
-		killProcessGroup(pgid, terminateDuration, logger)
+		killGroup()
 		return nil
 	}
 
@@ -265,11 +271,11 @@ func closeSessionAndGroup(
 
 	select {
 	case closeErr = <-closeCh:
-		killProcessGroup(pgid, terminateDuration, logger)
+		killGroup()
 	case <-timer.C:
 		// A stubborn child or a grandchild holding stdout open can block session.Close;
 		// tearing down -pgid forces EOF on stdout so session.Close unblocks cleanly.
-		killProcessGroup(pgid, terminateDuration, logger)
+		killGroup()
 		closeErr = <-closeCh
 	}
 

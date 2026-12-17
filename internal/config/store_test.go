@@ -32,6 +32,7 @@ func TestLoad(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "does-not-exist", "config.toml")
 		cfg, err := Load(path)
 		require.NoError(t, err)
+		assert.Equal(t, DefaultPolicy(), cfg.Policy)
 		assert.Empty(t, cfg.Servers)
 	})
 
@@ -41,10 +42,11 @@ func TestLoad(t *testing.T) {
 
 		cfg, err := Load(path)
 		require.NoError(t, err)
+		assert.Equal(t, DefaultPolicy(), cfg.Policy)
 		assert.Empty(t, cfg.Servers)
 	})
 
-	t.Run("applies defaults on load", func(t *testing.T) {
+	t.Run("applies defaults on load with empty policy section", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.toml")
 		writeRawFile(t, path, `
 [policy]
@@ -56,6 +58,7 @@ args = ["hello"]
 
 		cfg, err := Load(path)
 		require.NoError(t, err)
+		assert.Equal(t, DefaultPolicy(), cfg.Policy)
 		require.Contains(t, cfg.Servers, "my.server_1")
 		assert.Equal(t, ServerConfig{
 			Transport:   TransportStdio,
@@ -64,6 +67,26 @@ args = ["hello"]
 			Scope:       ScopeSession,
 			MaxInflight: DefaultMaxInflight,
 		}, cfg.Servers["my.server_1"])
+	})
+
+	t.Run("loads legacy M1 config without policy section and normalizes override hashes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		writeRawFile(t, path, fmt.Sprintf(`
+[servers.fs]
+command = "echo"
+
+[[servers.fs.read_only_overrides]]
+tool = "list_dir"
+definition_hash = %q
+`, testHashUpper))
+
+		cfg, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, DefaultPolicy(), cfg.Policy)
+		require.Contains(t, cfg.Servers, "fs")
+		assert.Equal(t, []ReadOnlyOverride{
+			{Tool: "list_dir", DefinitionHash: testHashLower},
+		}, cfg.Servers["fs"].ReadOnlyOverrides)
 	})
 
 	negativeTests := []struct {
@@ -166,6 +189,76 @@ args = ["hello"]
 			},
 			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
 		},
+		{
+			name: "invalid policy default_write",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy]\ndefault_write = \"yolo\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidPolicy},
+		},
+		{
+			name: "invalid policy negative max_output_bytes",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy]\nmax_output_bytes = -1\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidPolicy},
+		},
+		{
+			name: "invalid policy negative max_error_bytes",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy]\nmax_error_bytes = -1\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidPolicy},
+		},
+		{
+			name: "invalid policy result_cache_ttl",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy]\nresult_cache_ttl = \"0s\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidPolicy},
+		},
+		{
+			name: "invalid policy tool key",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy.tools]\n\"fs.read\" = \"allow\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidPolicy},
+		},
+		{
+			name: "unknown key inside policy.servers",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[policy.servers.fs]\nbogus = \"allow\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "invalid read_only_overrides hash",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[servers.fs]\ncommand = \"echo\"\n[[servers.fs.read_only_overrides]]\ntool = \"ls\"\ndefinition_hash = \"short\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
+		},
 	}
 
 	for _, tc := range negativeTests {
@@ -185,6 +278,21 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	path := filepath.Join(parentDir, "config.toml")
 
 	cfg := Default()
+	cfg.Policy = PolicyConfig{
+		DefaultWrite:       PolicyAsk,
+		DefaultDestructive: PolicyDeny,
+		StrictDestructive:  true,
+		MaxOutputBytes:     8192,
+		MaxErrorBytes:      16384,
+		ResultCacheTTL:     "15m",
+		Servers: map[string]ServerPolicy{
+			"fs": {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAsk},
+		},
+		Tools: map[string]string{
+			"fs__delete": PolicyDeny,
+			"fs__write":  PolicyAllow,
+		},
+	}
 	require.NoError(t, cfg.AddServer("fs", ServerConfig{
 		Transport:   TransportStdio,
 		Command:     "npx",
@@ -194,6 +302,10 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		Tags:        []string{"files", "local"},
 		Env:         []string{"FS_ROOT", "LOG_LEVEL"},
 		MaxInflight: 12,
+		ReadOnlyOverrides: []ReadOnlyOverride{
+			{Tool: "list_dir", DefinitionHash: testHashUpper},
+			{Tool: "stat_file", DefinitionHash: testHashAlt},
+		},
 	}))
 	require.NoError(t, cfg.AddServer("docs.shared_1", ServerConfig{
 		Command: "docs-mcp",
@@ -214,6 +326,7 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	loaded, err := Load(path)
 	require.NoError(t, err)
 	assert.Equal(t, cfg, loaded)
+	assert.Equal(t, testHashLower, loaded.Servers["fs"].ReadOnlyOverrides[0].DefinitionHash)
 
 	// Verify atomic overwrite updates content and leaves no temp files.
 	require.NoError(t, cfg.RemoveServer("docs.shared_1"))
@@ -223,6 +336,19 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	reloaded, err := Load(path)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"fs"}, reloaded.SortedServerNames())
+
+	// Verify saving a zero-policy Config populates default policy on disk.
+	zeroPolicyPath := filepath.Join(t.TempDir(), "zero-policy.toml")
+	zeroCfg := &Config{
+		Servers: map[string]ServerConfig{
+			"echo": {Command: "echo"},
+		},
+	}
+	require.NoError(t, Save(zeroPolicyPath, zeroCfg))
+	loadedZero, err := Load(zeroPolicyPath)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultPolicy(), loadedZero.Policy)
+	assert.Equal(t, []string{"echo"}, loadedZero.SortedServerNames())
 }
 
 func TestSaveNegative(t *testing.T) {
@@ -245,6 +371,19 @@ func TestSaveNegative(t *testing.T) {
 		err := Save(path, cfg)
 		require.ErrorIs(t, err, ErrInvalidConfig)
 		require.ErrorIs(t, err, ErrInvalidServer)
+
+		_, statErr := os.Stat(filepath.Dir(path))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("invalid policy rejected without writing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "should-not-exist-policy", "config.toml")
+		cfg := Default()
+		cfg.Policy.ResultCacheTTL = "-1m"
+
+		err := Save(path, cfg)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorIs(t, err, ErrInvalidPolicy)
 
 		_, statErr := os.Stat(filepath.Dir(path))
 		assert.ErrorIs(t, statErr, os.ErrNotExist)
@@ -350,6 +489,15 @@ func TestUpdate(t *testing.T) {
 					return nil
 				},
 				wantErr: []error{ErrInvalidConfig, ErrInvalidServer},
+			},
+			{
+				name:   "invalid policy mutation rejected before write",
+				target: path,
+				fn: func(cfg *Config) error {
+					cfg.Policy.DefaultWrite = "yolo"
+					return nil
+				},
+				wantErr: []error{ErrInvalidConfig, ErrInvalidPolicy},
 			},
 		}
 

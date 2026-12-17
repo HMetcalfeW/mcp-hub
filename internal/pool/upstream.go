@@ -45,6 +45,9 @@ type Upstream struct {
 	monDone chan struct{}
 	onExit  func(*Upstream)
 
+	killGroupOnce sync.Once
+	killGroupFn   func(int, time.Duration, *slog.Logger)
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -63,7 +66,9 @@ func connectUpstream(
 
 	tools, err := listTools(ctx, session, opts.listToolsTimeout)
 	if err != nil {
-		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger)
+		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger, func() {
+			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
+		})
 		stderrCol.Flush()
 		return nil, wrapWithStderr("list tools for upstream "+spec.Name, err, stderrCol)
 	}
@@ -233,11 +238,21 @@ func (u *Upstream) monitor() {
 		u.onExit(u)
 	}
 	if !u.closed.Load() {
-		killProcessGroup(u.pgid, u.terminateDuration, u.logger)
+		u.killProcessGroupOnce()
 		if u.stderr != nil {
 			u.stderr.Flush()
 		}
 	}
+}
+
+func (u *Upstream) killProcessGroupOnce() {
+	u.killGroupOnce.Do(func() {
+		fn := u.killGroupFn
+		if fn == nil {
+			fn = killProcessGroup
+		}
+		fn(u.pgid, u.terminateDuration, u.logger)
+	})
 }
 
 func (u *Upstream) closeDone() {
@@ -360,7 +375,7 @@ func (u *Upstream) Close() error {
 		u.healthy.Store(false)
 		u.closeDone()
 
-		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.logger)
+		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.logger, u.killProcessGroupOnce)
 		if u.monDone != nil {
 			<-u.monDone
 		}

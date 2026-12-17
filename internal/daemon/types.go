@@ -1,8 +1,10 @@
 // Package daemon implements the mcp-hub local Unix domain socket server,
-// flock-backed autostart coordination, passthrough MCP proxy, and UDS client.
+// flock-backed autostart coordination, passthrough and meta MCP proxies,
+// and UDS client.
 package daemon
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -22,6 +24,8 @@ const (
 
 	// ModePassthrough exposes upstream tools directly as <server>__<tool>.
 	ModePassthrough = "passthrough"
+	// ModeMeta exposes 4 static meta-tools backed by the catalog, policy, and output guardrails.
+	ModeMeta = "meta"
 
 	stateIdle = "idle"
 )
@@ -93,6 +97,42 @@ type ReloadResponse struct {
 	Status        string   `json:"status"`
 	ServerCount   int      `json:"server_count"`
 	EvictedShared []string `json:"evicted_shared,omitempty"`
+}
+
+// SyncRequest is the optional JSON body for POST /v1/sync.
+type SyncRequest struct {
+	Server string `json:"server,omitempty"`
+	Cwd    string `json:"cwd,omitempty"`
+}
+
+// DiscoverRequest is the JSON body for POST /v1/tools/discover.
+type DiscoverRequest struct {
+	Query   string   `json:"query,omitempty"`
+	Server  string   `json:"server,omitempty"`
+	IDs     []string `json:"ids,omitempty"`
+	Limit   int      `json:"limit,omitempty"`
+	Profile string   `json:"profile,omitempty"`
+	Cwd     string   `json:"cwd,omitempty"`
+}
+
+// ToolCallRequest is the JSON body for POST /v1/tools/call.
+type ToolCallRequest struct {
+	ID       string          `json:"id"`
+	Args     json.RawMessage `json:"args,omitempty"`
+	Tier     string          `json:"tier,omitempty"`
+	Profile  string          `json:"profile,omitempty"`
+	Cwd      string          `json:"cwd,omitempty"`
+	MaxBytes int             `json:"max_bytes,omitempty"`
+}
+
+// ToolCallResponse is returned by POST /v1/tools/call.
+type ToolCallResponse struct {
+	ToolID            string `json:"tool_id"`
+	Tier              string `json:"tier"`
+	IsError           bool   `json:"is_error,omitempty"`
+	Content           []any  `json:"content,omitempty"`
+	StructuredContent any    `json:"structured_content,omitempty"`
+	ResultID          string `json:"result_id,omitempty"`
 }
 
 // ErrorResponse is returned on HTTP 4xx/5xx API errors.

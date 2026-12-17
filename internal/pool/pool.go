@@ -530,6 +530,40 @@ func (p *Pool) EvictShared(ctx context.Context, serverName string) error {
 	return errors.Join(closeErr, waitErr)
 }
 
+// EvictSharedIfSpec removes and closes the running shared upstream and/or aborts
+// an in-flight shared start for serverName ONLY when its spec matches oldSpec.
+// A newly started replacement with a different spec (e.g., v2 during reload) is untouched.
+func (p *Pool) EvictSharedIfSpec(ctx context.Context, serverName string, oldSpec UpstreamSpec) error {
+	target := oldSpec.Normalized()
+
+	var (
+		u       *Upstream
+		pending *pendingStart
+	)
+	p.mu.Lock()
+	if cur := p.shared[serverName]; cur != nil && cur.SpecEqual(target) {
+		u = cur
+		delete(p.shared, serverName)
+	}
+	if pend := p.starting[serverName]; pend != nil && pend.spec.Equal(target) {
+		pend.evicted = true
+		if pend.cancel != nil {
+			pend.cancel()
+		}
+		pending = pend
+	}
+	p.mu.Unlock()
+
+	var closeErr, waitErr error
+	if u != nil {
+		closeErr = closeUpstreams(ctx, []*Upstream{u})
+	}
+	if pending != nil {
+		waitErr = waitPending(ctx, pending.done)
+	}
+	return errors.Join(closeErr, waitErr)
+}
+
 func waitPending(ctx context.Context, dones ...<-chan struct{}) error {
 	for _, ch := range dones {
 		select {

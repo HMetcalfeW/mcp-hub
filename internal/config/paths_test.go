@@ -174,3 +174,117 @@ func TestRuntimeChildPaths(t *testing.T) {
 	assert.Equal(t, filepath.Join(dir, "hubd.lock"), LockPath(dir))
 	assert.Equal(t, filepath.Join(dir, "hubd.log"), LogPath(dir))
 }
+
+func TestCacheDir(t *testing.T) {
+	t.Run("MCP_HUB_CACHE_DIR overrides XDG_CACHE_HOME", func(t *testing.T) {
+		t.Setenv(EnvCacheDir, "/tmp/custom-cache/")
+		t.Setenv("XDG_CACHE_HOME", "/xdg/cache")
+
+		got, err := CacheDir()
+		require.NoError(t, err)
+		assert.Equal(t, "/tmp/custom-cache", got)
+	})
+
+	t.Run("XDG_CACHE_HOME used when MCP_HUB_CACHE_DIR unset", func(t *testing.T) {
+		t.Setenv(EnvCacheDir, "   ")
+		t.Setenv("XDG_CACHE_HOME", "/xdg/cache")
+
+		got, err := CacheDir()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/xdg/cache", "mcp-hub"), got)
+	})
+
+	t.Run("platform default when env vars unset", func(t *testing.T) {
+		home, err := os.UserHomeDir()
+		require.NoError(t, err)
+		t.Setenv(EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "")
+
+		got, err := CacheDir()
+		require.NoError(t, err)
+
+		if runtime.GOOS == "darwin" {
+			assert.Equal(t, filepath.Join(home, "Library", "Caches", "mcp-hub"), got)
+			return
+		}
+		assert.Equal(t, filepath.Join(home, ".cache", "mcp-hub"), got)
+	})
+}
+
+func TestResolveCacheDirPlatforms(t *testing.T) {
+	homeErr := errors.New("home lookup failed")
+
+	tests := []struct {
+		name    string
+		goos    string
+		env     map[string]string
+		home    string
+		homeErr error
+		want    string
+		wantErr error
+	}{
+		{
+			name: "MCP_HUB_CACHE_DIR wins on darwin",
+			goos: "darwin",
+			env:  map[string]string{EnvCacheDir: "/override/cache/../hub", "XDG_CACHE_HOME": "/xdg/cache"},
+			home: "/Users/alice",
+			want: "/override/hub",
+		},
+		{
+			name: "XDG_CACHE_HOME wins over linux fallback",
+			goos: "linux",
+			env:  map[string]string{"XDG_CACHE_HOME": "/xdg/cache"},
+			home: "/home/alice",
+			want: filepath.Join("/xdg/cache", "mcp-hub"),
+		},
+		{
+			name: "darwin default uses Library Caches",
+			goos: "darwin",
+			env:  map[string]string{},
+			home: "/Users/alice",
+			want: filepath.Join("/Users/alice", "Library", "Caches", "mcp-hub"),
+		},
+		{
+			name: "linux default uses dot-cache",
+			goos: "linux",
+			env:  map[string]string{},
+			home: "/home/alice",
+			want: filepath.Join("/home/alice", ".cache", "mcp-hub"),
+		},
+		{
+			name:    "darwin propagates home dir error",
+			goos:    "darwin",
+			env:     map[string]string{},
+			homeErr: homeErr,
+			wantErr: homeErr,
+		},
+		{
+			name:    "linux propagates home dir error",
+			goos:    "linux",
+			env:     map[string]string{},
+			homeErr: homeErr,
+			wantErr: homeErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveCacheDir(
+				tc.goos,
+				func(k string) string { return tc.env[k] },
+				func() (string, error) { return tc.home, tc.homeErr },
+			)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestCatalogPath(t *testing.T) {
+	dir := filepath.Join("/tmp", "mcphub-cache")
+	assert.Equal(t, filepath.Join(dir, "catalog.json"), CatalogPath(dir))
+}

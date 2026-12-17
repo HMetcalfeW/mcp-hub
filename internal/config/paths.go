@@ -10,11 +10,12 @@ import (
 )
 
 const (
-	appDirName     = "mcp-hub"
-	configFileName = "config.toml"
-	socketFileName = "api.sock"
-	lockFileName   = "hubd.lock"
-	logFileName    = "hubd.log"
+	appDirName      = "mcp-hub"
+	configFileName  = "config.toml"
+	catalogFileName = "catalog.json"
+	socketFileName  = "api.sock"
+	lockFileName    = "hubd.lock"
+	logFileName     = "hubd.log"
 )
 
 // ConfigPath resolves the path to config.toml using MCP_HUB_CONFIG,
@@ -30,6 +31,18 @@ func ConfigPath() (string, error) {
 // $TMPDIR/mcp-hub-<uid> on other platforms.
 func RuntimeDir() (string, error) {
 	return resolveRuntimeDir(runtime.GOOS, os.Getenv, os.UserHomeDir, os.TempDir, os.Getuid)
+}
+
+// CacheDir resolves the mcp-hub cache directory using MCP_HUB_CACHE_DIR,
+// $XDG_CACHE_HOME/mcp-hub, ~/Library/Caches/mcp-hub on darwin, or
+// ~/.cache/mcp-hub on other platforms.
+func CacheDir() (string, error) {
+	return resolveCacheDir(runtime.GOOS, os.Getenv, os.UserHomeDir)
+}
+
+// CatalogPath returns the catalog index file path inside cacheDir.
+func CatalogPath(cacheDir string) string {
+	return filepath.Join(cacheDir, catalogFileName)
 }
 
 // SocketPath returns the daemon Unix socket path inside runtimeDir.
@@ -82,4 +95,25 @@ func resolveRuntimeDir(
 		return filepath.Join(home, "Library", "Caches", appDirName), nil
 	}
 	return filepath.Join(tempDir(), appDirName+"-"+strconv.Itoa(getUID())), nil
+}
+
+func resolveCacheDir(
+	goos string,
+	getenv func(string) string,
+	userHomeDir func() (string, error),
+) (string, error) {
+	if v := strings.TrimSpace(getenv(EnvCacheDir)); v != "" {
+		return filepath.Clean(v), nil
+	}
+	if xdg := strings.TrimSpace(getenv("XDG_CACHE_HOME")); xdg != "" {
+		return filepath.Join(xdg, appDirName), nil
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	if goos == "darwin" {
+		return filepath.Join(home, "Library", "Caches", appDirName), nil
+	}
+	return filepath.Join(home, ".cache", appDirName), nil
 }

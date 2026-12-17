@@ -1,0 +1,289 @@
+package catalog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+)
+
+const (
+	syncStatusOK        = "ok"
+	syncStatusError     = "error"
+	syncTeardownTimeout = 5 * time.Second
+	syncMaxConcurrency  = 4
+)
+
+// SyncServer performs a cold introspection of a single configured upstream server
+// using a dedicated short-lived pool that is torn down immediately via defer so
+// zero idle upstream processes remain after sync.
+func SyncServer(
+	ctx context.Context,
+	name string,
+	srv config.ServerConfig,
+	policy config.PolicyConfig,
+	prev *ServerEntry,
+	cwd string,
+	poolOpts pool.Options,
+) (ServerEntry, ServerSyncReport) {
+	norm := srv.Normalized()
+	now := time.Now().UTC()
+	logger := syncLogger(poolOpts.Logger)
+
+	if norm.Transport != config.TransportStdio {
+		errMsg := fmt.Sprintf("unsupported transport %q", norm.Transport)
+		logger.Warn("cold sync skipped unsupported transport",
+			"func", "catalog.SyncServer",
+			"server", name,
+			"transport", norm.Transport,
+		)
+		return failedSyncResult(name, norm, now, errMsg)
+	}
+
+	spec := serverToUpstreamSpec(name, norm)
+	syncPool := pool.New(poolOpts)
+	defer func() {
+		// Use a fresh context so upstream process groups are still reaped when ctx cancels.
+		teardownCtx, cancel := context.WithTimeout(context.Background(), syncTeardownTimeout)
+		defer cancel()
+		if closeErr := syncPool.Close(teardownCtx); closeErr != nil {
+			logger.Warn("failed to close cold sync pool",
+				"func", "catalog.SyncServer",
+				"server", name,
+				"err", closeErr,
+			)
+		}
+	}()
+
+	sessionID := ""
+	if spec.Scope == pool.ScopeSession {
+		sessionID = "sync-" + name
+	}
+
+	upstream, err := syncPool.Acquire(ctx, sessionID, cwd, spec)
+	if err != nil {
+		logger.Warn("cold sync failed",
+			"func", "catalog.SyncServer",
+			"server", name,
+			"err", err,
+		)
+		return failedSyncResult(name, norm, now, err.Error())
+	}
+
+	entry := BuildServerEntry(name, norm, upstream.Tools(), now)
+	tiers, candidates := summarizeEntryTools(name, entry, policy.StrictDestructive, norm.ReadOnlyOverrides)
+	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
+
+	logger.Info("cold sync completed",
+		"func", "catalog.SyncServer",
+		"server", name,
+		"tools", len(entry.Tools),
+		"added", added,
+		"removed", removed,
+		"drift", len(drift),
+	)
+
+	report := ServerSyncReport{
+		Server:             name,
+		Status:             syncStatusOK,
+		ToolCount:          len(entry.Tools),
+		Tiers:              tiers,
+		Added:              added,
+		Removed:            removed,
+		Drift:              drift,
+		CandidateOverrides: candidates,
+	}
+	return entry, report
+}
+
+// SyncAll cold-syncs all configured servers (or a single server when serverFilter
+// is non-empty) with bounded concurrency, merges results into a cloned Catalog,
+// prunes removed servers on full syncs, and returns a server-sorted SyncReport.
+func SyncAll(
+	ctx context.Context,
+	cfg *config.Config,
+	existing *Catalog,
+	serverFilter, cwd string,
+	poolOpts pool.Options,
+) (*Catalog, *SyncReport, error) {
+	if cfg == nil {
+		return nil, nil, errors.New("config is nil")
+	}
+
+	targets, err := resolveSyncTargets(cfg, serverFilter)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	nextCat := prepareNextCatalog(existing, cfg, serverFilter == "")
+	if len(targets) == 0 {
+		return nextCat, &SyncReport{
+			SyncedAt: time.Now().UTC(),
+			Servers:  []ServerSyncReport{},
+		}, nil
+	}
+
+	entries, reports := runSyncBatch(ctx, cfg, existing, targets, cwd, poolOpts)
+	// Never return a partial or wiped catalog when the caller canceled or timed out the sync.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	failed := 0
+	for i, name := range targets {
+		nextCat.Servers[name] = entries[i]
+		if reports[i].Status != syncStatusOK {
+			failed++
+		}
+	}
+
+	return nextCat, &SyncReport{
+		SyncedAt: time.Now().UTC(),
+		Servers:  reports,
+		Failed:   failed,
+	}, nil
+}
+
+func resolveSyncTargets(cfg *config.Config, serverFilter string) ([]string, error) {
+	if serverFilter == "" {
+		return cfg.SortedServerNames(), nil
+	}
+	if _, ok := cfg.Servers[serverFilter]; !ok {
+		return nil, fmt.Errorf("%w: %q", ErrServerNotFound, serverFilter)
+	}
+	return []string{serverFilter}, nil
+}
+
+func prepareNextCatalog(existing *Catalog, cfg *config.Config, pruneRemoved bool) *Catalog {
+	nextCat := existing.Clone()
+	if nextCat == nil {
+		nextCat = NewCatalog()
+	}
+	nextCat.Version = CurrentVersion
+	if nextCat.Servers == nil {
+		nextCat.Servers = make(map[string]ServerEntry)
+	}
+	if pruneRemoved {
+		for name := range nextCat.Servers {
+			if _, ok := cfg.Servers[name]; !ok {
+				delete(nextCat.Servers, name)
+			}
+		}
+	}
+	return nextCat
+}
+
+func runSyncBatch(
+	ctx context.Context,
+	cfg *config.Config,
+	existing *Catalog,
+	targets []string,
+	cwd string,
+	poolOpts pool.Options,
+) ([]ServerEntry, []ServerSyncReport) {
+	entries := make([]ServerEntry, len(targets))
+	reports := make([]ServerSyncReport, len(targets))
+	sem := make(chan struct{}, syncMaxConcurrency)
+
+	var wg sync.WaitGroup
+	for i, name := range targets {
+		wg.Add(1)
+		go func(idx int, srvName string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			var prev *ServerEntry
+			if existing != nil {
+				if pe, ok := existing.Servers[srvName]; ok {
+					copied := cloneServerEntry(pe)
+					prev = &copied
+				}
+			}
+			entries[idx], reports[idx] = SyncServer(ctx, srvName, cfg.Servers[srvName], cfg.Policy, prev, cwd, poolOpts)
+		}(i, name)
+	}
+	wg.Wait()
+	return entries, reports
+}
+
+func serverToUpstreamSpec(name string, srv config.ServerConfig) pool.UpstreamSpec {
+	return pool.UpstreamSpec{
+		Name:        name,
+		Command:     srv.Command,
+		Args:        slices.Clone(srv.Args),
+		Scope:       srv.Scope,
+		Env:         slices.Clone(srv.Env),
+		MaxInflight: srv.MaxInflight,
+	}
+}
+
+func failedSyncResult(name string, srv config.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
+	entry := ServerEntry{
+		Name:             name,
+		StaticConfigHash: StaticConfigHash(srv),
+		SyncedAt:         syncedAt,
+		LastError:        errMsg,
+	}
+	report := ServerSyncReport{
+		Server: name,
+		Status: syncStatusError,
+		Error:  errMsg,
+	}
+	return entry, report
+}
+
+func summarizeEntryTools(
+	serverName string,
+	entry ServerEntry,
+	strictDestructive bool,
+	overrides []config.ReadOnlyOverride,
+) (TierCounts, []CandidateOverride) {
+	var counts TierCounts
+	var candidates []CandidateOverride
+
+	for _, te := range entry.Tools {
+		tier, defHash, _, _, err := ClassifyTool(te.Tool, strictDestructive, overrides)
+		if err != nil {
+			continue
+		}
+		switch tier {
+		case guard.TierRead:
+			counts.Read++
+		case guard.TierWrite:
+			counts.Write++
+		case guard.TierDestructive:
+			counts.Destructive++
+		}
+		if IsReadOnlyCandidate(te.Name, te.Tool, tier) {
+			candidates = append(candidates, CandidateOverride{
+				Server:         serverName,
+				Tool:           te.Name,
+				ToolID:         CanonicalToolID(serverName, te.Name),
+				DefinitionHash: defHash,
+			})
+		}
+	}
+	return counts, candidates
+}
+
+func syncLogger(logger *slog.Logger) *slog.Logger {
+	if logger == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return logger
+}

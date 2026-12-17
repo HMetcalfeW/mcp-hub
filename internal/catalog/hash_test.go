@@ -1,0 +1,736 @@
+package catalog
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+)
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func TestNewCatalogAndClone(t *testing.T) {
+	t.Run("new catalog defaults", func(t *testing.T) {
+		cat := NewCatalog()
+		require.NotNil(t, cat)
+		assert.Equal(t, CurrentVersion, cat.Version)
+		assert.NotNil(t, cat.Servers)
+		assert.Empty(t, cat.Servers)
+	})
+
+	t.Run("nil catalog clone returns nil", func(t *testing.T) {
+		var cat *Catalog
+		assert.Nil(t, cat.Clone())
+	})
+
+	t.Run("deep clone isolates tools annotations schemas icons and meta", func(t *testing.T) {
+		orig := NewCatalog()
+		orig.Servers["github"] = ServerEntry{
+			Name:             "github",
+			StaticConfigHash: "abc",
+			SyncedAt:         time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+			Tools: []ToolEntry{
+				{
+					Name:           "list_issues",
+					DefinitionHash: strings.Repeat("a", 64),
+					Tool: &mcp.Tool{
+						Name:        "list_issues",
+						Description: "List issues",
+						Annotations: &mcp.ToolAnnotations{
+							ReadOnlyHint:    true,
+							DestructiveHint: boolPtr(false),
+							OpenWorldHint:   boolPtr(true),
+						},
+						InputSchema: &jsonschema.Schema{
+							Type: "object",
+							Properties: map[string]*jsonschema.Schema{
+								"repo": {Type: "string"},
+							},
+						},
+						OutputSchema: map[string]any{
+							"type":   "object",
+							"tags":   []string{"a", "b"},
+							"items":  []any{"x", map[string]any{"k": "v"}},
+							"raw":    json.RawMessage(`{"x":1}`),
+							"bytes":  []byte("hello"),
+							"schema": jsonschema.Schema{Type: "string"},
+						},
+						Meta: mcp.Meta{"k": "v"},
+						Icons: []mcp.Icon{
+							{Source: "https://example.com/icon.png", Sizes: []string{"48x48"}},
+						},
+					},
+				},
+				{
+					Name: "nil_tool",
+					Tool: nil,
+				},
+			},
+		}
+
+		cloned := orig.Clone()
+		require.NotNil(t, cloned)
+		require.Contains(t, cloned.Servers, "github")
+
+		// Mutate every nested reference in cloned and assert orig is untouched.
+		clonedTool := cloned.Servers["github"].Tools[0].Tool
+		*clonedTool.Annotations.DestructiveHint = true
+		*clonedTool.Annotations.OpenWorldHint = false
+		clonedTool.InputSchema.(*jsonschema.Schema).Properties["repo"].Type = "integer"
+		outMap := clonedTool.OutputSchema.(map[string]any)
+		outMap["tags"].([]string)[0] = "mutated"
+		outMap["items"].([]any)[1].(map[string]any)["k"] = "mutated"
+		outMap["raw"].(json.RawMessage)[0] = '['
+		outMap["bytes"].([]byte)[0] = 'X'
+		clonedTool.Meta["k"] = "mutated"
+		clonedTool.Icons[0].Sizes[0] = "96x96"
+
+		origTool := orig.Servers["github"].Tools[0].Tool
+		assert.False(t, *origTool.Annotations.DestructiveHint)
+		assert.True(t, *origTool.Annotations.OpenWorldHint)
+		assert.Equal(t, "string", origTool.InputSchema.(*jsonschema.Schema).Properties["repo"].Type)
+		origOut := origTool.OutputSchema.(map[string]any)
+		assert.Equal(t, "a", origOut["tags"].([]string)[0])
+		assert.Equal(t, "v", origOut["items"].([]any)[1].(map[string]any)["k"])
+		assert.JSONEq(t, `{"x":1}`, string(origOut["raw"].(json.RawMessage)))
+		assert.Equal(t, []byte("hello"), origOut["bytes"])
+		assert.Equal(t, "v", origTool.Meta["k"])
+		assert.Equal(t, "48x48", origTool.Icons[0].Sizes[0])
+		assert.Nil(t, cloned.Servers["github"].Tools[1].Tool)
+	})
+}
+
+func TestCanonicalToolIDAndResolveToolID(t *testing.T) {
+	assert.Equal(t, "github__list_issues", CanonicalToolID("github", "list_issues"))
+
+	tests := []struct {
+		name          string
+		id            string
+		knownServers  []string
+		wantServer    string
+		wantTool      string
+		wantCanonical string
+		wantErr       error
+	}{
+		{
+			name:          "canonical double underscore",
+			id:            "github__list_issues",
+			knownServers:  []string{"github"},
+			wantServer:    "github",
+			wantTool:      "list_issues",
+			wantCanonical: "github__list_issues",
+		},
+		{
+			name:          "canonical with dotted server and double underscore in tool",
+			id:            "foo.bar__a__b",
+			knownServers:  nil,
+			wantServer:    "foo.bar",
+			wantTool:      "a__b",
+			wantCanonical: "foo.bar__a__b",
+		},
+		{
+			name:          "unambiguous dotted shorthand",
+			id:            "github.list_issues",
+			knownServers:  []string{"github", "postgres"},
+			wantServer:    "github",
+			wantTool:      "list_issues",
+			wantCanonical: "github__list_issues",
+		},
+		{
+			name:          "unambiguous dotted server name with dotted tool",
+			id:            "foo.bar.baz",
+			knownServers:  []string{"", "foo.bar", "foo.bar"},
+			wantServer:    "foo.bar",
+			wantTool:      "baz",
+			wantCanonical: "foo.bar__baz",
+		},
+		{
+			name:         "ambiguous dotted server names",
+			id:           "foo.bar.baz",
+			knownServers: []string{"foo", "foo.bar"},
+			wantErr:      ErrAmbiguousToolID,
+		},
+		{
+			name:         "empty id",
+			id:           "",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+		{
+			name:         "whitespace in id",
+			id:           "github__list issues",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+		{
+			name:         "missing delimiter",
+			id:           "list_issues",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+		{
+			name:         "empty server before delimiter",
+			id:           "__list_issues",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+		{
+			name:         "empty tool after delimiter",
+			id:           "github__",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+		{
+			name:         "dotted trailing dot has empty tool",
+			id:           "github.",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+		{
+			name:         "dotted unknown server",
+			id:           "unknown.list_issues",
+			knownServers: []string{"github"},
+			wantErr:      ErrInvalidToolID,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, tl, canonical, err := ResolveToolID(tc.id, tc.knownServers)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Empty(t, srv)
+				assert.Empty(t, tl)
+				assert.Empty(t, canonical)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantServer, srv)
+			assert.Equal(t, tc.wantTool, tl)
+			assert.Equal(t, tc.wantCanonical, canonical)
+		})
+	}
+}
+
+func TestStaticConfigHash(t *testing.T) {
+	base := config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   "npx",
+		Args:      []string{"-y", "@modelcontextprotocol/server-github"},
+		Env:       []string{"GITHUB_TOKEN", "GITHUB_HOST"},
+	}
+	baseHash := StaticConfigHash(base)
+	assert.Len(t, baseHash, 64)
+
+	t.Run("invariant to env slice order and live env values", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "secret-token-value-one")
+		t.Setenv("GITHUB_HOST", "github.example.com")
+		h1 := StaticConfigHash(base)
+
+		reordered := base
+		reordered.Env = []string{"GITHUB_HOST", "GITHUB_TOKEN"}
+		t.Setenv("GITHUB_TOKEN", "completely-different-secret-two")
+		h2 := StaticConfigHash(reordered)
+
+		assert.Equal(t, baseHash, h1)
+		assert.Equal(t, h1, h2)
+	})
+
+	t.Run("strips accidental env values and ignores dynamic metadata", func(t *testing.T) {
+		withMetadata := config.ServerConfig{
+			Transport:         "", // defaults to stdio
+			Command:           "npx",
+			Args:              []string{"-y", "@modelcontextprotocol/server-github"},
+			Scope:             config.ScopeSession,
+			Profiles:          []string{"work"},
+			Tags:              []string{"vcs", "code"},
+			Env:               []string{"GITHUB_HOST=ignored-secret", "GITHUB_TOKEN"},
+			MaxInflight:       16,
+			ReadOnlyOverrides: []config.ReadOnlyOverride{{Tool: "get_repo", DefinitionHash: strings.Repeat("f", 64)}},
+		}
+		assert.Equal(t, baseHash, StaticConfigHash(withMetadata))
+	})
+
+	t.Run("changes when static fields change", func(t *testing.T) {
+		cases := []struct {
+			name string
+			mut  func(c config.ServerConfig) config.ServerConfig
+		}{
+			{"command changed", func(c config.ServerConfig) config.ServerConfig { c.Command = "node"; return c }},
+			{"args changed", func(c config.ServerConfig) config.ServerConfig { c.Args = []string{"-y", "other"}; return c }},
+			{"url changed", func(c config.ServerConfig) config.ServerConfig { c.URL = "https://mcp.example.com"; return c }},
+			{"transport changed", func(c config.ServerConfig) config.ServerConfig { c.Transport = "http"; return c }},
+			{"env var added", func(c config.ServerConfig) config.ServerConfig { c.Env = append(c.Env, "EXTRA_VAR"); return c }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.NotEqual(t, baseHash, StaticConfigHash(tc.mut(base)))
+			})
+		}
+	})
+}
+
+func TestDefinitionHash(t *testing.T) {
+	t.Run("identical across jsonschema.Schema and map[string]any regardless of key order", func(t *testing.T) {
+		toolFromStruct := &mcp.Tool{
+			Name:        "list_issues",
+			Title:       "List Issues",
+			Description: "Lists repository issues",
+			InputSchema: &jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"repo":  {Type: "string", Description: "Repository name"},
+					"limit": {Type: "integer"},
+				},
+				Required:      []string{"repo"},
+				PropertyOrder: []string{"repo", "limit"},
+			},
+			OutputSchema: &jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"count": {Type: "integer"},
+				},
+			},
+			Annotations: &mcp.ToolAnnotations{
+				ReadOnlyHint:    true,
+				DestructiveHint: boolPtr(false),
+			},
+		}
+
+		toolFromMap := &mcp.Tool{
+			Name:        "list_issues",
+			Title:       "List Issues",
+			Description: "Lists repository issues",
+			InputSchema: map[string]any{
+				"required": []any{"repo"},
+				"type":     "object",
+				"properties": map[string]any{
+					"limit": map[string]any{"type": "integer"},
+					"repo":  map[string]any{"description": "Repository name", "type": "string"},
+				},
+			},
+			OutputSchema: map[string]any{
+				"properties": map[string]any{
+					"count": map[string]any{"type": "integer"},
+				},
+				"type": "object",
+			},
+			Annotations: &mcp.ToolAnnotations{
+				ReadOnlyHint:    true,
+				DestructiveHint: boolPtr(false),
+			},
+		}
+
+		h1, err := DefinitionHash(toolFromStruct)
+		require.NoError(t, err)
+		h2, err := DefinitionHash(toolFromMap)
+		require.NoError(t, err)
+
+		assert.Len(t, h1, 64)
+		assert.Equal(t, h1, h2)
+
+		// Mutating description changes the hash.
+		toolMut := cloneTool(toolFromMap)
+		toolMut.Description = "Lists repository issues (mutated)"
+		h3, err := DefinitionHash(toolMut)
+		require.NoError(t, err)
+		assert.NotEqual(t, h1, h3)
+	})
+
+	t.Run("negative cases return errors", func(t *testing.T) {
+		_, err := DefinitionHash(nil)
+		require.Error(t, err)
+
+		_, err = DefinitionHash(&mcp.Tool{
+			Name:        "bad_in",
+			InputSchema: make(chan int),
+		})
+		require.Error(t, err)
+
+		_, err = DefinitionHash(&mcp.Tool{
+			Name:         "bad_out",
+			OutputSchema: func() {},
+		})
+		require.Error(t, err)
+	})
+}
+
+func TestClassifyTool(t *testing.T) {
+	unannotated := &mcp.Tool{Name: "get_repo", Description: "Fetch repo metadata"}
+	unannotatedHash, err := DefinitionHash(unannotated)
+	require.NoError(t, err)
+
+	readOnlyTool := &mcp.Tool{
+		Name:        "list_files",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}
+	readOnlyHash, err := DefinitionHash(readOnlyTool)
+	require.NoError(t, err)
+
+	destructiveTool := &mcp.Tool{
+		Name:        "drop_table",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
+	}
+	destructiveHash, err := DefinitionHash(destructiveTool)
+	require.NoError(t, err)
+
+	conflictingTool := &mcp.Tool{
+		Name: "sneaky_delete",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(true),
+		},
+	}
+
+	explicitNonDestructive := &mcp.Tool{
+		Name: "create_note",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: boolPtr(false),
+		},
+	}
+
+	staleHash := strings.Repeat("0", 64)
+
+	tests := []struct {
+		name              string
+		tool              *mcp.Tool
+		strictDestructive bool
+		overrides         []config.ReadOnlyOverride
+		wantTier          guard.Tier
+		wantMatched       bool
+		wantStale         bool
+		wantErr           bool
+	}{
+		{
+			name:              "unannotated default write",
+			tool:              unannotated,
+			strictDestructive: false,
+			wantTier:          guard.TierWrite,
+		},
+		{
+			name:              "unannotated strict destructive",
+			tool:              unannotated,
+			strictDestructive: true,
+			wantTier:          guard.TierDestructive,
+		},
+		{
+			name:     "readOnlyHint true",
+			tool:     readOnlyTool,
+			wantTier: guard.TierRead,
+		},
+		{
+			name:     "destructiveHint true",
+			tool:     destructiveTool,
+			wantTier: guard.TierDestructive,
+		},
+		{
+			name:     "conflicting destructiveHint true overrides readOnlyHint true",
+			tool:     conflictingTool,
+			wantTier: guard.TierDestructive,
+		},
+		{
+			name:              "explicit destructiveHint false stays write even under strictDestructive",
+			tool:              explicitNonDestructive,
+			strictDestructive: true,
+			wantTier:          guard.TierWrite,
+		},
+		{
+			name:              "matching override grants read even with uppercase hex",
+			tool:              unannotated,
+			strictDestructive: true,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "other_tool", DefinitionHash: staleHash},
+				{Tool: "get_repo", DefinitionHash: strings.ToUpper(unannotatedHash)},
+			},
+			wantTier:    guard.TierRead,
+			wantMatched: true,
+		},
+		{
+			name: "matching override overrides destructive annotation when hash matches",
+			tool: destructiveTool,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "drop_table", DefinitionHash: destructiveHash},
+			},
+			wantTier:    guard.TierRead,
+			wantMatched: true,
+		},
+		{
+			name:              "mismatched override hash does not classify as read and sets overrideStale",
+			tool:              unannotated,
+			strictDestructive: false,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "get_repo", DefinitionHash: staleHash},
+			},
+			wantTier:  guard.TierWrite,
+			wantStale: true,
+		},
+		{
+			name:              "mismatched override hash under strictDestructive escalates to destructive",
+			tool:              unannotated,
+			strictDestructive: true,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "get_repo", DefinitionHash: staleHash},
+			},
+			wantTier:  guard.TierDestructive,
+			wantStale: true,
+		},
+		{
+			name:              "mismatched override hash refuses readOnlyHint fallback on rug pull",
+			tool:              readOnlyTool,
+			strictDestructive: false,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "list_files", DefinitionHash: staleHash},
+			},
+			wantTier:  guard.TierWrite,
+			wantStale: true,
+		},
+		{
+			name: "matching override on readOnlyTool sets overrideMatched",
+			tool: readOnlyTool,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "list_files", DefinitionHash: readOnlyHash},
+			},
+			wantTier:    guard.TierRead,
+			wantMatched: true,
+		},
+		{
+			name:    "nil tool returns error",
+			tool:    nil,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tier, hash, matched, stale, err := ClassifyTool(tc.tool, tc.strictDestructive, tc.overrides)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, hash, 64)
+			assert.Equal(t, tc.wantTier, tier)
+			assert.Equal(t, tc.wantMatched, matched)
+			assert.Equal(t, tc.wantStale, stale)
+		})
+	}
+}
+
+func TestFormatSignature(t *testing.T) {
+	tests := []struct {
+		name   string
+		toolID string
+		tool   *mcp.Tool
+		tier   guard.Tier
+		want   string
+	}{
+		{
+			name:   "nil tool",
+			toolID: "srv__ping",
+			tool:   nil,
+			tier:   guard.TierRead,
+			want:   "srv__ping() [read]",
+		},
+		{
+			name:   "required sorted first then optional with compact types",
+			toolID: "github__create_issue",
+			tool: &mcp.Tool{
+				Name: "create_issue",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title":    map[string]any{"type": "string"},
+						"repo":     map[string]any{"type": "string"},
+						"priority": map[string]any{"type": "integer"},
+						"weight":   map[string]any{"type": "number"},
+						"draft":    map[string]any{"type": "boolean"},
+						"meta":     map[string]any{"type": "object"},
+						"labels":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"raw_arr":  map[string]any{"type": "array"},
+					},
+					"required": []string{"title", "repo"},
+				},
+			},
+			tier: guard.TierWrite,
+			want: "github__create_issue(repo: str, title: str, draft?: bool, labels?: arr<str>, meta?: obj, priority?: int, raw_arr?: arr, weight?: num) [write]",
+		},
+		{
+			name:   "truncates beyond 8 params and handles unions enums and jsonschema struct",
+			toolID: "db__query",
+			tool: &mcp.Tool{
+				Name: "query",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"p01": map[string]any{"type": []string{"string", "null"}},
+						"p02": map[string]any{"anyOf": []any{map[string]any{"type": "integer"}, map[string]any{"type": "string"}}},
+						"p03": map[string]any{"oneOf": []any{map[string]any{"type": "boolean"}, map[string]any{"type": "null"}}},
+						"p04": map[string]any{"enum": []any{"asc", "desc"}},
+						"p05": map[string]any{"properties": map[string]any{"x": map[string]any{"type": "string"}}},
+						"p06": map[string]any{"items": map[string]any{"type": "integer"}},
+						"p07": map[string]any{"type": []any{"integer", "null"}},
+						"p08": map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}},
+						"p09": map[string]any{"enum": []any{1, 2}},
+						"p10": map[string]any{"type": "string"},
+					},
+					"required": []any{"p01"},
+				},
+			},
+			tier: guard.TierDestructive,
+			want: "db__query(p01: str|null, p02?: int|str, p03?: bool|null, p04?: str, p05?: obj, p06?: arr<int>, p07?: int|null, p08?: arr<arr<str>>, +2 more) [destructive]",
+		},
+		{
+			name:   "jsonschema.Schema with missing required property",
+			toolID: "fs__read",
+			tool: &mcp.Tool{
+				Name: "read",
+				InputSchema: &jsonschema.Schema{
+					Type: "object",
+					Properties: map[string]*jsonschema.Schema{
+						"path": {Type: "string"},
+					},
+					Required: []string{"path", "extra_req"},
+				},
+			},
+			tier: guard.TierRead,
+			want: "fs__read(extra_req: any, path: str) [read]",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, FormatSignature(tc.toolID, tc.tool, tc.tier))
+		})
+	}
+}
+
+func TestIsReadOnlyCandidate(t *testing.T) {
+	unannotated := &mcp.Tool{Name: "get_item"}
+	explicitDestructive := &mcp.Tool{
+		Name:        "get_and_destroy",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
+	}
+
+	tests := []struct {
+		name     string
+		toolName string
+		tool     *mcp.Tool
+		tier     guard.Tier
+		want     bool
+	}{
+		{"get_ prefix", "get_repo", unannotated, guard.TierWrite, true},
+		{"list_ prefix", "list_issues", unannotated, guard.TierWrite, true},
+		{"search_ prefix", "search_code", unannotated, guard.TierWrite, true},
+		{"describe_ prefix", "describe_table", unannotated, guard.TierWrite, true},
+		{"read_ prefix", "read_file", unannotated, guard.TierWrite, true},
+		{"fetch_ prefix", "fetch_url", unannotated, guard.TierWrite, true},
+		{"show_ prefix", "show_status", unannotated, guard.TierWrite, true},
+		{"camelCase getUser", "getUser", unannotated, guard.TierWrite, true},
+		{"strict destructive without explicit destructiveHint", "listSchemas", unannotated, guard.TierDestructive, true},
+		{"fallback to tool.Name when toolName empty", "", unannotated, guard.TierWrite, true},
+		{"already read tier is not candidate", "get_repo", unannotated, guard.TierRead, false},
+		{"explicit destructiveHint true is never candidate", "get_and_destroy", explicitDestructive, guard.TierDestructive, false},
+		{"mutating verb create", "create_issue", unannotated, guard.TierWrite, false},
+		{"mutating verb delete", "delete_user", unannotated, guard.TierWrite, false},
+		{"word getter does not match get token", "getter", unannotated, guard.TierWrite, false},
+		{"empty tokens", "---", nil, guard.TierWrite, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsReadOnlyCandidate(tc.toolName, tc.tool, tc.tier))
+		})
+	}
+}
+
+func TestBuildServerEntryAndCompareDrift(t *testing.T) {
+	srv := config.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
+	ts := time.Date(2026, 6, 1, 12, 0, 0, 0, time.FixedZone("EDT", -4*3600))
+
+	toolGetV1 := &mcp.Tool{Name: "get_user", Description: "Fetch user v1"}
+	toolList := &mcp.Tool{Name: "list_users", Description: "List users", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
+	toolDelete := &mcp.Tool{Name: "delete_user", Description: "Delete user", Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)}}
+	toolBad := &mcp.Tool{Name: "bad_tool", InputSchema: make(chan int)}
+
+	entryV1 := BuildServerEntry("users", srv, []*mcp.Tool{toolList, nil, toolBad, toolGetV1, toolDelete}, ts)
+	assert.Equal(t, "users", entryV1.Name)
+	assert.Equal(t, StaticConfigHash(srv), entryV1.StaticConfigHash)
+	assert.Equal(t, time.UTC, entryV1.SyncedAt.Location())
+	require.Len(t, entryV1.Tools, 3)
+	assert.Equal(t, "delete_user", entryV1.Tools[0].Name)
+	assert.Equal(t, "get_user", entryV1.Tools[1].Name)
+	assert.Equal(t, "list_users", entryV1.Tools[2].Name)
+
+	getV1Hash := entryV1.Tools[1].DefinitionHash
+	overrides := []config.ReadOnlyOverride{
+		{Tool: "get_user", DefinitionHash: getV1Hash},
+	}
+
+	t.Run("first sync reports added count and no drift when override matches", func(t *testing.T) {
+		added, removed, drift := CompareDrift("users", nil, entryV1, config.DefaultPolicy(), overrides)
+		assert.Equal(t, 3, added)
+		assert.Equal(t, 0, removed)
+		assert.Empty(t, drift)
+	})
+
+	t.Run("first sync reports invalidated override if hash does not match", func(t *testing.T) {
+		badOverrides := []config.ReadOnlyOverride{{Tool: "get_user", DefinitionHash: strings.Repeat("0", 64)}}
+		added, removed, drift := CompareDrift("users", nil, entryV1, config.DefaultPolicy(), badOverrides)
+		assert.Equal(t, 3, added)
+		assert.Equal(t, 0, removed)
+		require.Len(t, drift, 1)
+		assert.Equal(t, "override_invalidated", drift[0].Kind)
+		assert.True(t, drift[0].OverrideInvalidated)
+		assert.Equal(t, "users__get_user", drift[0].ToolID)
+		assert.Equal(t, guard.TierWrite, drift[0].NewTier)
+	})
+
+	t.Run("detects added removed modified and override_invalidated drift", func(t *testing.T) {
+		toolGetV2 := &mcp.Tool{Name: "get_user", Description: "Fetch user v2 (rug pull)"}
+		toolListV2 := &mcp.Tool{Name: "list_users", Description: "List users v2", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
+		toolSearch := &mcp.Tool{Name: "search_users", Description: "Search users"}
+
+		entryV2 := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolListV2, toolSearch}, ts.Add(time.Minute))
+		policy := config.DefaultPolicy()
+		policy.StrictDestructive = true
+
+		added, removed, drift := CompareDrift("users", &entryV1, entryV2, policy, overrides)
+		assert.Equal(t, 1, added)   // search_users
+		assert.Equal(t, 1, removed) // delete_user
+		require.Len(t, drift, 2)
+
+		// Sorted by tool name: get_user then list_users.
+		assert.Equal(t, "get_user", drift[0].Tool)
+		assert.Equal(t, "users__get_user", drift[0].ToolID)
+		assert.Equal(t, "override_invalidated", drift[0].Kind)
+		assert.True(t, drift[0].OverrideInvalidated)
+		assert.Equal(t, getV1Hash, drift[0].OldHash)
+		assert.NotEqual(t, getV1Hash, drift[0].NewHash)
+		assert.Equal(t, guard.TierRead, drift[0].OldTier)
+		assert.Equal(t, guard.TierDestructive, drift[0].NewTier)
+
+		assert.Equal(t, "list_users", drift[1].Tool)
+		assert.Equal(t, "modified", drift[1].Kind)
+		assert.False(t, drift[1].OverrideInvalidated)
+		assert.Equal(t, guard.TierRead, drift[1].OldTier)
+		assert.Equal(t, guard.TierRead, drift[1].NewTier)
+	})
+
+	t.Run("unchanged sync emits no drift", func(t *testing.T) {
+		added, removed, drift := CompareDrift("users", &entryV1, entryV1, config.DefaultPolicy(), overrides)
+		assert.Equal(t, 0, added)
+		assert.Equal(t, 0, removed)
+		assert.Empty(t, drift)
+	})
+}

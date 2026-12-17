@@ -29,7 +29,11 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
 
-	cfg := Default()
+	// Decode into a zero-policy Config so omitted fields get defaults during
+	// normalization while explicit negative budgets stay negative for validation.
+	cfg := &Config{
+		Servers: make(map[string]ServerConfig),
+	}
 	md, err := toml.Decode(string(data), cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse config %q: %w", ErrInvalidConfig, path, err)

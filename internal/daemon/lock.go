@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 const (
 	defaultStartTimeout = 5 * time.Second
 	defaultPollInterval = 50 * time.Millisecond
+	minRespawnGrace     = 250 * time.Millisecond
 )
 
 // Lock holds an exclusive POSIX flock on hubd.lock for the lifetime of a daemon.
@@ -109,6 +111,7 @@ func (l *Lock) Release() error {
 type EnsureOptions struct {
 	RuntimeDir    string
 	ConfigPath    string
+	CacheDir      string
 	ClientVersion string
 	Logger        *slog.Logger
 	SpawnFunc     func(ctx context.Context) error
@@ -150,68 +153,92 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*HealthResponse, er
 	}
 
 	// Slow path: coordinate stale-socket cleanup and spawning using hubd.lock.
-	if err := maybeSpawnDaemon(ctx, opts, sockPath, logger); err != nil {
+	spawned, err := maybeSpawnDaemon(ctx, opts, sockPath, logger)
+	if err != nil {
 		return nil, err
 	}
 
-	return pollDaemonHealth(ctx, client, sockPath, opts.ClientVersion, startTimeout, pollInterval)
+	return pollDaemonHealth(ctx, healthPollConfig{
+		opts:     opts,
+		client:   client,
+		sockPath: sockPath,
+		logger:   logger,
+		spawned:  spawned,
+		timeout:  startTimeout,
+		interval: pollInterval,
+	})
 }
 
-func maybeSpawnDaemon(ctx context.Context, opts EnsureOptions, sockPath string, logger *slog.Logger) error {
+type healthPollConfig struct {
+	opts     EnsureOptions
+	client   *Client
+	sockPath string
+	logger   *slog.Logger
+	spawned  bool
+	timeout  time.Duration
+	interval time.Duration
+}
+
+func maybeSpawnDaemon(ctx context.Context, opts EnsureOptions, sockPath string, logger *slog.Logger) (bool, error) {
 	lock, err := AcquireDaemonLock(opts.RuntimeDir)
 	if errors.Is(err, ErrAlreadyRunning) {
 		logger.Debug("daemon lock already held; waiting for health",
 			"func", "daemon.EnsureRunning",
 			"runtime_dir", opts.RuntimeDir,
 		)
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Holding LOCK_EX proves no live daemon owns api.sock, so any existing socket is stale.
 	if rmErr := removeStaleSocket(sockPath); rmErr != nil {
 		_ = lock.Release()
-		return rmErr
+		return false, rmErr
 	}
 
 	// Unlock and close hubd.lock BEFORE spawning so the child daemon cannot deadlock on it.
 	if relErr := lock.Release(); relErr != nil {
-		return fmt.Errorf("release daemon lock before spawn: %w", relErr)
+		return false, fmt.Errorf("release daemon lock before spawn: %w", relErr)
 	}
 
 	spawnFn := opts.SpawnFunc
 	if spawnFn == nil {
-		spawnFn = spawnDaemonFunc(opts.RuntimeDir, opts.ConfigPath)
+		spawnFn = spawnDaemonFunc(opts.RuntimeDir, opts.ConfigPath, opts.CacheDir)
 	}
 	logger.Info("spawning mcp-hub daemon",
 		"func", "daemon.EnsureRunning",
 		"runtime_dir", opts.RuntimeDir,
 	)
-	if err := spawnFn(ctx); err != nil && !errors.Is(err, ErrAlreadyRunning) {
-		return fmt.Errorf("spawn daemon: %w", err)
+	if err := spawnFn(ctx); err != nil {
+		if errors.Is(err, ErrAlreadyRunning) {
+			return false, nil
+		}
+		return false, fmt.Errorf("spawn daemon: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
-func pollDaemonHealth(
-	ctx context.Context,
-	client *Client,
-	sockPath, clientVersion string,
-	timeout, interval time.Duration,
-) (*HealthResponse, error) {
-	pollCtx, cancel := context.WithTimeout(ctx, timeout)
+func pollDaemonHealth(ctx context.Context, cfg healthPollConfig) (*HealthResponse, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
 
+	spawned := cfg.spawned
+	var lastSpawnAt time.Time
+	if spawned {
+		lastSpawnAt = time.Now()
+	}
+	respawnGrace := max(5*cfg.interval, minRespawnGrace)
+
 	var lastErr error
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(cfg.interval)
 	defer ticker.Stop()
 
 	for {
-		health, err := client.Health(pollCtx)
+		health, err := cfg.client.Health(pollCtx)
 		if err == nil {
-			if verr := checkDaemonVersion(health, clientVersion); verr != nil {
+			if verr := checkDaemonVersion(health, cfg.opts.ClientVersion); verr != nil {
 				return nil, verr
 			}
 			return health, nil
@@ -220,23 +247,58 @@ func pollDaemonHealth(
 
 		select {
 		case <-pollCtx.Done():
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("daemon health check at %s timed out after %s: %w", sockPath, timeout, lastErr)
+			return nil, pollTimeoutErr(ctx, cfg.sockPath, cfg.timeout, lastErr)
 		case <-ticker.C:
 		}
+
+		// Re-attempt lock acquisition when the socket stays unreachable so a client
+		// recovers immediately once a shutting-down or crashed daemon releases hubd.lock.
+		if !isUnreachableSocketErr(lastErr) {
+			continue
+		}
+		if spawned && time.Since(lastSpawnAt) < respawnGrace {
+			continue
+		}
+		reSpawned, spawnErr := maybeSpawnDaemon(pollCtx, cfg.opts, cfg.sockPath, cfg.logger)
+		if spawnErr != nil {
+			if pollCtx.Err() != nil {
+				return nil, pollTimeoutErr(ctx, cfg.sockPath, cfg.timeout, lastErr)
+			}
+			return nil, spawnErr
+		}
+		spawned = reSpawned
+		if reSpawned {
+			lastSpawnAt = time.Now()
+		}
 	}
+}
+
+func pollTimeoutErr(parentCtx context.Context, sockPath string, timeout time.Duration, lastErr error) error {
+	if parentCtx.Err() != nil {
+		return parentCtx.Err()
+	}
+	return fmt.Errorf("daemon health check at %s timed out after %s: %w", sockPath, timeout, lastErr)
+}
+
+func isUnreachableSocketErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
 // DefaultSpawnFunc returns a SpawnFunc that launches the current executable as
 // a detached "<exe> daemon" process with Setsid, /dev/null stdin/stdout, and
 // hubd.log (0600) stderr.
 func DefaultSpawnFunc(runtimeDir string) func(ctx context.Context) error {
-	return spawnDaemonFunc(runtimeDir, "")
+	return spawnDaemonFunc(runtimeDir, "", "")
 }
 
-func spawnDaemonFunc(runtimeDir, configPath string) func(ctx context.Context) error {
+func spawnDaemonFunc(runtimeDir, configPath, cacheDir string) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -279,6 +341,9 @@ func spawnDaemonFunc(runtimeDir, configPath string) func(ctx context.Context) er
 		env = setEnvVar(env, config.EnvRuntimeDir, runtimeDir)
 		if configPath != "" {
 			env = setEnvVar(env, config.EnvConfigPath, configPath)
+		}
+		if cacheDir != "" {
+			env = setEnvVar(env, config.EnvCacheDir, cacheDir)
 		}
 		cmd.Env = env
 
