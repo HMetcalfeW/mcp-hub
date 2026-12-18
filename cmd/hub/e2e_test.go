@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +70,8 @@ func runE2EMockMCP(mode string, extra []string) int {
 		return runMalformedSchemaMockServer()
 	case "m2":
 		return runM2MockServer(extra)
+	case "m5":
+		return runM5MockServer(extra)
 	case "slow-init":
 		return runSlowInitMockServer(extra)
 	case "multiline-err":
@@ -514,6 +519,85 @@ func applyM2DynamicListMutations(listRes *mcp.ListToolsResult, version string, r
 			}
 		}
 	}
+}
+
+func runM5MockServer(extra []string) int {
+	tag := "m5"
+	var counterFile string
+	for i := 0; i < len(extra)-1; i++ {
+		switch extra[i] {
+		case "--tag":
+			tag = extra[i+1]
+		case "--counter-file":
+			counterFile = extra[i+1]
+		}
+	}
+
+	falseVal := false
+	srv := mcp.NewServer(&mcp.Implementation{Name: "e2e-m5", Version: "1.0.0"}, nil)
+	objSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id": map[string]any{"type": "string"},
+		},
+	}
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "read_status",
+		Description: "Read current service status.",
+		InputSchema: objSchema,
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: &falseVal,
+		},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendFileLine(counterFile, tag+":read_status")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "status:" + tag}},
+		}, nil
+	})
+
+	// Unannotated leading "get" verb without destructive words: candidate read_only_override when non-strict.
+	srv.AddTool(&mcp.Tool{
+		Name:        "get_summary",
+		Description: "Get summary metadata.",
+		InputSchema: objSchema,
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendFileLine(counterFile, tag+":get_summary")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "summary:" + tag}},
+		}, nil
+	})
+
+	// Unannotated without destructive verb: write when non-strict, destructive when strict_destructive = true.
+	srv.AddTool(&mcp.Tool{
+		Name:        "mutate_note",
+		Description: "Update note metadata.",
+		InputSchema: objSchema,
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendFileLine(counterFile, tag+":mutate_note")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "mutated:" + tag}},
+		}, nil
+	})
+
+	// Unannotated destructive verb: auto-escalated to destructive even when strict_destructive = false.
+	srv.AddTool(&mcp.Tool{
+		Name:        "delete_item",
+		Description: "Delete target item permanently.",
+		InputSchema: objSchema,
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendFileLine(counterFile, tag+":delete_item")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "deleted:" + tag}},
+		}, nil
+	})
+
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
 }
 
 type e2eHarness struct {
@@ -1092,6 +1176,10 @@ func TestE2E(t *testing.T) {
 
 	t.Run("Milestone 4: hub import, discover, schema, call, result slicing, and auth/policy exits", func(t *testing.T) {
 		runE2EM4CLIToolsAndImport(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 5: loopback Streamable HTTP /mcp, security hardening, destructive-verb & per-server strict_destructive, and teardown", func(t *testing.T) {
+		runE2EM5LoopbackHTTP(t, hubBin, mockBin)
 	})
 }
 
@@ -2007,6 +2095,7 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	assert.False(t, refRes.IsError)
 	assert.Contains(t, extractE2EResultText(t, refRes), "oauth-e2e:2:")
 	assert.Equal(t, int32(1), oauthSrv.RefreshCalls.Load())
+	assert.Equal(t, oauthSrv.Endpoint(), oauthSrv.LastRefreshParams().Get("resource"))
 
 	rotatedAccess, rotatedRefresh := oauthSrv.Tokens()
 	assert.NotEqual(t, access1, rotatedAccess)
@@ -2595,4 +2684,443 @@ func runE2EM4CLIToolsAndImport(t *testing.T, hubBin, mockBin string) {
 	assert.Equal(t, 1, unauthCode)
 	assert.Empty(t, unauthOut)
 	assert.Contains(t, unauthErr, "BEARER_HTTP_TOKEN")
+}
+
+type e2eLockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *e2eLockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *e2eLockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type e2eBearerRoundTripper struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (rt *e2eBearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	cloned.Header.Set("Authorization", "Bearer "+rt.token)
+	return rt.base.RoundTrip(cloned)
+}
+
+func connectE2EStreamableMCP(
+	t *testing.T,
+	endpoint, token string,
+	clientOpts *mcp.ClientOptions,
+) (*mcp.ClientSession, func()) {
+	t.Helper()
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "e2e-streamable-client", Version: "1.0.0"}, clientOpts)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: endpoint,
+		HTTPClient: &http.Client{
+			Transport: &e2eBearerRoundTripper{base: tr, token: token},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			_ = sess.Close()
+		})
+	}
+	t.Cleanup(closeFn)
+	return sess, closeFn
+}
+
+func readE2EHTTPToken(t *testing.T, tokenPath string) string {
+	t.Helper()
+	info, err := os.Stat(tokenPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	raw, err := os.ReadFile(tokenPath)
+	require.NoError(t, err)
+	token := strings.TrimSuffix(string(raw), "\n")
+	assert.Len(t, token, 64)
+	_, err = hex.DecodeString(token)
+	require.NoError(t, err)
+	return token
+}
+
+func startE2EListenDaemon(
+	t *testing.T,
+	h *e2eHarness,
+	listenAddr string,
+) (health *daemon.HealthResponse, stdoutBuf, stderrBuf *e2eLockedBuffer, stopDaemon func() error) {
+	t.Helper()
+	stdoutBuf = &e2eLockedBuffer{}
+	stderrBuf = &e2eLockedBuffer{}
+
+	cmd := exec.CommandContext(context.Background(), h.hubBin, "daemon", "--listen", listenAddr)
+	cmd.Env = h.baseEnv()
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+	require.NoError(t, cmd.Start())
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	var (
+		stopOnce sync.Once
+		stopErr  error
+	)
+	stopDaemon = func() error {
+		stopOnce.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			select {
+			case stopErr = <-waitCh:
+			case <-time.After(5 * time.Second):
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				stopErr = <-waitCh
+			}
+		})
+		return stopErr
+	}
+	t.Cleanup(func() {
+		_ = stopDaemon()
+	})
+
+	udsClient := daemon.NewClient(config.SocketPath(h.runtimeDir))
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		hr, err := udsClient.Health(ctx)
+		if err != nil || hr.Status != "ok" || hr.HTTPListenAddr == "" {
+			return false
+		}
+		health = hr
+		return true
+	}, 10*time.Second, 25*time.Millisecond, "daemon --listen did not become healthy; stderr:\n%s", stderrBuf.String())
+
+	return health, stdoutBuf, stderrBuf, stopDaemon
+}
+
+func runE2EM5LoopbackHTTP(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	h := newE2EHarness(t, hubBin)
+	counterFile := filepath.Join(h.runtimeDir, "m5-calls.log")
+
+	cfg := config.Default()
+	cfg.Policy.StrictDestructive = false
+	cfg.Policy.DefaultWrite = config.PolicyAllow
+	cfg.Policy.DefaultDestructive = config.PolicyDeny
+	cfg.Policy.Servers = map[string]config.ServerPolicy{
+		"strict-srv": {
+			DefaultDestructive: config.PolicyAsk,
+			StrictDestructive:  new(true),
+		},
+	}
+	cfg.Servers["m5"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      []string{e2eMockFlag, "m5", "--tag", "m5", "--counter-file", counterFile},
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["strict-srv"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      []string{e2eMockFlag, "m5", "--tag", "strict", "--counter-file", counterFile},
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["sess"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      []string{e2eMockFlag, "echo", "--tag", "http-sess"},
+		Scope:     config.ScopeSession,
+	}
+	require.NoError(t, config.Save(h.cfgPath, cfg))
+
+	repoDir := shortTempDir(t, "mcphub-m5-repo-*")
+	require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+	repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"echo\", \"--tag\", \"http-repo\"]\nscope = \"shared\"\n",
+		mockBin, e2eMockFlag)
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+
+	_, trustErr, trustCode := h.runHubInDirWithEnv(t, repoDir, nil, "trust")
+	require.Equal(t, 0, trustCode, "stderr: %s", trustErr)
+
+	// Bare `hub sync` offline inside trusted repo syncs global + repo without leaking repo into global catalog.json.
+	syncJSON, syncErr, syncCode := h.runHubInDirWithEnv(t, repoDir, nil, "sync", "--json")
+	require.Equal(t, 0, syncCode, "stderr: %s", syncErr)
+	var syncRep catalog.SyncReport
+	require.NoError(t, json.Unmarshal([]byte(syncJSON), &syncRep))
+	assert.Equal(t, 0, syncRep.Failed)
+	assert.Len(t, syncRep.Servers, 4)
+
+	globalCat, err := catalog.Load(config.CatalogPath(h.cacheDir))
+	require.NoError(t, err)
+	assert.Contains(t, globalCat.Servers, "m5")
+	assert.NotContains(t, globalCat.Servers, "repo-srv")
+
+	// Start real `hub daemon --listen 127.0.0.1:0` and verify discovery & secret hygiene.
+	health, stdoutBuf, stderrBuf, stopDaemon := startE2EListenDaemon(t, h, "127.0.0.1:0")
+	require.NotEmpty(t, health.HTTPListenAddr)
+	assert.Equal(t, config.HTTPTokenPath(h.runtimeDir), health.HTTPTokenPath)
+	token := readE2EHTTPToken(t, health.HTTPTokenPath)
+
+	// Wait briefly for the daemon's post-ready startup log line to flush across the stderr pipe.
+	require.Eventually(t, func() bool {
+		logs := stderrBuf.String()
+		return strings.Contains(logs, health.HTTPListenAddr) && strings.Contains(logs, health.HTTPTokenPath)
+	}, 2*time.Second, 20*time.Millisecond, "expected daemon stderr to log listen addr and token path; got:\n%s", stderrBuf.String())
+	assert.NotContains(t, stderrBuf.String(), token, "daemon stderr must never print bearer token")
+	assert.Empty(t, stdoutBuf.String())
+
+	verifyE2ELoopbackSecurity(t, health.HTTPListenAddr, token)
+	verifyE2ELoopbackMeta(t, health.HTTPListenAddr, token, repoDir, counterFile)
+	verifyE2ELoopbackPassthrough(t, health.HTTPListenAddr, token, repoDir)
+
+	// Clean SIGTERM shutdown removes both http.token and api.sock and never leaks token.
+	require.NoError(t, stopDaemon())
+	_, tokStatErr := os.Stat(health.HTTPTokenPath)
+	require.ErrorIs(t, tokStatErr, os.ErrNotExist)
+	_, sockStatErr := os.Stat(config.SocketPath(h.runtimeDir))
+	require.ErrorIs(t, sockStatErr, os.ErrNotExist)
+	assert.NotContains(t, stderrBuf.String(), token)
+	assert.NotContains(t, stdoutBuf.String(), token)
+}
+
+func verifyE2ELoopbackSecurity(t *testing.T, addr, token string) {
+	t.Helper()
+	client := &http.Client{Timeout: 5 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	baseURL := "http://" + addr
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		host        string
+		origin      string
+		authHeader  string
+		wantStatus  int
+		wantWWWAuth bool
+	}{
+		{
+			name:        "missing Authorization returns 401",
+			method:      http.MethodPost,
+			path:        "/mcp",
+			wantStatus:  http.StatusUnauthorized,
+			wantWWWAuth: true,
+		},
+		{
+			name:        "wrong Bearer token returns 401",
+			method:      http.MethodPost,
+			path:        "/mcp",
+			authHeader:  "Bearer wrong-secret-token",
+			wantStatus:  http.StatusUnauthorized,
+			wantWWWAuth: true,
+		},
+		{
+			name:       "non-loopback Host returns 403",
+			method:     http.MethodPost,
+			path:       "/mcp",
+			host:       "evil.com:8765",
+			authHeader: "Bearer " + token,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "non-loopback Origin returns 403",
+			method:     http.MethodPost,
+			path:       "/mcp",
+			origin:     "https://evil.com",
+			authHeader: "Bearer " + token,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "admin /v1/health on TCP returns 404",
+			method:     http.MethodGet,
+			path:       "/v1/health",
+			authHeader: "Bearer " + token,
+			wantStatus: http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(ctx, tc.method, baseURL+tc.path, http.NoBody)
+			require.NoError(t, err)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			require.NoError(t, readErr)
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.NotContains(t, string(body), token)
+			if tc.wantWWWAuth {
+				assert.Contains(t, resp.Header.Get("WWW-Authenticate"), `Bearer realm="mcp-hub"`)
+			}
+		})
+	}
+}
+
+func verifyE2ELoopbackMeta(t *testing.T, addr, token, repoDir, counterFile string) {
+	t.Helper()
+	var elicitCalls atomic.Int32
+	endpoint := "http://" + addr + "/mcp?cwd=" + url.QueryEscape(repoDir)
+	sess, closeSess := connectE2EStreamableMCP(t, endpoint, token, &mcp.ClientOptions{
+		ElicitationHandler: func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			elicitCalls.Add(1)
+			return &mcp.ElicitResult{
+				Action:  "accept",
+				Content: map[string]any{"confirm": true},
+			}, nil
+		},
+	})
+	defer closeSess()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Default /mcp mode is meta with exact 4 static tools.
+	listRes, err := sess.ListTools(ctx, nil)
+	require.NoError(t, err)
+	toolNames := make([]string, 0, len(listRes.Tools))
+	for _, tool := range listRes.Tools {
+		toolNames = append(toolNames, tool.Name)
+	}
+	assert.ElementsMatch(t, []string{"discover_tools", "call_read", "call_write", "call_destructive"}, toolNames)
+
+	// discover_tools classifies unannotated delete_item as destructive.
+	discRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "discover_tools",
+		Arguments: map[string]any{"query": "delete item", "server": "m5"},
+	})
+	require.NoError(t, err)
+	assert.False(t, discRes.IsError)
+	var disc catalog.SearchResponse
+	require.NoError(t, json.Unmarshal([]byte(extractE2EResultText(t, discRes)), &disc))
+	require.NotEmpty(t, disc.Matches)
+	assert.Equal(t, "m5__delete_item", disc.Matches[0].ID)
+	assert.Equal(t, guard.TierDestructive, disc.Matches[0].Tier)
+
+	// call_read works for both global server and trusted repo server (?cwd=).
+	readRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "m5__read_status"},
+	})
+	require.NoError(t, err)
+	assert.False(t, readRes.IsError)
+	assert.Equal(t, "status:m5", extractE2EResultText(t, readRes))
+
+	repoReadRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "repo-srv__echo"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "http-repo", decodeEchoResult(t, repoReadRes).Tag)
+
+	// Unannotated destructive-verb tool is blocked on call_read/call_write and denied on call_destructive.
+	for _, caller := range []string{"call_read", "call_write"} {
+		res, callErr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      caller,
+			Arguments: map[string]any{"id": "m5__delete_item"},
+		})
+		require.NoError(t, callErr)
+		assert.True(t, res.IsError)
+		assert.Contains(t, extractE2EResultText(t, res), "call_destructive")
+	}
+	denyRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_destructive",
+		Arguments: map[string]any{"id": "m5__delete_item"},
+	})
+	require.NoError(t, err)
+	assert.True(t, denyRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, denyRes), "denied by policy")
+	assert.Equal(t, 0, countFileLinesMatching(t, counterFile, "m5:delete_item"))
+
+	// Per-server strict_destructive: m5__mutate_note is write, while strict-srv__mutate_note is destructive (ask).
+	m5WriteRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_write",
+		Arguments: map[string]any{"id": "m5__mutate_note"},
+	})
+	require.NoError(t, err)
+	assert.False(t, m5WriteRes.IsError)
+	assert.Equal(t, "mutated:m5", extractE2EResultText(t, m5WriteRes))
+
+	strictWriteRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_write",
+		Arguments: map[string]any{"id": "strict-srv__mutate_note"},
+	})
+	require.NoError(t, err)
+	assert.True(t, strictWriteRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, strictWriteRes), "call_destructive")
+
+	strictDestrRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_destructive",
+		Arguments: map[string]any{"id": "strict-srv__mutate_note"},
+	})
+	require.NoError(t, err)
+	assert.False(t, strictDestrRes.IsError)
+	assert.Equal(t, "mutated:strict", extractE2EResultText(t, strictDestrRes))
+	assert.Equal(t, int32(1), elicitCalls.Load())
+}
+
+func verifyE2ELoopbackPassthrough(t *testing.T, addr, token, repoDir string) {
+	t.Helper()
+	endpoint := "http://" + addr + "/mcp?mode=passthrough&cwd=" + url.QueryEscape(repoDir)
+	sess, closeSess := connectE2EStreamableMCP(t, endpoint, token, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	toolsRes, err := sess.ListTools(ctx, nil)
+	require.NoError(t, err)
+	names := make([]string, 0, len(toolsRes.Tools))
+	for _, tool := range toolsRes.Tools {
+		names = append(names, tool.Name)
+	}
+	assert.Contains(t, names, "sess__echo")
+	assert.Contains(t, names, "repo-srv__echo")
+
+	sessCallRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "sess__echo"})
+	require.NoError(t, err)
+	sessPID := decodeEchoResult(t, sessCallRes).PID
+	require.Positive(t, sessPID)
+
+	repoCallRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "repo-srv__echo"})
+	require.NoError(t, err)
+	assert.Equal(t, "http-repo", decodeEchoResult(t, repoCallRes).Tag)
+
+	// Closing StreamableClientTransport sends DELETE /mcp, reaping the session-scoped stdio subprocess.
+	closeSess()
+	waitForPIDExit(t, sessPID)
 }

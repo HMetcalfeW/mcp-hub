@@ -27,38 +27,6 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
-// statePreservingBrowserClient wraps base so /authorize error redirects from
-// testutil.MockOAuthMCPServer echo the request's state parameter per RFC 6749 §4.1.2.1.
-func statePreservingBrowserClient(base *http.Client) *http.Client {
-	cp := *base
-	baseRT := base.Transport
-	if baseRT == nil {
-		baseRT = http.DefaultTransport
-	}
-	cp.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		resp, err := baseRT.RoundTrip(req)
-		if err != nil || req.URL.Path != "/authorize" || resp.StatusCode != http.StatusFound {
-			return resp, err
-		}
-		state := req.URL.Query().Get("state")
-		if state == "" {
-			return resp, nil
-		}
-		loc, parseErr := url.Parse(resp.Header.Get("Location"))
-		if parseErr != nil {
-			return resp, nil
-		}
-		q := loc.Query()
-		if q.Get("error") != "" && q.Get("state") == "" {
-			q.Set("state", state)
-			loc.RawQuery = q.Encode()
-			resp.Header.Set("Location", loc.String())
-		}
-		return resp, nil
-	})
-	return &cp
-}
-
 // dcrHookClient wraps base to invoke onRegister synchronously during POST /register
 // before the OAuth flow receives an authorization URL and sets expected state.
 func dcrHookClient(base *http.Client, onRegister func(redirectURI string)) *http.Client {
@@ -431,7 +399,7 @@ func TestLoginNegativeCases(t *testing.T) {
 			CallbackErrorDesc: "<script>alert(1)</script>",
 		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := testutil.SimulateBrowser(t, statePreservingBrowserClient(mock.Server.Client()))
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "denied",
@@ -802,18 +770,175 @@ func TestLoginClosesIdleConnections(t *testing.T) {
 		}
 	})
 
-	t.Run("cloneLoginHTTPClient clones *http.Transport without mutating caller", func(t *testing.T) {
+	t.Run("cloneLoginHTTPClient isolates nil, zero-value, typed-nil, and caller transports", func(t *testing.T) {
 		t.Parallel()
 		baseTransport := &http.Transport{}
-		callerClient := &http.Client{Transport: baseTransport, Timeout: 0}
+		tests := []struct {
+			name        string
+			base        *http.Client
+			wantTimeout time.Duration
+			wantNotSame http.RoundTripper
+		}{
+			{
+				name:        "nil client clones http.DefaultTransport",
+				base:        nil,
+				wantTimeout: defaultLoginHTTPTimeout,
+			},
+			{
+				name:        "zero-value client clones http.DefaultTransport and sets default timeout",
+				base:        &http.Client{},
+				wantTimeout: defaultLoginHTTPTimeout,
+			},
+			{
+				name:        "client with nil transport preserves explicit positive timeout",
+				base:        &http.Client{Timeout: 5 * time.Second},
+				wantTimeout: 5 * time.Second,
+			},
+			{
+				name:        "client with typed-nil *http.Transport clones http.DefaultTransport",
+				base:        &http.Client{Transport: (*http.Transport)(nil)},
+				wantTimeout: defaultLoginHTTPTimeout,
+			},
+			{
+				name:        "client with *http.Transport clones caller transport without mutating caller",
+				base:        &http.Client{Transport: baseTransport, Timeout: 0},
+				wantTimeout: defaultLoginHTTPTimeout,
+				wantNotSame: baseTransport,
+			},
+		}
 
-		cloned := cloneLoginHTTPClient(callerClient)
-		require.NotNil(t, cloned)
-		assert.Zero(t, callerClient.Timeout)
-		assert.Equal(t, defaultLoginHTTPTimeout, cloned.Timeout)
-		assert.NotSame(t, baseTransport, cloned.Transport)
-		cloned.CloseIdleConnections()
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cloned := cloneLoginHTTPClient(tc.base)
+				require.NotNil(t, cloned)
+				assert.Equal(t, tc.wantTimeout, cloned.Timeout)
+
+				tr, ok := cloned.Transport.(*http.Transport)
+				require.True(t, ok, "cloned transport must be a concrete *http.Transport")
+				require.NotNil(t, tr)
+				assert.NotSame(t, http.DefaultTransport, cloned.Transport)
+				if tc.wantNotSame != nil {
+					assert.NotSame(t, tc.wantNotSame, cloned.Transport)
+				}
+				if tc.base != nil && tc.wantTimeout == defaultLoginHTTPTimeout {
+					assert.Zero(t, tc.base.Timeout)
+				}
+				cloned.CloseIdleConnections()
+			})
+		}
 	})
+}
+
+func TestProbeSSELoginBodyDrain(t *testing.T) {
+	t.Parallel()
+
+	const payload = "upstream SSE probe error payload"
+	endpoint := "https://mcp.example.com/mcp"
+
+	tests := []struct {
+		name           string
+		statusCode     int
+		wwwAuth        string
+		wantErrContain string
+		wantSentinel   error
+		wantDrained    bool
+	}{
+		{
+			name:           "401 with malformed WWW-Authenticate drains and closes body",
+			statusCode:     http.StatusUnauthorized,
+			wwwAuth:        `"unterminated`,
+			wantErrContain: "WWW-Authenticate",
+			wantDrained:    true,
+		},
+		{
+			name:           "401 with PRM discovery failure drains and closes body",
+			statusCode:     http.StatusUnauthorized,
+			wwwAuth:        `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`,
+			wantErrContain: "synthetic PRM failure",
+			wantDrained:    true,
+		},
+		{
+			name:           "403 insufficient_scope with PRM discovery failure drains and closes body",
+			statusCode:     http.StatusForbidden,
+			wwwAuth:        `Bearer error="insufficient_scope", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`,
+			wantErrContain: "synthetic PRM failure",
+			wantDrained:    true,
+		},
+		{
+			name:           "403 plain forbidden drains and closes body",
+			statusCode:     http.StatusForbidden,
+			wantErrContain: "403 Forbidden",
+			wantSentinel:   ErrForbidden,
+			wantDrained:    true,
+		},
+		{
+			name:           "200 OK closes SSE stream without draining",
+			statusCode:     http.StatusOK,
+			wantErrContain: "did not require OAuth",
+			wantDrained:    false,
+		},
+		{
+			name:           "500 server error drains and closes body",
+			statusCode:     http.StatusInternalServerError,
+			wantErrContain: "HTTP 500",
+			wantDrained:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := testutil.NewTrackingReadCloser(payload)
+			var probeHits atomic.Int32
+
+			client := &http.Client{
+				Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if probeHits.Add(1) == 1 {
+						header := make(http.Header)
+						if tc.wwwAuth != "" {
+							header.Set("WWW-Authenticate", tc.wwwAuth)
+						}
+						return &http.Response{
+							StatusCode: tc.statusCode,
+							Header:     header,
+							Body:       body,
+							Request:    req,
+						}, nil
+					}
+					return nil, errors.New("synthetic PRM failure")
+				}),
+			}
+
+			store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+			resolved, err := resolveLoginOptions(LoginOptions{
+				Server:     "sse-srv",
+				Endpoint:   endpoint,
+				Store:      store,
+				NoBrowser:  true,
+				HTTPClient: client,
+			})
+			require.NoError(t, err)
+
+			cb := &callbackServer{redirectURL: "http://127.0.0.1:43210/callback"}
+			state := &loginState{}
+			acHandler, err := buildAuthorizationCodeHandler(resolved, cb, state)
+			require.NoError(t, err)
+
+			_, err = probeSSELogin(context.Background(), resolved, acHandler, state)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErrContain)
+			if tc.wantSentinel != nil {
+				require.ErrorIs(t, err, tc.wantSentinel)
+			}
+			assert.True(t, body.Closed(), "probeSSELogin must close resp.Body on every branch")
+			if tc.wantDrained {
+				assert.Equal(t, int64(len(payload)), body.BytesRead(), "probeSSELogin must drain non-200 error response bodies")
+			} else {
+				assert.Zero(t, body.BytesRead(), "probeSSELogin must NOT drain HTTP 200 SSE streams")
+			}
+		})
+	}
 }
 
 func assertCallbackSecurityHeaders(t *testing.T, h http.Header) {
@@ -1410,7 +1535,7 @@ func TestLoginCallbackErrorSanitizesControlChars(t *testing.T) {
 			CallbackErrorDesc: "\x1b[31mANSI\x1b[0m\r\nforged",
 		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := testutil.SimulateBrowser(t, statePreservingBrowserClient(mock.Server.Client()))
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "ansi-err",

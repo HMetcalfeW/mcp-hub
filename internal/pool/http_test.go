@@ -577,6 +577,8 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 		statusCode     int
 		wwwAuthHeader  string
 		wantErr        error
+		wantContain    []string
+		wantNotContain []string
 		setupToken     bool
 		wantMaxPostHit int32
 	}{
@@ -585,6 +587,8 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 			authMode:       AuthNone,
 			statusCode:     http.StatusUnauthorized,
 			wantErr:        auth.ErrAuthRequired,
+			wantContain:    []string{`auth = "bearer" or "oauth"`, `"auth-short"`, "config.toml"},
+			wantNotContain: []string{"hub login"},
 			wantMaxPostHit: 1,
 		},
 		{
@@ -592,6 +596,7 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 			authMode:       AuthNone,
 			statusCode:     http.StatusForbidden,
 			wantErr:        auth.ErrForbidden,
+			wantNotContain: []string{"hub login"},
 			wantMaxPostHit: 1,
 		},
 		{
@@ -600,6 +605,8 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 			statusCode:     http.StatusForbidden,
 			wwwAuthHeader:  `Bearer error="insufficient_scope", scope="tools:write"`,
 			wantErr:        auth.ErrAuthRequired,
+			wantContain:    []string{`auth = "bearer" or "oauth"`, `"auth-short"`, "config.toml"},
+			wantNotContain: []string{"hub login"},
 			wantMaxPostHit: 1,
 		},
 		{
@@ -607,6 +614,8 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 			authMode:       AuthBearer,
 			statusCode:     http.StatusUnauthorized,
 			wantErr:        auth.ErrAuthRequired,
+			wantContain:    []string{"set environment variable TEST_BEARER"},
+			wantNotContain: []string{"hub login"},
 			wantMaxPostHit: 1,
 		},
 		{
@@ -622,6 +631,8 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 			statusCode:     http.StatusForbidden,
 			wwwAuthHeader:  `Bearer error="insufficient_scope"`,
 			wantErr:        auth.ErrAuthRequired,
+			wantContain:    []string{"set environment variable TEST_BEARER"},
+			wantNotContain: []string{"hub login"},
 			wantMaxPostHit: 1,
 		},
 		{
@@ -629,6 +640,7 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 			authMode:       AuthOAuth,
 			statusCode:     http.StatusUnauthorized,
 			wantErr:        auth.ErrAuthRequired,
+			wantContain:    []string{"run `hub login auth-short`"},
 			setupToken:     true,
 			wantMaxPostHit: 1,
 		},
@@ -710,6 +722,12 @@ func TestPoolHTTPAuthShortCircuitNoDoubleHitAndNoSSEFallback(t *testing.T) {
 
 			_, err := p.Acquire(context.Background(), "s1", "", spec)
 			require.ErrorIs(t, err, tc.wantErr)
+			for _, sub := range tc.wantContain {
+				assert.Contains(t, err.Error(), sub)
+			}
+			for _, sub := range tc.wantNotContain {
+				assert.NotContains(t, err.Error(), sub)
+			}
 			assert.Equal(t, tc.wantMaxPostHit, postHits.Load(), "must never double-hit server/discover -> initialize on 401/403")
 			assert.Equal(t, int32(0), getHits.Load(), "401/403 must NEVER attempt SSE GET fallback")
 		})
@@ -1671,6 +1689,183 @@ func TestObservingRoundTripperAuthBodyGuards(t *testing.T) {
 		require.ErrorIs(t, err, auth.ErrAuthRequired)
 		assert.True(t, body.Closed())
 		assert.LessOrEqual(t, body.BytesRead(), netutil.DefaultMaxDrainBytes)
+	})
+}
+
+func TestObservingRoundTripperAuthHints(t *testing.T) {
+	tests := []struct {
+		name           string
+		spec           UpstreamSpec
+		statusCode     int
+		wwwAuth        string
+		wantErr        error
+		wantHint       string
+		wantNotContain []string
+	}{
+		{
+			name: "auth=none 401 advises configuring bearer or oauth instead of hub login",
+			spec: UpstreamSpec{
+				Name:      "noauth-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthNone,
+			},
+			statusCode:     http.StatusUnauthorized,
+			wantErr:        auth.ErrAuthRequired,
+			wantHint:       `configure auth = "bearer" or "oauth" for server "noauth-srv" in config.toml`,
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name: "empty auth mode 401 defaults to configuring bearer or oauth",
+			spec: UpstreamSpec{
+				Name:      "default-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+			},
+			statusCode:     http.StatusUnauthorized,
+			wantErr:        auth.ErrAuthRequired,
+			wantHint:       `configure auth = "bearer" or "oauth" for server "default-srv" in config.toml`,
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name: "auth=none 403 insufficient_scope advises configuring bearer or oauth",
+			spec: UpstreamSpec{
+				Name:      "scope-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthNone,
+			},
+			statusCode:     http.StatusForbidden,
+			wwwAuth:        `Bearer error="insufficient_scope", scope="tools:read"`,
+			wantErr:        auth.ErrAuthRequired,
+			wantHint:       `configure auth = "bearer" or "oauth" for server "scope-srv" in config.toml`,
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name: "auth=none plain 403 returns ErrForbidden without hub login hint",
+			spec: UpstreamSpec{
+				Name:      "forbidden-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthNone,
+			},
+			statusCode:     http.StatusForbidden,
+			wantErr:        auth.ErrForbidden,
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name: "auth=bearer with auth_env names env var",
+			spec: UpstreamSpec{
+				Name:      "bearer-env-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthBearer,
+				AuthEnv:   "API_TOKEN",
+			},
+			statusCode:     http.StatusUnauthorized,
+			wantErr:        auth.ErrAuthRequired,
+			wantHint:       "set environment variable API_TOKEN",
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name: "auth=bearer without auth_env advises configuring auth_env",
+			spec: UpstreamSpec{
+				Name:      "bearer-noenv-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthBearer,
+			},
+			statusCode:     http.StatusUnauthorized,
+			wantErr:        auth.ErrAuthRequired,
+			wantHint:       "configure auth_env for bearer authentication",
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name: "auth=oauth recommends hub login",
+			spec: UpstreamSpec{
+				Name:      "oauth-srv",
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthOAuth,
+			},
+			statusCode: http.StatusUnauthorized,
+			wantErr:    auth.ErrAuthRequired,
+			wantHint:   "run `hub login oauth-srv`",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := newHTTPStatusObserver(tc.spec, nil)
+			rt := &observingRoundTripper{
+				observer: obs,
+				base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+					hdr := make(http.Header)
+					if tc.wwwAuth != "" {
+						hdr.Set("WWW-Authenticate", tc.wwwAuth)
+					}
+					return &http.Response{
+						StatusCode: tc.statusCode,
+						Header:     hdr,
+						Body:       io.NopCloser(strings.NewReader(http.StatusText(tc.statusCode))),
+					}, nil
+				}),
+			}
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, tc.spec.URL, nil)
+			require.NoError(t, err)
+			resp, err := rt.RoundTrip(req)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+
+			if tc.wantHint != "" {
+				var authErr *auth.AuthRequiredError
+				require.ErrorAs(t, err, &authErr)
+				assert.Equal(t, tc.wantHint, authErr.Hint)
+				assert.Contains(t, err.Error(), tc.wantHint)
+			}
+			for _, sub := range tc.wantNotContain {
+				assert.NotContains(t, err.Error(), sub)
+			}
+		})
+	}
+
+	t.Run("Pool.Acquire with auth=none 401 returns bearer or oauth config hint and never hub login", func(t *testing.T) {
+		var postHits, getHits atomic.Int32
+		p := newTestPool(t, Options{
+			HTTPClient: &http.Client{
+				Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					switch req.Method {
+					case http.MethodPost:
+						postHits.Add(1)
+					case http.MethodGet:
+						getHits.Add(1)
+					}
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("unauthorized")),
+					}, nil
+				}),
+			},
+		})
+
+		_, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "inmem-noauth",
+			Transport: TransportHTTP,
+			URL:       "http://127.0.0.1/mcp",
+			Auth:      AuthNone,
+		})
+		require.ErrorIs(t, err, auth.ErrAuthRequired)
+		var authErr *auth.AuthRequiredError
+		require.ErrorAs(t, err, &authErr)
+		assert.Equal(t, `configure auth = "bearer" or "oauth" for server "inmem-noauth" in config.toml`, authErr.Hint)
+		assert.Contains(t, err.Error(), `auth = "bearer" or "oauth"`)
+		assert.NotContains(t, err.Error(), "hub login")
+		assert.Equal(t, int32(1), postHits.Load())
+		assert.Equal(t, int32(0), getHits.Load())
 	})
 }
 

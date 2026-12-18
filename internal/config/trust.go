@@ -133,6 +133,9 @@ func (s *TrustStore) Untrust(repoConfigPath string) (removed bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	if _, statErr := os.Stat(s.path); errors.Is(statErr, os.ErrNotExist) {
+		return false, nil
+	}
 
 	unlock, err := atomicfile.Lock(s.path)
 	if err != nil {
@@ -255,7 +258,7 @@ func FindRepoConfig(cwd string) (path string, found bool, err error) {
 }
 
 // LoadRepoConfig reads, hashes, decodes, and validates a repo-local .mcp-hub.toml.
-// Repo configs strictly forbid any [policy] table or server read_only_overrides.
+// Repo configs strictly forbid any [policy] table, [daemon] table, or server read_only_overrides.
 func LoadRepoConfig(path string) (*RepoConfig, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("%w: repo config path is required", ErrInvalidConfig)
@@ -640,6 +643,9 @@ func rejectForbiddenRepoKeys(keys []toml.Key) error {
 	for _, key := range keys {
 		if len(key) >= 1 && strings.EqualFold(key[0], "policy") {
 			return fmt.Errorf("%w: key %q is forbidden in %s", ErrRepoPolicyForbidden, key.String(), RepoConfigFileName)
+		}
+		if len(key) >= 1 && strings.EqualFold(key[0], "daemon") {
+			return fmt.Errorf("%w: key %q is forbidden in %s", ErrInvalidConfig, key.String(), RepoConfigFileName)
 		}
 		if len(key) >= 3 && strings.EqualFold(key[0], "servers") && strings.EqualFold(key[2], "read_only_overrides") {
 			return fmt.Errorf("%w: key %q is forbidden in %s", ErrRepoPolicyForbidden, key.String(), RepoConfigFileName)

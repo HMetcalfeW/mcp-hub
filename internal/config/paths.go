@@ -10,14 +10,15 @@ import (
 )
 
 const (
-	appDirName      = "mcp-hub"
-	configFileName  = "config.toml"
-	catalogFileName = "catalog.json"
-	tokensFileName  = "tokens.json"
-	trustedFileName = "trusted.json"
-	socketFileName  = "api.sock"
-	lockFileName    = "hubd.lock"
-	logFileName     = "hubd.log"
+	appDirName        = "mcp-hub"
+	configFileName    = "config.toml"
+	catalogFileName   = "catalog.json"
+	tokensFileName    = "tokens.json"
+	trustedFileName   = "trusted.json"
+	socketFileName    = "api.sock"
+	lockFileName      = "hubd.lock"
+	logFileName       = "hubd.log"
+	httpTokenFileName = "http.token"
 )
 
 // ConfigPath resolves the path to config.toml using MCP_HUB_CONFIG,
@@ -82,6 +83,11 @@ func LockPath(runtimeDir string) string {
 // LogPath returns the daemon log file path inside runtimeDir.
 func LogPath(runtimeDir string) string {
 	return filepath.Join(runtimeDir, logFileName)
+}
+
+// HTTPTokenPath returns the loopback Streamable HTTP bearer token path inside runtimeDir.
+func HTTPTokenPath(runtimeDir string) string {
+	return filepath.Join(runtimeDir, httpTokenFileName)
 }
 
 func resolveConfigPath(getenv func(string) string, userHomeDir func() (string, error)) (string, error) {

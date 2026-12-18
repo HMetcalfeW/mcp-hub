@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,35 +12,30 @@ import (
 	"syscall"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
+type daemonArgs struct {
+	level              slog.Level
+	listenAddr         string
+	listenAddrOverride bool
+}
+
 func runDaemon(ctx context.Context, args []string, streams appIO) int {
-	fs := newFlagSet("daemon")
-	logLevelFlag := fs.String("log-level", "info", "log level (debug|info|warn|error)")
-
-	if code, done := parseFlags(fs, args, streams, printDaemonUsage); done {
+	parsed, code, done := parseDaemonArgs(args, streams)
+	if done {
 		return code
-	}
-	if fs.NArg() > 0 {
-		writef(streams.stderr, "error: unexpected argument %q\n\n", fs.Arg(0))
-		printDaemonUsage(streams.stderr)
-		return exitUsage
-	}
-
-	level, err := parseLogLevel(*logLevelFlag)
-	if err != nil {
-		writef(streams.stderr, "error: %v\n\n", err)
-		printDaemonUsage(streams.stderr)
-		return exitUsage
 	}
 
 	logger := slog.New(slog.NewTextHandler(streams.stderr, &slog.HandlerOptions{
-		Level: level,
+		Level: parsed.level,
 	}))
 
 	d, err := daemon.New(daemon.Options{
-		Version: Version,
-		Logger:  logger,
+		Version:            Version,
+		ListenAddr:         parsed.listenAddr,
+		ListenAddrOverride: parsed.listenAddrOverride,
+		Logger:             logger,
 	})
 	if err != nil {
 		logger.Error("failed to initialize daemon", "func", "main.runDaemon", "error", err)
@@ -62,6 +58,50 @@ func runDaemon(ctx context.Context, args []string, streams appIO) int {
 	return exitOK
 }
 
+func parseDaemonArgs(args []string, streams appIO) (daemonArgs, int, bool) {
+	fs := newFlagSet("daemon")
+	logLevelFlag := fs.String("log-level", "info", "log level (debug|info|warn|error)")
+	listenFlag := fs.String("listen", "", "opt-in loopback TCP address for Streamable HTTP /mcp (overrides [daemon].listen)")
+
+	if code, done := parseFlags(fs, args, streams, printDaemonUsage); done {
+		return daemonArgs{}, code, true
+	}
+	if fs.NArg() > 0 {
+		writef(streams.stderr, "error: unexpected argument %q\n\n", fs.Arg(0))
+		printDaemonUsage(streams.stderr)
+		return daemonArgs{}, exitUsage, true
+	}
+
+	level, err := parseLogLevel(*logLevelFlag)
+	if err != nil {
+		writef(streams.stderr, "error: %v\n\n", err)
+		printDaemonUsage(streams.stderr)
+		return daemonArgs{}, exitUsage, true
+	}
+
+	var listenSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "listen" {
+			listenSet = true
+		}
+	})
+
+	listenVal := strings.TrimSpace(*listenFlag)
+	if listenVal != "" {
+		if _, _, err := netutil.ValidateLoopbackListenAddr(listenVal); err != nil {
+			writef(streams.stderr, "error: invalid --listen: %v\n\n", err)
+			printDaemonUsage(streams.stderr)
+			return daemonArgs{}, exitUsage, true
+		}
+	}
+
+	return daemonArgs{
+		level:              level,
+		listenAddr:         listenVal,
+		listenAddrOverride: listenSet,
+	}, exitOK, false
+}
+
 func parseLogLevel(raw string) (slog.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "debug":
@@ -78,9 +118,10 @@ func parseLogLevel(raw string) (slog.Level, error) {
 }
 
 func printDaemonUsage(w io.Writer) {
-	writeString(w, `Usage: hub daemon [--log-level debug|info|warn|error]
+	writeString(w, `Usage: hub daemon [--log-level debug|info|warn|error] [--listen <loopback-addr>]
 
 Options:
   --log-level    Structured log level written to stderr (default: info)
+  --listen       Opt-in loopback TCP address for Streamable HTTP /mcp (e.g., 127.0.0.1:8765, [::1]:8765, localhost:8765; overrides [daemon].listen)
 `)
 }

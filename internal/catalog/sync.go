@@ -57,7 +57,7 @@ func SyncServer(
 	}
 
 	entry := BuildServerEntry(name, norm, tools, now)
-	tiers, candidates := summarizeEntryTools(name, entry, policy.StrictDestructive, norm.ReadOnlyOverrides)
+	tiers, candidates := summarizeEntryTools(name, entry, policy.EffectiveStrictDestructive(name), norm.ReadOnlyOverrides)
 	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
 
 	logger.Info("cold sync completed",

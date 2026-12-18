@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -223,6 +225,17 @@ func runMetaMockUpstream(extra []string) int {
 		}, nil
 	})
 
+	srv.AddTool(&mcp.Tool{
+		Name:        "delete_unannotated",
+		Description: "Unannotated destructive-verb tool for testing verb escalation.",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		appendCounterLine(callCounter, "delete_unannotated")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "deleted-unannotated"}},
+		}, nil
+	})
+
 	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			res, err := next(ctx, method, req)
@@ -252,11 +265,15 @@ func runMetaMockUpstream(extra []string) int {
 			}
 			isV2 := hasStateFlag("v2")
 			enableDynamic := hasStateFlag("enable_dynamic")
+			enableDestructiveUnannotated := hasStateFlag("enable_destructive_unannotated")
 			useSchemaV2 := schemaV2.Load() || hasStateFlag("schema_v2")
 
 			filtered := make([]*mcp.Tool, 0, len(listRes.Tools))
 			for _, t := range listRes.Tools {
 				if t.Name == "newly_added_tool" && !enableDynamic {
+					continue
+				}
+				if t.Name == "delete_unannotated" && !enableDestructiveUnannotated {
 					continue
 				}
 				cp := *t
@@ -1465,6 +1482,29 @@ func TestResolveCatalogToolHelpersAndRedactedEntryAuthError(t *testing.T) {
 		assert.Contains(t, fallbackMsg, "hub login oa")
 		assert.NotContains(t, fallbackMsg, "secretpw")
 		assert.NotContains(t, fallbackMsg, "entry_secret")
+
+		// Already-formatted pool error with a different hint string must not be double-wrapped.
+		bearerCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       "https://api.example/mcp",
+			Auth:      config.AuthBearer,
+		}
+		preformatted := authRequiredMessageFromEntry("gh", bearerCfg, &catalog.ServerEntry{
+			Name:         "gh",
+			AuthRequired: true,
+			LastError:    `authentication required for server "gh": upstream server returned HTTP 401 Unauthorized; configure auth_env for bearer authentication`,
+		})
+		assert.Equal(t, 1, strings.Count(preformatted, "authentication required"))
+		assert.NotContains(t, preformatted, "hub login")
+
+		// Formatted auth-required error without a hint appends the hint without double-wrapping.
+		noHint := authRequiredMessageFromEntry("oa", srvCfg, &catalog.ServerEntry{
+			Name:         "oa",
+			AuthRequired: true,
+			LastError:    `authentication required for server "oa": upstream returned 401`,
+		})
+		assert.Equal(t, 1, strings.Count(noHint, "authentication required"))
+		assert.Contains(t, noHint, "hub login oa")
 	})
 
 	t.Run("lookupServerForTool enforces profile and trust boundaries", func(t *testing.T) {
@@ -1545,5 +1585,298 @@ func TestResolveCatalogToolHelpersAndRedactedEntryAuthError(t *testing.T) {
 				assert.Equal(t, tc.wantStatus, callErr.status)
 			})
 		}
+	})
+}
+
+func TestMetaModePerServerStrictDestructive(t *testing.T) {
+	t.Parallel()
+
+	t.Run("per-server strict_destructive true overrides global false across discover, call, and rug-pull drift", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
+		stateFile := filepath.Join(runtimeDir, "strict-state.txt")
+		callCounter := filepath.Join(runtimeDir, "strict-calls.log")
+
+		cfg := config.Default()
+		cfg.Policy.StrictDestructive = false
+		cfg.Policy.DefaultDestructive = config.PolicyDeny
+		cfg.Policy.Servers = map[string]config.ServerPolicy{
+			"strict_srv": {StrictDestructive: new(true)},
+		}
+		cfg.Servers["strict_srv"] = mockUpstreamConfig(
+			config.ScopeSession, "meta",
+			"--state-file", stateFile,
+			"--call-counter", callCounter,
+		)
+		cfg.Servers["normal_srv"] = mockUpstreamConfig(config.ScopeShared, "meta")
+		cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   cacheDir,
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			Version:    "2.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		// Discover lazily syncs both servers and classifies unannotated_get per server policy.
+		discStrict := d.discoverTools(ctx, DiscoverRequest{Server: "strict_srv", Query: "unannotated_get"})
+		require.NotEmpty(t, discStrict.Matches)
+		assert.Equal(t, guard.TierDestructive, discStrict.Matches[0].Tier)
+
+		discNormal := d.discoverTools(ctx, DiscoverRequest{Server: "normal_srv", Query: "unannotated_get"})
+		require.NotEmpty(t, discNormal.Matches)
+		assert.Equal(t, guard.TierWrite, discNormal.Matches[0].Tier)
+
+		// call_write on strict_srv__unannotated_get is rejected (tier mismatch -> call_destructive).
+		writeStrictRes, err := d.execMetaToolCall(ctx, nil, "sess-strict", passthroughParams{}, guard.TierWrite, metaCallInput{
+			ID: "strict_srv__unannotated_get",
+		})
+		require.NoError(t, err)
+		assert.True(t, writeStrictRes.IsError)
+		assert.Contains(t, extractResultText(t, writeStrictRes), "call_destructive")
+
+		// call_destructive on strict_srv__unannotated_get is denied by policy without invoking upstream.
+		destStrictRes, err := d.execMetaToolCall(ctx, nil, "sess-strict", passthroughParams{}, guard.TierDestructive, metaCallInput{
+			ID: "strict_srv__unannotated_get",
+		})
+		require.NoError(t, err)
+		assert.True(t, destStrictRes.IsError)
+		assert.Contains(t, extractResultText(t, destStrictRes), "denied by policy")
+		assert.Equal(t, 0, countLines(t, callCounter))
+
+		// Meanwhile normal_srv__unannotated_get succeeds on call_write.
+		writeNormalRes, err := d.execMetaToolCall(ctx, nil, "sess-normal", passthroughParams{}, guard.TierWrite, metaCallInput{
+			ID: "normal_srv__unannotated_get",
+		})
+		require.NoError(t, err)
+		assert.False(t, writeNormalRes.IsError)
+		assert.Equal(t, "unannotated-ok", extractResultText(t, writeNormalRes))
+
+		// Pin v1 hash as read_only_override on strict_srv, then mutate upstream to v2 (rug pull).
+		// Call-time drift MUST re-classify using EffectiveStrictDestructive("strict_srv") == true -> call_destructive!
+		catV1 := d.catalogSnapshot()
+		v1Entry, found := findCatalogTool(catV1.Servers["strict_srv"].Tools, "unannotated_get")
+		require.True(t, found)
+
+		strictCfg := cfg.Servers["strict_srv"]
+		strictCfg.ReadOnlyOverrides = []config.ReadOnlyOverride{
+			{Tool: "unannotated_get", DefinitionHash: v1Entry.DefinitionHash},
+		}
+		cfg.Servers["strict_srv"] = strictCfg
+		d.cfgMu.Lock()
+		d.cfg = cfg.Clone()
+		d.cfgMu.Unlock()
+
+		require.NoError(t, os.WriteFile(stateFile, []byte("v2"), 0o600))
+		driftRes, err := d.execMetaToolCall(ctx, nil, "sess-drift", passthroughParams{}, guard.TierRead, metaCallInput{
+			ID: "strict_srv__unannotated_get",
+		})
+		require.NoError(t, err)
+		assert.True(t, driftRes.IsError)
+		driftText := extractResultText(t, driftRes)
+		assert.Contains(t, driftText, "read_only_override")
+		assert.Contains(t, driftText, "call_destructive")
+		assert.Equal(t, 0, countLines(t, callCounter))
+
+		// handleInvalidParamsRefresh also formats refreshed signature using EffectiveStrictDestructive.
+		view := d.resolveEffectiveView("")
+		u, err := d.acquireUpstream(ctx, view, "sess-inv", "", "strict_srv", strictCfg)
+		require.NoError(t, err)
+		defer d.releaseSessionUpstreams("sess-inv")
+
+		refRes := d.handleInvalidParamsRefresh(
+			ctx, view, u, "strict_srv",
+			config.ServerConfig{Transport: config.TransportStdio, Command: strictCfg.Command, Args: strictCfg.Args},
+			cfg.Policy, "unannotated_get", "strict_srv__unannotated_get",
+			&jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad param"},
+		)
+		require.NotNil(t, refRes)
+		assert.True(t, refRes.IsError)
+		assert.Contains(t, extractResultText(t, refRes), "[destructive]")
+	})
+
+	t.Run("per-server strict_destructive false overrides global true while preserving destructive-verb escalation", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
+		stateFile := filepath.Join(runtimeDir, "relaxed-state.txt")
+		callCounter := filepath.Join(runtimeDir, "relaxed-calls.log")
+		require.NoError(t, os.WriteFile(stateFile, []byte("enable_destructive_unannotated"), 0o600))
+
+		cfg := config.Default()
+		cfg.Policy.StrictDestructive = true
+		cfg.Policy.DefaultDestructive = config.PolicyDeny
+		cfg.Policy.Servers = map[string]config.ServerPolicy{
+			"relaxed_srv": {StrictDestructive: new(false)},
+		}
+		cfg.Servers["relaxed_srv"] = mockUpstreamConfig(
+			config.ScopeShared, "meta",
+			"--state-file", stateFile,
+			"--call-counter", callCounter,
+		)
+		cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   cacheDir,
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			Version:    "2.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		// Non-destructive unannotated tool is write under strict_destructive = false.
+		writeRes, err := d.execMetaToolCall(ctx, nil, "sess-relaxed", passthroughParams{}, guard.TierWrite, metaCallInput{
+			ID: "relaxed_srv__unannotated_get",
+		})
+		require.NoError(t, err)
+		assert.False(t, writeRes.IsError)
+		assert.Equal(t, "unannotated-ok", extractResultText(t, writeRes))
+		assert.Equal(t, 1, countLines(t, callCounter))
+
+		// Unannotated destructive-verb tool STILL escalates to destructive despite strict_destructive = false!
+		verbWriteRes, err := d.execMetaToolCall(ctx, nil, "sess-relaxed", passthroughParams{}, guard.TierWrite, metaCallInput{
+			ID: "relaxed_srv__delete_unannotated",
+		})
+		require.NoError(t, err)
+		assert.True(t, verbWriteRes.IsError)
+		assert.Contains(t, extractResultText(t, verbWriteRes), "call_destructive")
+
+		verbDestRes, err := d.execMetaToolCall(ctx, nil, "sess-relaxed", passthroughParams{}, guard.TierDestructive, metaCallInput{
+			ID: "relaxed_srv__delete_unannotated",
+		})
+		require.NoError(t, err)
+		assert.True(t, verbDestRes.IsError)
+		assert.Contains(t, extractResultText(t, verbDestRes), "denied by policy")
+		assert.Equal(t, 1, countLines(t, callCounter), "destructive-verb tool must never execute on write or denied destructive")
+	})
+}
+
+func TestDiscardUntrustedUpstreamTransientRetrustTracking(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ScopeShared registers absent trackedRepo entry so subsequent untrust reload evicts it", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "m5-retrust-shared")
+		srvShr := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "retrust-shr")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr": srvShr,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		view := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(view, "repo_shr")
+		spec := serverConfigToSpec(poolKey, srvShr)
+
+		// Acquire directly via pool (before trackRepoServer runs) to reproduce the
+		// transient untrust -> re-trust race between pool.Acquire and trackRepoServer.
+		u, err := d.pool.Acquire(ctx, "", repoDir, spec)
+		require.NoError(t, err)
+		payload := callRichToolDirect(ctx, t, u)
+		assert.Equal(t, "retrust-shr", payload.Tag)
+
+		d.repoMu.Lock()
+		_, trackedBefore := d.trackedRepo[poolKey]
+		d.repoMu.Unlock()
+		require.False(t, trackedBefore, "precondition: trackedRepo must be empty before discardUntrustedUpstream")
+
+		d.discardUntrustedUpstream(view, "repo_shr", srvShr, poolKey, spec, u)
+
+		assert.True(t, u.Healthy(), "preserved shared upstream must remain healthy")
+		d.repoMu.Lock()
+		_, trackedAfter := d.trackedRepo[poolKey]
+		d.repoMu.Unlock()
+		assert.True(t, trackedAfter, "discardUntrustedUpstream must register absent ScopeShared tracking")
+
+		// Subsequent hub untrust + reload MUST evict the now-tracked live shared upstream.
+		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+		require.NoError(t, err)
+		require.True(t, removed)
+
+		rec := httptest.NewRecorder()
+		d.handleReload(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reload", http.NoBody))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var reloadResp ReloadResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &reloadResp))
+		assert.Contains(t, reloadResp.EvictedShared, poolKey)
+		assert.False(t, u.Healthy())
+		waitForProcessGone(t, payload.PID)
+	})
+
+	t.Run("ScopeSession closes discarded upstream without disturbing another healthy session", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "m5-retrust-session")
+		srvSess := mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "retrust-sess")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_sess": srvSess,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		view := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(view, "repo_sess")
+		spec := serverConfigToSpec(poolKey, srvSess)
+
+		// Another live session already tracks repo_sess.
+		uOther, err := d.acquireUpstream(ctx, view, "sess-other", repoDir, "repo_sess", srvSess)
+		require.NoError(t, err)
+		otherPayload := callRichToolDirect(ctx, t, uOther)
+
+		// Raced session acquired uDiscarded before trackRepoSessionUpstream ran.
+		uDiscarded, err := d.pool.Acquire(ctx, "sess-raced", repoDir, spec)
+		require.NoError(t, err)
+		discardedPayload := callRichToolDirect(ctx, t, uDiscarded)
+		require.NotEqual(t, otherPayload.PID, discardedPayload.PID)
+
+		d.discardUntrustedUpstream(view, "repo_sess", srvSess, poolKey, spec, uDiscarded)
+
+		assert.False(t, uDiscarded.Healthy(), "discarded ScopeSession upstream must be closed")
+		waitForProcessGone(t, discardedPayload.PID)
+
+		assert.True(t, uOther.Healthy(), "other healthy session upstream must stay alive")
+		require.NoError(t, syscall.Kill(otherPayload.PID, 0))
+		d.repoMu.Lock()
+		_, otherTracked := d.repoSessions[view.repoPath]["sess-other"][poolKey]
+		d.repoMu.Unlock()
+		assert.True(t, otherTracked)
 	})
 }

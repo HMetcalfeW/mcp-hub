@@ -259,6 +259,46 @@ definition_hash = %q
 			},
 			wantErrIs: []error{ErrInvalidConfig, ErrInvalidServer},
 		},
+		{
+			name: "unknown key inside daemon",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[daemon]\nunknown = true\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "invalid daemon.listen non-loopback 0.0.0.0",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[daemon]\nlisten = \"0.0.0.0:8080\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "invalid daemon.listen empty host",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[daemon]\nlisten = \":8080\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "invalid daemon.listen internal whitespace",
+			setupPath: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), "config.toml")
+				writeRawFile(t, p, "[daemon]\nlisten = \"127.0.0.1 :8080\"\n")
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
 	}
 
 	for _, tc := range negativeTests {
@@ -351,6 +391,88 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	assert.Equal(t, []string{"echo"}, loadedZero.SortedServerNames())
 }
 
+func TestSaveAndLoadDaemonAndStrictDestructiveRoundTrip(t *testing.T) {
+	t.Run("daemon.listen round-trip persists and trims surrounding whitespace on load", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		cfg := Default()
+		cfg.Daemon = DaemonConfig{Listen: "127.0.0.1:8765"}
+
+		require.NoError(t, Save(path, cfg))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), "[daemon]")
+		assert.Contains(t, string(raw), `listen = "127.0.0.1:8765"`)
+
+		loaded, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, cfg, loaded)
+		assert.Equal(t, "127.0.0.1:8765", loaded.Daemon.Listen)
+
+		// Surrounding whitespace in hand-edited TOML is trimmed during Load normalization.
+		trimmedPath := filepath.Join(t.TempDir(), "trimmed.toml")
+		writeRawFile(t, trimmedPath, "[daemon]\nlisten = \"  [::1]:8765  \"\n")
+		trimmedLoaded, err := Load(trimmedPath)
+		require.NoError(t, err)
+		assert.Equal(t, "[::1]:8765", trimmedLoaded.Daemon.Listen)
+	})
+
+	t.Run("empty or whitespace-only DaemonConfig omits [daemon] from saved TOML", func(t *testing.T) {
+		for _, listen := range []string{"", "   \t "} {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			cfg := Default()
+			cfg.Daemon = DaemonConfig{Listen: listen}
+
+			require.NoError(t, Save(path, cfg))
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), "[daemon]")
+			assert.NotContains(t, string(raw), "listen")
+
+			loaded, err := Load(path)
+			require.NoError(t, err)
+			assert.Empty(t, loaded.Daemon.Listen)
+		}
+	})
+
+	t.Run("per-server strict_destructive round-trip preserves true false and nil", func(t *testing.T) {
+		for _, globalStrict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("global_strict=%t", globalStrict), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.toml")
+				cfg := Default()
+				cfg.Policy.StrictDestructive = globalStrict
+				cfg.Policy.Servers = map[string]ServerPolicy{
+					"a": {StrictDestructive: new(true)},
+					"b": {StrictDestructive: new(false)},
+					"c": {DefaultWrite: PolicyAsk},
+				}
+
+				require.NoError(t, Save(path, cfg))
+				raw, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Contains(t, string(raw), "strict_destructive = true")
+				assert.Contains(t, string(raw), "strict_destructive = false")
+
+				loaded, err := Load(path)
+				require.NoError(t, err)
+				assert.Equal(t, cfg, loaded)
+
+				require.NotNil(t, loaded.Policy.Servers["a"].StrictDestructive)
+				assert.True(t, *loaded.Policy.Servers["a"].StrictDestructive)
+
+				require.NotNil(t, loaded.Policy.Servers["b"].StrictDestructive)
+				assert.False(t, *loaded.Policy.Servers["b"].StrictDestructive)
+
+				assert.Nil(t, loaded.Policy.Servers["c"].StrictDestructive)
+
+				assert.True(t, loaded.Policy.EffectiveStrictDestructive("a"))
+				assert.False(t, loaded.Policy.EffectiveStrictDestructive("b"))
+				assert.Equal(t, globalStrict, loaded.Policy.EffectiveStrictDestructive("c"))
+				assert.Equal(t, globalStrict, loaded.Policy.EffectiveStrictDestructive("unknown"))
+			})
+		}
+	})
+}
+
 func TestSaveNegative(t *testing.T) {
 	t.Run("empty path rejected", func(t *testing.T) {
 		assert.ErrorIs(t, Save("", Default()), ErrInvalidConfig)
@@ -384,6 +506,18 @@ func TestSaveNegative(t *testing.T) {
 		err := Save(path, cfg)
 		require.ErrorIs(t, err, ErrInvalidConfig)
 		require.ErrorIs(t, err, ErrInvalidPolicy)
+
+		_, statErr := os.Stat(filepath.Dir(path))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("invalid daemon.listen rejected without writing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "should-not-exist-daemon", "config.toml")
+		cfg := Default()
+		cfg.Daemon.Listen = "0.0.0.0:8080"
+
+		err := Save(path, cfg)
+		require.ErrorIs(t, err, ErrInvalidConfig)
 
 		_, statErr := os.Stat(filepath.Dir(path))
 		assert.ErrorIs(t, statErr, os.ErrNotExist)
@@ -498,6 +632,15 @@ func TestUpdate(t *testing.T) {
 					return nil
 				},
 				wantErr: []error{ErrInvalidConfig, ErrInvalidPolicy},
+			},
+			{
+				name:   "invalid daemon.listen mutation rejected before write",
+				target: path,
+				fn: func(cfg *Config) error {
+					cfg.Daemon.Listen = "0.0.0.0:8080"
+					return nil
+				},
+				wantErr: []error{ErrInvalidConfig},
 			},
 		}
 

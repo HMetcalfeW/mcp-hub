@@ -90,10 +90,12 @@ func (e *APIError) Error() string {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	Status        string `json:"status"`
-	Version       string `json:"version"`
-	PID           int    `json:"pid"`
-	UptimeSeconds int64  `json:"uptime_seconds"`
+	Status         string `json:"status"`
+	Version        string `json:"version"`
+	PID            int    `json:"pid"`
+	UptimeSeconds  int64  `json:"uptime_seconds"`
+	HTTPListenAddr string `json:"http_listen_addr,omitempty"`
+	HTTPTokenPath  string `json:"http_token_path,omitempty"`
 }
 
 // ServerStatus describes a single configured upstream server in GET /v1/servers.

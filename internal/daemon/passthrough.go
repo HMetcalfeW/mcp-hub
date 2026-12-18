@@ -61,6 +61,31 @@ func (h *passthroughServerHandle) closeLocalSessionUpstream() {
 	}
 }
 
+func (d *Daemon) buildPassthroughMCPServer(
+	upstreams []*passthroughServerHandle,
+	getSessionID func() string,
+) (*mcp.Server, int) {
+	mcpServer := mcp.NewServer(
+		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
+		&mcp.ServerOptions{
+			Logger:       d.logger,
+			GetSessionID: getSessionID,
+			Capabilities: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{},
+			},
+		},
+	)
+
+	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
+
+	toolCount := 0
+	maxErrorBytes := func() int { return d.configSnapshot().Policy.MaxErrorBytes }
+	for _, handle := range upstreams {
+		toolCount += d.registerUpstreamTools(mcpServer, handle, maxErrorBytes)
+	}
+	return mcpServer, toolCount
+}
+
 func (d *Daemon) runPassthroughSession(
 	sessionCtx context.Context,
 	conn net.Conn,
@@ -93,21 +118,7 @@ func (d *Daemon) runPassthroughSession(
 		return
 	}
 
-	mcpServer := mcp.NewServer(
-		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
-		&mcp.ServerOptions{
-			Logger: d.logger,
-			Capabilities: &mcp.ServerCapabilities{
-				Tools: &mcp.ToolCapabilities{},
-			},
-		},
-	)
-
-	toolCount := 0
-	maxErrorBytes := func() int { return d.configSnapshot().Policy.MaxErrorBytes }
-	for _, handle := range upstreams {
-		toolCount += d.registerUpstreamTools(mcpServer, handle, maxErrorBytes)
-	}
+	mcpServer, toolCount := d.buildPassthroughMCPServer(upstreams, nil)
 
 	d.logger.Info("starting passthrough MCP session",
 		"func", "daemon.runPassthroughSession",

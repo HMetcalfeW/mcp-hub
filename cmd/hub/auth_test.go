@@ -340,6 +340,18 @@ func TestRunLoginAndLogout(t *testing.T) {
 				forbidStderrSub: "SUPER_PLAIN_SECRET",
 			},
 			{
+				name:          "login client-secret-env invalid leading digit rejected",
+				args:          []string{"login", "noauth-oauth", "--client-id", "cid", "--client-secret-env", "9INVALID"},
+				wantCode:      exitError,
+				wantStderrSub: "invalid --client-secret-env variable name",
+			},
+			{
+				name:          "login client-secret-env whitespace only rejected",
+				args:          []string{"login", "noauth-oauth", "--client-id", "cid", "--client-secret-env", " "},
+				wantCode:      exitError,
+				wantStderrSub: "invalid --client-secret-env variable name",
+			},
+			{
 				name:          "login client-secret-env unset env var",
 				args:          []string{"login", "noauth-oauth", "--client-id", "cid", "--client-secret-env", "DEFINITELY_UNSET_MCP_HUB_SECRET"},
 				wantCode:      exitError,

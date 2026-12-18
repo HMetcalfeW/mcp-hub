@@ -195,7 +195,7 @@ func TestRunHelpAndUnknown(t *testing.T) {
 			name:           "daemon --help",
 			args:           []string{"daemon", "--help"},
 			wantCode:       exitOK,
-			wantStdoutSub:  "Usage: hub daemon",
+			wantStdoutSub:  "Usage: hub daemon [--log-level debug|info|warn|error] [--listen <loopback-addr>]",
 			wantEmptyError: true,
 		},
 		{
@@ -596,6 +596,18 @@ func TestRunAdd(t *testing.T) {
 				wantCode:        exitError,
 				wantStderrSub:   "variable name only",
 				forbidStderrSub: "TOP_SECRET_BEARER",
+			},
+			{
+				name:          "auth-env with invalid POSIX identifier rejected",
+				args:          []string{"add", "bearer-badenv", "--url", "https://mcp.example.com/mcp", "--auth", "bearer", "--auth-env", "9INVALID"},
+				wantCode:      exitError,
+				wantStderrSub: "invalid auth_env variable name",
+			},
+			{
+				name:          "auth-env with whitespace only rejected",
+				args:          []string{"add", "bearer-spaceenv", "--url", "https://mcp.example.com/mcp", "--auth", "bearer", "--auth-env", " "},
+				wantCode:      exitError,
+				wantStderrSub: "invalid auth_env variable name",
 			},
 			{
 				name:          "bearer auth without auth-env rejected",
@@ -1147,6 +1159,141 @@ func TestParseLogLevel(t *testing.T) {
 	}
 }
 
+func TestParseDaemonArgs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("positive cases", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name         string
+			args         []string
+			wantLevel    slog.Level
+			wantListen   string
+			wantOverride bool
+		}{
+			{
+				name:         "defaults without flags",
+				args:         nil,
+				wantLevel:    slog.LevelInfo,
+				wantListen:   "",
+				wantOverride: false,
+			},
+			{
+				name:         "ephemeral IPv4 loopback listen",
+				args:         []string{"--listen", "127.0.0.1:0"},
+				wantLevel:    slog.LevelInfo,
+				wantListen:   "127.0.0.1:0",
+				wantOverride: true,
+			},
+			{
+				name:         "IPv6 loopback listen with log level",
+				args:         []string{"--log-level", "warn", "--listen", "[::1]:8765"},
+				wantLevel:    slog.LevelWarn,
+				wantListen:   "[::1]:8765",
+				wantOverride: true,
+			},
+			{
+				name:         "localhost listen trims outer spaces",
+				args:         []string{"--listen", " localhost:8787 "},
+				wantLevel:    slog.LevelInfo,
+				wantListen:   "localhost:8787",
+				wantOverride: true,
+			},
+			{
+				name:         "explicit empty --listen overrides config to disable listener",
+				args:         []string{"--listen", ""},
+				wantLevel:    slog.LevelInfo,
+				wantListen:   "",
+				wantOverride: true,
+			},
+			{
+				name:         "explicit whitespace --listen overrides config to disable listener",
+				args:         []string{"--listen", "   "},
+				wantLevel:    slog.LevelInfo,
+				wantListen:   "",
+				wantOverride: true,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var outBuf, errBuf bytes.Buffer
+				got, code, done := parseDaemonArgs(tc.args, appIO{
+					stdin:  strings.NewReader(""),
+					stdout: &outBuf,
+					stderr: &errBuf,
+				})
+				assert.False(t, done)
+				assert.Equal(t, exitOK, code)
+				assert.Equal(t, tc.wantLevel, got.level)
+				assert.Equal(t, tc.wantListen, got.listenAddr)
+				assert.Equal(t, tc.wantOverride, got.listenAddrOverride)
+				assert.Empty(t, outBuf.String())
+				assert.Empty(t, errBuf.String())
+			})
+		}
+	})
+
+	t.Run("negative cases", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name          string
+			args          []string
+			wantCode      int
+			wantStderrSub string
+		}{
+			{
+				name:          "non-loopback 0.0.0.0 rejected",
+				args:          []string{"--listen", "0.0.0.0:8080"},
+				wantCode:      exitUsage,
+				wantStderrSub: "invalid --listen",
+			},
+			{
+				name:          "wildcard port without host rejected",
+				args:          []string{"--listen", ":8080"},
+				wantCode:      exitUsage,
+				wantStderrSub: "explicit loopback host",
+			},
+			{
+				name:          "IPv6 wildcard rejected",
+				args:          []string{"--listen", "[::]:8080"},
+				wantCode:      exitUsage,
+				wantStderrSub: "IPv6 loopback",
+			},
+			{
+				name:          "LAN IP rejected",
+				args:          []string{"--listen", "192.168.1.5:8080"},
+				wantCode:      exitUsage,
+				wantStderrSub: "not a loopback address",
+			},
+			{
+				name:          "missing port rejected",
+				args:          []string{"--listen", "127.0.0.1"},
+				wantCode:      exitUsage,
+				wantStderrSub: "invalid --listen",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var outBuf, errBuf bytes.Buffer
+				_, code, done := parseDaemonArgs(tc.args, appIO{
+					stdin:  strings.NewReader(""),
+					stdout: &outBuf,
+					stderr: &errBuf,
+				})
+				assert.True(t, done)
+				assert.Equal(t, tc.wantCode, code)
+				assert.Empty(t, outBuf.String())
+				assert.Contains(t, errBuf.String(), tc.wantStderrSub)
+				assert.Contains(t, errBuf.String(), "--listen")
+			})
+		}
+	})
+}
+
 func TestRunDaemon(t *testing.T) {
 	t.Run("runs foreground daemon until context cancel", func(t *testing.T) {
 		runtimeDir, _ := setupIsolatedEnv(t)
@@ -1191,6 +1338,105 @@ func TestRunDaemon(t *testing.T) {
 		assert.Contains(t, errBuf.String(), "daemon stopped")
 	})
 
+	t.Run("--listen enables loopback HTTP and --listen empty disables config daemon.listen", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		// 1. --listen 127.0.0.1:0 enables loopback TCP listener, writes 0600 http.token, and never logs the token.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		var outBuf1, errBuf1 bytes.Buffer
+		var mu1 sync.Mutex
+		codeCh1 := make(chan int, 1)
+		go func() {
+			var localOut, localErr bytes.Buffer
+			code := run(ctx1, []string{"daemon", "--listen", "127.0.0.1:0"}, appIO{
+				stdin:  strings.NewReader(""),
+				stdout: &localOut,
+				stderr: &localErr,
+			})
+			mu1.Lock()
+			outBuf1.Write(localOut.Bytes())
+			errBuf1.Write(localErr.Bytes())
+			mu1.Unlock()
+			codeCh1 <- code
+		}()
+
+		client := daemon.NewClient(config.SocketPath(runtimeDir))
+		var health *daemon.HealthResponse
+		require.Eventually(t, func() bool {
+			h, err := client.Health(context.Background())
+			if err != nil || h.Status != "ok" {
+				return false
+			}
+			health = h
+			return true
+		}, 5*time.Second, 25*time.Millisecond)
+
+		require.NotNil(t, health)
+		assert.NotEmpty(t, health.HTTPListenAddr)
+		assert.Equal(t, config.HTTPTokenPath(runtimeDir), health.HTTPTokenPath)
+
+		tokBytes, err := os.ReadFile(health.HTTPTokenPath)
+		require.NoError(t, err)
+		token := strings.TrimSpace(string(tokBytes))
+		require.Len(t, token, 64)
+
+		cancel1()
+		select {
+		case code := <-codeCh1:
+			assert.Equal(t, exitOK, code)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for runDaemon --listen to exit")
+		}
+
+		_, statErr := os.Stat(health.HTTPTokenPath)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+		mu1.Lock()
+		assert.Empty(t, outBuf1.String())
+		assert.Contains(t, errBuf1.String(), health.HTTPListenAddr)
+		assert.Contains(t, errBuf1.String(), health.HTTPTokenPath)
+		assert.NotContains(t, errBuf1.String(), token)
+		mu1.Unlock()
+
+		// 2. --listen "" explicitly disables [daemon].listen configured in config.toml.
+		cfg := config.Default()
+		cfg.Daemon.Listen = "127.0.0.1:0"
+		require.NoError(t, config.Save(cfgPath, cfg))
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		codeCh2 := make(chan int, 1)
+		go func() {
+			var localOut, localErr bytes.Buffer
+			codeCh2 <- run(ctx2, []string{"daemon", "--listen", ""}, appIO{
+				stdin:  strings.NewReader(""),
+				stdout: &localOut,
+				stderr: &localErr,
+			})
+		}()
+
+		var disabledHealth *daemon.HealthResponse
+		require.Eventually(t, func() bool {
+			h, err := client.Health(context.Background())
+			if err != nil || h.Status != "ok" {
+				return false
+			}
+			disabledHealth = h
+			return true
+		}, 5*time.Second, 25*time.Millisecond)
+
+		assert.Empty(t, disabledHealth.HTTPListenAddr)
+		assert.Empty(t, disabledHealth.HTTPTokenPath)
+
+		cancel2()
+		select {
+		case code := <-codeCh2:
+			assert.Equal(t, exitOK, code)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for runDaemon --listen '' to exit")
+		}
+	})
+
 	t.Run("negative cases", func(t *testing.T) {
 		runtimeDir, cfgPath := setupIsolatedEnv(t)
 
@@ -1198,6 +1444,16 @@ func TestRunDaemon(t *testing.T) {
 		assert.Equal(t, exitUsage, code)
 		assert.Empty(t, stdout)
 		assert.Contains(t, stderr, "invalid --log-level")
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon", "--listen", "0.0.0.0:8080"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "invalid --listen")
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon", "--listen", ":8080"})
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "invalid --listen")
 
 		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon", "--unknown"})
 		assert.Equal(t, exitUsage, code)

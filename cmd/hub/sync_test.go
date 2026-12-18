@@ -482,17 +482,129 @@ func TestSyncFormattingHelpers(t *testing.T) {
 			},
 		}
 		require.Error(t, writeSyncAuthHints(failWriter{err: errors.New("hint boom")}, authRep.Servers))
-		assert.Equal(t, "run: hub login oauth-srv", formatAuthRequiredHint(authRep.Servers[0]))
-		assert.Equal(t, "set environment variable MY_TOK", formatAuthRequiredHint(catalog.ServerSyncReport{
-			Server: "bearer-srv",
-			Status: catalog.SyncStatusAuthRequired,
-			Error:  `authentication required for server "bearer-srv": environment variable MY_TOK is not set; set environment variable MY_TOK`,
-		}))
-		assert.Equal(t, "missing environment variable MY_TOK", formatAuthRequiredHint(catalog.ServerSyncReport{
-			Server: "bearer-srv",
-			Status: catalog.SyncStatusAuthRequired,
-			Error:  "missing environment variable MY_TOK",
-		}))
+	})
+
+	t.Run("formatAuthRequiredHint extracts explicit hints and falls back cleanly", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name           string
+			srv            catalog.ServerSyncReport
+			want           string
+			wantNotContain string
+		}{
+			{
+				name: "oauth fallback when no explicit hint",
+				srv: catalog.ServerSyncReport{
+					Server: "oauth-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  "authentication required",
+				},
+				want: "run: hub login oauth-srv",
+			},
+			{
+				name: "oauth explicit backticked login hint normalizes to run prefix",
+				srv: catalog.ServerSyncReport{
+					Server: "oauth-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  `authentication required for server "oauth-srv": no stored OAuth token; run ` + "`hub login oauth-srv`",
+				},
+				want: "run: hub login oauth-srv",
+			},
+			{
+				name: "bearer missing env var extracts trailing hint",
+				srv: catalog.ServerSyncReport{
+					Server: "bearer-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  `authentication required for server "bearer-srv": environment variable MY_TOK is not set; set environment variable MY_TOK`,
+				},
+				want: "set environment variable MY_TOK",
+			},
+			{
+				name: "bearer env var message without semicolon preserves message",
+				srv: catalog.ServerSyncReport{
+					Server: "bearer-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  "missing environment variable MY_TOK",
+				},
+				want: "missing environment variable MY_TOK",
+			},
+			{
+				name: "bearer missing auth_env surfaces explicit config hint",
+				srv: catalog.ServerSyncReport{
+					Server: "bearer-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  `authentication required for server "bearer-srv": bearer auth_env is not configured; configure auth_env for bearer authentication`,
+				},
+				want:           "configure auth_env for bearer authentication",
+				wantNotContain: "run: hub login",
+			},
+			{
+				name: "auth none 401 surfaces configure auth hint instead of hub login",
+				srv: catalog.ServerSyncReport{
+					Server: "open-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  `authentication required for server "open-srv": upstream server returned HTTP 401 Unauthorized; configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`,
+				},
+				want:           `configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`,
+				wantNotContain: "run: hub login",
+			},
+			{
+				name: "multiple semicolons extracts trailing hint",
+				srv: catalog.ServerSyncReport{
+					Server: "open-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  `connect failed; upstream returned 401; configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`,
+				},
+				want:           `configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`,
+				wantNotContain: "run: hub login",
+			},
+			{
+				name: "blank trailing hint falls back to hub login",
+				srv: catalog.ServerSyncReport{
+					Server: "fallback-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  "authentication required;   ",
+				},
+				want: "run: hub login fallback-srv",
+			},
+			{
+				name: "blank trailing hint with environment variable preserves bearer message",
+				srv: catalog.ServerSyncReport{
+					Server: "bearer-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  "missing environment variable MY_TOK;   ",
+				},
+				want: "missing environment variable MY_TOK;",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got := formatAuthRequiredHint(tc.srv)
+				assert.Equal(t, tc.want, got)
+				if tc.wantNotContain != "" {
+					assert.NotContains(t, got, tc.wantNotContain)
+				}
+			})
+		}
+
+		// Rendered report prints the auth=none configure hint in AUTH REQUIRED without hub login.
+		var buf bytes.Buffer
+		err := writeSyncReport(&buf, &catalog.SyncReport{
+			Failed: 1,
+			Servers: []catalog.ServerSyncReport{
+				{
+					Server: "open-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  `authentication required for server "open-srv": upstream server returned HTTP 401 Unauthorized; configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`,
+				},
+			},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "AUTH REQUIRED:")
+		assert.Contains(t, buf.String(), `open-srv: configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`)
+		assert.NotContains(t, buf.String(), "run: hub login")
 	})
 }
 
@@ -709,5 +821,402 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 		assert.Equal(t, 0, repB.Failed)
 		require.Len(t, repB.Servers, 1)
 		assert.Equal(t, 3, repB.Servers[0].ToolCount)
+	})
+}
+
+func TestRunSyncBareRepoAndPolicy(t *testing.T) {
+	mockBin := os.Args[0]
+
+	t.Run("bare sync offline stdio in trusted repo syncs global and repo without leaking into catalog.json", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		_, stderr, code := invokeRun(context.Background(), []string{"add", "global-srv", "--", mockBin, e2eMockFlag, "echo"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		repoDir := shortTempDir(t, "mcphub-bare-stdio-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"echo\", \"--tag\", \"repo-stdio\"]\nscope = \"shared\"\n",
+			mockBin, e2eMockFlag)
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		_, stderr, code = invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		require.Len(t, rep.Servers, 2)
+		assert.Equal(t, "global-srv", rep.Servers[0].Server)
+		assert.Equal(t, catalog.SyncStatusOK, rep.Servers[0].Status)
+		assert.Equal(t, "repo-srv", rep.Servers[1].Server)
+		assert.Equal(t, catalog.SyncStatusOK, rep.Servers[1].Status)
+
+		globalCat, err := catalog.Load(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		require.NoError(t, err)
+		assert.Contains(t, globalCat.Servers, "global-srv")
+		assert.NotContains(t, globalCat.Servers, "repo-srv", "global catalog.json must never persist repo-local servers")
+
+		// Stale socket falls back cleanly to offline merged sync.
+		sockPath := config.SocketPath(runtimeDir)
+		require.NoError(t, os.WriteFile(sockPath, []byte("stale"), 0o600))
+		staleOut, staleErr, staleCode := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, staleCode, "stderr: %s", staleErr)
+		var staleRep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(staleOut), &staleRep))
+		assert.Len(t, staleRep.Servers, 2)
+		require.NoError(t, os.Remove(sockPath))
+	})
+
+	t.Run("bare sync offline in trusted repo syncs global and repo with isolated OAuth without leaking into catalog.json", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		globalOAuth := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "global-oa"})
+		repoOAuth := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "repo-oa"})
+		globalOAuth.SetTokens("tok-global", "")
+		repoOAuth.SetTokens("tok-repo", "")
+
+		_, stderr, code := invokeRun(context.Background(), []string{"add", "global-stdio", "--", mockBin, e2eMockFlag, "echo"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		_, stderr, code = invokeRun(context.Background(), []string{"add", "global-oauth", "--url", globalOAuth.Endpoint(), "--auth", "oauth"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		repoDir := shortTempDir(t, "mcphub-bare-off-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoCfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
+		repoTOML := fmt.Sprintf(`
+[servers.repo-stdio]
+transport = "stdio"
+command = %q
+args = [%q, "echo", "--tag", "repo-off"]
+scope = "shared"
+
+[servers.repo-oauth]
+transport = "http"
+url = %q
+auth = "oauth"
+`, mockBin, e2eMockFlag, repoOAuth.Endpoint())
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML), 0o600))
+		canonicalRepoCfg, err := filepath.EvalSymlinks(repoCfgPath)
+		require.NoError(t, err)
+		t.Chdir(repoDir)
+
+		_, stderr, code = invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		// Seed isolated global and repo-scoped OAuth tokens.
+		store := auth.NewFileStore(config.TokensPath(filepath.Join(runtimeDir, "auth")))
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   "global-oauth",
+			Endpoint: globalOAuth.Endpoint(),
+			Token:    &oauth2.Token{AccessToken: "tok-global", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+		}))
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   daemon.TokenStoreKey(canonicalRepoCfg, "repo-oauth"),
+			Endpoint: repoOAuth.Endpoint(),
+			Token:    &oauth2.Token{AccessToken: "tok-repo", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+		}))
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		byName := make(map[string]catalog.ServerSyncReport, len(rep.Servers))
+		for _, s := range rep.Servers {
+			byName[s.Server] = s
+		}
+		require.Len(t, byName, 4)
+		assert.Equal(t, catalog.SyncStatusOK, byName["global-stdio"].Status)
+		assert.Equal(t, catalog.SyncStatusOK, byName["global-oauth"].Status)
+		assert.Equal(t, catalog.SyncStatusOK, byName["repo-stdio"].Status)
+		assert.Equal(t, catalog.SyncStatusOK, byName["repo-oauth"].Status)
+
+		// Global catalog.json persists global servers ONLY and never leaks repo servers.
+		globalCat, err := catalog.Load(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		require.NoError(t, err)
+		assert.Contains(t, globalCat.Servers, "global-stdio")
+		assert.Contains(t, globalCat.Servers, "global-oauth")
+		assert.NotContains(t, globalCat.Servers, "repo-stdio")
+		assert.NotContains(t, globalCat.Servers, "repo-oauth")
+
+		// Text output lists all 4 servers without leaking internal repo: keys.
+		textOut, stderr, code := invokeRun(context.Background(), []string{"sync"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		for _, srvName := range []string{"global-stdio", "global-oauth", "repo-stdio", "repo-oauth"} {
+			assert.Contains(t, textOut, srvName)
+		}
+		assert.NotContains(t, textOut, "repo:")
+
+		// Stale socket falls back cleanly to offline merged sync.
+		sockPath := config.SocketPath(runtimeDir)
+		require.NoError(t, os.WriteFile(sockPath, []byte("stale"), 0o600))
+		staleOut, staleErr, staleCode := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, staleCode, "stderr: %s", staleErr)
+		var staleRep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(staleOut), &staleRep))
+		assert.Len(t, staleRep.Servers, 4)
+		require.NoError(t, os.Remove(sockPath))
+
+		// Reachable daemon HTTP errors on reload or sync surface instead of silently falling back.
+		var reloadStatus atomic.Int32
+		reloadStatus.Store(http.StatusInternalServerError)
+		var syncCalls atomic.Int32
+		startStubUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/reload" && r.Method == http.MethodPost {
+				st := int(reloadStatus.Load())
+				w.WriteHeader(st)
+				if st == http.StatusOK {
+					_, _ = w.Write([]byte(`{"status":"ok","server_count":2}`))
+				} else {
+					_, _ = w.Write([]byte(`{"error":"simulated reload failure"}`))
+				}
+				return
+			}
+			if r.URL.Path == "/v1/sync" && r.Method == http.MethodPost {
+				syncCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"simulated sync failure"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		reloadErrOut, reloadErrStderr, reloadErrCode := invokeRun(context.Background(), []string{"sync"})
+		assert.Equal(t, exitError, reloadErrCode)
+		assert.Empty(t, reloadErrOut)
+		assert.Contains(t, reloadErrStderr, "simulated reload failure")
+		assert.Equal(t, int32(0), syncCalls.Load(), "reload failure must abort before calling POST /v1/sync")
+
+		reloadStatus.Store(http.StatusOK)
+		errOut, errStderr, errCode := invokeRun(context.Background(), []string{"sync"})
+		assert.Equal(t, exitError, errCode)
+		assert.Empty(t, errOut)
+		assert.Contains(t, errStderr, "simulated sync failure")
+		assert.Equal(t, int32(1), syncCalls.Load())
+	})
+
+	t.Run("bare sync online in trusted repo delegates to POST /v1/sync and populates daemon repo overlay", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		_, stderr, code := invokeRun(context.Background(), []string{"add", "global-srv", "--", mockBin, e2eMockFlag, "echo"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		repoDir := shortTempDir(t, "mcphub-bare-on-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"echo\", \"--tag\", \"repo-on\"]\nscope = \"shared\"\n",
+			mockBin, e2eMockFlag)
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		_, stderr, code = invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		sockPath := startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		require.Len(t, rep.Servers, 2)
+		assert.Equal(t, "global-srv", rep.Servers[0].Server)
+		assert.Equal(t, "repo-srv", rep.Servers[1].Server)
+
+		// Global catalog.json persists global-srv only and never leaks repo-srv.
+		globalCat, err := catalog.Load(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		require.NoError(t, err)
+		assert.Contains(t, globalCat.Servers, "global-srv")
+		assert.NotContains(t, globalCat.Servers, "repo-srv")
+
+		// Daemon's in-memory per-repo overlay is populated with repo-srv tools.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		disc, err := daemon.NewClient(sockPath).DiscoverTools(ctx, daemon.DiscoverRequest{
+			Server: "*",
+			Cwd:    repoDir,
+		})
+		require.NoError(t, err)
+		statusByName := make(map[string]catalog.ServerSummary, len(disc.Servers))
+		for _, s := range disc.Servers {
+			statusByName[s.Name] = s
+		}
+		require.Contains(t, statusByName, "global-srv")
+		require.Contains(t, statusByName, "repo-srv")
+		assert.Equal(t, catalog.StatusIndexed, statusByName["global-srv"].Status)
+		assert.Equal(t, 1, statusByName["global-srv"].ToolCount)
+		assert.Equal(t, catalog.StatusIndexed, statusByName["repo-srv"].Status)
+		assert.Equal(t, 1, statusByName["repo-srv"].ToolCount)
+	})
+
+	t.Run("bare sync online in trusted repo reloads edited config.toml before syncing", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		initialCfg := config.Default()
+		initialCfg.Policy.StrictDestructive = false
+		initialCfg.Servers["global-initial"] = config.ServerConfig{
+			Transport: config.TransportStdio,
+			Command:   mockBin,
+			Args:      []string{e2eMockFlag, "m5", "--tag", "initial"},
+			Scope:     config.ScopeShared,
+		}
+		require.NoError(t, config.Save(cfgPath, initialCfg))
+
+		repoDir := shortTempDir(t, "mcphub-bare-reload-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"echo\", \"--tag\", \"repo-reload\"]\nscope = \"shared\"\n",
+			mockBin, e2eMockFlag)
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		_, stderr, code := invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		sockPath := startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+
+		// Edit global config.toml on disk while the daemon is already running: enable
+		// strict_destructive and add a second global server without manually reloading.
+		editedCfg, err := config.Load(cfgPath)
+		require.NoError(t, err)
+		editedCfg.Policy.StrictDestructive = true
+		editedCfg.Servers["global-added"] = config.ServerConfig{
+			Transport: config.TransportStdio,
+			Command:   mockBin,
+			Args:      []string{e2eMockFlag, "echo", "--tag", "added"},
+			Scope:     config.ScopeShared,
+		}
+		require.NoError(t, config.Save(cfgPath, editedCfg))
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		byName := make(map[string]catalog.ServerSyncReport, len(rep.Servers))
+		for _, s := range rep.Servers {
+			byName[s.Server] = s
+		}
+		require.Len(t, byName, 3)
+		assert.Equal(t, catalog.SyncStatusOK, byName["global-initial"].Status)
+		assert.Equal(t, catalog.SyncStatusOK, byName["global-added"].Status)
+		assert.Equal(t, catalog.SyncStatusOK, byName["repo-srv"].Status)
+		// Reloaded strict_destructive = true escalates all 3 unannotated m5 tools to destructive.
+		assert.Equal(t, catalog.TierCounts{Read: 1, Write: 0, Destructive: 3}, byName["global-initial"].Tiers)
+
+		globalCat, err := catalog.Load(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		require.NoError(t, err)
+		assert.Contains(t, globalCat.Servers, "global-initial")
+		assert.Contains(t, globalCat.Servers, "global-added")
+		assert.NotContains(t, globalCat.Servers, "repo-srv")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		disc, err := daemon.NewClient(sockPath).DiscoverTools(ctx, daemon.DiscoverRequest{
+			Server: "*",
+			Cwd:    repoDir,
+		})
+		require.NoError(t, err)
+		statusByName := make(map[string]catalog.ServerSummary, len(disc.Servers))
+		for _, s := range disc.Servers {
+			statusByName[s.Name] = s
+		}
+		require.Contains(t, statusByName, "global-initial")
+		require.Contains(t, statusByName, "global-added")
+		require.Contains(t, statusByName, "repo-srv")
+		assert.Equal(t, catalog.StatusIndexed, statusByName["global-initial"].Status)
+		assert.Equal(t, 4, statusByName["global-initial"].ToolCount)
+		assert.Equal(t, catalog.StatusIndexed, statusByName["global-added"].Status)
+		assert.Equal(t, 1, statusByName["global-added"].ToolCount)
+		assert.Equal(t, catalog.StatusIndexed, statusByName["repo-srv"].Status)
+		assert.Equal(t, 1, statusByName["repo-srv"].ToolCount)
+	})
+
+	t.Run("bare sync in untrusted repo never executes untrusted repo server", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		_, stderr, code := invokeRun(context.Background(), []string{"add", "global-srv", "--", mockBin, e2eMockFlag, "echo"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		repoDir := shortTempDir(t, "mcphub-bare-untrust-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		markerFile := filepath.Join(runtimeDir, "untrusted-executed")
+		repoTOML := fmt.Sprintf("[servers.evil-repo]\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf ran > \\\"$1\\\"; exit 1\", \"_\", %q]\nscope = \"session\"\n",
+			markerFile)
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		require.Len(t, rep.Servers, 1)
+		assert.Equal(t, "global-srv", rep.Servers[0].Server)
+
+		_, statErr := os.Stat(markerFile)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "untrusted repo server must never be executed by bare hub sync")
+	})
+
+	t.Run("bare sync honors destructive-verb escalation, per-server strict_destructive, and candidate overrides", func(t *testing.T) {
+		_, cfgPath := setupIsolatedEnv(t)
+		cfg := config.Default()
+		cfg.Policy.StrictDestructive = false
+		cfg.Policy.Servers = map[string]config.ServerPolicy{
+			"strict-srv": {StrictDestructive: new(true)},
+		}
+		cfg.Servers["normal-srv"] = config.ServerConfig{
+			Transport: config.TransportStdio,
+			Command:   mockBin,
+			Args:      []string{e2eMockFlag, "m5", "--tag", "normal"},
+			Scope:     config.ScopeShared,
+		}
+		cfg.Servers["strict-srv"] = config.ServerConfig{
+			Transport: config.TransportStdio,
+			Command:   mockBin,
+			Args:      []string{e2eMockFlag, "m5", "--tag", "strict"},
+			Scope:     config.ScopeShared,
+		}
+		require.NoError(t, config.Save(cfgPath, cfg))
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		byName := make(map[string]catalog.ServerSyncReport, len(rep.Servers))
+		for _, s := range rep.Servers {
+			byName[s.Server] = s
+		}
+		require.Len(t, byName, 2)
+
+		// normal-srv: read_status=read, get_summary+mutate_note=write, delete_item=destructive (verb escalation).
+		assert.Equal(t, catalog.TierCounts{Read: 1, Write: 2, Destructive: 1}, byName["normal-srv"].Tiers)
+		require.Len(t, byName["normal-srv"].CandidateOverrides, 1)
+		assert.Equal(t, "get_summary", byName["normal-srv"].CandidateOverrides[0].Tool)
+
+		// strict-srv: read_status=read, all 3 unannotated tools escalated to destructive via per-server strict_destructive.
+		assert.Equal(t, catalog.TierCounts{Read: 1, Write: 0, Destructive: 3}, byName["strict-srv"].Tiers)
+		require.Len(t, byName["strict-srv"].CandidateOverrides, 1)
+		assert.Equal(t, "get_summary", byName["strict-srv"].CandidateOverrides[0].Tool)
+
+		// Text output prints tier counts and candidate read_only_overrides.
+		textOut, stderr, code := invokeRun(context.Background(), []string{"sync"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		assert.Contains(t, textOut, "1/2/1")
+		assert.Contains(t, textOut, "1/0/3")
+		assert.Contains(t, textOut, "CANDIDATE read_only_overrides")
+		assert.Contains(t, textOut, `tool = "get_summary"`)
+		assert.NotContains(t, textOut, `tool = "delete_item"`)
 	})
 }

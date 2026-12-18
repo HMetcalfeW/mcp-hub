@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1325,5 +1327,664 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+var autoDetectSeq atomic.Int64
+
+type errReadCloser struct {
+	err    error
+	closed atomic.Bool
+}
+
+func (e *errReadCloser) Read([]byte) (int, error) {
+	return 0, e.err
+}
+
+func (e *errReadCloser) Close() error {
+	e.closed.Store(true)
+	return nil
+}
+
+func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tokenURL = "https://auth.example.com/token"
+		resource = "https://mcp.example.com/mcp"
+	)
+
+	t.Run("injects resource across auth styles and omits when empty", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name         string
+			resource     string
+			authStyle    oauth2.AuthStyle
+			wantResource string
+			wantBasic    bool
+		}{
+			{
+				name:         "AuthStyleInParams injects resource",
+				resource:     resource,
+				authStyle:    oauth2.AuthStyleInParams,
+				wantResource: resource,
+			},
+			{
+				name:         "AuthStyleInHeader preserves Basic auth and injects resource",
+				resource:     "  " + resource + "  ",
+				authStyle:    oauth2.AuthStyleInHeader,
+				wantResource: resource,
+				wantBasic:    true,
+			},
+			{
+				name:         "empty resource omits resource parameter",
+				resource:     "",
+				authStyle:    oauth2.AuthStyleInParams,
+				wantResource: "",
+			},
+			{
+				name:         "whitespace-only resource omits resource parameter",
+				resource:     "   ",
+				authStyle:    oauth2.AuthStyleInParams,
+				wantResource: "",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					mu             sync.Mutex
+					gotForm        url.Values
+					gotBasicID     string
+					gotBasicSecret string
+					gotHasBasic    bool
+					gotContentLen  int64
+					gotBodyLen     int
+				)
+
+				client := &http.Client{
+					Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						rawBody, readErr := io.ReadAll(req.Body)
+						_ = req.Body.Close()
+						if readErr != nil {
+							return nil, readErr
+						}
+						parsed, parseErr := url.ParseQuery(string(rawBody))
+						if parseErr != nil {
+							return nil, parseErr
+						}
+						basicID, basicSecret, hasBasic := req.BasicAuth()
+
+						mu.Lock()
+						gotForm = parsed
+						gotBasicID = basicID
+						gotBasicSecret = basicSecret
+						gotHasBasic = hasBasic
+						gotContentLen = req.ContentLength
+						gotBodyLen = len(rawBody)
+						mu.Unlock()
+
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body: io.NopCloser(strings.NewReader(
+								`{"access_token":"rotated-access","refresh_token":"rotated-refresh","token_type":"Bearer","expires_in":3600}`,
+							)),
+						}, nil
+					}),
+				}
+
+				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+				rec := TokenRecord{
+					Server:   "linear",
+					Endpoint: resource,
+					Resource: tc.resource,
+					Token: &oauth2.Token{
+						AccessToken:  "expired",
+						RefreshToken: "old-ref",
+						TokenType:    "Bearer",
+						Expiry:       time.Now().UTC().Add(-time.Minute),
+					},
+					ClientID:     "cid-1",
+					ClientSecret: "csec-1",
+					TokenURL:     tokenURL,
+					AuthStyle:    tc.authStyle,
+				}
+				require.NoError(t, store.Put(rec))
+				stored, err := store.Get("linear")
+				require.NoError(t, err)
+
+				ts, err := NewPersistingTokenSource(store, *stored, client, nil)
+				require.NoError(t, err)
+
+				tok, err := ts.Token()
+				require.NoError(t, err)
+				assert.Equal(t, "rotated-access", tok.AccessToken)
+				assert.Equal(t, "rotated-refresh", tok.RefreshToken)
+
+				mu.Lock()
+				defer mu.Unlock()
+				assert.Equal(t, int64(gotBodyLen), gotContentLen)
+				assert.Equal(t, "refresh_token", gotForm.Get("grant_type"))
+				assert.Equal(t, "old-ref", gotForm.Get("refresh_token"))
+				if tc.wantResource == "" {
+					assert.False(t, gotForm.Has("resource"))
+				} else {
+					assert.Equal(t, tc.wantResource, gotForm.Get("resource"))
+				}
+				if tc.wantBasic {
+					assert.True(t, gotHasBasic)
+					assert.Equal(t, "cid-1", gotBasicID)
+					assert.Equal(t, "csec-1", gotBasicSecret)
+					assert.Empty(t, gotForm.Get("client_id"))
+				} else {
+					assert.False(t, gotHasBasic)
+					assert.Equal(t, "cid-1", gotForm.Get("client_id"))
+					assert.Equal(t, "csec-1", gotForm.Get("client_secret"))
+				}
+			})
+		}
+	})
+
+	t.Run("AuthStyleAutoDetect injects resource on Basic header probe and params fallback", func(t *testing.T) {
+		t.Parallel()
+		type capturedAttempt struct {
+			hasBasic bool
+			basicID  string
+			form     url.Values
+		}
+		var (
+			mu       sync.Mutex
+			attempts []capturedAttempt
+		)
+		// Unique client_id prevents x/oauth2's process-wide AuthStyleCache from
+		// skipping the Basic-auth probe across repeated test runs (-count=N).
+		clientID := "cid-autodetect-" + strconv.FormatInt(autoDetectSeq.Add(1), 10)
+
+		client := &http.Client{
+			Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rawBody, readErr := io.ReadAll(req.Body)
+				_ = req.Body.Close()
+				if readErr != nil {
+					return nil, readErr
+				}
+				parsed, parseErr := url.ParseQuery(string(rawBody))
+				if parseErr != nil {
+					return nil, parseErr
+				}
+				basicID, _, hasBasic := req.BasicAuth()
+
+				mu.Lock()
+				attempts = append(attempts, capturedAttempt{
+					hasBasic: hasBasic,
+					basicID:  basicID,
+					form:     parsed,
+				})
+				mu.Unlock()
+
+				if hasBasic {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_client"}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"access_token":"autodetect-access","refresh_token":"autodetect-refresh","token_type":"Bearer","expires_in":3600}`,
+					)),
+				}, nil
+			}),
+		}
+
+		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+			Server:   "auto-srv",
+			Endpoint: resource,
+			Resource: resource,
+			Token: &oauth2.Token{
+				AccessToken:  "expired",
+				RefreshToken: "old-ref",
+				Expiry:       time.Now().UTC().Add(-time.Minute),
+			},
+			ClientID:     clientID,
+			ClientSecret: "csec-auto",
+			TokenURL:     tokenURL,
+			AuthStyle:    oauth2.AuthStyleAutoDetect,
+		}, client, nil)
+		require.NoError(t, err)
+
+		tok, err := ts.Token()
+		require.NoError(t, err)
+		assert.Equal(t, "autodetect-access", tok.AccessToken)
+		assert.Equal(t, "autodetect-refresh", tok.RefreshToken)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, attempts, 2)
+		assert.True(t, attempts[0].hasBasic)
+		assert.Equal(t, clientID, attempts[0].basicID)
+		assert.Equal(t, resource, attempts[0].form.Get("resource"))
+		assert.False(t, attempts[1].hasBasic)
+		assert.Equal(t, clientID, attempts[1].form.Get("client_id"))
+		assert.Equal(t, "csec-auto", attempts[1].form.Get("client_secret"))
+		assert.Equal(t, resource, attempts[1].form.Get("resource"))
+	})
+
+	t.Run("invalid_target rejection maps to AuthRequiredError without wrapping RetrieveError", func(t *testing.T) {
+		t.Parallel()
+		client := &http.Client{
+			Transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_target","error_description":"resource mismatch"}`)),
+				}, nil
+			}),
+		}
+
+		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+			Server:   "target-srv",
+			Endpoint: resource,
+			Resource: "https://wrong.example.com/mcp",
+			Token: &oauth2.Token{
+				AccessToken:  "expired",
+				RefreshToken: "ref",
+				Expiry:       time.Now().UTC().Add(-time.Minute),
+			},
+			ClientID:  "cid",
+			TokenURL:  tokenURL,
+			AuthStyle: oauth2.AuthStyleInParams,
+		}, client, nil)
+		require.NoError(t, err)
+
+		_, err = ts.Token()
+		require.ErrorIs(t, err, ErrAuthRequired)
+		assert.Contains(t, err.Error(), "invalid_target")
+		var retrieveErr *oauth2.RetrieveError
+		assert.NotErrorAs(t, err, &retrieveErr)
+	})
+}
+
+func TestRefreshResourceRoundTripper(t *testing.T) {
+	t.Parallel()
+
+	const targetResource = "https://mcp.example.com/mcp"
+
+	t.Run("handles passthrough, injection, existing resource, and malformed query", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name         string
+			method       string
+			contentType  string
+			body         string
+			authHeader   string
+			wantInjected bool
+			wantResource string
+			wantRawBody  string
+		}{
+			{
+				name:        "GET request passes through untouched",
+				method:      http.MethodGet,
+				contentType: "application/x-www-form-urlencoded",
+				body:        "grant_type=refresh_token&refresh_token=r1",
+				wantRawBody: "grant_type=refresh_token&refresh_token=r1",
+			},
+			{
+				name:        "non-form POST passes through untouched",
+				method:      http.MethodPost,
+				contentType: "application/json",
+				body:        `{"grant_type":"refresh_token"}`,
+				wantRawBody: `{"grant_type":"refresh_token"}`,
+			},
+			{
+				name:        "non-refresh form POST omits resource",
+				method:      http.MethodPost,
+				contentType: "application/x-www-form-urlencoded",
+				body:        "grant_type=authorization_code&code=abc",
+				wantRawBody: "grant_type=authorization_code&code=abc",
+			},
+			{
+				name:         "refresh form POST with charset injects resource and preserves Authorization",
+				method:       http.MethodPost,
+				contentType:  "application/x-www-form-urlencoded; charset=utf-8",
+				body:         "grant_type=refresh_token&refresh_token=r1",
+				authHeader:   "Basic dXNlcjpwYXNz",
+				wantInjected: true,
+				wantResource: targetResource,
+			},
+			{
+				name:         "refresh form POST with existing resource preserves original",
+				method:       http.MethodPost,
+				contentType:  "application/x-www-form-urlencoded",
+				body:         "grant_type=refresh_token&refresh_token=r1&resource=https%3A%2F%2Fexisting.example%2Fmcp",
+				wantResource: "https://existing.example/mcp",
+				wantRawBody:  "grant_type=refresh_token&refresh_token=r1&resource=https%3A%2F%2Fexisting.example%2Fmcp",
+			},
+			{
+				name:        "malformed query string forwards original body unchanged",
+				method:      http.MethodPost,
+				contentType: "application/x-www-form-urlencoded",
+				body:        "grant_type=refresh_token&bad=%ZZ",
+				wantRawBody: "grant_type=refresh_token&bad=%ZZ",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					gotBody       string
+					gotLen        int64
+					gotAuth       string
+					gotGetBodyStr string
+				)
+				rt := &refreshResourceRoundTripper{
+					resource: targetResource,
+					base: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						data, readErr := io.ReadAll(req.Body)
+						_ = req.Body.Close()
+						if readErr != nil {
+							return nil, readErr
+						}
+						gotBody = string(data)
+						gotLen = req.ContentLength
+						gotAuth = req.Header.Get("Authorization")
+						if req.GetBody != nil {
+							rc, gbErr := req.GetBody()
+							if gbErr != nil {
+								return nil, gbErr
+							}
+							gbData, _ := io.ReadAll(rc)
+							_ = rc.Close()
+							gotGetBodyStr = string(gbData)
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("ok")),
+						}, nil
+					}),
+				}
+
+				origBody := testutil.NewTrackingReadCloser(tc.body)
+				req, err := http.NewRequestWithContext(context.Background(), tc.method, "https://auth.example.com/token", origBody)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", tc.contentType)
+				if tc.authHeader != "" {
+					req.Header.Set("Authorization", tc.authHeader)
+				}
+				if tc.wantInjected {
+					req.Header.Set("Content-Length", "1")
+				}
+
+				resp, err := rt.RoundTrip(req)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+
+				assert.True(t, origBody.Closed(), "RoundTrip must always close original req.Body")
+				assert.Equal(t, tc.authHeader, gotAuth)
+				if tc.wantRawBody != "" {
+					assert.Equal(t, tc.wantRawBody, gotBody)
+				}
+				if tc.wantInjected {
+					assert.Equal(t, int64(len(gotBody)), gotLen)
+					assert.Equal(t, gotBody, gotGetBodyStr, "GetBody must return identical re-readable body")
+					vals, parseErr := url.ParseQuery(gotBody)
+					require.NoError(t, parseErr)
+					assert.Equal(t, tc.wantResource, vals.Get("resource"))
+					assert.Equal(t, "refresh_token", vals.Get("grant_type"))
+					assert.Equal(t, "r1", vals.Get("refresh_token"))
+				}
+			})
+		}
+	})
+
+	t.Run("closes original body and fails on read error or oversized form body", func(t *testing.T) {
+		t.Parallel()
+		var baseCalled atomic.Bool
+		rt := &refreshResourceRoundTripper{
+			resource: targetResource,
+			base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+				baseCalled.Store(true)
+				return nil, errors.New("should not delegate")
+			}),
+		}
+
+		readBoom := errors.New("synthetic read error")
+		errBody := &errReadCloser{err: readBoom}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://auth.example.com/token", errBody)
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		resp, err := rt.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		require.ErrorIs(t, err, readBoom)
+		assert.True(t, errBody.closed.Load())
+		assert.False(t, baseCalled.Load())
+
+		oversized := testutil.NewTrackingReadCloser("grant_type=refresh_token&pad=" + strings.Repeat("a", maxRefreshFormBytes))
+		req2, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://auth.example.com/token", oversized)
+		require.NoError(t, err)
+		req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		resp2, err := rt.RoundTrip(req2)
+		if resp2 != nil {
+			_ = resp2.Body.Close()
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds")
+		assert.True(t, oversized.Closed())
+		assert.False(t, baseCalled.Load())
+	})
+
+	t.Run("refreshHTTPClient handles empty resource, nil client, and typed-nil transport", func(t *testing.T) {
+		t.Parallel()
+		base := &http.Client{Timeout: defaultRefreshTimeout}
+		assert.Same(t, base, refreshHTTPClient(base, ""))
+		assert.Same(t, base, refreshHTTPClient(base, "   "))
+
+		wrappedNil := refreshHTTPClient(nil, targetResource)
+		require.NotNil(t, wrappedNil)
+		rrt, ok := wrappedNil.Transport.(*refreshResourceRoundTripper)
+		require.True(t, ok)
+		assert.Equal(t, targetResource, rrt.resource)
+		assert.Same(t, http.DefaultTransport, rrt.base)
+
+		typedNilBase := &http.Client{Transport: (*http.Transport)(nil)}
+		wrappedTypedNil := refreshHTTPClient(typedNilBase, " "+targetResource+" ")
+		require.NotNil(t, wrappedTypedNil)
+		rrt2, ok := wrappedTypedNil.Transport.(*refreshResourceRoundTripper)
+		require.True(t, ok)
+		assert.Equal(t, targetResource, rrt2.resource)
+		assert.Same(t, http.DefaultTransport, rrt2.base)
+	})
+}
+
+func TestDaemonOAuthHandlerRefreshResourceWithMockOAuthServer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full Login then expired token refresh sends RFC 8707 resource and rotates tokens", func(t *testing.T) {
+		t.Parallel()
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
+		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+
+		_, err := Login(ctx, LoginOptions{
+			Server:          "github",
+			Endpoint:        mock.Endpoint(),
+			Store:           store,
+			OpenBrowser:     opener,
+			HTTPClient:      mock.Server.Client(),
+			CallbackTimeout: 5 * time.Second,
+		})
+		require.NoError(t, err)
+		cbStatus, _ := waitCB()
+		require.Equal(t, http.StatusOK, cbStatus)
+
+		rec, err := store.Get("github")
+		require.NoError(t, err)
+		require.Equal(t, mock.Endpoint(), rec.Resource)
+
+		// Force expiry to exercise DaemonOAuthHandler's refresh flow.
+		rec.Token.Expiry = time.Now().UTC().Add(-time.Minute)
+		rec.UpdatedAt = rec.UpdatedAt.Add(time.Second)
+		require.NoError(t, store.Put(*rec))
+
+		handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+			Server:     "github",
+			Endpoint:   mock.Endpoint(),
+			Store:      store,
+			HTTPClient: mock.Server.Client(),
+		})
+		t.Cleanup(handler.CloseIdleConnections)
+
+		ts, err := handler.TokenSource(ctx)
+		require.NoError(t, err)
+
+		refreshed, err := ts.Token()
+		require.NoError(t, err)
+
+		wantAccess, wantRefresh := mock.Tokens()
+		assert.Equal(t, int32(1), mock.RefreshCalls.Load())
+		assert.Equal(t, mock.Endpoint(), mock.LastRefreshParams().Get("resource"))
+		assert.Equal(t, wantAccess, refreshed.AccessToken)
+		assert.Equal(t, wantRefresh, refreshed.RefreshToken)
+
+		persisted, err := store.Get("github")
+		require.NoError(t, err)
+		assert.Equal(t, wantAccess, persisted.Token.AccessToken)
+		assert.Equal(t, wantRefresh, persisted.Token.RefreshToken)
+	})
+
+	t.Run("mismatched or missing resource rejected by MockOAuthMCPServer maps to AuthRequiredError", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name     string
+			resource string
+		}{
+			{name: "wrong resource", resource: "https://wrong.example.com/mcp"},
+			{name: "missing resource", resource: ""},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
+				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+				opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				t.Cleanup(cancel)
+
+				_, err := Login(ctx, LoginOptions{
+					Server:          "github",
+					Endpoint:        mock.Endpoint(),
+					Store:           store,
+					OpenBrowser:     opener,
+					HTTPClient:      mock.Server.Client(),
+					CallbackTimeout: 5 * time.Second,
+				})
+				require.NoError(t, err)
+				cbStatus, _ := waitCB()
+				require.Equal(t, http.StatusOK, cbStatus)
+
+				rec, err := store.Get("github")
+				require.NoError(t, err)
+				rec.Resource = tc.resource
+				rec.Token.Expiry = time.Now().UTC().Add(-time.Minute)
+				rec.UpdatedAt = rec.UpdatedAt.Add(time.Second)
+				require.NoError(t, store.Put(*rec))
+
+				handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+					Server:     "github",
+					Endpoint:   mock.Endpoint(),
+					Store:      store,
+					HTTPClient: mock.Server.Client(),
+				})
+				t.Cleanup(handler.CloseIdleConnections)
+
+				ts, err := handler.TokenSource(ctx)
+				require.NoError(t, err)
+
+				_, err = ts.Token()
+				require.ErrorIs(t, err, ErrAuthRequired)
+				assert.Contains(t, err.Error(), "invalid_target")
+				var retrieveErr *oauth2.RetrieveError
+				assert.NotErrorAs(t, err, &retrieveErr)
+				assert.Zero(t, mock.RefreshCalls.Load())
+			})
+		}
+	})
+}
+
+func TestCloneRefreshHTTPClientIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("isolates nil, zero-value, typed-nil, and caller transports from http.DefaultTransport", func(t *testing.T) {
+		t.Parallel()
+		customStd := &http.Transport{}
+		tests := []struct {
+			name        string
+			base        *http.Client
+			wantNotSame http.RoundTripper
+		}{
+			{
+				name: "nil client clones http.DefaultTransport",
+				base: nil,
+			},
+			{
+				name: "client with nil Transport clones http.DefaultTransport",
+				base: &http.Client{Timeout: 5 * time.Second},
+			},
+			{
+				name: "client with typed-nil *http.Transport clones http.DefaultTransport",
+				base: &http.Client{Transport: (*http.Transport)(nil)},
+			},
+			{
+				name:        "client with *http.Transport clones caller transport",
+				base:        &http.Client{Transport: customStd, Timeout: 5 * time.Second},
+				wantNotSame: customStd,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cloned := cloneRefreshHTTPClient(tc.base)
+				require.NotNil(t, cloned)
+				assert.Equal(t, defaultRefreshTimeout, cloned.Timeout)
+
+				tr, ok := cloned.Transport.(*http.Transport)
+				require.True(t, ok, "cloned transport must be a concrete *http.Transport")
+				require.NotNil(t, tr)
+				assert.NotSame(t, http.DefaultTransport, cloned.Transport)
+				if tc.wantNotSame != nil {
+					assert.NotSame(t, tc.wantNotSame, cloned.Transport)
+				}
+				cloned.CloseIdleConnections()
+			})
+		}
+	})
+
+	t.Run("DaemonOAuthHandler with nil HTTPClient never shares http.DefaultTransport", func(t *testing.T) {
+		t.Parallel()
+		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+			Server:   "github",
+			Endpoint: "https://mcp.example.com/mcp",
+		})
+		require.NotNil(t, h.refreshClient)
+		tr, ok := h.refreshClient.Transport.(*http.Transport)
+		require.True(t, ok)
+		require.NotNil(t, tr)
+		assert.NotSame(t, http.DefaultTransport, h.refreshClient.Transport)
+		h.CloseIdleConnections()
 	})
 }

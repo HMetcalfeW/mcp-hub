@@ -301,6 +301,49 @@ read_only_overrides = []
 		})
 	}
 
+	t.Run("allows server named daemon without triggering top-level [daemon] rejection", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), RepoConfigFileName)
+		writeRawFile(t, path, "[servers.daemon]\ncommand = \"echo\"\n")
+
+		repo, err := LoadRepoConfig(path)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"daemon"}, repo.SortedServerNames())
+	})
+
+	forbiddenDaemonCases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "daemon table with listen",
+			content: "[daemon]\nlisten = \"127.0.0.1:8765\"\n",
+		},
+		{
+			name:    "empty daemon table",
+			content: "[daemon]\n",
+		},
+		{
+			name:    "case-folded Daemon table",
+			content: "[Daemon]\nlisten = \"127.0.0.1:8765\"\n",
+		},
+		{
+			name:    "dotted daemon.listen key",
+			content: "daemon.listen = \"127.0.0.1:8765\"\n",
+		},
+	}
+
+	for _, tc := range forbiddenDaemonCases {
+		t.Run("forbids "+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), RepoConfigFileName)
+			writeRawFile(t, path, tc.content)
+
+			repo, err := LoadRepoConfig(path)
+			assert.Nil(t, repo)
+			require.ErrorIs(t, err, ErrInvalidConfig)
+			assert.NotErrorIs(t, err, ErrRepoPolicyForbidden)
+		})
+	}
+
 	t.Run("defense-in-depth validateRepoServers rejects ReadOnlyOverrides", func(t *testing.T) {
 		cfg := &Config{
 			Servers: map[string]ServerConfig{
@@ -553,6 +596,47 @@ func TestTrustStoreLifecycle(t *testing.T) {
 		assert.Empty(t, entries)
 	})
 
+	t.Run("untrust on absent store short-circuits without creating dirs or lock files", func(t *testing.T) {
+		repoCfg := filepath.Join(t.TempDir(), RepoConfigFileName)
+
+		t.Run("missing parent directory", func(t *testing.T) {
+			missingParent := filepath.Join(t.TempDir(), "missing-parent")
+			storePath := TrustedPath(filepath.Join(missingParent, "nested"))
+			store := NewTrustStore(storePath)
+
+			removed, err := store.Untrust(repoCfg)
+			require.NoError(t, err)
+			assert.False(t, removed)
+
+			_, statErr := os.Stat(missingParent)
+			require.ErrorIs(t, statErr, os.ErrNotExist)
+			_, lockErr := os.Stat(storePath + ".lock")
+			assert.ErrorIs(t, lockErr, os.ErrNotExist)
+		})
+
+		t.Run("read-only parent directory", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root bypasses directory write permissions")
+			}
+			roDir := filepath.Join(t.TempDir(), "readonly-store-dir")
+			require.NoError(t, os.Mkdir(roDir, 0o500))
+			t.Cleanup(func() {
+				_ = os.Chmod(roDir, 0o700)
+			})
+
+			storePath := TrustedPath(roDir)
+			store := NewTrustStore(storePath)
+
+			removed, err := store.Untrust(repoCfg)
+			require.NoError(t, err)
+			assert.False(t, removed)
+
+			entries, readErr := os.ReadDir(roDir)
+			require.NoError(t, readErr)
+			assert.Empty(t, entries)
+		})
+	})
+
 	t.Run("concurrent flock writes preserve all entries", func(t *testing.T) {
 		storePath := TrustedPath(filepath.Join(t.TempDir(), "concurrent"))
 		store := NewTrustStore(storePath)
@@ -680,6 +764,7 @@ func TestTrustStoreNegative(t *testing.T) {
 
 func TestMergeRepoConfig(t *testing.T) {
 	global := Default()
+	global.Daemon = DaemonConfig{Listen: "127.0.0.1:8765"}
 	global.Policy.DefaultWrite = PolicyAsk
 	global.Policy.StrictDestructive = true
 	require.NoError(t, global.AddServer("shared-name", ServerConfig{Command: "global-cmd"}))
@@ -709,6 +794,7 @@ func TestMergeRepoConfig(t *testing.T) {
 		merged := MergeRepoConfig(global, repo, TrustStatusTrusted)
 		assert.Equal(t, repo.Path, merged.RepoPath)
 		assert.Equal(t, TrustStatusTrusted, merged.TrustStatus)
+		assert.Equal(t, global.Daemon, merged.Config.Daemon)
 		assert.Equal(t, global.Policy, merged.Config.Policy)
 		assert.Equal(t, []string{"repo-a", "repo-b"}, merged.RepoServers)
 		assert.Equal(t, []string{"shared-name"}, merged.ConflictedServers)
@@ -814,7 +900,7 @@ url = "http://localhost:9000/mcp"
 		assert.Contains(t, mergedChanged.UntrustedServers, "repo-srv")
 	})
 
-	t.Run("propagates LoadRepoConfig policy error and corrupt trust store error", func(t *testing.T) {
+	t.Run("propagates LoadRepoConfig policy, daemon, and corrupt trust store errors", func(t *testing.T) {
 		policyDir := t.TempDir()
 		writeRawFile(t, filepath.Join(policyDir, RepoConfigFileName), "[policy]\n")
 		store := NewTrustStore(TrustedPath(t.TempDir()))
@@ -822,6 +908,13 @@ url = "http://localhost:9000/mcp"
 		merged, err := ResolveRepoConfig(global, policyDir, store)
 		assert.Nil(t, merged)
 		require.ErrorIs(t, err, ErrRepoPolicyForbidden)
+
+		daemonDir := t.TempDir()
+		writeRawFile(t, filepath.Join(daemonDir, RepoConfigFileName), "[daemon]\nlisten = \"127.0.0.1:8765\"\n")
+		merged, err = ResolveRepoConfig(global, daemonDir, store)
+		assert.Nil(t, merged)
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		require.NotErrorIs(t, err, ErrRepoPolicyForbidden)
 
 		validDir := t.TempDir()
 		writeRawFile(t, filepath.Join(validDir, RepoConfigFileName), "[servers.ok]\ncommand = \"echo\"\n")
@@ -888,8 +981,9 @@ func TestConfigShadowsRepoServer(t *testing.T) {
 	cfg := Default()
 	require.NoError(t, cfg.AddServer("global-srv", ServerConfig{Command: "global-bin"}))
 	cfg.Policy.Servers = map[string]ServerPolicy{
-		"policy-srv": {DefaultWrite: PolicyAllow},
-		"":           {DefaultWrite: PolicyDeny},
+		"policy-srv":  {DefaultWrite: PolicyAllow},
+		"strict-only": {StrictDestructive: new(false)},
+		"":            {DefaultWrite: PolicyDeny},
 	}
 	cfg.Policy.Tools = map[string]string{
 		"foo__bar":           PolicyAllow,
@@ -932,6 +1026,12 @@ func TestConfigShadowsRepoServer(t *testing.T) {
 			name:   "global policy.servers rule shadows absent server",
 			cfg:    cfg,
 			server: "policy-srv",
+			want:   true,
+		},
+		{
+			name:   "global policy.servers strict_destructive-only rule shadows absent server",
+			cfg:    cfg,
+			server: "strict-only",
 			want:   true,
 		},
 		{
@@ -994,7 +1094,8 @@ func TestMergeRepoConfigPolicyShadowing(t *testing.T) {
 	global := Default()
 	require.NoError(t, global.AddServer("global-srv", ServerConfig{Command: "global-bin"}))
 	global.Policy.Servers = map[string]ServerPolicy{
-		"policy-srv": {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAllow},
+		"policy-srv":  {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAllow},
+		"strict-only": {StrictDestructive: new(false)},
 	}
 	global.Policy.Tools = map[string]string{
 		"policy-tool-srv__delete_all": PolicyAllow,
@@ -1007,6 +1108,7 @@ func TestMergeRepoConfigPolicyShadowing(t *testing.T) {
 		Servers: map[string]ServerConfig{
 			"global-srv":      {Command: "repo-global-shadow"},
 			"policy-srv":      {Command: "repo-policy-srv-shadow"},
+			"strict-only":     {Command: "repo-strict-only-shadow"},
 			"policy-tool-srv": {Command: "repo-policy-tool-shadow"},
 			"fo":              {Command: "repo-fo"},
 			"foo2":            {Command: "repo-foo2"},
@@ -1014,7 +1116,7 @@ func TestMergeRepoConfigPolicyShadowing(t *testing.T) {
 		},
 	}
 
-	wantConflicted := []string{"global-srv", "policy-srv", "policy-tool-srv"}
+	wantConflicted := []string{"global-srv", "policy-srv", "policy-tool-srv", "strict-only"}
 	wantAllowed := []string{"clean-repo", "fo", "foo2"}
 
 	for _, status := range []TrustStatus{TrustStatusTrusted, TrustStatusUntrusted, TrustStatusChanged} {

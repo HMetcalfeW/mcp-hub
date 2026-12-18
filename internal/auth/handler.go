@@ -1,11 +1,15 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +21,10 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
-const defaultRefreshTimeout = 15 * time.Second
+const (
+	defaultRefreshTimeout = 15 * time.Second
+	maxRefreshFormBytes   = 1 << 20
+)
 
 // PersistingTokenSource wraps an OAuth token with mutex-serialized refresh and
 // atomic persistence back to a Store when a refresh succeeds.
@@ -109,7 +116,7 @@ func (s *PersistingTokenSource) Token() (*oauth2.Token, error) {
 func (s *PersistingTokenSource) refreshLocked() (*oauth2.Token, error) {
 	refreshCtx, cancel := context.WithTimeout(context.Background(), defaultRefreshTimeout)
 	defer cancel()
-	refreshCtx = context.WithValue(refreshCtx, oauth2.HTTPClient, s.httpClient)
+	refreshCtx = context.WithValue(refreshCtx, oauth2.HTTPClient, refreshHTTPClient(s.httpClient, s.record.Resource))
 
 	expired := cloneToken(s.current)
 	expired.AccessToken = ""
@@ -356,14 +363,105 @@ func (h *DaemonOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp 
 	)
 }
 
-func cloneRefreshHTTPClient(base *http.Client) *http.Client {
-	if base == nil {
-		return &http.Client{Timeout: defaultRefreshTimeout}
+func refreshHTTPClient(base *http.Client, resource string) *http.Client {
+	res := strings.TrimSpace(resource)
+	if res == "" {
+		return base
 	}
-	cp := *base
-	if t, ok := base.Transport.(*http.Transport); ok && t != nil {
+	var cp http.Client
+	if base != nil {
+		cp = *base
+	}
+	baseRT := cp.Transport
+	if isNilRoundTripper(baseRT) {
+		baseRT = http.DefaultTransport
+	}
+	cp.Transport = &refreshResourceRoundTripper{
+		base:     baseRT,
+		resource: res,
+	}
+	return &cp
+}
+
+// refreshResourceRoundTripper injects RFC 8707's resource parameter into
+// x/oauth2 refresh_token POST bodies because golang.org/x/oauth2 exposes no
+// AuthCodeOption hook for refresh requests.
+type refreshResourceRoundTripper struct {
+	base     http.RoundTripper
+	resource string
+}
+
+func (rt *refreshResourceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if isNilRoundTripper(base) {
+		base = http.DefaultTransport
+	}
+	if req == nil || req.Method != http.MethodPost || req.Body == nil || rt.resource == "" {
+		return base.RoundTrip(req)
+	}
+	mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/x-www-form-urlencoded" {
+		return base.RoundTrip(req)
+	}
+
+	body, readErr := io.ReadAll(io.LimitReader(req.Body, maxRefreshFormBytes+1))
+	_ = req.Body.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if int64(len(body)) > maxRefreshFormBytes {
+		return nil, fmt.Errorf("refresh form body exceeds %d bytes", maxRefreshFormBytes)
+	}
+
+	outBody := body
+	if vals, parseErr := url.ParseQuery(string(body)); parseErr == nil &&
+		vals.Get("grant_type") == "refresh_token" &&
+		vals.Get("resource") == "" {
+		vals.Set("resource", rt.resource)
+		outBody = []byte(vals.Encode())
+	}
+
+	cloned := req.Clone(req.Context())
+	cloned.Body = io.NopCloser(bytes.NewReader(outBody))
+	cloned.ContentLength = int64(len(outBody))
+	cloned.Header.Del("Content-Length")
+	cloned.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(outBody)), nil
+	}
+	return base.RoundTrip(cloned)
+}
+
+func cloneRefreshHTTPClient(base *http.Client) *http.Client {
+	return cloneIsolatedHTTPClient(base, defaultRefreshTimeout, true)
+}
+
+// cloneIsolatedHTTPClient clones any *http.Transport (falling back to a clone
+// of http.DefaultTransport when nil) so CloseIdleConnections never flushes the
+// process-wide DefaultTransport or a caller-owned transport.
+func cloneIsolatedHTTPClient(base *http.Client, timeout time.Duration, forceTimeout bool) *http.Client {
+	var cp http.Client
+	if base != nil {
+		cp = *base
+	}
+
+	if isNilRoundTripper(cp.Transport) {
+		if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+			cp.Transport = def.Clone()
+		}
+	} else if t, ok := cp.Transport.(*http.Transport); ok {
 		cp.Transport = t.Clone()
 	}
-	cp.Timeout = defaultRefreshTimeout
+
+	if forceTimeout || cp.Timeout <= 0 {
+		cp.Timeout = timeout
+	}
 	return &cp
+}
+
+func isNilRoundTripper(rt http.RoundTripper) bool {
+	if rt == nil {
+		return true
+	}
+	t, ok := rt.(*http.Transport)
+	return ok && t == nil
 }

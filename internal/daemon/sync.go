@@ -108,7 +108,7 @@ func (d *Daemon) applySyncResult(
 
 	latestGlobal := d.configSnapshot()
 	mergedGlobal := d.cloneGlobalCatalogForSync(latestGlobal, serverFilter)
-	mergedRepo := d.cloneRepoCatalogForSync(view.repoPath)
+	mergedRepo, repoPruned := d.cloneRepoCatalogForSync(view, latestGlobal, serverFilter)
 	globalCommitted, repoCommitted := d.mergeSyncedCatalogEntries(
 		view, latestGlobal, mergedGlobal, mergedRepo, syncedCat, report,
 	)
@@ -118,7 +118,7 @@ func (d *Daemon) applySyncResult(
 			return err
 		}
 	}
-	if len(repoCommitted) > 0 && view.repoPath != "" {
+	if view.repoPath != "" && (len(repoCommitted) > 0 || repoPruned) {
 		d.commitRepoSyncCatalog(view, mergedRepo, repoCommitted)
 	}
 
@@ -143,17 +143,51 @@ func (d *Daemon) cloneGlobalCatalogForSync(latestGlobal *config.Config, serverFi
 	return mergedGlobal
 }
 
-func (d *Daemon) cloneRepoCatalogForSync(repoPath string) *catalog.Catalog {
-	if repoPath == "" {
-		return nil
+func isActiveTrustedRepoServer(
+	globalCfg *config.Config,
+	repo *config.RepoConfig,
+	serverName string,
+) bool {
+	if repo == nil {
+		return false
+	}
+	if globalCfg != nil && globalCfg.ShadowsRepoServer(serverName) {
+		return false
+	}
+	_, ok := repo.Servers[serverName]
+	return ok
+}
+
+func (d *Daemon) cloneRepoCatalogForSync(
+	view effectiveView,
+	latestGlobal *config.Config,
+	serverFilter string,
+) (*catalog.Catalog, bool) {
+	if view.repoPath == "" {
+		return nil, false
 	}
 	d.catMu.RLock()
-	existingRepo := d.repoCats[repoPath]
+	existingRepo := d.repoCats[view.repoPath]
 	d.catMu.RUnlock()
-	if existingRepo != nil {
-		return existingRepo.Clone()
+	if existingRepo == nil {
+		return catalog.NewCatalog(), false
 	}
-	return catalog.NewCatalog()
+	mergedRepo := existingRepo.Clone()
+	if serverFilter != "" {
+		return mergedRepo, false
+	}
+	if latestGlobal == nil {
+		latestGlobal = d.configSnapshot()
+	}
+	trustedRepo, repoTrusted := d.loadTrustedRepo(view.repoPath)
+	pruned := false
+	for name := range mergedRepo.Servers {
+		if !repoTrusted || !isActiveTrustedRepoServer(latestGlobal, trustedRepo, name) {
+			delete(mergedRepo.Servers, name)
+			pruned = true
+		}
+	}
+	return mergedRepo, pruned
 }
 
 func (d *Daemon) mergeSyncedCatalogEntries(
@@ -205,7 +239,11 @@ func (d *Daemon) commitRepoSyncCatalog(
 	repoCommitted []catalog.ServerSyncReport,
 ) {
 	d.catMu.Lock()
-	d.repoCats[view.repoPath] = mergedRepo
+	if len(mergedRepo.Servers) == 0 {
+		delete(d.repoCats, view.repoPath)
+	} else {
+		d.repoCats[view.repoPath] = mergedRepo
+	}
 	d.catMu.Unlock()
 
 	for _, srvRep := range repoCommitted {

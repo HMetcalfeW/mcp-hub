@@ -607,3 +607,122 @@ func TestFormatManifestWithUntrusted(t *testing.T) {
 		}, ""))
 	})
 }
+
+func TestSearchStrictDestructiveAndDestructiveVerbs(t *testing.T) {
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	makeTools := func() []*mcp.Tool {
+		return []*mcp.Tool{
+			{Name: "get_item", Description: "Unannotated fetch item"},
+			{Name: "delete_item", Description: "Unannotated delete item"},
+			{
+				Name:        "remove_preview",
+				Description: "Explicitly non-destructive removal preview",
+				Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false)},
+			},
+			{
+				Name:        "list_items",
+				Description: "Annotated read-only list",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			},
+		}
+	}
+
+	buildFixture := func(policy config.PolicyConfig) (*Catalog, *config.Config) {
+		cfg := config.Default()
+		cfg.Policy = policy
+		cat := NewCatalog()
+		for _, srvName := range []string{"strict_srv", "relaxed_srv", "default_srv"} {
+			srvCfg := config.ServerConfig{Command: srvName + "-mcp"}
+			cfg.Servers[srvName] = srvCfg
+			cat.Servers[srvName] = BuildServerEntry(srvName, srvCfg, makeTools(), now)
+		}
+		return cat, cfg
+	}
+
+	tests := []struct {
+		name     string
+		policy   config.PolicyConfig
+		wantTier map[string]guard.Tier
+	}{
+		{
+			name: "global false with per-server true and false overrides",
+			policy: config.PolicyConfig{
+				StrictDestructive: false,
+				Servers: map[string]config.ServerPolicy{
+					"strict_srv":  {StrictDestructive: new(true)},
+					"relaxed_srv": {StrictDestructive: new(false)},
+				},
+			},
+			wantTier: map[string]guard.Tier{
+				"strict_srv__get_item":        guard.TierDestructive,
+				"strict_srv__delete_item":     guard.TierDestructive,
+				"strict_srv__remove_preview":  guard.TierWrite,
+				"strict_srv__list_items":      guard.TierRead,
+				"relaxed_srv__get_item":       guard.TierWrite,
+				"relaxed_srv__delete_item":    guard.TierDestructive,
+				"relaxed_srv__remove_preview": guard.TierWrite,
+				"relaxed_srv__list_items":     guard.TierRead,
+				"default_srv__get_item":       guard.TierWrite,
+				"default_srv__delete_item":    guard.TierDestructive,
+				"default_srv__remove_preview": guard.TierWrite,
+				"default_srv__list_items":     guard.TierRead,
+			},
+		},
+		{
+			name: "global true with per-server false override relaxes non-destructive verb only",
+			policy: config.PolicyConfig{
+				StrictDestructive: true,
+				Servers: map[string]config.ServerPolicy{
+					"strict_srv":  {StrictDestructive: new(true)},
+					"relaxed_srv": {StrictDestructive: new(false)},
+				},
+			},
+			wantTier: map[string]guard.Tier{
+				"strict_srv__get_item":        guard.TierDestructive,
+				"strict_srv__delete_item":     guard.TierDestructive,
+				"strict_srv__remove_preview":  guard.TierWrite,
+				"strict_srv__list_items":      guard.TierRead,
+				"relaxed_srv__get_item":       guard.TierWrite,
+				"relaxed_srv__delete_item":    guard.TierDestructive,
+				"relaxed_srv__remove_preview": guard.TierWrite,
+				"relaxed_srv__list_items":     guard.TierRead,
+				"default_srv__get_item":       guard.TierDestructive,
+				"default_srv__delete_item":    guard.TierDestructive,
+				"default_srv__remove_preview": guard.TierWrite,
+				"default_srv__list_items":     guard.TierRead,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cat, cfg := buildFixture(tc.policy)
+
+			// Verify corpus search matches (buildSearchCorpus path).
+			matchResp := Search(cat, cfg, "", SearchRequest{Limit: 50})
+			require.Len(t, matchResp.Matches, len(tc.wantTier))
+			for _, m := range matchResp.Matches {
+				want, ok := tc.wantTier[m.ID]
+				require.True(t, ok, "unexpected tool match %q", m.ID)
+				assert.Equal(t, want, m.Tier, "match tier for %s", m.ID)
+				assert.True(t, strings.HasSuffix(m.Signature, "["+string(want)+"]"), "signature for %s: %s", m.ID, m.Signature)
+			}
+
+			// Verify ID schema expansion (expandToolIDs path).
+			ids := make([]string, 0, len(tc.wantTier))
+			for id := range tc.wantTier {
+				ids = append(ids, id)
+			}
+			idResp := Search(cat, cfg, "", SearchRequest{IDs: ids})
+			assert.Empty(t, idResp.NotFound)
+			require.Len(t, idResp.Tools, len(tc.wantTier))
+			for _, td := range idResp.Tools {
+				want, ok := tc.wantTier[td.ID]
+				require.True(t, ok, "unexpected tool detail %q", td.ID)
+				assert.Equal(t, want, td.Tier, "detail tier for %s", td.ID)
+				assert.True(t, strings.HasSuffix(td.Signature, "["+string(want)+"]"), "signature for %s: %s", td.ID, td.Signature)
+			}
+		})
+	}
+}

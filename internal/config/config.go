@@ -97,16 +97,24 @@ var (
 	sha256HexPattern  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
+// DaemonConfig configures optional daemon runtime listeners.
+type DaemonConfig struct {
+	Listen string `toml:"listen,omitempty"`
+}
+
 // Config is the root mcp-hub configuration decoded from config.toml.
 type Config struct {
+	Daemon  DaemonConfig            `toml:"daemon,omitempty"`
 	Policy  PolicyConfig            `toml:"policy"`
 	Servers map[string]ServerConfig `toml:"servers"`
 }
 
-// ServerPolicy defines per-server default actions for write and destructive tools.
+// ServerPolicy defines per-server default actions for write and destructive tools,
+// and an optional strict_destructive override.
 type ServerPolicy struct {
 	DefaultWrite       string `toml:"default_write,omitempty"`
 	DefaultDestructive string `toml:"default_destructive,omitempty"`
+	StrictDestructive  *bool  `toml:"strict_destructive,omitempty"`
 }
 
 // PolicyConfig defines tool execution policy and output budget settings.
@@ -161,6 +169,17 @@ func Default() *Config {
 		Policy:  DefaultPolicy(),
 		Servers: make(map[string]ServerConfig),
 	}
+}
+
+// ValidateDaemon validates optional daemon runtime settings.
+func ValidateDaemon(d DaemonConfig) error {
+	if strings.TrimSpace(d.Listen) == "" {
+		return nil
+	}
+	if _, _, err := netutil.ValidateLoopbackListenAddr(d.Listen); err != nil {
+		return fmt.Errorf("%w: daemon.listen: %w", ErrInvalidConfig, err)
+	}
+	return nil
 }
 
 // ValidatePolicy validates global policy settings, budgets, TTL, per-server
@@ -242,12 +261,35 @@ func hasWhitespace(s string) bool {
 	return strings.IndexFunc(s, unicode.IsSpace) >= 0
 }
 
+func (sp ServerPolicy) clone() ServerPolicy {
+	out := sp
+	if sp.StrictDestructive != nil {
+		out.StrictDestructive = new(*sp.StrictDestructive)
+	}
+	return out
+}
+
 // Clone returns a deep copy of the policy configuration.
 func (p PolicyConfig) Clone() PolicyConfig {
 	out := p
-	out.Servers = maps.Clone(p.Servers)
+	if p.Servers != nil {
+		out.Servers = make(map[string]ServerPolicy, len(p.Servers))
+		for name, sp := range p.Servers {
+			out.Servers[name] = sp.clone()
+		}
+	}
 	out.Tools = maps.Clone(p.Tools)
 	return out
+}
+
+// EffectiveStrictDestructive reports whether strict_destructive classification
+// applies to serverName, preferring [policy.servers.<name>].strict_destructive
+// when explicitly set and falling back to global [policy].strict_destructive.
+func (p PolicyConfig) EffectiveStrictDestructive(serverName string) bool {
+	if sp, ok := p.Servers[serverName]; ok && sp.StrictDestructive != nil {
+		return *sp.StrictDestructive
+	}
+	return p.StrictDestructive
 }
 
 // Normalized returns a deep-copied PolicyConfig with defaults populated for
@@ -546,10 +588,13 @@ func (s ServerConfig) MatchesProfile(profile string) bool {
 	return slices.Contains(s.Profiles, profile)
 }
 
-// Validate checks policy settings and all configured servers in deterministic name order.
+// Validate checks daemon settings, policy settings, and all configured servers in deterministic name order.
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("%w: config is nil", ErrInvalidConfig)
+	}
+	if err := ValidateDaemon(c.Daemon); err != nil {
+		return err
 	}
 	if err := ValidatePolicy(c.Policy); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -606,6 +651,7 @@ func (c *Config) Clone() *Config {
 		return nil
 	}
 	out := &Config{
+		Daemon:  c.Daemon,
 		Policy:  c.Policy.Clone(),
 		Servers: make(map[string]ServerConfig, len(c.Servers)),
 	}
@@ -617,6 +663,7 @@ func (c *Config) Clone() *Config {
 
 func normalizeConfig(c *Config) *Config {
 	out := &Config{
+		Daemon:  DaemonConfig{Listen: strings.TrimSpace(c.Daemon.Listen)},
 		Policy:  c.Policy.Normalized(),
 		Servers: make(map[string]ServerConfig, len(c.Servers)),
 	}
