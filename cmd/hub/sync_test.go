@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,10 +17,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestRunSync(t *testing.T) {
@@ -466,5 +471,243 @@ func TestSyncFormattingHelpers(t *testing.T) {
 		}
 		require.Error(t, writeSyncReport(failWriter{err: errors.New("write boom")}, rep))
 		require.Error(t, writeSyncReport(failWriter{err: errors.New("write boom")}, nil))
+
+		authRep := &catalog.SyncReport{
+			Servers: []catalog.ServerSyncReport{
+				{
+					Server: "oauth-srv",
+					Status: catalog.SyncStatusAuthRequired,
+					Error:  "authentication required",
+				},
+			},
+		}
+		require.Error(t, writeSyncAuthHints(failWriter{err: errors.New("hint boom")}, authRep.Servers))
+		assert.Equal(t, "run: hub login oauth-srv", formatAuthRequiredHint(authRep.Servers[0]))
+		assert.Equal(t, "set environment variable MY_TOK", formatAuthRequiredHint(catalog.ServerSyncReport{
+			Server: "bearer-srv",
+			Status: catalog.SyncStatusAuthRequired,
+			Error:  `authentication required for server "bearer-srv": environment variable MY_TOK is not set; set environment variable MY_TOK`,
+		}))
+		assert.Equal(t, "missing environment variable MY_TOK", formatAuthRequiredHint(catalog.ServerSyncReport{
+			Server: "bearer-srv",
+			Status: catalog.SyncStatusAuthRequired,
+			Error:  "missing environment variable MY_TOK",
+		}))
+	})
+}
+
+func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
+	t.Run("syncs HTTP, SSE, Bearer, and OAuth servers with auth_required hints", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+
+		streamSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, Tag: "stream"})
+		sseSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, SSEOnly: true, Tag: "sse"})
+		bearerSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthBearer, BearerToken: "sync-bearer-tok"})
+		oauthSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth})
+
+		for _, args := range [][]string{
+			{"add", "http-open", "--url", streamSrv.Endpoint()},
+			{"add", "http-sse", "--url", sseSrv.Endpoint()},
+			{"add", "http-bearer", "--url", bearerSrv.Endpoint(), "--auth", "bearer", "--auth-env", "SYNC_BEARER_TEST_TOK"},
+			{"add", "http-oauth", "--url", oauthSrv.Endpoint(), "--auth", "oauth"},
+		} {
+			_, stderr, code := invokeRun(context.Background(), args)
+			require.Equal(t, exitOK, code, "args=%v stderr=%s", args, stderr)
+		}
+
+		// Without Bearer env var or OAuth token, sync reports auth_required with actionable hints and exits 1.
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "http-open")
+		assert.Contains(t, stdout, "http-sse")
+		assert.Contains(t, stdout, catalog.SyncStatusAuthRequired)
+		assert.Contains(t, stdout, "AUTH REQUIRED:")
+		assert.Contains(t, stdout, "http-oauth: run: hub login http-oauth")
+		assert.Contains(t, stdout, "http-bearer: set environment variable SYNC_BEARER_TEST_TOK")
+
+		// JSON output includes auth_required status for both unauthenticated servers.
+		jsonOut, _, jsonCode := invokeRun(context.Background(), []string{"sync", "--json"})
+		assert.Equal(t, exitError, jsonCode)
+		var authReport catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &authReport))
+		assert.Equal(t, 2, authReport.Failed)
+		bySrv := make(map[string]catalog.ServerSyncReport, len(authReport.Servers))
+		for _, s := range authReport.Servers {
+			bySrv[s.Server] = s
+		}
+		assert.Equal(t, catalog.SyncStatusOK, bySrv["http-open"].Status)
+		assert.Equal(t, catalog.SyncStatusOK, bySrv["http-sse"].Status)
+		assert.Equal(t, catalog.SyncStatusAuthRequired, bySrv["http-bearer"].Status)
+		assert.Equal(t, catalog.SyncStatusAuthRequired, bySrv["http-oauth"].Status)
+
+		// Authenticate Bearer (env var) + OAuth (store token matching mock server) -> full sync succeeds!
+		t.Setenv("SYNC_BEARER_TEST_TOK", "sync-bearer-tok")
+		oauthSrv.SetTokens("seeded-oauth-access-token", "")
+		store := auth.NewFileStore(config.TokensPath(filepath.Join(runtimeDir, "auth")))
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   "http-oauth",
+			Endpoint: oauthSrv.Endpoint(),
+			Token: &oauth2.Token{
+				AccessToken: "seeded-oauth-access-token",
+				TokenType:   "Bearer",
+				Expiry:      time.Now().Add(time.Hour),
+			},
+		}))
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		var okReport catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &okReport))
+		assert.Equal(t, 0, okReport.Failed)
+		require.Len(t, okReport.Servers, 4)
+		for _, s := range okReport.Servers {
+			assert.Equal(t, catalog.SyncStatusOK, s.Status)
+			assert.Equal(t, 3, s.ToolCount)
+		}
+	})
+
+	t.Run("repo-local server sync blocks untrusted, runs trusted offline and online without polluting catalog.json", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		repoHTTP := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, Tag: "repo-sync"})
+
+		repoDir := shortTempDir(t, "mcphub-sync-repo-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoCfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
+		repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"http\"\nurl = %q\n", repoHTTP.Endpoint())
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		// Untrusted repo server must be blocked with exit 1.
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "repo-srv"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "hub trust")
+
+		// Trust repo config -> offline sync succeeds without writing repo-srv into global catalog.json.
+		_, stderr, code = invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "repo-srv", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		var offlineRepoReport catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &offlineRepoReport))
+		assert.Equal(t, 0, offlineRepoReport.Failed)
+		require.Len(t, offlineRepoReport.Servers, 1)
+		assert.Equal(t, "repo-srv", offlineRepoReport.Servers[0].Server)
+		assert.Equal(t, 3, offlineRepoReport.Servers[0].ToolCount)
+
+		globalCat, err := catalog.Load(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		require.NoError(t, err)
+		assert.NotContains(t, globalCat.Servers, "repo-srv", "global catalog.json must never store repo servers")
+
+		// With running daemon -> sync delegates via POST /v1/sync and updates daemon's in-memory repo catalog.
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "repo-srv", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		var onlineRepoReport catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &onlineRepoReport))
+		assert.Equal(t, 0, onlineRepoReport.Failed)
+		require.Len(t, onlineRepoReport.Servers, 1)
+		assert.Equal(t, "repo-srv", onlineRepoReport.Servers[0].Server)
+
+		globalCat, err = catalog.Load(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		require.NoError(t, err)
+		assert.NotContains(t, globalCat.Servers, "repo-srv")
+
+		// Forbidden [policy] in .mcp-hub.toml blocks explicit non-global sync while allowing global sync.
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte("[policy]\ndefault_destructive = \"allow\"\n"), 0o600))
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "repo-srv"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, config.ErrRepoPolicyForbidden.Error())
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "no servers configured\n", stdout)
+	})
+
+	t.Run("offline repo OAuth sync uses repo-scoped token keys across two repos (R3)", func(t *testing.T) {
+		runtimeDir, _ := setupIsolatedEnv(t)
+		oauthA := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "sync-a"})
+		oauthB := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "sync-b"})
+
+		oauthA.SetTokens("tok-repo-a", "")
+		oauthB.SetTokens("tok-repo-b", "")
+
+		repoA := shortTempDir(t, "mcphub-sync-r3a-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoA, ".git"), 0o700))
+		repoACfg := filepath.Join(repoA, config.RepoConfigFileName)
+		require.NoError(t, os.WriteFile(repoACfg, []byte(fmt.Sprintf(
+			"[servers.repo-oauth]\ntransport = \"http\"\nurl = %q\nauth = \"oauth\"\n", oauthA.Endpoint(),
+		)), 0o600))
+		canonicalA, err := filepath.EvalSymlinks(repoACfg)
+		require.NoError(t, err)
+
+		repoB := shortTempDir(t, "mcphub-sync-r3b-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoB, ".git"), 0o700))
+		repoBCfg := filepath.Join(repoB, config.RepoConfigFileName)
+		require.NoError(t, os.WriteFile(repoBCfg, []byte(fmt.Sprintf(
+			"[servers.repo-oauth]\ntransport = \"http\"\nurl = %q\nauth = \"oauth\"\n", oauthB.Endpoint(),
+		)), 0o600))
+		canonicalB, err := filepath.EvalSymlinks(repoBCfg)
+		require.NoError(t, err)
+
+		_, stderr, code := invokeRun(context.Background(), []string{"trust", repoA})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		_, stderr, code = invokeRun(context.Background(), []string{"trust", repoB})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		// Before login, offline sync in Repo A reports auth_required with logical name (never internal repo: key).
+		t.Chdir(repoA)
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "repo-oauth"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, catalog.SyncStatusAuthRequired)
+		assert.Contains(t, stdout, "repo-oauth: run: hub login repo-oauth")
+		assert.NotContains(t, stdout, "repo:")
+
+		// Seed distinct repo-scoped tokens in FileStore -> both repos sync offline cleanly.
+		store := auth.NewFileStore(config.TokensPath(filepath.Join(runtimeDir, "auth")))
+		keyA := daemon.TokenStoreKey(canonicalA, "repo-oauth")
+		keyB := daemon.TokenStoreKey(canonicalB, "repo-oauth")
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   keyA,
+			Endpoint: oauthA.Endpoint(),
+			Token:    &oauth2.Token{AccessToken: "tok-repo-a", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+		}))
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   keyB,
+			Endpoint: oauthB.Endpoint(),
+			Token:    &oauth2.Token{AccessToken: "tok-repo-b", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+		}))
+
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "repo-oauth", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		var repA catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &repA))
+		assert.Equal(t, 0, repA.Failed)
+		require.Len(t, repA.Servers, 1)
+		assert.Equal(t, 3, repA.Servers[0].ToolCount)
+
+		// Delete Repo A's token -> Repo A returns auth_required while Repo B still succeeds!
+		require.NoError(t, store.Delete(keyA))
+
+		stdout, _, code = invokeRun(context.Background(), []string{"sync", "repo-oauth"})
+		assert.Equal(t, exitError, code)
+		assert.Contains(t, stdout, catalog.SyncStatusAuthRequired)
+
+		t.Chdir(repoB)
+		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "repo-oauth", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		var repB catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &repB))
+		assert.Equal(t, 0, repB.Failed)
+		require.Len(t, repB.Servers, 1)
+		assert.Equal(t, 3, repB.Servers[0].ToolCount)
 	})
 }

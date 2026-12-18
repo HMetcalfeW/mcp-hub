@@ -7,34 +7,44 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
-// Options configures Pool timeouts, logging, environment lookup, and stderr handling.
+// Options configures Pool timeouts, logging, environment lookup, HTTP/OAuth clients, and stderr handling.
 type Options struct {
-	Logger            *slog.Logger
-	ClientInfo        *mcp.Implementation               // default: {Name: "mcp-hub", Version: "dev"}
-	ConnectTimeout    time.Duration                     // default: 15s
-	ListToolsTimeout  time.Duration                     // default: 15s
-	TerminateDuration time.Duration                     // default: 3s
-	EnvLookup         func(string) (string, bool)       // default: os.LookupEnv
-	StderrWriter      func(serverName string) io.Writer // optional override; default bounded slog line writer
+	Logger              *slog.Logger
+	ClientInfo          *mcp.Implementation               // default: {Name: "mcp-hub", Version: "dev"}
+	ConnectTimeout      time.Duration                     // default: 15s
+	ListToolsTimeout    time.Duration                     // default: 15s
+	TerminateDuration   time.Duration                     // default: 3s
+	EnvLookup           func(string) (string, bool)       // default: os.LookupEnv
+	StderrWriter        func(serverName string) io.Writer // optional override; default bounded slog line writer
+	HTTPClient          *http.Client                      // optional base client (transport/TLS cloned; Timeout kept 0 for SSE)
+	TokenStore          auth.Store
+	OAuthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
 }
 
 type resolvedOptions struct {
-	logger            *slog.Logger
-	clientInfo        *mcp.Implementation
-	connectTimeout    time.Duration
-	listToolsTimeout  time.Duration
-	terminateDuration time.Duration
-	envLookup         func(string) (string, bool)
-	stderrWriter      func(serverName string) io.Writer
+	logger              *slog.Logger
+	clientInfo          *mcp.Implementation
+	connectTimeout      time.Duration
+	listToolsTimeout    time.Duration
+	terminateDuration   time.Duration
+	envLookup           func(string) (string, bool)
+	stderrWriter        func(serverName string) io.Writer
+	httpClient          *http.Client
+	tokenStore          auth.Store
+	oauthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -66,13 +76,16 @@ func resolveOptions(opts Options) resolvedOptions {
 		envLookup = os.LookupEnv
 	}
 	return resolvedOptions{
-		logger:            logger,
-		clientInfo:        clientInfo,
-		connectTimeout:    connectTimeout,
-		listToolsTimeout:  listToolsTimeout,
-		terminateDuration: terminateDuration,
-		envLookup:         envLookup,
-		stderrWriter:      opts.StderrWriter,
+		logger:              logger,
+		clientInfo:          clientInfo,
+		connectTimeout:      connectTimeout,
+		listToolsTimeout:    listToolsTimeout,
+		terminateDuration:   terminateDuration,
+		envLookup:           envLookup,
+		stderrWriter:        opts.StderrWriter,
+		httpClient:          opts.HTTPClient,
+		tokenStore:          opts.TokenStore,
+		oauthHandlerFactory: opts.OAuthHandlerFactory,
 	}
 }
 

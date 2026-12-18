@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -25,9 +27,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 const (
@@ -82,6 +87,8 @@ func runMockUpstream(mode string, extra []string) int {
 		return runRichMockUpstream(extra)
 	case "meta":
 		return runMetaMockUpstream(extra)
+	case "progress":
+		return runProgressMockUpstream(extra)
 	case "fail":
 		fmt.Fprintln(os.Stderr, "intentional upstream startup failure")
 		return 1
@@ -93,7 +100,8 @@ func runMockUpstream(mode string, extra []string) int {
 
 func runRichMockUpstream(extra []string) int {
 	tag := "default"
-	var closeDelay time.Duration
+	var closeDelay, startDelay time.Duration
+	var pidFile string
 	for i := 0; i < len(extra)-1; i++ {
 		switch extra[i] {
 		case "--tag":
@@ -102,7 +110,19 @@ func runRichMockUpstream(extra []string) int {
 			if ms, err := strconv.Atoi(extra[i+1]); err == nil && ms > 0 {
 				closeDelay = time.Duration(ms) * time.Millisecond
 			}
+		case "--start-delay-ms":
+			if ms, err := strconv.Atoi(extra[i+1]); err == nil && ms > 0 {
+				startDelay = time.Duration(ms) * time.Millisecond
+			}
+		case "--pid-file":
+			pidFile = extra[i+1]
 		}
+	}
+	if pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	}
+	if startDelay > 0 {
+		time.Sleep(startDelay)
 	}
 
 	srv := mcp.NewServer(
@@ -258,12 +278,7 @@ func runRichMockUpstream(extra []string) int {
 // 104-byte Unix domain socket sun_path limit.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "mcphub-*")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
-	})
-	return dir
+	return testutil.ShortTempDir(t, "mcphub-*")
 }
 
 func mockUpstreamConfig(scope, mode string, extraArgs ...string) config.ServerConfig {
@@ -295,6 +310,12 @@ func startTestDaemon(t *testing.T, opts Options) (string, context.CancelFunc, <-
 	}
 	if opts.CacheDir == "" {
 		opts.CacheDir = filepath.Join(opts.RuntimeDir, "cache")
+	}
+	if opts.AuthDir == "" {
+		opts.AuthDir = filepath.Join(opts.RuntimeDir, "auth")
+	}
+	if opts.TrustPath == "" {
+		opts.TrustPath = config.TrustedPath(filepath.Dir(opts.ConfigPath))
 	}
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
@@ -903,4 +924,519 @@ func decodeRichPayload(t *testing.T, res *mcp.CallToolResult) richToolPayload {
 	var payload richToolPayload
 	require.NoError(t, json.Unmarshal([]byte(tc.Text), &payload))
 	return payload
+}
+
+func runProgressMockUpstream(extra []string) int {
+	var startedFile, canceledFile string
+	for i := 0; i < len(extra)-1; i++ {
+		switch extra[i] {
+		case "--started-file":
+			startedFile = extra[i+1]
+		case "--canceled-file":
+			canceledFile = extra[i+1]
+		}
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "mock-progress", Version: "1.0.0"}, nil)
+	falseVal := false
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "emit_progress",
+		Description: "emits ordered progress notifications back to the caller",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"steps": map[string]any{"type": "integer"},
+			},
+		},
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: &falseVal,
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		steps := 3
+		var args struct {
+			Steps int `json:"steps"`
+		}
+		if len(req.Params.Arguments) > 0 && json.Unmarshal(req.Params.Arguments, &args) == nil && args.Steps > 0 {
+			steps = args.Steps
+		}
+		tok := req.Params.GetProgressToken()
+		if tok != nil {
+			for i := 1; i <= steps; i++ {
+				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+					ProgressToken: tok,
+					Progress:      float64(i),
+					Total:         float64(steps),
+					Message:       fmt.Sprintf("step-%d", i),
+				})
+				time.Sleep(10 * time.Millisecond)
+			}
+			// Give jsonrpc2's sequential notification goroutine time to deliver the final
+			// notification before the response frame unblocks CallTool and unregisters the token.
+			time.Sleep(25 * time.Millisecond)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("steps:%d", steps)}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "wait_cancel",
+		Description: "blocks until canceled by client notifications/cancelled",
+		InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: &falseVal,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if startedFile != "" {
+			_ = os.WriteFile(startedFile, []byte("started\n"), 0o600)
+		}
+		select {
+		case <-ctx.Done():
+			if canceledFile != "" {
+				_ = os.WriteFile(canceledFile, []byte("canceled\n"), 0o600)
+			}
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "timed-out"}},
+			}, nil
+		}
+	})
+
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func dialTestMCPClientWithOpts(t *testing.T, opts DialMCPOptions, clientOpts *mcp.ClientOptions) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, err := DialMCP(ctx, opts)
+	require.NoError(t, err)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, clientOpts)
+	transport := &mcp.IOTransport{
+		Reader: io.NopCloser(conn),
+		Writer: conn,
+	}
+	session, err := client.Connect(ctx, transport, nil)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
+	return session
+}
+
+func TestNormalizeProgressTokenAndSink(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		input  any
+		want   any
+		wantOK bool
+	}{
+		{name: "non-empty string", input: "tok-1", want: "tok-1", wantOK: true},
+		{name: "empty string rejected", input: "", wantOK: false},
+		{name: "int preserved", input: int(7), want: int(7), wantOK: true},
+		{name: "int32 preserved", input: int32(8), want: int32(8), wantOK: true},
+		{name: "int64 preserved", input: int64(9), want: int64(9), wantOK: true},
+		{name: "whole float64 normalized to int64", input: float64(42), want: int64(42), wantOK: true},
+		{name: "negative whole float64 normalized", input: float64(-5), want: int64(-5), wantOK: true},
+		{name: "fractional float64 rejected", input: float64(1.5), wantOK: false},
+		{name: "NaN rejected", input: math.NaN(), wantOK: false},
+		{name: "Inf rejected", input: math.Inf(1), wantOK: false},
+		{name: "overflow float64 rejected", input: float64(1 << 63), wantOK: false},
+		{name: "json.Number integer", input: json.Number("123"), want: int64(123), wantOK: true},
+		{name: "json.Number whole float", input: json.Number("12.0"), want: int64(12), wantOK: true},
+		{name: "json.Number fractional rejected", input: json.Number("12.5"), wantOK: false},
+		{name: "json.Number invalid rejected", input: json.Number("abc"), wantOK: false},
+		{name: "nil rejected", input: nil, wantOK: false},
+		{name: "bool rejected", input: true, wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := normalizeProgressToken(tc.input)
+			assert.Equal(t, tc.wantOK, ok)
+			if tc.wantOK {
+				assert.Equal(t, tc.want, got)
+			}
+		})
+	}
+
+	t.Run("progressSinkForRequest returns nil for nil/missing/invalid tokens", func(t *testing.T) {
+		t.Parallel()
+		logger := slog.New(slog.DiscardHandler)
+		assert.Nil(t, progressSinkForRequest(nil, logger))
+		assert.Nil(t, progressSinkForRequest(&mcp.CallToolRequest{}, logger))
+		assert.Nil(t, progressSinkForRequest(&mcp.CallToolRequest{
+			Params:  &mcp.CallToolParamsRaw{},
+			Session: &mcp.ServerSession{},
+		}, logger))
+
+		badParams := &mcp.CallToolParamsRaw{}
+		badParams.SetMeta(map[string]any{"progressToken": 1.25})
+		assert.Nil(t, progressSinkForRequest(&mcp.CallToolRequest{
+			Params:  badParams,
+			Session: &mcp.ServerSession{},
+		}, logger))
+	})
+}
+
+func TestPassthroughProgressAndCancellationForwarding(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	startedFile := filepath.Join(runtimeDir, "cancel-started")
+	canceledFile := filepath.Join(runtimeDir, "cancel-done")
+
+	httpSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{tag: "http-prog"})
+
+	cfg := config.Default()
+	cfg.Servers["prog"] = mockUpstreamConfig(
+		config.ScopeSession, "progress",
+		"--started-file", startedFile,
+		"--canceled-file", canceledFile,
+	)
+	cfg.Servers["rhttp"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       httpSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    "1.0.0",
+	})
+
+	var (
+		mu       sync.Mutex
+		received []*mcp.ProgressNotificationParams
+	)
+	sess := dialTestMCPClientWithOpts(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModePassthrough,
+		Version:    "1.0.0",
+	}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			mu.Lock()
+			cp := *req.Params
+			received = append(received, &cp)
+			mu.Unlock()
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	t.Run("forwards string and numeric float64->int64 progress tokens over stdio and HTTP", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			toolName string
+			token    any
+			wantTok  any
+		}{
+			{name: "stdio string token", toolName: "prog__emit_progress", token: "str-tok-1", wantTok: "str-tok-1"},
+			{name: "stdio numeric token", toolName: "prog__emit_progress", token: int64(42), wantTok: float64(42)},
+			{name: "http numeric token", toolName: "rhttp__emit_progress", token: int64(99), wantTok: float64(99)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mu.Lock()
+				received = nil
+				mu.Unlock()
+
+				params := &mcp.CallToolParams{
+					Name:      tc.toolName,
+					Arguments: map[string]any{"steps": 3},
+				}
+				params.SetProgressToken(tc.token)
+
+				res, err := sess.CallTool(ctx, params)
+				require.NoError(t, err)
+				assert.False(t, res.IsError)
+
+				require.Eventually(t, func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return len(received) == 3
+				}, 2*time.Second, 15*time.Millisecond)
+
+				mu.Lock()
+				got := slices.Clone(received)
+				mu.Unlock()
+				for i, p := range got {
+					assert.Equal(t, tc.wantTok, p.ProgressToken)
+					assert.InDelta(t, float64(i+1), p.Progress, 0.001)
+					assert.InDelta(t, 3.0, p.Total, 0.001)
+					assert.Equal(t, fmt.Sprintf("step-%d", i+1), p.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("canceling downstream callCtx sends notifications/cancelled upstream", func(t *testing.T) {
+		callCtx, cancelCall := context.WithCancel(ctx)
+		callErrCh := make(chan error, 1)
+		go func() {
+			_, err := sess.CallTool(callCtx, &mcp.CallToolParams{Name: "prog__wait_cancel"})
+			callErrCh <- err
+		}()
+
+		waitForFile(t, startedFile)
+		cancelCall()
+
+		select {
+		case err := <-callErrCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for canceled CallTool to return")
+		}
+		waitForFile(t, canceledFile)
+	})
+}
+
+func TestPassthroughHTTPAuthRequiredSessionResetAndRepoIsolation(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	authDir := filepath.Join(runtimeDir, "auth")
+	var failCalls401, resetNextCall atomic.Bool
+	streamSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:              "stream-ok",
+		requireBearer:    "valid-oauth-tok",
+		failCallsWith401: &failCalls401,
+		resetNextCall:    &resetNextCall,
+	})
+	sseSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		mode: "sse",
+		tag:  "sse-ok",
+	})
+
+	// Seed valid OAuth token so initial passthrough connect registers streamSrv's tools.
+	tokenStore := auth.NewFileStore(config.TokensPath(authDir))
+	require.NoError(t, tokenStore.Put(auth.TokenRecord{
+		Server:   "oauthsrv",
+		Endpoint: streamSrv.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "valid-oauth-tok",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}))
+
+	cfg := config.Default()
+	cfg.Servers["oauthsrv"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       streamSrv.server.URL,
+		Auth:      config.AuthOAuth,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["ssesrv"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       sseSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	// Create Repo A (trusted), Repo B (trusted, same server name "local"), and Repo C (untrusted).
+	repoA := createTestGitRepo(t, "repo-a")
+	repoACfg := writeRepoConfig(t, repoA, map[string]config.ServerConfig{
+		"local": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-a"),
+	})
+	trustRepoConfig(t, trustPath, repoACfg)
+
+	repoB := createTestGitRepo(t, "repo-b")
+	repoBCfg := writeRepoConfig(t, repoB, map[string]config.ServerConfig{
+		"local": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-b"),
+	})
+	trustRepoConfig(t, trustPath, repoBCfg)
+
+	repoC := createTestGitRepo(t, "repo-c")
+	_ = writeRepoConfig(t, repoC, map[string]config.ServerConfig{
+		"secret_repo": mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "must-never-run"),
+	})
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		AuthDir:    authDir,
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Session A in repoA sees repoA's "local" + global HTTP/SSE servers.
+	sessA := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Mode: ModePassthrough, Cwd: repoA})
+	resA := decodeRichPayload(t, mustCallTool(ctx, t, sessA, "local__valid_tool"))
+	assert.Equal(t, "repo-a", resA.Tag)
+
+	sseCall := mustCallTool(ctx, t, sessA, "ssesrv__ping")
+	assert.False(t, sseCall.IsError)
+	assert.Equal(t, "sse-ok", extractResultText(t, sseCall))
+
+	// Session B in repoB sees repoB's "local" independently (different PID & tag).
+	sessB := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Mode: ModePassthrough, Cwd: repoB})
+	resB := decodeRichPayload(t, mustCallTool(ctx, t, sessB, "local__valid_tool"))
+	assert.Equal(t, "repo-b", resB.Tag)
+	assert.NotEqual(t, resA.PID, resB.PID)
+
+	// Session C in untrusted repoC MUST NOT expose or spawn "secret_repo".
+	sessC := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Mode: ModePassthrough, Cwd: repoC})
+	listC, err := sessC.ListTools(ctx, nil)
+	require.NoError(t, err)
+	for _, tool := range listC.Tools {
+		assert.NotContains(t, tool.Name, "secret_repo__")
+		assert.NotContains(t, tool.Name, "local__")
+	}
+
+	// Runtime 401 on oauthsrv__ping returns IsError: true naming `hub login oauthsrv` and sets state: auth_required.
+	failCalls401.Store(true)
+	authRes := mustCallTool(ctx, t, sessA, "oauthsrv__ping")
+	assert.True(t, authRes.IsError)
+	assert.Contains(t, extractResultText(t, authRes), "hub login oauthsrv")
+
+	apiClient := NewClient(sockPath)
+	srvResp, err := apiClient.Servers(ctx, "")
+	require.NoError(t, err)
+	byName := make(map[string]ServerStatus, len(srvResp.Servers))
+	for _, s := range srvResp.Servers {
+		byName[s.Name] = s
+	}
+	assert.Equal(t, StateAuthRequired, byName["oauthsrv"].State)
+
+	// Clear 401 and verify post-session HTTP 404 returns IsError: true mentioning session reset without retry,
+	// and a subsequent retry on the SAME passthrough session automatically reconnects and succeeds (R2/S1).
+	failCalls401.Store(false)
+	callsBefore := streamSrv.callCount.Load()
+	resetNextCall.Store(true)
+	resetRes := mustCallTool(ctx, t, sessA, "oauthsrv__ping")
+	assert.True(t, resetRes.IsError)
+	assert.Contains(t, strings.ToLower(extractResultText(t, resetRes)), "session")
+	assert.Equal(t, callsBefore, streamSrv.callCount.Load(), "post-session 404 must not retry CallTool")
+
+	retryRes := mustCallTool(ctx, t, sessA, "oauthsrv__ping")
+	assert.False(t, retryRes.IsError, "subsequent retry after 404 reset must reconnect seamlessly")
+	assert.Equal(t, "stream-ok", extractResultText(t, retryRes))
+	assert.Equal(t, callsBefore+1, streamSrv.callCount.Load())
+
+	// Evict shared OAuth upstream via logout + reload; live passthrough session must detect dead handle,
+	// fail with actionable `hub login oauthsrv` hint, and recover once logged back in.
+	require.NoError(t, tokenStore.Delete("oauthsrv"))
+	_, err = apiClient.Reload(ctx)
+	require.NoError(t, err)
+
+	loggedOutRes := mustCallTool(ctx, t, sessA, "oauthsrv__ping")
+	assert.True(t, loggedOutRes.IsError)
+	assert.Contains(t, extractResultText(t, loggedOutRes), "hub login oauthsrv")
+
+	require.NoError(t, tokenStore.Put(auth.TokenRecord{
+		Server:   "oauthsrv",
+		Endpoint: streamSrv.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "valid-oauth-tok",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}))
+	reloginRes := mustCallTool(ctx, t, sessA, "oauthsrv__ping")
+	assert.False(t, reloginRes.IsError)
+	assert.Equal(t, "stream-ok", extractResultText(t, reloginRes))
+}
+
+func TestUntrustReloadTerminatesSessionScopeRepoUpstreams(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["global_sess"] = mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "global-alive")
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	repoDir := createTestGitRepo(t, "session-untrust")
+	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_sess": mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "repo-sess-v1"),
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Start a live passthrough session and a live meta session using session-scope repo_sess.
+	ptSess := dialTestMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModePassthrough,
+		Cwd:        repoDir,
+		Version:    "1.0.0",
+	})
+	ptRepoPayload := decodeRichPayload(t, mustCallTool(ctx, t, ptSess, "repo_sess__valid_tool"))
+	assert.Equal(t, "repo-sess-v1", ptRepoPayload.Tag)
+	ptGlobalPayload := decodeRichPayload(t, mustCallTool(ctx, t, ptSess, "global_sess__valid_tool"))
+	assert.Equal(t, "global-alive", ptGlobalPayload.Tag)
+
+	metaSess := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Cwd:        repoDir,
+		Version:    "1.0.0",
+	}, nil, nil)
+	metaCall, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "repo_sess__valid_tool"},
+	})
+	require.NoError(t, err)
+	assert.False(t, metaCall.IsError)
+	metaRepoPayload := decodeRichPayload(t, metaCall)
+	assert.NotEqual(t, ptRepoPayload.PID, metaRepoPayload.PID)
+
+	// Untrust repo and trigger POST /v1/reload: BOTH session-scope repo subprocesses must exit,
+	// while the global session-scope subprocess in ptSess remains running.
+	removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+	require.NoError(t, err)
+	assert.True(t, removed)
+
+	apiClient := NewClient(sockPath)
+	_, err = apiClient.Reload(ctx)
+	require.NoError(t, err)
+
+	waitForProcessGone(t, ptRepoPayload.PID)
+	waitForProcessGone(t, metaRepoPayload.PID)
+	require.NoError(t, syscall.Kill(ptGlobalPayload.PID, 0), "global session upstream must survive repo untrust")
+
+	// Subsequent calls on BOTH still-connected sessions must fail closed without respawning repo_sess.
+	ptAfter := mustCallTool(ctx, t, ptSess, "repo_sess__valid_tool")
+	assert.True(t, ptAfter.IsError)
+	assert.Contains(t, extractResultText(t, ptAfter), "hub trust")
+
+	ptGlobalAfter := decodeRichPayload(t, mustCallTool(ctx, t, ptSess, "global_sess__valid_tool"))
+	assert.Equal(t, ptGlobalPayload.PID, ptGlobalAfter.PID)
+
+	metaAfter, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "repo_sess__valid_tool"},
+	})
+	require.NoError(t, err)
+	assert.True(t, metaAfter.IsError)
+	assert.Contains(t, extractResultText(t, metaAfter), "hub trust")
 }

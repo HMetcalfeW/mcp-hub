@@ -122,6 +122,8 @@ func runMockServer(mode string, extra []string) int {
 	case "hang-handshake":
 		time.Sleep(30 * time.Second)
 		return 1
+	case "progress":
+		return runProgressMockServer()
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mock mode: %s\n", mode)
 		return 2
@@ -454,6 +456,119 @@ func runHangToolsMockServer(extra []string) int {
 				return nil, context.DeadlineExceeded
 			}
 			return next(ctx, method, req)
+		}
+	})
+
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+type progressCallPayload struct {
+	TokenType string `json:"token_type"`
+	Token     string `json:"token"`
+	StepsSent int    `json:"steps_sent"`
+}
+
+func runProgressMockServer() int {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "mock-progress", Version: "1.0.0"}, nil)
+	objSchema := map[string]any{"type": "object"}
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "emit_progress",
+		Description: "emits progress notifications for the caller token",
+		InputSchema: objSchema,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			Steps   int    `json:"steps"`
+			DelayMS int    `json:"delay_ms"`
+			Label   string `json:"label"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.Steps <= 0 {
+			args.Steps = 3
+		}
+		if args.Label == "" {
+			args.Label = "step"
+		}
+
+		tok := req.Params.GetProgressToken()
+		var payload progressCallPayload
+		if tok != nil {
+			payload.TokenType = fmt.Sprintf("%T", tok)
+			if s, ok := tok.(string); ok {
+				payload.Token = s
+			}
+		}
+
+		for i := 1; i <= args.Steps; i++ {
+			if tok != nil {
+				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+					ProgressToken: tok,
+					Progress:      float64(i),
+					Total:         float64(args.Steps),
+					Message:       args.Label + "-" + strconv.Itoa(i),
+				})
+				payload.StepsSent++
+			}
+			if args.DelayMS > 0 {
+				timer := time.NewTimer(time.Duration(args.DelayMS) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		// Give jsonrpc2's async notification goroutine a brief scheduling window
+		// to deliver the final notification before the tool response returns.
+		if tok != nil {
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "wait_cancel",
+		Description: "waits until context cancellation and writes marker files",
+		InputSchema: objSchema,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			StartedFile   string `json:"started_file"`
+			CancelledFile string `json:"cancelled_file"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.StartedFile != "" {
+			_ = os.WriteFile(args.StartedFile, []byte("started\n"), 0o600)
+		}
+		if tok := req.Params.GetProgressToken(); tok != nil {
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: tok,
+				Progress:      0,
+				Total:         1,
+				Message:       "waiting",
+			})
+		}
+
+		select {
+		case <-ctx.Done():
+			if args.CancelledFile != "" {
+				_ = os.WriteFile(args.CancelledFile, []byte("cancelled\n"), 0o600)
+			}
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "timed-out"}},
+			}, nil
 		}
 	})
 

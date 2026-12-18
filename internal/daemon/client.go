@@ -60,9 +60,22 @@ func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 
 // Servers calls GET /v1/servers on the daemon, optionally filtering by profile.
 func (c *Client) Servers(ctx context.Context, profile string) (*ServersResponse, error) {
+	return c.ServersForCwd(ctx, profile, "")
+}
+
+// ServersForCwd calls GET /v1/servers on the daemon, optionally filtering by profile
+// and resolving repo-local servers for cwd.
+func (c *Client) ServersForCwd(ctx context.Context, profile, cwd string) (*ServersResponse, error) {
 	path := "/v1/servers"
+	q := url.Values{}
 	if profile != "" {
-		path += "?profile=" + url.QueryEscape(profile)
+		q.Set("profile", profile)
+	}
+	if cwd != "" {
+		q.Set("cwd", cwd)
+	}
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
 	}
 	var resp ServersResponse
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {

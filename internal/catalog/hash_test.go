@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -78,9 +80,20 @@ func TestNewCatalogAndClone(t *testing.T) {
 			},
 		}
 
+		orig.Servers["authreq"] = ServerEntry{
+			Name:             "authreq",
+			StaticConfigHash: "def",
+			SyncedAt:         time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+			AuthRequired:     true,
+			LastError:        "authentication required",
+		}
+
 		cloned := orig.Clone()
 		require.NotNil(t, cloned)
 		require.Contains(t, cloned.Servers, "github")
+		require.Contains(t, cloned.Servers, "authreq")
+		assert.True(t, cloned.Servers["authreq"].AuthRequired)
+		assert.Equal(t, "authentication required", cloned.Servers["authreq"].LastError)
 
 		// Mutate every nested reference in cloned and assert orig is untouched.
 		clonedTool := cloned.Servers["github"].Tools[0].Tool
@@ -259,6 +272,97 @@ func TestStaticConfigHash(t *testing.T) {
 			ReadOnlyOverrides: []config.ReadOnlyOverride{{Tool: "get_repo", DefinitionHash: strings.Repeat("f", 64)}},
 		}
 		assert.Equal(t, baseHash, StaticConfigHash(withMetadata))
+	})
+
+	t.Run("preserves exact legacy stdio SHA-256 hash", func(t *testing.T) {
+		// Pre-Milestone 3 JSON layout for stdio omitted auth and auth_env entirely.
+		legacyJSON := `{"transport":"stdio","command":"npx","args":["-y","@modelcontextprotocol/server-github"],"url":"","env":["GITHUB_HOST","GITHUB_TOKEN"]}`
+		wantSum := sha256.Sum256([]byte(legacyJSON))
+		assert.Equal(t, hex.EncodeToString(wantSum[:]), baseHash)
+	})
+
+	t.Run("http static fields hash URL Auth AuthEnv and ignore live secrets and metadata", func(t *testing.T) {
+		httpBase := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       "https://mcp.example.com/v1",
+		}
+		httpBaseHash := StaticConfigHash(httpBase)
+		assert.Len(t, httpBaseHash, 64)
+
+		// Default empty auth on HTTP normalizes identically to explicit auth = "none".
+		explicitNone := config.ServerConfig{
+			Transport:   config.TransportHTTP,
+			URL:         "https://mcp.example.com/v1",
+			Auth:        config.AuthNone,
+			Scope:       config.ScopeSession,
+			Profiles:    []string{"work"},
+			Tags:        []string{"remote"},
+			MaxInflight: 32,
+		}
+		assert.Equal(t, httpBaseHash, StaticConfigHash(explicitNone))
+		assert.Equal(t, httpBaseHash, StaticConfigHash(httpBase.Normalized()))
+
+		// Bearer auth ignores live env var values and strips accidental "=secret" suffix.
+		bearer := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       "https://mcp.example.com/v1",
+			Auth:      config.AuthBearer,
+			AuthEnv:   "REMOTE_API_TOKEN",
+		}
+		t.Setenv("REMOTE_API_TOKEN", "live-secret-one")
+		hBearer1 := StaticConfigHash(bearer)
+		t.Setenv("REMOTE_API_TOKEN", "live-secret-two")
+		hBearer2 := StaticConfigHash(bearer)
+		assert.Equal(t, hBearer1, hBearer2)
+
+		withAccidentalSecret := bearer
+		withAccidentalSecret.AuthEnv = "REMOTE_API_TOKEN=super-secret-value"
+		assert.Equal(t, hBearer1, StaticConfigHash(withAccidentalSecret))
+
+		// Changing URL, Auth, or AuthEnv changes the HTTP hash.
+		cases := []struct {
+			name string
+			base string
+			cfg  config.ServerConfig
+		}{
+			{
+				name: "url changed",
+				base: httpBaseHash,
+				cfg: config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       "https://mcp.example.com/v2",
+				},
+			},
+			{
+				name: "auth none to oauth",
+				base: httpBaseHash,
+				cfg: config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       "https://mcp.example.com/v1",
+					Auth:      config.AuthOAuth,
+				},
+			},
+			{
+				name: "auth none to bearer",
+				base: httpBaseHash,
+				cfg:  bearer,
+			},
+			{
+				name: "auth_env changed",
+				base: hBearer1,
+				cfg: config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       "https://mcp.example.com/v1",
+					Auth:      config.AuthBearer,
+					AuthEnv:   "OTHER_API_TOKEN",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.NotEqual(t, tc.base, StaticConfigHash(tc.cfg))
+			})
+		}
 	})
 
 	t.Run("changes when static fields change", func(t *testing.T) {

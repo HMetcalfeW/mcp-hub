@@ -24,6 +24,24 @@ const (
 	// CurrentVersion is the schema version stored in catalog.json.
 	CurrentVersion = 1
 
+	// StatusIndexed indicates a server's catalog snapshot matches its static configuration without errors.
+	StatusIndexed = "indexed"
+	// StatusUnindexed indicates a server has no matching catalog snapshot for its current static configuration.
+	StatusUnindexed = "unindexed"
+	// StatusError indicates the most recent sync for a server failed with a non-auth error.
+	StatusError = "error"
+	// StatusAuthRequired indicates the server requires authentication before tools can be indexed or invoked.
+	StatusAuthRequired = "auth_required"
+	// StatusUntrusted indicates a repo-local server whose .mcp-hub.toml has not been trusted.
+	StatusUntrusted = "untrusted"
+
+	// SyncStatusOK indicates cold sync succeeded for a server.
+	SyncStatusOK = "ok"
+	// SyncStatusError indicates cold sync failed with a non-auth error.
+	SyncStatusError = "error"
+	// SyncStatusAuthRequired indicates cold sync failed because authentication is required.
+	SyncStatusAuthRequired = "auth_required"
+
 	toolIDDelimiter = "__"
 )
 
@@ -48,6 +66,7 @@ type ServerEntry struct {
 	Name             string      `json:"name"`
 	StaticConfigHash string      `json:"static_config_hash"`
 	SyncedAt         time.Time   `json:"synced_at"`
+	AuthRequired     bool        `json:"auth_required,omitempty"`
 	LastError        string      `json:"last_error,omitempty"`
 	Tools            []ToolEntry `json:"tools,omitempty"`
 }
@@ -90,7 +109,7 @@ type TierCounts struct {
 // ServerSyncReport summarizes the outcome of cold-syncing a single upstream server.
 type ServerSyncReport struct {
 	Server             string              `json:"server"`
-	Status             string              `json:"status"` // "ok" or "error"
+	Status             string              `json:"status"` // "ok", "error", or "auth_required"
 	ToolCount          int                 `json:"tool_count"`
 	Tiers              TierCounts          `json:"tiers"`
 	Added              int                 `json:"added,omitempty"`

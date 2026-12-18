@@ -1,16 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"log/slog"
-	"math"
 	"os"
-	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
 )
 
 // Load reads, decodes, normalizes, and validates a TOML configuration file.
@@ -63,25 +62,12 @@ func Save(path string, cfg *Config) error {
 		return err
 	}
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %q: %w", dir, err)
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(normalizeConfig(cfg)); err != nil {
+		return fmt.Errorf("encode config: %w", err)
 	}
-
-	normalized := normalizeConfig(cfg)
-	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp config file in %q: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-
-	if err := writeTempConfig(tmpFile, normalized); err != nil {
-		removeTempFile(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		removeTempFile(tmpPath)
-		return fmt.Errorf("rename config %q: %w", path, err)
+	if err := atomicfile.WriteFile(path, buf.Bytes()); err != nil {
+		return fmt.Errorf("write config %q: %w", path, err)
 	}
 	return nil
 }
@@ -96,9 +82,9 @@ func Update(path string, fn func(*Config) error) (*Config, error) {
 		return nil, fmt.Errorf("%w: update function is nil", ErrInvalidConfig)
 	}
 
-	unlock, err := lockConfigFile(path)
+	unlock, err := atomicfile.Lock(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lock config %q: %w", path, err)
 	}
 	defer unlock()
 
@@ -113,73 +99,4 @@ func Update(path string, fn func(*Config) error) (*Config, error) {
 		return nil, err
 	}
 	return normalizeConfig(cfg), nil
-}
-
-func writeTempConfig(f *os.File, cfg *Config) (retErr error) {
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && retErr == nil {
-			retErr = fmt.Errorf("close temp config file: %w", closeErr)
-		}
-	}()
-
-	if err := f.Chmod(0o600); err != nil {
-		return fmt.Errorf("chmod temp config file: %w", err)
-	}
-	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
-		return fmt.Errorf("encode config: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync temp config file: %w", err)
-	}
-	return nil
-}
-
-func removeTempFile(tmpPath string) {
-	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("failed to remove temp config file", "func", "config.removeTempFile", "path", tmpPath, "err", err)
-	}
-}
-
-func lockConfigFile(path string) (func(), error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create config directory %q: %w", dir, err)
-	}
-
-	lockPath := path + ".lock"
-	//nolint:gosec // G304: lockPath is a sibling of the configured mcp-hub config file
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open config lock %q: %w", lockPath, err)
-	}
-
-	rawFD := lockFile.Fd()
-	if rawFD > math.MaxInt {
-		_ = lockFile.Close()
-		return nil, fmt.Errorf("invalid lock file descriptor for %q", lockPath)
-	}
-	fd := int(rawFD)
-
-	if err := flockExclusive(fd); err != nil {
-		_ = lockFile.Close()
-		return nil, fmt.Errorf("lock config %q: %w", lockPath, err)
-	}
-
-	return func() {
-		if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
-			slog.Warn("failed to unlock config lock file", "func", "config.lockConfigFile", "path", lockPath, "err", err)
-		}
-		if err := lockFile.Close(); err != nil {
-			slog.Warn("failed to close config lock file", "func", "config.lockConfigFile", "path", lockPath, "err", err)
-		}
-	}, nil
-}
-
-func flockExclusive(fd int) error {
-	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
 }

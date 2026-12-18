@@ -9,14 +9,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 const (
-	syncStatusOK        = "ok"
-	syncStatusError     = "error"
 	syncTeardownTimeout = 5 * time.Second
 	syncMaxConcurrency  = 4
 )
@@ -37,7 +38,7 @@ func SyncServer(
 	now := time.Now().UTC()
 	logger := syncLogger(poolOpts.Logger)
 
-	if norm.Transport != config.TransportStdio {
+	if norm.Transport != config.TransportStdio && norm.Transport != config.TransportHTTP {
 		errMsg := fmt.Sprintf("unsupported transport %q", norm.Transport)
 		logger.Warn("cold sync skipped unsupported transport",
 			"func", "catalog.SyncServer",
@@ -47,37 +48,12 @@ func SyncServer(
 		return failedSyncResult(name, norm, now, errMsg)
 	}
 
-	spec := serverToUpstreamSpec(name, norm)
-	syncPool := pool.New(poolOpts)
-	defer func() {
-		// Use a fresh context so upstream process groups are still reaped when ctx cancels.
-		teardownCtx, cancel := context.WithTimeout(context.Background(), syncTeardownTimeout)
-		defer cancel()
-		if closeErr := syncPool.Close(teardownCtx); closeErr != nil {
-			logger.Warn("failed to close cold sync pool",
-				"func", "catalog.SyncServer",
-				"server", name,
-				"err", closeErr,
-			)
-		}
-	}()
-
-	sessionID := ""
-	if spec.Scope == pool.ScopeSession {
-		sessionID = "sync-" + name
-	}
-
-	upstream, err := syncPool.Acquire(ctx, sessionID, cwd, spec)
+	tools, err := introspectServerTools(ctx, name, norm, cwd, poolOpts, logger)
 	if err != nil {
-		logger.Warn("cold sync failed",
-			"func", "catalog.SyncServer",
-			"server", name,
-			"err", err,
-		)
-		return failedSyncResult(name, norm, now, err.Error())
+		return handleSyncAcquireError(logger, name, norm, now, err)
 	}
 
-	entry := BuildServerEntry(name, norm, upstream.Tools(), now)
+	entry := BuildServerEntry(name, norm, tools, now)
 	tiers, candidates := summarizeEntryTools(name, entry, policy.StrictDestructive, norm.ReadOnlyOverrides)
 	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
 
@@ -92,7 +68,7 @@ func SyncServer(
 
 	report := ServerSyncReport{
 		Server:             name,
-		Status:             syncStatusOK,
+		Status:             SyncStatusOK,
 		ToolCount:          len(entry.Tools),
 		Tiers:              tiers,
 		Added:              added,
@@ -101,6 +77,64 @@ func SyncServer(
 		CandidateOverrides: candidates,
 	}
 	return entry, report
+}
+
+func introspectServerTools(
+	ctx context.Context,
+	name string,
+	norm config.ServerConfig,
+	cwd string,
+	poolOpts pool.Options,
+	logger *slog.Logger,
+) ([]*mcp.Tool, error) {
+	spec := serverToUpstreamSpec(name, norm)
+	syncPool := pool.New(poolOpts)
+	defer func() {
+		// Use a fresh context so upstream process groups are still reaped when ctx cancels.
+		teardownCtx, cancel := context.WithTimeout(context.Background(), syncTeardownTimeout)
+		defer cancel()
+		if closeErr := syncPool.Close(teardownCtx); closeErr != nil {
+			logger.Warn("failed to close cold sync pool",
+				"func", "catalog.introspectServerTools",
+				"server", name,
+				"err", closeErr,
+			)
+		}
+	}()
+
+	sessionID := ""
+	if spec.Scope == pool.ScopeSession {
+		sessionID = "sync-" + name
+	}
+
+	upstream, err := syncPool.Acquire(ctx, sessionID, cwd, spec)
+	if err != nil {
+		return nil, err
+	}
+	return upstream.Tools(), nil
+}
+
+func handleSyncAcquireError(
+	logger *slog.Logger,
+	name string,
+	norm config.ServerConfig,
+	now time.Time,
+	err error,
+) (ServerEntry, ServerSyncReport) {
+	if errors.Is(err, auth.ErrAuthRequired) {
+		logger.Warn("cold sync requires authentication",
+			"func", "catalog.SyncServer",
+			"server", name,
+			"err", err,
+		)
+		return authRequiredSyncResult(name, norm, now, err.Error())
+	}
+	logger.Warn("cold sync failed",
+		"func", "catalog.SyncServer",
+		"server", name,
+		"err", err,
+	)
+	return failedSyncResult(name, norm, now, err.Error())
 }
 
 // SyncAll cold-syncs all configured servers (or a single server when serverFilter
@@ -142,7 +176,7 @@ func SyncAll(
 	failed := 0
 	for i, name := range targets {
 		nextCat.Servers[name] = entries[i]
-		if reports[i].Status != syncStatusOK {
+		if reports[i].Status != SyncStatusOK {
 			failed++
 		}
 	}
@@ -224,12 +258,32 @@ func runSyncBatch(
 func serverToUpstreamSpec(name string, srv config.ServerConfig) pool.UpstreamSpec {
 	return pool.UpstreamSpec{
 		Name:        name,
+		Transport:   srv.Transport,
 		Command:     srv.Command,
 		Args:        slices.Clone(srv.Args),
+		URL:         srv.URL,
+		Auth:        srv.Auth,
+		AuthEnv:     srv.AuthEnv,
 		Scope:       srv.Scope,
 		Env:         slices.Clone(srv.Env),
 		MaxInflight: srv.MaxInflight,
 	}
+}
+
+func authRequiredSyncResult(name string, srv config.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
+	entry := ServerEntry{
+		Name:             name,
+		StaticConfigHash: StaticConfigHash(srv),
+		SyncedAt:         syncedAt,
+		AuthRequired:     true,
+		LastError:        errMsg,
+	}
+	report := ServerSyncReport{
+		Server: name,
+		Status: SyncStatusAuthRequired,
+		Error:  errMsg,
+	}
+	return entry, report
 }
 
 func failedSyncResult(name string, srv config.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
@@ -241,7 +295,7 @@ func failedSyncResult(name string, srv config.ServerConfig, syncedAt time.Time, 
 	}
 	report := ServerSyncReport{
 		Server: name,
-		Status: syncStatusError,
+		Status: SyncStatusError,
 		Error:  errMsg,
 	}
 	return entry, report

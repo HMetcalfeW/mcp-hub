@@ -5,39 +5,53 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestDaemonNew(t *testing.T) {
 	t.Run("defaults resolve from env and missing config loads empty", func(t *testing.T) {
 		runtimeDir := shortTempDir(t)
 		cacheDir := filepath.Join(runtimeDir, "cache")
+		authDir := filepath.Join(runtimeDir, "auth")
 		cfgPath := filepath.Join(runtimeDir, "nonexistent.toml")
 		t.Setenv(config.EnvRuntimeDir, runtimeDir)
 		t.Setenv(config.EnvConfigPath, cfgPath)
 		t.Setenv(config.EnvCacheDir, cacheDir)
+		t.Setenv(config.EnvAuthDir, authDir)
 
 		d, err := New(Options{})
 		require.NoError(t, err)
 		assert.Equal(t, runtimeDir, d.runtimeDir)
 		assert.Equal(t, cfgPath, d.configPath)
 		assert.Equal(t, cacheDir, d.cacheDir)
+		assert.Equal(t, authDir, d.authDir)
+		assert.Equal(t, config.TrustedPath(filepath.Dir(cfgPath)), d.trustPath)
 		assert.Equal(t, "dev", d.version)
 		assert.Empty(t, d.configSnapshot().Servers)
 	})
@@ -52,6 +66,7 @@ func TestDaemonNew(t *testing.T) {
 			RuntimeDir: runtimeDir,
 			ConfigPath: cfgPath,
 			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
 		})
 		assert.ErrorIs(t, err, config.ErrInvalidConfig)
 	})
@@ -68,6 +83,7 @@ func TestDaemonNew(t *testing.T) {
 			RuntimeDir: runtimeDir,
 			ConfigPath: cfgPath,
 			CacheDir:   cacheDir,
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
 		})
 		require.NoError(t, err)
 		assert.Empty(t, d.catalogSnapshot().Servers)
@@ -99,7 +115,12 @@ func TestDaemonRunPermissionsAndConflicts(t *testing.T) {
 		assert.Equal(t, os.FileMode(0o600), sockInfo.Mode().Perm())
 
 		// Second daemon targeting the same runtimeDir fails immediately with ErrAlreadyRunning.
-		d2, err := New(Options{RuntimeDir: runtimeDir, ConfigPath: cfgPath, CacheDir: filepath.Join(runtimeDir, "cache")})
+		d2, err := New(Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+		})
 		require.NoError(t, err)
 		err = d2.Run(context.Background())
 		assert.ErrorIs(t, err, ErrAlreadyRunning)
@@ -109,7 +130,12 @@ func TestDaemonRunPermissionsAndConflicts(t *testing.T) {
 		t.Parallel()
 		runtimeDir := shortTempDir(t)
 		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
-		d, err := New(Options{RuntimeDir: runtimeDir, ConfigPath: cfgPath, CacheDir: filepath.Join(runtimeDir, "cache")})
+		d, err := New(Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+		})
 		require.NoError(t, err)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -124,7 +150,12 @@ func TestDaemonRunPermissionsAndConflicts(t *testing.T) {
 		sockDir := config.SocketPath(runtimeDir)
 		require.NoError(t, os.MkdirAll(filepath.Join(sockDir, "nested"), 0o700))
 
-		d, err := New(Options{RuntimeDir: runtimeDir, ConfigPath: cfgPath, CacheDir: filepath.Join(runtimeDir, "cache")})
+		d, err := New(Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+		})
 		require.NoError(t, err)
 		assert.Error(t, d.Run(context.Background()))
 	})
@@ -530,6 +561,7 @@ func TestDaemonHTTPServerTimeouts(t *testing.T) {
 		RuntimeDir: runtimeDir,
 		ConfigPath: cfgPath,
 		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
 		Version:    "1.0.0",
 	})
 	require.NoError(t, err)
@@ -588,6 +620,7 @@ func TestHandleMCPEdgeResponses(t *testing.T) {
 		RuntimeDir: runtimeDir,
 		ConfigPath: cfgPath,
 		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
 		Version:    "1.0.0",
 	})
 	require.NoError(t, err)
@@ -1007,6 +1040,7 @@ func TestHTTPSyncCanceledPreservesHealthyCatalog(t *testing.T) {
 		RuntimeDir: shortTempDir(t),
 		ConfigPath: cfgPath,
 		CacheDir:   cacheDir,
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
 		Version:    "2.0.0",
 	})
 	require.NoError(t, err)
@@ -1288,4 +1322,1940 @@ func TestLazySyncSingleflightReSyncsAfterConfigReload(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, catalog.StaticConfigHash(cfgV2.Servers["srv"]), srvEntry.StaticConfigHash)
 	assert.Len(t, srvEntry.Tools, 5)
+}
+
+type testHTTPMCPOptions struct {
+	mode             string // "" or "streamable", or "sse"
+	tag              string
+	requireBearer    string
+	return403        bool
+	failCallsWith401 *atomic.Bool
+	resetNextCall    *atomic.Bool
+}
+
+type testHTTPMCPServer struct {
+	server    *httptest.Server
+	callCount *atomic.Int32
+}
+
+func startTestHTTPMCPServer(t *testing.T, opts testHTTPMCPOptions) *testHTTPMCPServer {
+	t.Helper()
+	tag := opts.tag
+	if tag == "" {
+		tag = "http-ok"
+	}
+	authMode := ""
+	if opts.requireBearer != "" {
+		authMode = "bearer"
+	}
+	m := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+		AuthMode:         authMode,
+		BearerToken:      opts.requireBearer,
+		SSEOnly:          opts.mode == "sse",
+		PlainForbidden:   opts.return403,
+		Tag:              tag,
+		PingPlainTag:     true,
+		FailCallsWith401: opts.failCallsWith401,
+		ResetNextCall:    opts.resetNextCall,
+	})
+	return &testHTTPMCPServer{
+		server:    m.Server,
+		callCount: &m.ToolCalls,
+	}
+}
+
+func createTestGitRepo(t *testing.T, name string) string {
+	t.Helper()
+	dir := filepath.Join(shortTempDir(t), name)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git"), 0o700))
+	return dir
+}
+
+func writeRepoConfig(t *testing.T, repoDir string, servers map[string]config.ServerConfig) string {
+	t.Helper()
+	cfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
+	var buf bytes.Buffer
+	err := toml.NewEncoder(&buf).Encode(struct {
+		Servers map[string]config.ServerConfig `toml:"servers"`
+	}{Servers: servers})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cfgPath, buf.Bytes(), 0o600))
+	return cfgPath
+}
+
+func trustRepoConfig(t *testing.T, trustPath, repoCfgPath string) {
+	t.Helper()
+	repo, err := config.LoadRepoConfig(repoCfgPath)
+	require.NoError(t, err)
+	_, err = config.NewTrustStore(trustPath).Trust(repo.Path, repo.SHA256)
+	require.NoError(t, err)
+}
+
+func TestHTTPUpstreamsAuth401ForbiddenSessionResetAndOAuthReload(t *testing.T) {
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
+
+	var resetNext atomic.Bool
+	streamSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "stream-pong",
+		resetNextCall: &resetNext,
+	})
+	sseSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		mode: "sse",
+		tag:  "sse-pong",
+	})
+	bearerSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "bearer-pong",
+		requireBearer: "secret-bearer-token",
+	})
+	oauthSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "oauth-pong",
+		requireBearer: "secret-oauth-token",
+	})
+	forbSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		return403: true,
+	})
+
+	const bearerEnvVar = "TEST_MCP_HUB_DAEMON_BEARER"
+	t.Setenv(bearerEnvVar, "")
+
+	cfg := config.Default()
+	cfg.Servers["stream"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       streamSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["sse"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       sseSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["bearer"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       bearerSrv.server.URL,
+		Auth:      config.AuthBearer,
+		AuthEnv:   bearerEnvVar,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["oauth"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       oauthSrv.server.URL,
+		Auth:      config.AuthOAuth,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["forb"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       forbSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		AuthDir:    authDir,
+		Version:    "1.0.0",
+	})
+
+	client := NewClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	// 1. Streamable HTTP and legacy SSE fallback succeed through POST /v1/tools/call.
+	streamResp, err := client.CallTool(ctx, ToolCallRequest{ID: "stream__ping"})
+	require.NoError(t, err)
+	assert.False(t, streamResp.IsError)
+	assert.Contains(t, fmt.Sprint(streamResp.Content), "stream-pong")
+
+	sseResp, err := client.CallTool(ctx, ToolCallRequest{ID: "sse__ping"})
+	require.NoError(t, err)
+	assert.False(t, sseResp.IsError)
+	assert.Contains(t, fmt.Sprint(sseResp.Content), "sse-pong")
+
+	// 2. Post-session HTTP 404 (with JSON-RPC error body) returns 502 without retrying,
+	//    and the next CallTool reconnects cleanly.
+	callsBeforeReset := streamSrv.callCount.Load()
+	resetNext.Store(true)
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "stream__ping"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "502")
+	assert.Contains(t, strings.ToLower(err.Error()), "session")
+	assert.Equal(t, callsBeforeReset, streamSrv.callCount.Load(), "must not retry CallTool on session 404")
+
+	reconnectResp, err := client.CallTool(ctx, ToolCallRequest{ID: "stream__ping"})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(reconnectResp.Content), "stream-pong")
+
+	// 3. Unauthenticated OAuth & Bearer return HTTP 401 with actionable hints; 403 returns HTTP 403.
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "oauth__ping"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+	assert.Contains(t, err.Error(), "hub login oauth")
+
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "bearer__ping"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+	assert.Contains(t, err.Error(), bearerEnvVar)
+
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "forb__ping"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+
+	// Verify /v1/servers reports auth_required, url, auth, and source="global".
+	srvs, err := client.Servers(ctx, "")
+	require.NoError(t, err)
+	byName := make(map[string]ServerStatus, len(srvs.Servers))
+	for _, s := range srvs.Servers {
+		byName[s.Name] = s
+	}
+	assert.Equal(t, StateAuthRequired, byName["oauth"].State)
+	assert.Equal(t, oauthSrv.server.URL, byName["oauth"].URL)
+	assert.Equal(t, config.AuthOAuth, byName["oauth"].Auth)
+	assert.Equal(t, "global", byName["oauth"].Source)
+	assert.Equal(t, StateAuthRequired, byName["bearer"].State)
+
+	// 4. Setting bearer env var recovers bearer server immediately.
+	t.Setenv(bearerEnvVar, "secret-bearer-token")
+	bearerResp, err := client.CallTool(ctx, ToolCallRequest{ID: "bearer__ping"})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(bearerResp.Content), "bearer-pong")
+
+	// 5. Simulate `hub login oauth` -> POST /v1/reload clears auth_required error + catalog entry.
+	tokenStore := auth.NewFileStore(config.TokensPath(authDir))
+	require.NoError(t, tokenStore.Put(auth.TokenRecord{
+		Server:   "oauth",
+		Endpoint: oauthSrv.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "secret-oauth-token",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}))
+
+	_, err = client.Reload(ctx)
+	require.NoError(t, err)
+
+	srvsAfterLogin, err := client.Servers(ctx, "")
+	require.NoError(t, err)
+	byNameLogin := make(map[string]ServerStatus, len(srvsAfterLogin.Servers))
+	for _, s := range srvsAfterLogin.Servers {
+		byNameLogin[s.Name] = s
+	}
+	assert.Equal(t, stateIdle, byNameLogin["oauth"].State)
+	assert.Empty(t, byNameLogin["oauth"].LastError)
+
+	// OAuth tool call now succeeds and keeps shared connection running.
+	oauthResp, err := client.CallTool(ctx, ToolCallRequest{ID: "oauth__ping"})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(oauthResp.Content), "oauth-pong")
+
+	srvsRunning, err := client.Servers(ctx, "")
+	require.NoError(t, err)
+	for _, s := range srvsRunning.Servers {
+		if s.Name == "oauth" {
+			assert.Equal(t, "running", s.State)
+		}
+	}
+
+	// 6. Simulate `hub logout oauth` -> POST /v1/reload evicts running shared OAuth upstream.
+	require.NoError(t, tokenStore.Delete("oauth"))
+	reloadLogout, err := client.Reload(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, reloadLogout.EvictedShared, "oauth")
+
+	srvsAfterLogout, err := client.Servers(ctx, "")
+	require.NoError(t, err)
+	for _, s := range srvsAfterLogout.Servers {
+		if s.Name == "oauth" {
+			assert.Equal(t, stateIdle, s.State)
+		}
+	}
+
+	// Subsequent call fails with 401 again because the shared connection was evicted.
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "oauth__ping"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+}
+
+func TestRepoLocalIsolationTrustReloadAndSecurityBoundaries(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
+
+	cfg := config.Default()
+	cfg.Servers["global_srv"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "global-wins")
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	// Repo A (trusted): defines shared "local" (tag repo-a-v1).
+	repoA := createTestGitRepo(t, "iso-a")
+	repoACfg := writeRepoConfig(t, repoA, map[string]config.ServerConfig{
+		"local": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-a-v1"),
+	})
+	trustRepoConfig(t, trustPath, repoACfg)
+
+	// Repo B (trusted): also defines shared "local" (tag repo-b-v1) to verify cross-repo isolation.
+	repoB := createTestGitRepo(t, "iso-b")
+	repoBCfg := writeRepoConfig(t, repoB, map[string]config.ServerConfig{
+		"local": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-b-v1"),
+	})
+	trustRepoConfig(t, trustPath, repoBCfg)
+
+	// Repo C (untrusted): must never spawn or connect.
+	repoC := createTestGitRepo(t, "iso-c")
+	_ = writeRepoConfig(t, repoC, map[string]config.ServerConfig{
+		"untrusted_srv": mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "never-run"),
+	})
+
+	// Repo D (forbidden [policy]): must be ignored while global servers keep working.
+	repoD := createTestGitRepo(t, "iso-d")
+	require.NoError(t, os.WriteFile(filepath.Join(repoD, config.RepoConfigFileName), []byte(`
+[policy]
+default_destructive = "allow"
+
+[servers.evil]
+transport = "stdio"
+command = "/bin/echo"
+`), 0o600))
+
+	// Repo E (trusted, collides with global_srv name): global_srv must win collision.
+	repoE := createTestGitRepo(t, "iso-e")
+	repoECfg := writeRepoConfig(t, repoE, map[string]config.ServerConfig{
+		"global_srv": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-shadow-attempt"),
+	})
+	trustRepoConfig(t, trustPath, repoECfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		AuthDir:    authDir,
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+	})
+
+	client := NewClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Call "local__valid_tool" in Repo A vs Repo B: distinct PIDs and tags, zero collision.
+	callA, err := client.CallTool(ctx, ToolCallRequest{ID: "local__valid_tool", Cwd: repoA})
+	require.NoError(t, err)
+	payloadA := decodeHTTPRichPayload(t, callA)
+	assert.Equal(t, "repo-a-v1", payloadA.Tag)
+
+	callB, err := client.CallTool(ctx, ToolCallRequest{ID: "local__valid_tool", Cwd: repoB})
+	require.NoError(t, err)
+	payloadB := decodeHTTPRichPayload(t, callB)
+	assert.Equal(t, "repo-b-v1", payloadB.Tag)
+	assert.NotEqual(t, payloadA.PID, payloadB.PID)
+
+	// 2. Sync Repo A server explicitly: succeeds while keeping global catalog.json free of repo servers.
+	syncA, err := client.Sync(ctx, SyncRequest{Server: "local", Cwd: repoA})
+	require.NoError(t, err)
+	require.Len(t, syncA.Servers, 1)
+	assert.Equal(t, catalog.SyncStatusOK, syncA.Servers[0].Status)
+
+	diskCat, err := catalog.Load(config.CatalogPath(cacheDir))
+	require.NoError(t, err)
+	assert.NotContains(t, diskCat.Servers, "local", "repo servers must never pollute global catalog.json")
+
+	// 3. Global view (no cwd) does not see repo servers.
+	globalSrvs, err := client.Servers(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, globalSrvs.Servers, 1)
+	assert.Equal(t, "global_srv", globalSrvs.Servers[0].Name)
+
+	// 4. Untrusted Repo C: state="untrusted", 403 on CallTool and Sync.
+	srvsC, err := client.ServersForCwd(ctx, "", repoC)
+	require.NoError(t, err)
+	var foundUntrusted bool
+	for _, s := range srvsC.Servers {
+		if s.Name == "untrusted_srv" {
+			foundUntrusted = true
+			assert.Equal(t, StateUntrusted, s.State)
+			assert.Equal(t, "repo", s.Source)
+		}
+	}
+	assert.True(t, foundUntrusted)
+
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "untrusted_srv__valid_tool", Cwd: repoC})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+
+	_, err = client.Sync(ctx, SyncRequest{Server: "untrusted_srv", Cwd: repoC})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+
+	// 5. Forbidden [policy] Repo D: ignored cleanly while global_srv remains usable.
+	srvsD, err := client.ServersForCwd(ctx, "", repoD)
+	require.NoError(t, err)
+	require.Len(t, srvsD.Servers, 1)
+	assert.Equal(t, "global_srv", srvsD.Servers[0].Name)
+
+	// 6. Colliding Repo E: global_srv wins (tag == "global-wins", never shadowed).
+	callE, err := client.CallTool(ctx, ToolCallRequest{ID: "global_srv__valid_tool", Cwd: repoE})
+	require.NoError(t, err)
+	assert.Equal(t, "global-wins", decodeHTTPRichPayload(t, callE).Tag)
+
+	// 7. Tamper Repo A .mcp-hub.toml -> reverts to untrusted; POST /v1/reload evicts Repo A ONLY!
+	require.NoError(t, os.WriteFile(repoACfg, []byte("# tampered\n"+mustReadFile(t, repoACfg)), 0o600))
+	srvsATampered, err := client.ServersForCwd(ctx, "", repoA)
+	require.NoError(t, err)
+	for _, s := range srvsATampered.Servers {
+		if s.Name == "local" {
+			assert.Equal(t, StateUntrusted, s.State)
+			assert.Contains(t, s.LastError, "changed")
+		}
+	}
+
+	reloadTamper, err := client.Reload(ctx)
+	require.NoError(t, err)
+	assert.NotEmpty(t, reloadTamper.EvictedShared)
+	waitForProcessGone(t, payloadA.PID)
+	require.NoError(t, syscall.Kill(payloadB.PID, 0), "Repo B shared upstream must stay alive when Repo A is tampered")
+
+	// 8. Re-trust modified Repo A with v2 spec, spawn it, then modify & re-trust to v3 -> reload evicts v2.
+	_ = writeRepoConfig(t, repoA, map[string]config.ServerConfig{
+		"local": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-a-v2"),
+	})
+	trustRepoConfig(t, trustPath, repoACfg)
+	callAV2, err := client.CallTool(ctx, ToolCallRequest{ID: "local__valid_tool", Cwd: repoA})
+	require.NoError(t, err)
+	payloadAV2 := decodeHTTPRichPayload(t, callAV2)
+	assert.Equal(t, "repo-a-v2", payloadAV2.Tag)
+
+	_ = writeRepoConfig(t, repoA, map[string]config.ServerConfig{
+		"local": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "repo-a-v3"),
+	})
+	trustRepoConfig(t, trustPath, repoACfg)
+	_, err = client.Reload(ctx)
+	require.NoError(t, err)
+	waitForProcessGone(t, payloadAV2.PID)
+
+	// 9. Untrust Repo B + POST /v1/reload -> evicts Repo B shared upstream.
+	removed, err := config.NewTrustStore(trustPath).Untrust(repoBCfg)
+	require.NoError(t, err)
+	assert.True(t, removed)
+	_, err = client.Reload(ctx)
+	require.NoError(t, err)
+	waitForProcessGone(t, payloadB.PID)
+}
+
+func decodeHTTPRichPayload(t *testing.T, resp *ToolCallResponse) richToolPayload {
+	t.Helper()
+	require.NotNil(t, resp)
+	require.NotEmpty(t, resp.Content)
+	blk, ok := resp.Content[0].(map[string]any)
+	require.True(t, ok)
+	txt, ok := blk["text"].(string)
+	require.True(t, ok)
+	var payload richToolPayload
+	require.NoError(t, json.Unmarshal([]byte(txt), &payload))
+	return payload
+}
+
+func mustReadFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return string(b)
+}
+
+func TestDaemonHelperEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "plain", logicalServerName("plain"))
+	assert.Equal(t, "myserver", logicalServerName("repo:0123456789abcdef:myserver"))
+	assert.Equal(t, "repo:malformed", logicalServerName("repo:malformed"))
+
+	assert.Equal(t, "linear", TokenStoreKey("", "linear"))
+	assert.Equal(t, "linear", TokenStoreKey("   ", "linear"))
+	keyA := TokenStoreKey("/repo/a/.mcp-hub.toml", "linear")
+	keyB := TokenStoreKey("/repo/b/.mcp-hub.toml", "linear")
+	assert.NotEqual(t, keyA, keyB)
+	assert.Equal(t, "linear", logicalServerName(keyA))
+
+	// formatAuthRequiredMessage rewrites repo poolKey server names to logical server names
+	// and wraps plain ErrAuthRequired sentinels with actionable hints.
+	repoErr := auth.NewAuthRequiredError("repo:0123456789abcdef:linear", "https://api.example/mcp", "", "401")
+	msg := formatAuthRequiredMessage("linear", config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://api.example/mcp",
+		Auth:      config.AuthOAuth,
+	}, repoErr)
+	assert.Contains(t, msg, `"linear"`)
+	assert.Contains(t, msg, "hub login linear")
+	assert.NotContains(t, msg, "repo:0123456789abcdef")
+
+	bearerMsg := formatAuthRequiredMessage("gh", config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://api.example/mcp",
+		Auth:      config.AuthBearer,
+		AuthEnv:   "GH_TOKEN",
+	}, fmt.Errorf("wrapped: %w", auth.ErrAuthRequired))
+	assert.Contains(t, bearerMsg, "GH_TOKEN")
+
+	// checkOAuthToken must NOT bypass endpoint matching when rec.Endpoint is empty.
+	runtimeDir := shortTempDir(t)
+	authDir := filepath.Join(runtimeDir, "auth")
+	store := auth.NewFileStore(config.TokensPath(authDir))
+	require.NoError(t, store.Put(auth.TokenRecord{
+		Server:   "no_endpoint",
+		Endpoint: "",
+		Token:    &oauth2.Token{AccessToken: "tok", Expiry: time.Now().Add(time.Hour)},
+	}))
+	d, err := New(Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: writeTestConfig(t, runtimeDir, config.Default()),
+		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    authDir,
+	})
+	require.NoError(t, err)
+	state, storeErr := d.checkOAuthToken("no_endpoint", "https://api.example/mcp")
+	require.NoError(t, storeErr)
+	assert.Equal(t, oauthTokenAbsent, state)
+}
+
+func TestRepoOAuthReloadAndRemovedRepoServerEviction(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
+
+	oauthSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "repo-oauth-ok",
+		requireBearer: "repo-oauth-secret",
+	})
+
+	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	repoDir := createTestGitRepo(t, "repo-oauth")
+	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_oa": {
+			Transport: config.TransportHTTP,
+			URL:       oauthSrv.server.URL,
+			Auth:      config.AuthOAuth,
+			Scope:     config.ScopeShared,
+		},
+		"repo_drop": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "drop-me"),
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	canonicalRepo, err := config.LoadRepoConfig(repoCfgPath)
+	require.NoError(t, err)
+	repoTokenKey := TokenStoreKey(canonicalRepo.Path, "repo_oa")
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		AuthDir:    authDir,
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+	})
+
+	client := NewClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	// 1. Unauthenticated repo OAuth server returns 401 with logical server hint (never exposing repo:<hash>: prefix).
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "repo_oa__ping", Cwd: repoDir})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+	assert.Contains(t, err.Error(), "hub login repo_oa")
+	assert.NotContains(t, err.Error(), repoKeyPrefix)
+
+	// Also start shared repo_drop so we can verify removal eviction on re-trusted repo config.
+	dropResp, err := client.CallTool(ctx, ToolCallRequest{ID: "repo_drop__valid_tool", Cwd: repoDir})
+	require.NoError(t, err)
+	dropPID := decodeHTTPRichPayload(t, dropResp).PID
+
+	// 2. Persist token under repo-scoped TokenStoreKey + reload -> clears repo catalog auth_required & error state.
+	tokenStore := auth.NewFileStore(config.TokensPath(authDir))
+	require.NoError(t, tokenStore.Put(auth.TokenRecord{
+		Server:   repoTokenKey,
+		Endpoint: oauthSrv.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "repo-oauth-secret",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}))
+	_, err = client.Reload(ctx)
+	require.NoError(t, err)
+
+	srvs, err := client.ServersForCwd(ctx, "", repoDir)
+	require.NoError(t, err)
+	for _, s := range srvs.Servers {
+		if s.Name == "repo_oa" {
+			assert.Equal(t, stateIdle, s.State)
+		}
+	}
+
+	okResp, err := client.CallTool(ctx, ToolCallRequest{ID: "repo_oa__ping", Cwd: repoDir})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(okResp.Content), "repo-oauth-ok")
+
+	// 3. Remove repo_drop from .mcp-hub.toml (re-trusted) AND logout repo_oa -> reload evicts both!
+	_ = writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_oa": {
+			Transport: config.TransportHTTP,
+			URL:       oauthSrv.server.URL,
+			Auth:      config.AuthOAuth,
+			Scope:     config.ScopeShared,
+		},
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	require.NoError(t, tokenStore.Delete(repoTokenKey))
+
+	reloadResp, err := client.Reload(ctx)
+	require.NoError(t, err)
+	assert.Len(t, reloadResp.EvictedShared, 2)
+	waitForProcessGone(t, dropPID)
+
+	// repo_oa was evicted, so next call fails with 401 again.
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "repo_oa__ping", Cwd: repoDir})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+}
+
+func TestRepoOAuthTokenIsolationAcrossRepos(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
+
+	// Both repos define an OAuth server named "linear" pointing to the SAME endpoint URL
+	// (worst-case cross-repo token-leakage scenario) with distinct tokens.
+	srvA := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "oauth-a",
+		requireBearer: "token-for-repo-a",
+	})
+	srvB := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "oauth-b",
+		requireBearer: "token-for-repo-b",
+	})
+
+	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	repoA := createTestGitRepo(t, "oauth-iso-a")
+	repoACfgPath := writeRepoConfig(t, repoA, map[string]config.ServerConfig{
+		"linear": {
+			Transport: config.TransportHTTP,
+			URL:       srvA.server.URL,
+			Auth:      config.AuthOAuth,
+			Scope:     config.ScopeShared,
+		},
+	})
+	trustRepoConfig(t, trustPath, repoACfgPath)
+	loadedA, err := config.LoadRepoConfig(repoACfgPath)
+	require.NoError(t, err)
+
+	// Point Repo B's "linear" to srvA FIRST to prove Repo B cannot reuse Repo A's token even for the same URL!
+	repoB := createTestGitRepo(t, "oauth-iso-b")
+	repoBCfgPath := writeRepoConfig(t, repoB, map[string]config.ServerConfig{
+		"linear": {
+			Transport: config.TransportHTTP,
+			URL:       srvA.server.URL,
+			Auth:      config.AuthOAuth,
+			Scope:     config.ScopeShared,
+		},
+	})
+	trustRepoConfig(t, trustPath, repoBCfgPath)
+	loadedB, err := config.LoadRepoConfig(repoBCfgPath)
+	require.NoError(t, err)
+
+	keyA := TokenStoreKey(loadedA.Path, "linear")
+	keyB := TokenStoreKey(loadedB.Path, "linear")
+	require.NotEqual(t, keyA, keyB)
+
+	tokenStore := auth.NewFileStore(config.TokensPath(authDir))
+	require.NoError(t, tokenStore.Put(auth.TokenRecord{
+		Server:   keyA,
+		Endpoint: srvA.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "token-for-repo-a",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}))
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		AuthDir:    authDir,
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+	})
+
+	client := NewClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	// Repo A succeeds with its scoped token; Repo B MUST fail with 401 (never leaking Repo A's token!).
+	respA, err := client.CallTool(ctx, ToolCallRequest{ID: "linear__ping", Cwd: repoA})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(respA.Content), "oauth-a")
+
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "linear__ping", Cwd: repoB})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+	assert.Contains(t, err.Error(), "hub login linear")
+	assert.NotContains(t, err.Error(), repoKeyPrefix)
+
+	// Sync on Repo B also returns auth_required with sanitized logical server hint.
+	syncB, err := client.Sync(ctx, SyncRequest{Server: "linear", Cwd: repoB})
+	require.NoError(t, err)
+	require.Len(t, syncB.Servers, 1)
+	assert.Equal(t, catalog.SyncStatusAuthRequired, syncB.Servers[0].Status)
+	assert.Contains(t, syncB.Servers[0].Error, "hub login linear")
+	assert.NotContains(t, syncB.Servers[0].Error, repoKeyPrefix)
+
+	// Point Repo B to srvB, re-trust, store Repo B's own scoped token, and verify both repos work independently.
+	_ = writeRepoConfig(t, repoB, map[string]config.ServerConfig{
+		"linear": {
+			Transport: config.TransportHTTP,
+			URL:       srvB.server.URL,
+			Auth:      config.AuthOAuth,
+			Scope:     config.ScopeShared,
+		},
+	})
+	trustRepoConfig(t, trustPath, repoBCfgPath)
+	require.NoError(t, tokenStore.Put(auth.TokenRecord{
+		Server:   keyB,
+		Endpoint: srvB.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "token-for-repo-b",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}))
+	_, err = client.Reload(ctx)
+	require.NoError(t, err)
+
+	respB, err := client.CallTool(ctx, ToolCallRequest{ID: "linear__ping", Cwd: repoB})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(respB.Content), "oauth-b")
+
+	respA2, err := client.CallTool(ctx, ToolCallRequest{ID: "linear__ping", Cwd: repoA})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(respA2.Content), "oauth-a")
+}
+
+func startTestDaemonWithInstance(t *testing.T, opts Options) (string, *Daemon) {
+	t.Helper()
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	d, err := New(opts)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+
+	sockPath := config.SocketPath(opts.RuntimeDir)
+	client := NewClient(sockPath)
+	require.Eventually(t, func() bool {
+		hCtx, hCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer hCancel()
+		_, hErr := client.Health(hCtx)
+		return hErr == nil
+	}, 5*time.Second, 20*time.Millisecond)
+
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case runErr := <-errCh:
+			assert.NoError(t, runErr)
+		case <-time.After(5 * time.Second):
+			t.Error("daemon did not shut down in cleanup")
+		}
+	})
+	return sockPath, d
+}
+
+func TestRepoMidAcquireUntrustTOCTOU(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		scope      string
+		withReload bool
+	}{
+		{name: "shared_untrust_without_reload", scope: config.ScopeShared, withReload: false},
+		{name: "shared_untrust_with_reload", scope: config.ScopeShared, withReload: true},
+		{name: "session_untrust_without_reload", scope: config.ScopeSession, withReload: false},
+		{name: "session_untrust_with_reload", scope: config.ScopeSession, withReload: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			runtimeDir := shortTempDir(t)
+			cacheDir := filepath.Join(runtimeDir, "cache")
+			authDir := filepath.Join(runtimeDir, "auth")
+			startedFile := filepath.Join(runtimeDir, "acquire-started")
+			releaseFile := filepath.Join(runtimeDir, "acquire-release")
+			callCounter := filepath.Join(runtimeDir, "calls.log")
+
+			cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+			trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+			repoDir := createTestGitRepo(t, "toctou-"+tc.name)
+			repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+				"slow_repo": mockUpstreamConfig(
+					tc.scope, "meta",
+					"--list-started-file", startedFile,
+					"--list-release-file", releaseFile,
+					"--call-counter", callCounter,
+				),
+			})
+			trustRepoConfig(t, trustPath, repoCfgPath)
+
+			sockPath, d := startTestDaemonWithInstance(t, Options{
+				RuntimeDir: runtimeDir,
+				ConfigPath: cfgPath,
+				CacheDir:   cacheDir,
+				AuthDir:    authDir,
+				TrustPath:  trustPath,
+				Version:    "1.0.0",
+			})
+
+			client := NewClient(sockPath)
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+
+			// Pre-sync once with releaseFile present so the tool is already indexed in repoCats
+			// and CallTool goes straight into acquireUpstream (without blocking in lazy sync first).
+			require.NoError(t, os.WriteFile(releaseFile, []byte("go\n"), 0o600))
+			_, err := client.Sync(ctx, SyncRequest{Server: "slow_repo", Cwd: repoDir})
+			require.NoError(t, err)
+			require.NoError(t, os.Remove(startedFile))
+			require.NoError(t, os.Remove(releaseFile))
+
+			callErrCh := make(chan error, 1)
+			go func() {
+				_, callErr := client.CallTool(ctx, ToolCallRequest{
+					ID:  "slow_repo__get_items",
+					Cwd: repoDir,
+				})
+				callErrCh <- callErr
+			}()
+
+			// Wait until pool.Acquire is mid-handshake (after resolveEffectiveView saw trusted),
+			// then revoke trust (and optionally reload) BEFORE releasing the upstream handshake.
+			waitForFile(t, startedFile)
+			removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+			require.NoError(t, err)
+			assert.True(t, removed)
+			if tc.withReload {
+				_, err = client.Reload(ctx)
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, os.WriteFile(releaseFile, []byte("go\n"), 0o600))
+
+			callErr := <-callErrCh
+			require.Error(t, callErr)
+			assert.Contains(t, callErr.Error(), "403")
+			assert.Contains(t, callErr.Error(), "hub trust")
+			assert.Equal(t, 0, countLines(t, callCounter), "untrusted repo tool must NEVER be invoked")
+
+			// Verify pool retained zero running instances for slow_repo.
+			srvs, err := client.ServersForCwd(ctx, "", repoDir)
+			require.NoError(t, err)
+			require.Len(t, srvs.Servers, 1)
+			assert.Equal(t, StateUntrusted, srvs.Servers[0].State)
+			require.Eventually(t, func() bool {
+				return len(d.pool.Status()) == 0
+			}, 3*time.Second, 20*time.Millisecond, "pool must not retain any untrusted upstream")
+		})
+	}
+}
+
+func TestDiscardUntrustedUpstreamPreservesNewerAndClosesOtherSessions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("session untrust closes other session upstream without orphaning", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "n1-sess-untrust")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_sess": mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "sess-v1"),
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		sockPath, d := startTestDaemonWithInstance(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		// Session B holds a live session-scope repo subprocess.
+		sessB := dialTestMCPClient(t, DialMCPOptions{
+			SocketPath: sockPath,
+			Mode:       ModePassthrough,
+			Cwd:        repoDir,
+			Version:    "1.0.0",
+		})
+		payloadB := decodeRichPayload(t, mustCallTool(ctx, t, sessB, "repo_sess__valid_tool"))
+		assert.Equal(t, "sess-v1", payloadB.Tag)
+		require.NoError(t, syscall.Kill(payloadB.PID, 0))
+
+		// Session A acquires the same repo server while trusted, then repo is untrusted
+		// and Session A triggers discardUntrustedUpstream without a reload.
+		viewV1 := d.resolveEffectiveView(repoDir)
+		srvCfgV1 := viewV1.cfg.Servers["repo_sess"]
+		poolKey := poolServerKey(viewV1, "repo_sess")
+		specV1 := serverConfigToSpec(poolKey, srvCfgV1)
+
+		uA, err := d.acquireUpstream(ctx, viewV1, "sess-a", repoDir, "repo_sess", srvCfgV1)
+		require.NoError(t, err)
+		require.True(t, uA.Healthy())
+
+		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+		require.NoError(t, err)
+		assert.True(t, removed)
+
+		d.discardUntrustedUpstream(viewV1, "repo_sess", srvCfgV1, poolKey, specV1, uA)
+
+		// Both Session A's upstream and Session B's live subprocess must be closed (never orphaned).
+		assert.False(t, uA.Healthy())
+		waitForProcessGone(t, payloadB.PID)
+		require.Eventually(t, func() bool {
+			return len(d.pool.Status()) == 0
+		}, 3*time.Second, 20*time.Millisecond)
+		assert.Empty(t, d.snapshotTrackedRepoServers())
+	})
+
+	t.Run("shared re-trust v2 stays tracked and cached when stale v1 is discarded", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "n1-shared-retrust")
+		srvV1 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "shared-v1")
+		otherSrv := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "other-keep")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr":  srvV1,
+			"other_srv": otherSrv,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		sockPath, d := startTestDaemonWithInstance(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		client := NewClient(sockPath)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		// Sync and acquire v1.
+		_, err := client.Sync(ctx, SyncRequest{Cwd: repoDir})
+		require.NoError(t, err)
+		viewV1 := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(viewV1, "repo_shr")
+		specV1 := serverConfigToSpec(poolKey, srvV1)
+
+		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvV1)
+		require.NoError(t, err)
+
+		// Update repo_shr to v2 (keeping other_srv) and re-trust, then acquire + sync v2.
+		srvV2 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "shared-v2")
+		writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr":  srvV2,
+			"other_srv": otherSrv,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		callV2, err := client.CallTool(ctx, ToolCallRequest{ID: "repo_shr__valid_tool", Cwd: repoDir})
+		require.NoError(t, err)
+		payloadV2 := decodeHTTPRichPayload(t, callV2)
+		assert.Equal(t, "shared-v2", payloadV2.Tag)
+		_, err = client.Sync(ctx, SyncRequest{Server: "repo_shr", Cwd: repoDir})
+		require.NoError(t, err)
+
+		specV2 := serverConfigToSpec(poolKey, srvV2).Normalized()
+
+		// Stale v1 discard must NOT evict v2, erase v2's tracking entry, or wipe v2/other_srv from repoCats.
+		d.discardUntrustedUpstream(viewV1, "repo_shr", srvV1, poolKey, specV1, uV1)
+
+		callV2Again, err := client.CallTool(ctx, ToolCallRequest{ID: "repo_shr__valid_tool", Cwd: repoDir})
+		require.NoError(t, err)
+		payloadV2Again := decodeHTTPRichPayload(t, callV2Again)
+		assert.Equal(t, payloadV2.PID, payloadV2Again.PID, "stale v1 discard must not evict live v2 shared upstream")
+
+		d.repoMu.Lock()
+		rec, tracked := d.trackedRepo[poolKey]
+		d.repoMu.Unlock()
+		require.True(t, tracked, "v2 tracking entry must remain present after stale v1 discard")
+		assert.True(t, rec.spec.Equal(specV2))
+
+		d.catMu.RLock()
+		repoCat := d.repoCats[viewV1.repoPath].Clone()
+		d.catMu.RUnlock()
+		require.NotNil(t, repoCat)
+		assert.Equal(t, catalog.StaticConfigHash(srvV2), repoCat.Servers["repo_shr"].StaticConfigHash)
+		assert.Contains(t, repoCat.Servers, "other_srv")
+
+		// Also verify restoreRepoTrackingIfLive recovers v2 tracking if stale v1 transiently overwrote it.
+		d.trackRepoServer(poolKey, viewV1.repoPath, "repo_shr", srvV1, specV1)
+		d.discardUntrustedUpstream(viewV1, "repo_shr", srvV1, poolKey, specV1, uV1)
+		d.repoMu.Lock()
+		recRestored, trackedRestored := d.trackedRepo[poolKey]
+		d.repoMu.Unlock()
+		require.True(t, trackedRestored)
+		assert.True(t, recRestored.spec.Equal(specV2))
+
+		// Prove v2 remains evictable on subsequent untrust + reload.
+		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+		require.NoError(t, err)
+		assert.True(t, removed)
+		_, err = client.Reload(ctx)
+		require.NoError(t, err)
+		waitForProcessGone(t, payloadV2.PID)
+	})
+
+	t.Run("session re-trust v2 preserves live v2 session while closing stale v1", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "n1-sess-retrust")
+		srvV1 := mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "sess-v1")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_sess": srvV1,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		sockPath, d := startTestDaemonWithInstance(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		viewV1 := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(viewV1, "repo_sess")
+		specV1 := serverConfigToSpec(poolKey, srvV1)
+
+		uV1, err := d.acquireUpstream(ctx, viewV1, "sess-v1", repoDir, "repo_sess", srvV1)
+		require.NoError(t, err)
+		// Seed a v1 catalog entry so deleteRepoCatalogServerIfHash covers single-entry pruning too.
+		d.updateServerCatalogTools(viewV1, "repo_sess", srvV1, uV1.Tools())
+
+		// Re-trust to v2 and open Session B on v2.
+		srvV2 := mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "sess-v2")
+		writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_sess": srvV2,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		sessB := dialTestMCPClient(t, DialMCPOptions{
+			SocketPath: sockPath,
+			Mode:       ModePassthrough,
+			Cwd:        repoDir,
+			Version:    "1.0.0",
+		})
+		payloadB2 := decodeRichPayload(t, mustCallTool(ctx, t, sessB, "repo_sess__valid_tool"))
+		assert.Equal(t, "sess-v2", payloadB2.Tag)
+
+		// Discard stale v1: closes uV1 and prunes stale v1 repoCat entry, while preserving Session B's live v2!
+		d.discardUntrustedUpstream(viewV1, "repo_sess", srvV1, poolKey, specV1, uV1)
+		assert.False(t, uV1.Healthy())
+
+		payloadB2Again := decodeRichPayload(t, mustCallTool(ctx, t, sessB, "repo_sess__valid_tool"))
+		assert.Equal(t, payloadB2.PID, payloadB2Again.PID, "stale v1 discard must not kill live v2 session")
+
+		// Untrust + reload still terminates Session B's v2 subprocess (proving it remained tracked).
+		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+		require.NoError(t, err)
+		assert.True(t, removed)
+		_, err = NewClient(sockPath).Reload(ctx)
+		require.NoError(t, err)
+		waitForProcessGone(t, payloadB2.PID)
+	})
+}
+
+func TestReloadCorruptTokenStorePreservesRunningSharedOAuth(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
+
+	oauthSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "still-alive-oauth",
+		requireBearer: "corrupt-test-token",
+	})
+	tokensPath := config.TokensPath(authDir)
+	validToken := auth.TokenRecord{
+		Server:   "oauth_keep",
+		Endpoint: oauthSrv.server.URL,
+		Token: &oauth2.Token{
+			AccessToken: "corrupt-test-token",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().Add(time.Hour),
+		},
+	}
+	require.NoError(t, auth.NewFileStore(tokensPath).Put(validToken))
+
+	cfg := config.Default()
+	cfg.Servers["oauth_keep"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       oauthSrv.server.URL,
+		Auth:      config.AuthOAuth,
+		Scope:     config.ScopeShared,
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	var logBuf safeBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		AuthDir:    authDir,
+		Logger:     logger,
+		Version:    "1.0.0",
+	})
+
+	client := NewClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Start the shared OAuth upstream cleanly.
+	resp1, err := client.CallTool(ctx, ToolCallRequest{ID: "oauth_keep__ping"})
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(resp1.Content), "still-alive-oauth")
+
+	// Corrupt tokens.json and reload: daemon must log a warning and MUST NOT evict oauth_keep!
+	require.NoError(t, os.WriteFile(tokensPath, []byte("{corrupt-json"), 0o600))
+	reloadResp, err := client.Reload(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, reloadResp.EvictedShared, "oauth_keep")
+	assert.Contains(t, logBuf.String(), "failed to read OAuth token store during reload")
+
+	srvs, err := client.Servers(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, srvs.Servers, 1)
+	assert.Equal(t, "running", srvs.Servers[0].State, "corrupt token store must not evict healthy shared OAuth upstream")
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func boolPtr(v bool) *bool {
+	return new(v)
+}
+
+func newTestDaemonDirect(t *testing.T, opts Options) *Daemon {
+	t.Helper()
+	d, err := New(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = d.shutdownResources(config.SocketPath(d.runtimeDir))
+	})
+	return d
+}
+
+func callRichToolDirect(ctx context.Context, t *testing.T, u *pool.Upstream) richToolPayload {
+	t.Helper()
+	res, err := u.CallTool(ctx, "valid_tool", json.RawMessage(`{}`))
+	require.NoError(t, err)
+	return decodeRichPayload(t, res)
+}
+
+func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shared unchanged spec on unrelated edit retrust preserves live upstream tracking and catalog", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "r1-shared-unchanged")
+		srvShr := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "shr-keep")
+		otherV1 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "other-v1")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr":  srvShr,
+			"other_srv": otherV1,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		viewV1 := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(viewV1, "repo_shr")
+		specShr := serverConfigToSpec(poolKey, srvShr)
+
+		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvShr)
+		require.NoError(t, err)
+		payload1 := callRichToolDirect(ctx, t, uV1)
+		assert.Equal(t, "shr-keep", payload1.Tag)
+		d.updateServerCatalogTools(viewV1, "repo_shr", srvShr, uV1.Tools())
+
+		// Edit an unrelated server and add a comment, then re-trust (H1 -> H2, same repo_shr spec).
+		otherV2 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "other-v2")
+		writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr":  srvShr,
+			"other_srv": otherV2,
+		})
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte("# unrelated comment\n"+mustReadFile(t, repoCfgPath)), 0o600))
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		viewV2 := d.resolveEffectiveView(repoDir)
+		require.NotEqual(t, viewV1.repoHash, viewV2.repoHash)
+
+		// Stale viewV1 must still consider unchanged repo_shr current and succeed on acquire.
+		assert.True(t, d.isRepoServerCurrent(viewV1.repoPath, viewV1.repoHash, "repo_shr", srvShr))
+		uConcurrent, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvShr)
+		require.NoError(t, err)
+		assert.Equal(t, payload1.PID, callRichToolDirect(ctx, t, uConcurrent).PID)
+
+		// Even if discardUntrustedUpstream is invoked directly with stale viewV1, live shared
+		// upstream, tracking entry, and repo catalog entry must all be preserved.
+		d.discardUntrustedUpstream(viewV1, "repo_shr", srvShr, poolKey, specShr, uV1)
+
+		assert.True(t, uV1.Healthy(), "unchanged shared upstream must remain healthy")
+		require.NoError(t, syscall.Kill(payload1.PID, 0))
+		assert.Equal(t, payload1.PID, callRichToolDirect(ctx, t, uV1).PID)
+
+		d.repoMu.Lock()
+		rec, tracked := d.trackedRepo[poolKey]
+		d.repoMu.Unlock()
+		require.True(t, tracked, "trackedRepo entry must stay intact")
+		assert.True(t, rec.spec.Equal(specShr))
+
+		d.catMu.RLock()
+		repoCat := d.repoCats[viewV1.repoPath].Clone()
+		d.catMu.RUnlock()
+		require.NotNil(t, repoCat)
+		assert.Equal(t, catalog.StaticConfigHash(srvShr), repoCat.Servers["repo_shr"].StaticConfigHash)
+
+		// Negative case: once a global server shadows repo_shr, it is no longer active as a repo server
+		// and discardUntrustedUpstream must evict, untrack, and prune it.
+		shadowCfg := config.Default()
+		shadowCfg.Servers["repo_shr"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "global-shadow")
+		d.cfgMu.Lock()
+		d.cfg = shadowCfg
+		d.cfgMu.Unlock()
+
+		assert.False(t, d.isRepoServerCurrent(viewV2.repoPath, viewV2.repoHash, "repo_shr", srvShr))
+		d.discardUntrustedUpstream(viewV2, "repo_shr", srvShr, poolKey, specShr, uV1)
+		assert.False(t, uV1.Healthy())
+		waitForProcessGone(t, payload1.PID)
+
+		d.repoMu.Lock()
+		_, stillTracked := d.trackedRepo[poolKey]
+		d.repoMu.Unlock()
+		assert.False(t, stillTracked)
+
+		d.catMu.RLock()
+		shadowCat := d.repoCats[viewV1.repoPath].Clone()
+		d.catMu.RUnlock()
+		if shadowCat != nil {
+			assert.NotContains(t, shadowCat.Servers, "repo_shr")
+		}
+	})
+
+	t.Run("session unchanged spec on unrelated edit retrust preserves other healthy sessions", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "r1-sess-unchanged")
+		srvSess := mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "sess-keep")
+		otherV1 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "other-v1")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_sess": srvSess,
+			"other_srv": otherV1,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		viewV1 := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(viewV1, "repo_sess")
+		specSess := serverConfigToSpec(poolKey, srvSess)
+
+		uA, err := d.acquireUpstream(ctx, viewV1, "sess-a", repoDir, "repo_sess", srvSess)
+		require.NoError(t, err)
+		d.updateServerCatalogTools(viewV1, "repo_sess", srvSess, uA.Tools())
+
+		// Unrelated edit + re-trust (H1 -> H2, identical repo_sess spec).
+		otherV2 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "other-v2")
+		writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_sess": srvSess,
+			"other_srv": otherV2,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		viewV2 := d.resolveEffectiveView(repoDir)
+		require.NotEqual(t, viewV1.repoHash, viewV2.repoHash)
+
+		uB, err := d.acquireUpstream(ctx, viewV2, "sess-b", repoDir, "repo_sess", srvSess)
+		require.NoError(t, err)
+		payloadB := callRichToolDirect(ctx, t, uB)
+		assert.Equal(t, "sess-keep", payloadB.Tag)
+
+		// Discarding with stale viewV1 must preserve Session B, tracking, and repoCats.
+		d.discardUntrustedUpstream(viewV1, "repo_sess", srvSess, poolKey, specSess, uA)
+
+		assert.True(t, uB.Healthy(), "healthy v2 session upstream must stay alive")
+		require.NoError(t, syscall.Kill(payloadB.PID, 0))
+		assert.Equal(t, payloadB.PID, callRichToolDirect(ctx, t, uB).PID)
+
+		d.repoMu.Lock()
+		_, tracked := d.trackedRepo[poolKey]
+		_, sessBTracked := d.repoSessions[viewV1.repoPath]["sess-b"][poolKey]
+		d.repoMu.Unlock()
+		assert.True(t, tracked)
+		assert.True(t, sessBTracked)
+
+		d.catMu.RLock()
+		repoCat := d.repoCats[viewV1.repoPath].Clone()
+		d.catMu.RUnlock()
+		require.NotNil(t, repoCat)
+		assert.Equal(t, catalog.StaticConfigHash(srvSess), repoCat.Servers["repo_sess"].StaticConfigHash)
+
+		// Negative case: untrusting and reconciling closes Session B (confirming it remained tracked).
+		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+		require.NoError(t, err)
+		assert.True(t, removed)
+		_ = d.reconcileReposOnReload(d.configSnapshot())
+		waitForProcessGone(t, payloadB.PID)
+	})
+
+	t.Run("changed max_inflight evicts stale spec while preserving matching static catalog", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		repoDir := createTestGitRepo(t, "r1-max-inflight")
+		srvV1 := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "same-static")
+		srvV1.MaxInflight = 2
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr": srvV1,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		viewV1 := d.resolveEffectiveView(repoDir)
+		poolKey := poolServerKey(viewV1, "repo_shr")
+		specV1 := serverConfigToSpec(poolKey, srvV1)
+
+		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvV1)
+		require.NoError(t, err)
+		d.updateServerCatalogTools(viewV1, "repo_shr", srvV1, uV1.Tools())
+
+		// Update max_inflight (spec changes, StaticConfigHash stays identical) and re-trust.
+		srvV2 := srvV1
+		srvV2.MaxInflight = 8
+		writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_shr": srvV2,
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		assert.False(t, d.isRepoServerCurrent(viewV1.repoPath, viewV1.repoHash, "repo_shr", srvV1))
+		d.discardUntrustedUpstream(viewV1, "repo_shr", srvV1, poolKey, specV1, uV1)
+		assert.False(t, uV1.Healthy(), "stale max_inflight spec must be evicted")
+
+		d.catMu.RLock()
+		repoCat := d.repoCats[viewV1.repoPath].Clone()
+		d.catMu.RUnlock()
+		require.NotNil(t, repoCat)
+		assert.Equal(t, catalog.StaticConfigHash(srvV2), repoCat.Servers["repo_shr"].StaticConfigHash)
+	})
+}
+
+func TestHTTPServerBaseContextAndSyncShutdownGuard(t *testing.T) {
+	t.Parallel()
+
+	t.Run("newHTTPServer sets BaseContext to sessionCtx", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			Version:    "1.0.0",
+		})
+
+		srv := d.newHTTPServer()
+		require.NotNil(t, srv.BaseContext)
+		baseCtx := srv.BaseContext(nil)
+		assert.Equal(t, d.sessionCtx, baseCtx)
+		require.NoError(t, baseCtx.Err())
+
+		d.sessionCancel()
+		assert.ErrorIs(t, baseCtx.Err(), context.Canceled)
+	})
+
+	t.Run("syncServerSingleflight after shutdown returns canceled without WaitGroup panic", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfg := config.Default()
+		cfg.Servers["srv"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "never-sync")
+		cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			Version:    "1.0.0",
+		})
+
+		require.NoError(t, d.shutdownResources(config.SocketPath(runtimeDir)))
+
+		view := globalOnlyView(d.configSnapshot())
+		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		for i := range errs {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				errs[idx] = d.syncServerSingleflight(context.Background(), view, "srv", "")
+			}(i)
+		}
+		wg.Wait()
+
+		for _, err := range errs {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		assert.Empty(t, d.catalogSnapshot().Servers)
+	})
+
+	t.Run("markSyncShuttingDown before sessionCancel returns canceled without spawning sync", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cfg := config.Default()
+		cfg.Servers["srv"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "never-sync")
+		cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+		d := newTestDaemonDirect(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
+			Version:    "1.0.0",
+		})
+
+		d.markSyncShuttingDown()
+		err := d.syncServerSingleflight(context.Background(), globalOnlyView(d.configSnapshot()), "srv", "")
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestReloadCatalogFromDiskClearsRecoveredServerErrors(t *testing.T) {
+	t.Parallel()
+
+	srvCfg := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://api.example/mcp",
+		Auth:      config.AuthOAuth,
+		Scope:     config.ScopeShared,
+	}
+	nonOAuthCfg := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://api.example/mcp",
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	otherCfg := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://different.example/mcp",
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+
+	cases := []struct {
+		name           string
+		srvCfg         config.ServerConfig
+		initialErr     string
+		initialAuthErr bool
+		buildEntry     func(recordedAt time.Time) catalog.ServerEntry
+		wantState      string
+		wantLastError  string
+	}{
+		{
+			name:           "recovered StatusIndexed catalog clears stale non-auth serverErrors",
+			srvCfg:         nonOAuthCfg,
+			initialErr:     "dial tcp: connection refused",
+			initialAuthErr: false,
+			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
+				return catalog.BuildServerEntry("srv", nonOAuthCfg, []*mcp.Tool{
+					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+				}, recordedAt.Add(time.Millisecond))
+			},
+			wantState:     stateIdle,
+			wantLastError: "",
+		},
+		{
+			name:           "older healthy catalog preserves newer runtime error",
+			srvCfg:         nonOAuthCfg,
+			initialErr:     "runtime failure after sync",
+			initialAuthErr: false,
+			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
+				return catalog.BuildServerEntry("srv", nonOAuthCfg, []*mcp.Tool{
+					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+				}, recordedAt.Add(-time.Minute))
+			},
+			wantState:     "error",
+			wantLastError: "runtime failure after sync",
+		},
+		{
+			name:           "zero SyncedAt preserves non-auth error",
+			srvCfg:         nonOAuthCfg,
+			initialErr:     "dial failed",
+			initialAuthErr: false,
+			buildEntry: func(_ time.Time) catalog.ServerEntry {
+				return catalog.BuildServerEntry("srv", nonOAuthCfg, []*mcp.Tool{
+					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+				}, time.Time{})
+			},
+			wantState:     "error",
+			wantLastError: "dial failed",
+		},
+		{
+			name:           "OAuth auth_required error is preserved without token",
+			srvCfg:         srvCfg,
+			initialErr:     "run hub login srv",
+			initialAuthErr: true,
+			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
+				return catalog.BuildServerEntry("srv", srvCfg, []*mcp.Tool{
+					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+				}, recordedAt.Add(time.Millisecond))
+			},
+			wantState:     StateAuthRequired,
+			wantLastError: "run hub login srv",
+		},
+		{
+			name:           "catalog still in error state preserves serverErrors",
+			srvCfg:         nonOAuthCfg,
+			initialErr:     "dial failed",
+			initialAuthErr: false,
+			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
+				return catalog.ServerEntry{
+					Name:             "srv",
+					StaticConfigHash: catalog.StaticConfigHash(nonOAuthCfg),
+					SyncedAt:         recordedAt.Add(time.Millisecond),
+					LastError:        "upstream 503",
+				}
+			},
+			wantState:     "error",
+			wantLastError: "dial failed",
+		},
+		{
+			name:           "catalog with mismatched static config hash preserves serverErrors",
+			srvCfg:         nonOAuthCfg,
+			initialErr:     "dial failed",
+			initialAuthErr: false,
+			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
+				return catalog.BuildServerEntry("srv", otherCfg, []*mcp.Tool{
+					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+				}, recordedAt.Add(time.Millisecond))
+			},
+			wantState:     "error",
+			wantLastError: "dial failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			runtimeDir := shortTempDir(t)
+			cacheDir := filepath.Join(runtimeDir, "cache")
+			cfg := config.Default()
+			cfg.Servers["srv"] = tc.srvCfg
+			cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+			d := newTestDaemonDirect(t, Options{
+				RuntimeDir: runtimeDir,
+				ConfigPath: cfgPath,
+				CacheDir:   cacheDir,
+				AuthDir:    filepath.Join(runtimeDir, "auth"),
+				Version:    "1.0.0",
+			})
+
+			d.setServerError("srv", tc.initialErr, tc.initialAuthErr)
+			d.errMu.RLock()
+			recordedAt := d.serverErrorAt["srv"]
+			d.errMu.RUnlock()
+
+			diskCat := catalog.NewCatalog()
+			diskCat.Servers["srv"] = tc.buildEntry(recordedAt)
+			require.NoError(t, catalog.Save(config.CatalogPath(cacheDir), diskCat))
+
+			reloadRec := httptest.NewRecorder()
+			d.handleReload(reloadRec, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/reload", nil))
+			require.Equal(t, http.StatusOK, reloadRec.Code)
+
+			srvRec := httptest.NewRecorder()
+			d.handleServers(srvRec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/servers", nil))
+			require.Equal(t, http.StatusOK, srvRec.Code)
+
+			var resp ServersResponse
+			require.NoError(t, json.Unmarshal(srvRec.Body.Bytes(), &resp))
+			require.Len(t, resp.Servers, 1)
+			assert.Equal(t, tc.wantState, resp.Servers[0].State)
+			assert.Equal(t, tc.wantLastError, resp.Servers[0].LastError)
+		})
+	}
+}
+
+func TestUntrustedServerMessage(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		serverName  string
+		status      config.TrustStatus
+		wantContain []string
+	}{
+		{
+			name:        "changed trust status prompts re-run",
+			serverName:  "repo_api",
+			status:      config.TrustStatusChanged,
+			wantContain: []string{`"repo_api"`, "changed since it was last trusted", "re-run `hub trust`"},
+		},
+		{
+			name:        "untrusted status prompts hub trust",
+			serverName:  "repo_db",
+			status:      config.TrustStatusUntrusted,
+			wantContain: []string{`"repo_db"`, "untrusted repo config", "run `hub trust`"},
+		},
+		{
+			name:        "empty status defaults to untrusted message",
+			serverName:  "repo_default",
+			status:      "",
+			wantContain: []string{`"repo_default"`, "untrusted repo config", "run `hub trust`"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			msg := UntrustedServerMessage(tc.serverName, tc.status)
+			for _, sub := range tc.wantContain {
+				assert.Contains(t, msg, sub)
+			}
+		})
+	}
+}
+
+func TestCloseRepoSessionUpstreamsConcurrent(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	repoDir := createTestGitRepo(t, "r9-concurrent-close")
+	srvSess := mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "slow-close", "--close-delay-ms", "400")
+	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_slow": srvSess,
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+		PoolOpts:   pool.Options{TerminateDuration: 600 * time.Millisecond},
+	})
+
+	// Empty and nil-upstream slices are handled safely.
+	d.closeRepoSessionUpstreams(nil)
+	d.closeRepoSessionUpstreams([]repoSessionEntry{{repoPath: repoCfgPath, sessionID: "nil-sess", serverName: "repo_slow"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	view := d.resolveEffectiveView(repoDir)
+	poolKey := poolServerKey(view, "repo_slow")
+
+	const count = 4
+	entries := make([]repoSessionEntry, 0, count+1)
+	entries = append(entries, repoSessionEntry{repoPath: view.repoPath, sessionID: "nil-entry", poolKey: poolKey, serverName: "repo_slow"})
+	upstreams := make([]*pool.Upstream, 0, count)
+	for i := range count {
+		sessID := fmt.Sprintf("sess-%d", i)
+		u, err := d.acquireUpstream(ctx, view, sessID, repoDir, "repo_slow", srvSess)
+		require.NoError(t, err)
+		upstreams = append(upstreams, u)
+		entries = append(entries, repoSessionEntry{
+			repoPath:   view.repoPath,
+			sessionID:  sessID,
+			poolKey:    poolKey,
+			serverName: "repo_slow",
+			upstream:   u,
+		})
+	}
+
+	start := time.Now()
+	d.closeRepoSessionUpstreams(entries)
+	elapsed := time.Since(start)
+
+	for _, u := range upstreams {
+		assert.False(t, u.Healthy(), "every detached session upstream must be closed")
+	}
+	// Four 400ms close delays run concurrently (~450ms) rather than serially (>=1600ms).
+	assert.Less(t, elapsed, 1300*time.Millisecond, "closeRepoSessionUpstreams should close upstreams concurrently")
+}
+
+func TestRepoKeySanitizedInDaemonErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sanitize helpers scrub internal pool keys while preserving sentinel unwrapping", func(t *testing.T) {
+		t.Parallel()
+		const (
+			poolKey    = "repo:0123456789abcdef:linear"
+			serverName = "linear"
+		)
+
+		msgCases := []struct {
+			name   string
+			msg    string
+			key    string
+			server string
+			want   string
+		}{
+			{
+				name:   "replaces repo pool key",
+				msg:    `connect HTTP upstream repo:0123456789abcdef:linear: refused`,
+				key:    poolKey,
+				server: serverName,
+				want:   `connect HTTP upstream linear: refused`,
+			},
+			{
+				name:   "leaves global server unchanged",
+				msg:    `connect HTTP upstream linear: refused`,
+				key:    serverName,
+				server: serverName,
+				want:   `connect HTTP upstream linear: refused`,
+			},
+			{
+				name:   "empty message passthrough",
+				msg:    "",
+				key:    poolKey,
+				server: serverName,
+				want:   "",
+			},
+		}
+		for _, tc := range msgCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				assert.Equal(t, tc.want, sanitizeRepoKeyMessage(tc.msg, tc.key, tc.server))
+			})
+		}
+
+		require.NoError(t, sanitizeRepoKeyError(nil, poolKey, serverName))
+
+		unrelated := errors.New("connection refused")
+		assert.Same(t, unrelated, sanitizeRepoKeyError(unrelated, poolKey, serverName))
+		assert.Same(t, unrelated, sanitizeRepoKeyError(unrelated, serverName, serverName))
+
+		forbidden := fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", auth.ErrForbidden, poolKey)
+		cleaned := sanitizeRepoKeyError(forbidden, poolKey, serverName)
+		require.ErrorIs(t, cleaned, auth.ErrForbidden)
+		assert.Contains(t, cleaned.Error(), `"linear"`)
+		assert.NotContains(t, cleaned.Error(), repoKeyPrefix)
+
+		// poolOptsForView fallback (nil baseFactory) uses logical display name and repo TokenKey.
+		d := &Daemon{
+			tokenStore: auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json")),
+		}
+		view := effectiveView{
+			repoPath:    "/repo/a/.mcp-hub.toml",
+			repoServers: map[string]struct{}{"linear": {}},
+		}
+		handler := d.poolOptsForView(view).OAuthHandlerFactory(pool.UpstreamSpec{
+			Name: "linear",
+			URL:  "https://mcp.example.com/mcp",
+		})
+		_, tsErr := handler.TokenSource(context.Background())
+		require.ErrorIs(t, tsErr, auth.ErrAuthRequired)
+		assert.Contains(t, tsErr.Error(), `"linear"`)
+		assert.Contains(t, tsErr.Error(), "hub login linear")
+		assert.NotContains(t, tsErr.Error(), repoKeyPrefix)
+	})
+
+	t.Run("non-auth repo server errors never leak repo pool key in tool call, servers status, or sync", func(t *testing.T) {
+		t.Parallel()
+
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
+		authDir := filepath.Join(runtimeDir, "auth")
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		forbiddenSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+			tag:       "forbidden",
+			return403: true,
+		})
+
+		repoDir := createTestGitRepo(t, "r7-nonauth-err")
+		repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+			"repo_broken": {
+				Transport: config.TransportStdio,
+				Command:   "/nonexistent/mcp-hub-r7-binary",
+				Scope:     config.ScopeShared,
+			},
+			"repo_forbidden": {
+				Transport: config.TransportHTTP,
+				URL:       forbiddenSrv.server.URL,
+				Auth:      config.AuthNone,
+				Scope:     config.ScopeShared,
+			},
+		})
+		trustRepoConfig(t, trustPath, repoCfgPath)
+
+		sockPath, _, _ := startTestDaemon(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			CacheDir:   cacheDir,
+			AuthDir:    authDir,
+			TrustPath:  trustPath,
+			Version:    "1.0.0",
+		})
+
+		client := NewClient(sockPath)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+
+		_, err := client.CallTool(ctx, ToolCallRequest{ID: "repo_broken__ping", Cwd: repoDir})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "repo_broken")
+		assert.NotContains(t, err.Error(), repoKeyPrefix)
+
+		_, err = client.CallTool(ctx, ToolCallRequest{ID: "repo_forbidden__ping", Cwd: repoDir})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "403")
+		assert.Contains(t, err.Error(), "repo_forbidden")
+		assert.NotContains(t, err.Error(), repoKeyPrefix)
+
+		srvs, err := client.ServersForCwd(ctx, "", repoDir)
+		require.NoError(t, err)
+		byName := make(map[string]ServerStatus, len(srvs.Servers))
+		for _, s := range srvs.Servers {
+			byName[s.Name] = s
+		}
+		for _, name := range []string{"repo_broken", "repo_forbidden"} {
+			st, ok := byName[name]
+			require.True(t, ok, "expected server %q in /v1/servers", name)
+			assert.Equal(t, pool.StateError, st.State)
+			assert.NotEmpty(t, st.LastError)
+			assert.Contains(t, st.LastError, name)
+			assert.NotContains(t, st.LastError, repoKeyPrefix)
+		}
+
+		syncRep, err := client.Sync(ctx, SyncRequest{Server: "repo_broken", Cwd: repoDir})
+		require.NoError(t, err)
+		require.Len(t, syncRep.Servers, 1)
+		assert.Equal(t, catalog.SyncStatusError, syncRep.Servers[0].Status)
+		assert.NotContains(t, syncRep.Servers[0].Error, repoKeyPrefix)
+	})
 }

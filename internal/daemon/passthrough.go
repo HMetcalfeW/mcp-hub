@@ -5,18 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
-	"os"
 	"reflect"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -29,9 +30,35 @@ type passthroughParams struct {
 	cwd     string
 }
 
-type acquiredUpstream struct {
-	name     string
+type passthroughServerHandle struct {
+	serverName string
+	isRepo     bool
+	repoPath   string
+	cwd        string
+	profile    string
+	sessionID  string
+
+	mu       sync.Mutex
+	srvCfg   config.ServerConfig
 	upstream *pool.Upstream
+}
+
+func (h *passthroughServerHandle) clearIfSame(u *pool.Upstream) {
+	h.mu.Lock()
+	if h.upstream == u {
+		h.upstream = nil
+	}
+	h.mu.Unlock()
+}
+
+func (h *passthroughServerHandle) closeLocalSessionUpstream() {
+	h.mu.Lock()
+	old := h.upstream
+	h.upstream = nil
+	h.mu.Unlock()
+	if old != nil && old.Scope() == pool.ScopeSession {
+		_ = old.Close()
+	}
 }
 
 func (d *Daemon) runPassthroughSession(
@@ -40,10 +67,31 @@ func (d *Daemon) runPassthroughSession(
 	br *bufio.Reader,
 	params passthroughParams,
 ) {
-	sessionID := "sess-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(d.sessionSeq.Add(1), 10)
+	sessionID := d.nextSessionID("sess")
 	defer d.releaseSessionUpstreams(sessionID)
 
-	upstreams := d.acquireSessionUpstreams(sessionCtx, sessionID, params)
+	view := d.resolveEffectiveView(params.cwd)
+
+	acquireCtx, cancelAcquire := context.WithCancel(sessionCtx)
+	watcher := startEarlyDisconnectWatcher(conn, br, cancelAcquire)
+	defer func() {
+		cancelAcquire()
+		watcher.Stop()
+	}()
+
+	upstreams := d.acquireSessionUpstreams(acquireCtx, sessionID, view, params)
+	cancelAcquire()
+
+	transport, closedEarly := watcher.StopAndBuildTransport()
+	if closedEarly || sessionCtx.Err() != nil {
+		_ = conn.Close()
+		d.logger.Info("client disconnected before passthrough MCP session started",
+			"func", "daemon.runPassthroughSession",
+			"session_id", sessionID,
+			"profile", params.profile,
+		)
+		return
+	}
 
 	mcpServer := mcp.NewServer(
 		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
@@ -57,8 +105,8 @@ func (d *Daemon) runPassthroughSession(
 
 	toolCount := 0
 	maxErrorBytes := func() int { return d.configSnapshot().Policy.MaxErrorBytes }
-	for _, entry := range upstreams {
-		toolCount += registerUpstreamTools(mcpServer, entry.name, entry.upstream, maxErrorBytes, d.logger)
+	for _, handle := range upstreams {
+		toolCount += d.registerUpstreamTools(mcpServer, handle, maxErrorBytes)
 	}
 
 	d.logger.Info("starting passthrough MCP session",
@@ -69,7 +117,6 @@ func (d *Daemon) runPassthroughSession(
 		"tools", toolCount,
 	)
 
-	transport := buildHijackedTransport(conn, br)
 	err := mcpServer.Run(sessionCtx, transport)
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 		d.logger.Debug("passthrough MCP session ended with error",
@@ -81,6 +128,8 @@ func (d *Daemon) runPassthroughSession(
 }
 
 func (d *Daemon) releaseSessionUpstreams(sessionID string) {
+	d.untrackRepoSession(sessionID)
+
 	// Use a fresh background context so session subprocess teardown always completes
 	// even when the parent session context was canceled.
 	teardownCtx, cancel := context.WithTimeout(context.Background(), sessionTeardownTimeout)
@@ -98,10 +147,10 @@ func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 func (d *Daemon) acquireSessionUpstreams(
 	ctx context.Context,
 	sessionID string,
+	view effectiveView,
 	params passthroughParams,
-) []acquiredUpstream {
-	cfg := d.configSnapshot()
-	names := matchingServerNames(cfg, params.profile)
+) []*passthroughServerHandle {
+	names := matchingServerNames(view.cfg, params.profile)
 	if len(names) == 0 {
 		return nil
 	}
@@ -109,16 +158,12 @@ func (d *Daemon) acquireSessionUpstreams(
 	results := make([]*pool.Upstream, len(names))
 	var wg sync.WaitGroup
 	for i, name := range names {
-		srvCfg := cfg.Servers[name]
-		spec := serverConfigToSpec(name, srvCfg)
+		srvCfg := view.cfg.Servers[name]
 		wg.Add(1)
-		go func(idx int, serverName string, upstreamSpec pool.UpstreamSpec) {
+		go func(idx int, serverName string, cfg config.ServerConfig) {
 			defer wg.Done()
-			u, err := d.pool.Acquire(ctx, sessionID, params.cwd, upstreamSpec)
+			u, err := d.acquireUpstream(ctx, view, sessionID, params.cwd, serverName, cfg)
 			if err != nil {
-				if ctx.Err() == nil {
-					d.setServerError(serverName, err.Error())
-				}
 				d.logger.Warn("failed to acquire upstream for session",
 					"func", "daemon.acquireSessionUpstreams",
 					"session_id", sessionID,
@@ -127,16 +172,25 @@ func (d *Daemon) acquireSessionUpstreams(
 				)
 				return
 			}
-			d.clearServerError(serverName)
 			results[idx] = u
-		}(i, name, spec)
+		}(i, name, srvCfg)
 	}
 	wg.Wait()
 
-	out := make([]acquiredUpstream, 0, len(names))
+	out := make([]*passthroughServerHandle, 0, len(names))
 	for i, u := range results {
 		if u != nil {
-			out = append(out, acquiredUpstream{name: names[i], upstream: u})
+			name := names[i]
+			out = append(out, &passthroughServerHandle{
+				serverName: name,
+				isRepo:     view.isRepoServer(name),
+				repoPath:   view.repoPath,
+				cwd:        params.cwd,
+				profile:    params.profile,
+				sessionID:  sessionID,
+				srvCfg:     view.cfg.Servers[name],
+				upstream:   u,
+			})
 		}
 	}
 	return out
@@ -156,19 +210,92 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 	return matched
 }
 
-func registerUpstreamTools(
+func (d *Daemon) resolvePassthroughUpstream(
+	callCtx context.Context,
+	handle *passthroughServerHandle,
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
+	if handle.isRepo {
+		curView := d.resolveEffectiveView(handle.cwd)
+		curSrv, ok := curView.cfg.Servers[handle.serverName]
+		if curView.repoPath != handle.repoPath ||
+			!curView.isRepoServer(handle.serverName) ||
+			!ok ||
+			!curSrv.MatchesProfile(handle.profile) ||
+			!d.isRepoServerCurrent(curView.repoPath, curView.repoHash, handle.serverName, curSrv) {
+			handle.closeLocalSessionUpstream()
+			if curView.isUntrustedServer(handle.serverName) {
+				return effectiveView{}, config.ServerConfig{}, nil, UntrustedServerMessage(handle.serverName, curView.trustStatus), nil
+			}
+			return effectiveView{}, config.ServerConfig{}, nil, fmt.Sprintf("repo server %q is no longer trusted or configured", handle.serverName), nil
+		}
+		view = curView
+		srvCfg = curSrv
+	} else {
+		curCfg := d.configSnapshot()
+		curSrv, ok := curCfg.Servers[handle.serverName]
+		if !ok || !curSrv.MatchesProfile(handle.profile) {
+			handle.closeLocalSessionUpstream()
+			return effectiveView{}, config.ServerConfig{}, nil, fmt.Sprintf("server %q is no longer configured or active for this profile", handle.serverName), nil
+		}
+		view = effectiveView{
+			cfg:              curCfg,
+			repoServers:      map[string]struct{}{},
+			untrustedServers: map[string]config.ServerConfig{},
+		}
+		srvCfg = curSrv
+	}
+
+	poolKey := poolServerKey(view, handle.serverName)
+	wantSpec := serverConfigToSpec(poolKey, srvCfg)
+
+	handle.mu.Lock()
+	cur := handle.upstream
+	specMatches := serverConfigToSpec(poolKey, handle.srvCfg).Equal(wantSpec)
+	handle.mu.Unlock()
+
+	if cur != nil && cur.Healthy() && specMatches {
+		return view, srvCfg, cur, "", nil
+	}
+
+	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
+	if err != nil {
+		if errors.Is(err, auth.ErrAuthRequired) {
+			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), nil
+		}
+		if errors.Is(err, errRepoUntrusted) {
+			return view, srvCfg, nil, err.Error(), nil
+		}
+		if errors.Is(err, pool.ErrSessionReset) {
+			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), nil
+		}
+		if callCtx.Err() != nil {
+			return view, srvCfg, nil, "", callCtx.Err()
+		}
+		return view, srvCfg, nil, fmt.Sprintf("failed to reconnect to server %q: %v", handle.serverName, err), nil
+	}
+
+	handle.mu.Lock()
+	handle.upstream = fresh
+	handle.srvCfg = srvCfg
+	handle.mu.Unlock()
+	return view, srvCfg, fresh, "", nil
+}
+
+func (d *Daemon) registerUpstreamTools(
 	mcpServer *mcp.Server,
-	serverName string,
-	upstream *pool.Upstream,
+	handle *passthroughServerHandle,
 	maxErrorBytes func() int,
-	logger *slog.Logger,
 ) int {
 	registered := 0
-	for _, orig := range upstream.Tools() {
+	handle.mu.Lock()
+	initialTools := handle.upstream.Tools()
+	handle.mu.Unlock()
+
+	for _, orig := range initialTools {
 		if orig == nil || orig.Name == "" {
 			continue
 		}
-		proxied := buildProxiedTool(serverName, orig)
+		proxied := buildProxiedTool(handle.serverName, orig)
 		origName := orig.Name
 		toolID := proxied.Name
 		hasOutputSchema := proxied.OutputSchema != nil
@@ -177,9 +304,35 @@ func registerUpstreamTools(
 			if req != nil && req.Params != nil {
 				rawArgs = req.Params.Arguments
 			}
-			res, err := upstream.CallTool(callCtx, origName, rawArgs)
-			if err != nil || res == nil || !res.IsError {
-				return res, err
+			curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolvePassthroughUpstream(callCtx, handle)
+			if ctxErr != nil {
+				return nil, ctxErr
+			}
+			if errMsg != "" {
+				return toolErrorResult(errMsg), nil
+			}
+
+			sink := progressSinkForRequest(req, d.logger)
+			res, err := upstream.CallToolWithProgress(callCtx, origName, rawArgs, sink)
+			if err != nil {
+				err = sanitizeRepoKeyError(err, poolServerKey(curView, handle.serverName), handle.serverName)
+				if errors.Is(err, auth.ErrAuthRequired) {
+					msg := formatAuthRequiredMessage(handle.serverName, curSrvCfg, err)
+					d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)
+					return toolErrorResult(msg), nil
+				}
+				if errors.Is(err, pool.ErrSessionReset) {
+					handle.clearIfSame(upstream)
+					return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
+				}
+				if errors.Is(err, pool.ErrUpstreamClosed) {
+					handle.clearIfSame(upstream)
+				}
+				return nil, err
+			}
+			d.clearServerError(poolServerKey(curView, handle.serverName))
+			if res == nil || !res.IsError {
+				return res, nil
 			}
 			// Cap oversized upstream tool errors without mutating schema-backed StructuredContent.
 			guarded, _ := guard.GuardResult(res, guard.OutputOptions{
@@ -190,11 +343,77 @@ func registerUpstreamTools(
 			})
 			return guarded, nil
 		}
-		if safeAddTool(mcpServer, proxied, handler, logger) {
+		if safeAddTool(mcpServer, proxied, handler, d.logger) {
 			registered++
 		}
 	}
 	return registered
+}
+
+func normalizeProgressToken(raw any) (any, bool) {
+	switch v := raw.(type) {
+	case string:
+		if v == "" {
+			return nil, false
+		}
+		return v, true
+	case int, int32, int64:
+		return v, true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return nil, false
+		}
+		if v < math.MinInt64 || v >= float64(1<<63) {
+			return nil, false
+		}
+		return int64(v), true
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i, true
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return nil, false
+		}
+		return normalizeProgressToken(f)
+	default:
+		return nil, false
+	}
+}
+
+func progressSinkForRequest(req *mcp.CallToolRequest, logger *slog.Logger) pool.ProgressSink {
+	if req == nil || req.Params == nil || req.Session == nil {
+		return nil
+	}
+	rawTok := req.Params.GetProgressToken()
+	if rawTok == nil {
+		return nil
+	}
+	tok, ok := normalizeProgressToken(rawTok)
+	if !ok {
+		if logger != nil {
+			logger.Debug("ignoring unsupported downstream progressToken type",
+				"func", "daemon.progressSinkForRequest",
+				"token_type", fmt.Sprintf("%T", rawTok),
+			)
+		}
+		return nil
+	}
+
+	session := req.Session
+	return func(fwdCtx context.Context, update pool.ProgressUpdate) {
+		if err := session.NotifyProgress(fwdCtx, &mcp.ProgressNotificationParams{
+			ProgressToken: tok,
+			Progress:      update.Progress,
+			Total:         update.Total,
+			Message:       update.Message,
+		}); err != nil && fwdCtx.Err() == nil && logger != nil {
+			logger.Debug("failed to forward progress notification downstream",
+				"func", "daemon.progressSinkForRequest",
+				"error", err,
+			)
+		}
+	}
 }
 
 func buildProxiedTool(serverName string, orig *mcp.Tool) *mcp.Tool {
@@ -292,11 +511,15 @@ func buildHijackedTransport(conn net.Conn, br *bufio.Reader) *mcp.IOTransport {
 	}
 }
 
-func serverConfigToSpec(name string, srv config.ServerConfig) pool.UpstreamSpec {
+func serverConfigToSpec(poolName string, srv config.ServerConfig) pool.UpstreamSpec {
 	return pool.UpstreamSpec{
-		Name:        name,
+		Name:        poolName,
+		Transport:   srv.Transport,
 		Command:     srv.Command,
 		Args:        srv.Args,
+		URL:         srv.URL,
+		Auth:        srv.Auth,
+		AuthEnv:     srv.AuthEnv,
 		Scope:       srv.Scope,
 		Env:         srv.Env,
 		MaxInflight: srv.MaxInflight,

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -477,11 +478,241 @@ func TestValidateServer(t *testing.T) {
 			errContains: "max_inflight",
 		},
 		{
-			name:        "unsupported http transport",
+			name:       "http minimal https defaults to shared and none auth",
+			serverName: "remote",
+			srv: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "https://mcp.example.com/v1",
+			},
+		},
+		{
+			name:       "http bearer with auth_env and explicit session scope",
+			serverName: "remote-bearer",
+			srv: ServerConfig{
+				Transport:   TransportHTTP,
+				URL:         "https://mcp.example.com/v1",
+				Auth:        AuthBearer,
+				AuthEnv:     "MCP_API_TOKEN",
+				Scope:       ScopeSession,
+				Profiles:    []string{"work"},
+				Tags:        []string{"remote"},
+				MaxInflight: 4,
+			},
+		},
+		{
+			name:       "http oauth with explicit shared scope",
+			serverName: "remote-oauth",
+			srv: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "https://mcp.example.com/oauth",
+				Auth:      AuthOAuth,
+				Scope:     ScopeShared,
+			},
+		},
+		{
+			name:       "http loopback 127.0.0.1 allowed",
+			serverName: "local-v4",
+			srv: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.1:8080/mcp",
+				Auth:      AuthNone,
+			},
+		},
+		{
+			name:       "http loopback 127.x.y.z allowed",
+			serverName: "local-v4-alt",
+			srv: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "http://127.0.0.2:9000/mcp",
+			},
+		},
+		{
+			name:       "http loopback localhost allowed",
+			serverName: "local-host",
+			srv: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "http://localhost:8080",
+			},
+		},
+		{
+			name:       "http loopback ipv6 allowed",
+			serverName: "local-v6",
+			srv: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "http://[::1]:8080/mcp",
+			},
+		},
+		{
+			name:        "http with command rejected",
 			serverName:  "remote",
-			srv:         ServerConfig{Transport: "http", Command: "echo"},
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Command: "echo"},
 			wantErr:     true,
-			errContains: "Milestone 1",
+			errContains: "command",
+		},
+		{
+			name:        "http with args rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Args: []string{"--flag"}},
+			wantErr:     true,
+			errContains: "args",
+		},
+		{
+			name:        "http with env rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Env: []string{"FOO"}},
+			wantErr:     true,
+			errContains: "env",
+		},
+		{
+			name:        "http missing url rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP},
+			wantErr:     true,
+			errContains: "url",
+		},
+		{
+			name:        "http url with whitespace rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp "},
+			wantErr:     true,
+			errContains: "whitespace",
+		},
+		{
+			name:        "http malformed url rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "http://[::1"},
+			wantErr:     true,
+			errContains: "invalid http url",
+		},
+		{
+			name:        "http malformed credential-bearing url rejected without echoing secret",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://alice:supersecret@[::1"},
+			wantErr:     true,
+			errContains: "invalid http url",
+			errExcludes: "supersecret",
+		},
+		{
+			name:        "http url missing host rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https:///mcp"},
+			wantErr:     true,
+			errContains: "host",
+		},
+		{
+			name:        "http plaintext non-loopback host rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "http://example.com/mcp"},
+			wantErr:     true,
+			errContains: "loopback",
+		},
+		{
+			name:        "http plaintext localhost lookalike rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "http://localhost.evil.com/mcp"},
+			wantErr:     true,
+			errContains: "loopback",
+		},
+		{
+			name:        "http plaintext private IP rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "http://10.0.0.1/mcp"},
+			wantErr:     true,
+			errContains: "loopback",
+		},
+		{
+			name:        "http plaintext 0.0.0.0 rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "http://0.0.0.0:8080/mcp"},
+			wantErr:     true,
+			errContains: "loopback",
+		},
+		{
+			name:        "http ws scheme rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "ws://localhost:8080/mcp"},
+			wantErr:     true,
+			errContains: "scheme",
+		},
+		{
+			name:        "http embedded credentials rejected without echoing secret",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://user:supersecret@example.com/mcp"},
+			wantErr:     true,
+			errContains: "credentials",
+			errExcludes: "supersecret",
+		},
+		{
+			name:        "http url with fragment rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp#section"},
+			wantErr:     true,
+			errContains: "fragment",
+		},
+		{
+			name:        "http url with empty trailing hash fragment rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp#"},
+			wantErr:     true,
+			errContains: "fragment",
+		},
+		{
+			name:        "http unsupported scope rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Scope: "global"},
+			wantErr:     true,
+			errContains: "scope",
+		},
+		{
+			name:        "http unsupported auth rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Auth: "basic"},
+			wantErr:     true,
+			errContains: "unsupported auth",
+		},
+		{
+			name:        "http bearer missing auth_env rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Auth: AuthBearer},
+			wantErr:     true,
+			errContains: "auth_env",
+		},
+		{
+			name:        "http bearer auth_env with equals rejected without echoing secret",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Auth: AuthBearer, AuthEnv: "TOKEN=supersecret"},
+			wantErr:     true,
+			errContains: "TOKEN",
+			errExcludes: "supersecret",
+		},
+		{
+			name:        "http bearer auth_env invalid identifier rejected",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Auth: AuthBearer, AuthEnv: "1BAD-ENV"},
+			wantErr:     true,
+			errContains: "auth_env",
+		},
+		{
+			name:        "http none auth forbids auth_env without echoing secret",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Auth: AuthNone, AuthEnv: "TOKEN=supersecret"},
+			wantErr:     true,
+			errContains: "auth_env",
+			errExcludes: "supersecret",
+		},
+		{
+			name:        "http default auth forbids auth_env",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", AuthEnv: "TOKEN"},
+			wantErr:     true,
+			errContains: "auth_env",
+		},
+		{
+			name:        "http oauth forbids auth_env",
+			serverName:  "remote",
+			srv:         ServerConfig{Transport: TransportHTTP, URL: "https://example.com/mcp", Auth: AuthOAuth, AuthEnv: "TOKEN"},
+			wantErr:     true,
+			errContains: "auth_env",
 		},
 		{
 			name:        "unsupported sse transport",
@@ -515,6 +746,20 @@ func TestValidateServer(t *testing.T) {
 			srv:         ServerConfig{Command: "echo", URL: "https://example.com"},
 			wantErr:     true,
 			errContains: "url",
+		},
+		{
+			name:        "stdio with auth set",
+			serverName:  "fs",
+			srv:         ServerConfig{Command: "echo", Auth: AuthOAuth},
+			wantErr:     true,
+			errContains: "auth",
+		},
+		{
+			name:        "stdio with auth_env set",
+			serverName:  "fs",
+			srv:         ServerConfig{Command: "echo", AuthEnv: "SECRET_VAR"},
+			wantErr:     true,
+			errContains: "auth_env",
 		},
 		{
 			name:        "unsupported scope",
@@ -623,6 +868,53 @@ func TestServerConfigNormalized(t *testing.T) {
 			want: ServerConfig{
 				Transport:   TransportStdio,
 				Command:     "echo",
+				Scope:       ScopeSession,
+				MaxInflight: DefaultMaxInflight,
+			},
+		},
+		{
+			name: "fills http defaults",
+			in: ServerConfig{
+				Transport: TransportHTTP,
+				URL:       "https://mcp.example.com/v1",
+			},
+			want: ServerConfig{
+				Transport:   TransportHTTP,
+				URL:         "https://mcp.example.com/v1",
+				Auth:        AuthNone,
+				Scope:       ScopeShared,
+				MaxInflight: DefaultMaxInflight,
+			},
+		},
+		{
+			name: "preserves explicit http values",
+			in: ServerConfig{
+				Transport:   TransportHTTP,
+				URL:         "http://127.0.0.1:8080/mcp",
+				Auth:        AuthBearer,
+				AuthEnv:     "API_TOKEN",
+				Scope:       ScopeSession,
+				MaxInflight: 2,
+			},
+			want: ServerConfig{
+				Transport:   TransportHTTP,
+				URL:         "http://127.0.0.1:8080/mcp",
+				Auth:        AuthBearer,
+				AuthEnv:     "API_TOKEN",
+				Scope:       ScopeSession,
+				MaxInflight: 2,
+			},
+		},
+		{
+			name: "leaves auth untouched on stdio so validation catches it",
+			in: ServerConfig{
+				Command: "echo",
+				Auth:    AuthOAuth,
+			},
+			want: ServerConfig{
+				Transport:   TransportStdio,
+				Command:     "echo",
+				Auth:        AuthOAuth,
 				Scope:       ScopeSession,
 				MaxInflight: DefaultMaxInflight,
 			},
@@ -891,4 +1183,53 @@ func TestConfigClone(t *testing.T) {
 		assert.Equal(t, []string{"HOME_EXTRA"}, orig.Servers["fs"].Env)
 		assert.Equal(t, []ReadOnlyOverride{{Tool: "list_dir", DefinitionHash: testHashLower}}, orig.Servers["fs"].ReadOnlyOverrides)
 	})
+}
+
+func TestHTTPServerTOMLRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	cfg := Default()
+
+	require.NoError(t, cfg.AddServer("remote-none", ServerConfig{
+		Transport: TransportHTTP,
+		URL:       "https://mcp.example.com/v1",
+	}))
+	require.NoError(t, cfg.AddServer("remote-bearer", ServerConfig{
+		Transport:   TransportHTTP,
+		URL:         "http://127.0.0.1:8080/mcp",
+		Auth:        AuthBearer,
+		AuthEnv:     "MCP_BEARER_TOKEN",
+		Scope:       ScopeSession,
+		Profiles:    []string{"dev"},
+		Tags:        []string{"api"},
+		MaxInflight: 6,
+	}))
+	require.NoError(t, cfg.AddServer("remote-oauth", ServerConfig{
+		Transport: TransportHTTP,
+		URL:       "http://[::1]:8080/mcp",
+		Auth:      AuthOAuth,
+	}))
+	require.NoError(t, cfg.AddServer("local-host", ServerConfig{
+		Transport: TransportHTTP,
+		URL:       "http://localhost:8080",
+	}))
+
+	require.NoError(t, Save(path, cfg))
+
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, cfg, loaded)
+
+	assert.Equal(t, ScopeShared, loaded.Servers["remote-none"].Scope)
+	assert.Equal(t, AuthNone, loaded.Servers["remote-none"].Auth)
+	assert.Equal(t, DefaultMaxInflight, loaded.Servers["remote-none"].MaxInflight)
+
+	assert.Equal(t, ScopeSession, loaded.Servers["remote-bearer"].Scope)
+	assert.Equal(t, AuthBearer, loaded.Servers["remote-bearer"].Auth)
+	assert.Equal(t, "MCP_BEARER_TOKEN", loaded.Servers["remote-bearer"].AuthEnv)
+
+	assert.Equal(t, ScopeShared, loaded.Servers["remote-oauth"].Scope)
+	assert.Equal(t, AuthOAuth, loaded.Servers["remote-oauth"].Auth)
+
+	assert.Equal(t, ScopeShared, loaded.Servers["local-host"].Scope)
+	assert.Equal(t, AuthNone, loaded.Servers["local-host"].Auth)
 }

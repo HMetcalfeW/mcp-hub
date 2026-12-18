@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,10 +18,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 const mockCatalogFlag = "--mock-catalog-mcp-server"
@@ -54,6 +59,19 @@ func runMockCatalogServer(mode string, extra []string) int {
 		return 0
 	}
 
+	server, ok := newMockCatalogMCPServer(mode)
+	if !ok {
+		_, _ = fmt.Fprintf(os.Stderr, "unknown mock mode %q\n", mode)
+		return 2
+	}
+
+	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func newMockCatalogMCPServer(mode string) (*mcp.Server, bool) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "mock-catalog-" + mode, Version: "1.0.0"}, nil)
 	noopHandler := func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{
@@ -125,14 +143,35 @@ func runMockCatalogServer(mode string, extra []string) int {
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, noopHandler)
 	default:
-		_, _ = fmt.Fprintf(os.Stderr, "unknown mock mode %q\n", mode)
-		return 2
+		return nil, false
 	}
 
-	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
-		return 1
-	}
-	return 0
+	return server, true
+}
+
+func newStreamableTestServer(t *testing.T, mode, expectedToken string) *httptest.Server {
+	t.Helper()
+	mcpSrv, ok := newMockCatalogMCPServer(mode)
+	require.True(t, ok, "unknown mock mode %q", mode)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return mcpSrv
+	}, nil)
+	ts := httptest.NewServer(testutil.RequireBearerAuth(expectedToken, handler))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func newSSETestServer(t *testing.T, mode, expectedToken string) *httptest.Server {
+	t.Helper()
+	mcpSrv, ok := newMockCatalogMCPServer(mode)
+	require.True(t, ok, "unknown mock mode %q", mode)
+	sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server {
+		return mcpSrv
+	}, nil)
+	handler := testutil.LegacySSEHandler(sseHandler, http.StatusMethodNotAllowed)
+	ts := httptest.NewServer(testutil.RequireBearerAuth(expectedToken, handler))
+	t.Cleanup(ts.Close)
+	return ts
 }
 
 func mockServerConfig(t *testing.T, scope, mode, pidFile string) config.ServerConfig {
@@ -242,11 +281,12 @@ func TestSyncServer(t *testing.T) {
 	})
 
 	t.Run("unsupported transport and missing binary record error cleanly", func(t *testing.T) {
-		httpSrv := config.ServerConfig{Transport: "http", URL: "https://example.com"}
-		entry, report := SyncServer(ctx, "remote", httpSrv, config.DefaultPolicy(), nil, "", fastPoolOpts())
-		assert.Equal(t, "error", report.Status)
+		unsupportedSrv := config.ServerConfig{Transport: "grpc", URL: "https://example.com"}
+		entry, report := SyncServer(ctx, "remote", unsupportedSrv, config.DefaultPolicy(), nil, "", fastPoolOpts())
+		assert.Equal(t, SyncStatusError, report.Status)
 		assert.Contains(t, report.Error, "unsupported transport")
 		assert.Equal(t, report.Error, entry.LastError)
+		assert.False(t, entry.AuthRequired)
 
 		missingSrv := config.ServerConfig{Transport: config.TransportStdio, Command: filepath.Join(t.TempDir(), "does-not-exist")}
 		entry2, report2 := SyncServer(ctx, "missing", missingSrv, config.DefaultPolicy(), nil, "", fastPoolOpts())
@@ -428,4 +468,330 @@ func TestSyncAll(t *testing.T) {
 		_, _, err = SyncAll(ctx, nil, nil, "", "", fastPoolOpts())
 		require.Error(t, err)
 	})
+}
+
+func TestSyncServerHTTPAndSSE(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cold syncs streamable HTTP across shared and session scopes and detects drift", func(t *testing.T) {
+		tsV1 := newStreamableTestServer(t, "v1", "")
+		tsV2 := newStreamableTestServer(t, "v2", "")
+
+		for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+			t.Run("scope_"+scope, func(t *testing.T) {
+				srvV1 := config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       tsV1.URL,
+					Scope:     scope,
+				}
+				opts := fastPoolOpts()
+				opts.HTTPClient = tsV1.Client()
+
+				entryV1, repV1 := SyncServer(ctx, "remote", srvV1, config.DefaultPolicy(), nil, "", opts)
+				assert.Equal(t, SyncStatusOK, repV1.Status)
+				assert.Empty(t, repV1.Error)
+				assert.Equal(t, 4, repV1.ToolCount)
+				assert.Equal(t, 4, repV1.Added)
+				assert.Equal(t, TierCounts{Read: 1, Write: 2, Destructive: 1}, repV1.Tiers)
+				assert.False(t, entryV1.AuthRequired)
+				assert.Empty(t, entryV1.LastError)
+				assert.Equal(t, StaticConfigHash(srvV1), entryV1.StaticConfigHash)
+				assert.Len(t, entryV1.Tools, 4)
+
+				srvV2 := config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       tsV2.URL,
+					Scope:     scope,
+				}
+				opts.HTTPClient = tsV2.Client()
+				entryV2, repV2 := SyncServer(ctx, "remote", srvV2, config.DefaultPolicy(), &entryV1, "", opts)
+				assert.Equal(t, SyncStatusOK, repV2.Status)
+				assert.Equal(t, 1, repV2.Added)
+				assert.Equal(t, 1, repV2.Removed)
+				require.Len(t, repV2.Drift, 1)
+				assert.Equal(t, "get_repo", repV2.Drift[0].Tool)
+				assert.False(t, entryV2.AuthRequired)
+			})
+		}
+	})
+
+	t.Run("cold syncs legacy SSE server via automatic fallback", func(t *testing.T) {
+		ts := newSSETestServer(t, "v1", "")
+		srvCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       ts.URL,
+		}
+		opts := fastPoolOpts()
+		opts.HTTPClient = ts.Client()
+
+		entry, report := SyncServer(ctx, "legacy", srvCfg, config.DefaultPolicy(), nil, "", opts)
+		assert.Equal(t, SyncStatusOK, report.Status)
+		assert.Empty(t, report.Error)
+		assert.Equal(t, 4, report.ToolCount)
+		assert.False(t, entry.AuthRequired)
+		assert.Empty(t, entry.LastError)
+		assert.Len(t, entry.Tools, 4)
+	})
+
+	t.Run("bearer HTTP sync records auth_required on missing or rejected token and clears on success", func(t *testing.T) {
+		const validToken = "bearer-valid-token"
+		ts := newStreamableTestServer(t, "v1", validToken)
+		srvCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       ts.URL,
+			Auth:      config.AuthBearer,
+			AuthEnv:   "TEST_MCP_BEARER_TOKEN",
+		}
+
+		// Missing env var -> AuthRequired persisted and surfaced as auth_required.
+		missingOpts := fastPoolOpts()
+		missingOpts.HTTPClient = ts.Client()
+		missingOpts.EnvLookup = func(string) (string, bool) { return "", false }
+
+		entryMissing, repMissing := SyncServer(ctx, "bearer_srv", srvCfg, config.DefaultPolicy(), nil, "", missingOpts)
+		assert.Equal(t, SyncStatusAuthRequired, repMissing.Status)
+		assert.Contains(t, repMissing.Error, "TEST_MCP_BEARER_TOKEN")
+		assert.True(t, entryMissing.AuthRequired)
+		assert.Equal(t, repMissing.Error, entryMissing.LastError)
+		assert.Equal(t, StaticConfigHash(srvCfg), entryMissing.StaticConfigHash)
+		assert.Empty(t, entryMissing.Tools)
+
+		cat := NewCatalog()
+		cat.Servers["bearer_srv"] = entryMissing
+		cfg := config.Default()
+		cfg.Servers["bearer_srv"] = srvCfg
+
+		status, gotEntry := ServerIndexStatus(cat, "bearer_srv", srvCfg)
+		assert.Equal(t, StatusAuthRequired, status)
+		require.NotNil(t, gotEntry)
+		assert.True(t, gotEntry.AuthRequired)
+		assert.Equal(t, "Servers: bearer_srv[auth_required]", FormatManifest(cat, cfg, ""))
+
+		// Rejected bearer token (HTTP 401) -> AuthRequired.
+		wrongOpts := fastPoolOpts()
+		wrongOpts.HTTPClient = ts.Client()
+		wrongOpts.EnvLookup = func(k string) (string, bool) {
+			if k == "TEST_MCP_BEARER_TOKEN" {
+				return "wrong-token", true
+			}
+			return "", false
+		}
+		entry401, rep401 := SyncServer(ctx, "bearer_srv", srvCfg, config.DefaultPolicy(), &entryMissing, "", wrongOpts)
+		assert.Equal(t, SyncStatusAuthRequired, rep401.Status)
+		assert.True(t, entry401.AuthRequired)
+		assert.NotEmpty(t, entry401.LastError)
+
+		// Valid bearer token -> succeeds and clears AuthRequired and LastError.
+		validOpts := fastPoolOpts()
+		validOpts.HTTPClient = ts.Client()
+		validOpts.EnvLookup = func(k string) (string, bool) {
+			if k == "TEST_MCP_BEARER_TOKEN" {
+				return validToken, true
+			}
+			return "", false
+		}
+		entryOK, repOK := SyncServer(ctx, "bearer_srv", srvCfg, config.DefaultPolicy(), &entry401, "", validOpts)
+		assert.Equal(t, SyncStatusOK, repOK.Status)
+		assert.Empty(t, repOK.Error)
+		assert.False(t, entryOK.AuthRequired)
+		assert.Empty(t, entryOK.LastError)
+		assert.Len(t, entryOK.Tools, 4)
+	})
+
+	t.Run("oauth HTTP and SSE sync persist auth_required without token and succeed with FileStore token", func(t *testing.T) {
+		const validToken = "oauth-access-token"
+		streamTS := newStreamableTestServer(t, "v1", validToken)
+		sseTS := newSSETestServer(t, "v1", validToken)
+
+		tokenStore := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		oauthCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       streamTS.URL,
+			Auth:      config.AuthOAuth,
+		}
+		opts := fastPoolOpts()
+		opts.HTTPClient = streamTS.Client()
+		opts.TokenStore = tokenStore
+
+		// Without token in store -> AuthRequired + hub login hint.
+		entryNoTok, repNoTok := SyncServer(ctx, "oauth_srv", oauthCfg, config.DefaultPolicy(), nil, "", opts)
+		assert.Equal(t, SyncStatusAuthRequired, repNoTok.Status)
+		assert.Contains(t, repNoTok.Error, "hub login oauth_srv")
+		assert.True(t, entryNoTok.AuthRequired)
+		assert.Equal(t, repNoTok.Error, entryNoTok.LastError)
+
+		// Verify Save/Load persistence preserves AuthRequired and ServerIndexStatus reports StatusAuthRequired.
+		catPath := filepath.Join(t.TempDir(), "catalog.json")
+		savedCat := NewCatalog()
+		savedCat.Servers["oauth_srv"] = entryNoTok
+		require.NoError(t, Save(catPath, savedCat))
+		loadedCat, err := Load(catPath)
+		require.NoError(t, err)
+		status, loadedEntry := ServerIndexStatus(loadedCat, "oauth_srv", oauthCfg)
+		assert.Equal(t, StatusAuthRequired, status)
+		require.NotNil(t, loadedEntry)
+		assert.True(t, loadedEntry.AuthRequired)
+		assert.Equal(t, entryNoTok.LastError, loadedEntry.LastError)
+
+		// Wrong token stored -> server returns 401 -> AuthRequired.
+		require.NoError(t, tokenStore.Put(auth.TokenRecord{
+			Server:   "oauth_srv",
+			Endpoint: streamTS.URL,
+			Token: &oauth2.Token{
+				AccessToken: "rejected-token",
+				TokenType:   "Bearer",
+				Expiry:      time.Now().Add(time.Hour),
+			},
+		}))
+		entryBadTok, repBadTok := SyncServer(ctx, "oauth_srv", oauthCfg, config.DefaultPolicy(), &entryNoTok, "", opts)
+		assert.Equal(t, SyncStatusAuthRequired, repBadTok.Status)
+		assert.True(t, entryBadTok.AuthRequired)
+
+		// Valid token stored -> cold sync succeeds and clears AuthRequired/LastError.
+		require.NoError(t, tokenStore.Put(auth.TokenRecord{
+			Server:   "oauth_srv",
+			Endpoint: streamTS.URL,
+			Token: &oauth2.Token{
+				AccessToken: validToken,
+				TokenType:   "Bearer",
+				Expiry:      time.Now().Add(time.Hour),
+			},
+		}))
+		entryOK, repOK := SyncServer(ctx, "oauth_srv", oauthCfg, config.DefaultPolicy(), &entryBadTok, "", opts)
+		assert.Equal(t, SyncStatusOK, repOK.Status)
+		assert.Empty(t, repOK.Error)
+		assert.False(t, entryOK.AuthRequired)
+		assert.Empty(t, entryOK.LastError)
+		assert.Len(t, entryOK.Tools, 4)
+
+		// Legacy SSE OAuth cold sync with valid token succeeds.
+		require.NoError(t, tokenStore.Put(auth.TokenRecord{
+			Server:   "oauth_sse",
+			Endpoint: sseTS.URL,
+			Token: &oauth2.Token{
+				AccessToken: validToken,
+				TokenType:   "Bearer",
+				Expiry:      time.Now().Add(time.Hour),
+			},
+		}))
+		sseCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       sseTS.URL,
+			Auth:      config.AuthOAuth,
+		}
+		opts.HTTPClient = sseTS.Client()
+		sseEntry, sseRep := SyncServer(ctx, "oauth_sse", sseCfg, config.DefaultPolicy(), nil, "", opts)
+		assert.Equal(t, SyncStatusOK, sseRep.Status)
+		assert.False(t, sseEntry.AuthRequired)
+		assert.Len(t, sseEntry.Tools, 4)
+	})
+
+	t.Run("plain HTTP 403 and invalid HTTP config record error without auth_required", func(t *testing.T) {
+		forbiddenTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}))
+		t.Cleanup(forbiddenTS.Close)
+
+		opts := fastPoolOpts()
+		opts.HTTPClient = forbiddenTS.Client()
+		forbiddenCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       forbiddenTS.URL,
+		}
+		entry403, rep403 := SyncServer(ctx, "forbidden", forbiddenCfg, config.DefaultPolicy(), nil, "", opts)
+		assert.Equal(t, SyncStatusError, rep403.Status)
+		assert.False(t, entry403.AuthRequired)
+		assert.NotEmpty(t, entry403.LastError)
+
+		invalidCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       "http://example.com/mcp", // non-loopback plaintext HTTP rejected
+		}
+		entryBad, repBad := SyncServer(ctx, "insecure", invalidCfg, config.DefaultPolicy(), nil, "", opts)
+		assert.Equal(t, SyncStatusError, repBad.Status)
+		assert.False(t, entryBad.AuthRequired)
+		assert.NotEmpty(t, entryBad.LastError)
+	})
+}
+
+func TestSyncAllMixedHTTPAuthAndBroken(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	pidStdio := filepath.Join(dir, "stdio.pid")
+	pidBroken := filepath.Join(dir, "broken.pid")
+
+	streamTS := newStreamableTestServer(t, "v1", "")
+	sseTS := newSSETestServer(t, "v1", "")
+	authTS := newStreamableTestServer(t, "v1", "needed-token")
+	errTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(errTS.Close)
+
+	cfg := config.Default()
+	cfg.Servers["a_stdio"] = mockServerConfig(t, config.ScopeShared, "v1", pidStdio)
+	cfg.Servers["b_http"] = config.ServerConfig{Transport: config.TransportHTTP, URL: streamTS.URL}
+	cfg.Servers["c_sse"] = config.ServerConfig{Transport: config.TransportHTTP, URL: sseTS.URL}
+	cfg.Servers["d_oauth"] = config.ServerConfig{Transport: config.TransportHTTP, URL: authTS.URL, Auth: config.AuthOAuth}
+	cfg.Servers["e_bearer"] = config.ServerConfig{Transport: config.TransportHTTP, URL: authTS.URL, Auth: config.AuthBearer, AuthEnv: "MISSING_BEARER_ENV"}
+	cfg.Servers["f_broken_stdio"] = mockServerConfig(t, config.ScopeShared, "fail", pidBroken)
+	cfg.Servers["g_broken_http"] = config.ServerConfig{Transport: config.TransportHTTP, URL: errTS.URL}
+
+	opts := fastPoolOpts()
+	opts.TokenStore = auth.NewFileStore(filepath.Join(dir, "tokens.json"))
+	opts.EnvLookup = func(string) (string, bool) { return "", false }
+
+	nextCat, report, err := SyncAll(ctx, cfg, nil, "", dir, opts)
+	require.NoError(t, err)
+	require.NotNil(t, nextCat)
+	require.NotNil(t, report)
+
+	assert.Equal(t, 4, report.Failed)
+	require.Len(t, report.Servers, 7)
+
+	gotStatus := make(map[string]string, len(report.Servers))
+	for _, sr := range report.Servers {
+		gotStatus[sr.Server] = sr.Status
+	}
+	assert.Equal(t, map[string]string{
+		"a_stdio":        SyncStatusOK,
+		"b_http":         SyncStatusOK,
+		"c_sse":          SyncStatusOK,
+		"d_oauth":        SyncStatusAuthRequired,
+		"e_bearer":       SyncStatusAuthRequired,
+		"f_broken_stdio": SyncStatusError,
+		"g_broken_http":  SyncStatusError,
+	}, gotStatus)
+
+	// Healthy servers have tools and no errors.
+	for _, okName := range []string{"a_stdio", "b_http", "c_sse"} {
+		entry := nextCat.Servers[okName]
+		assert.Len(t, entry.Tools, 4)
+		assert.False(t, entry.AuthRequired)
+		assert.Empty(t, entry.LastError)
+	}
+
+	// Auth-required servers are persisted with AuthRequired: true and actionable LastError.
+	for _, authName := range []string{"d_oauth", "e_bearer"} {
+		entry := nextCat.Servers[authName]
+		assert.True(t, entry.AuthRequired)
+		assert.NotEmpty(t, entry.LastError)
+		assert.Empty(t, entry.Tools)
+	}
+
+	// Broken servers have AuthRequired: false and non-empty LastError.
+	for _, errName := range []string{"f_broken_stdio", "g_broken_http"} {
+		entry := nextCat.Servers[errName]
+		assert.False(t, entry.AuthRequired)
+		assert.NotEmpty(t, entry.LastError)
+	}
+
+	manifest := FormatManifest(nextCat, cfg, "")
+	assert.Equal(t,
+		"Servers: a_stdio[4], b_http[4], c_sse[4], d_oauth[auth_required], e_bearer[auth_required], f_broken_stdio[error], g_broken_http[error]",
+		manifest,
+	)
+
+	assertPIDExited(t, pidStdio)
+	assertPIDExited(t, pidBroken)
 }

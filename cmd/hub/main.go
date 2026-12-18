@@ -60,6 +60,14 @@ func run(ctx context.Context, args []string, streams appIO) int {
 		return runRm(ctx, args[1:], streams)
 	case "ls":
 		return runLs(ctx, args[1:], streams)
+	case "login":
+		return runLogin(ctx, args[1:], streams)
+	case "logout":
+		return runLogout(ctx, args[1:], streams)
+	case "trust":
+		return runTrust(ctx, args[1:], streams)
+	case "untrust":
+		return runUntrust(ctx, args[1:], streams)
 	case "version":
 		return runVersion(args[1:], streams)
 	case "help", "-h", "--help":
@@ -132,6 +140,10 @@ Subcommands:
   add       Register an upstream MCP server in config.toml
   rm        Remove a configured upstream MCP server
   ls        List configured upstream MCP servers and runtime status
+  login     Authenticate an OAuth 2.1 HTTP upstream MCP server
+  logout    Remove stored OAuth credentials for an upstream MCP server
+  trust     Audit and SHA-256 pin a repo-local .mcp-hub.toml file
+  untrust   Remove a repo-local .mcp-hub.toml file from the trust store
   version   Print the hub version
   help      Show this help message
 `)

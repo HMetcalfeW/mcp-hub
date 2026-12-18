@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1115,4 +1116,317 @@ func TestMetaModeCallTimeRugPullProtection(t *testing.T) {
 	assert.False(t, res3.IsError)
 	assert.Equal(t, "unannotated-ok", extractResultText(t, res3))
 	assert.Equal(t, 2, countLines(t, callCounter))
+}
+
+func TestMetaModeProgressAndCancellationForwarding(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	startedFile := filepath.Join(runtimeDir, "meta-cancel-started")
+	canceledFile := filepath.Join(runtimeDir, "meta-cancel-done")
+	httpSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{tag: "meta-http-prog"})
+
+	cfg := config.Default()
+	cfg.Servers["prog"] = mockUpstreamConfig(
+		config.ScopeSession, "progress",
+		"--started-file", startedFile,
+		"--canceled-file", canceledFile,
+	)
+	cfg.Servers["hprog"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       httpSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		Version:    "2.0.0",
+	})
+
+	var (
+		mu       sync.Mutex
+		received []*mcp.ProgressNotificationParams
+	)
+	sess := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Version:    "2.0.0",
+	}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			mu.Lock()
+			cp := *req.Params
+			received = append(received, &cp)
+			mu.Unlock()
+		},
+	}, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	t.Run("forwards string and numeric progress tokens via call_read", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			targetID string
+			token    any
+			wantTok  any
+		}{
+			{name: "stdio string token", targetID: "prog__emit_progress", token: "meta-str-1", wantTok: "meta-str-1"},
+			{name: "stdio numeric token", targetID: "prog__emit_progress", token: int64(77), wantTok: float64(77)},
+			{name: "http numeric token", targetID: "hprog__emit_progress", token: int64(88), wantTok: float64(88)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mu.Lock()
+				received = nil
+				mu.Unlock()
+
+				params := &mcp.CallToolParams{
+					Name: metaToolCallRead,
+					Arguments: map[string]any{
+						"id":   tc.targetID,
+						"args": map[string]any{"steps": 3},
+					},
+				}
+				params.SetProgressToken(tc.token)
+
+				res, err := sess.CallTool(ctx, params)
+				require.NoError(t, err)
+				assert.False(t, res.IsError)
+
+				require.Eventually(t, func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return len(received) == 3
+				}, 2*time.Second, 15*time.Millisecond)
+
+				mu.Lock()
+				got := slices.Clone(received)
+				mu.Unlock()
+				for i, p := range got {
+					assert.Equal(t, tc.wantTok, p.ProgressToken)
+					assert.InDelta(t, float64(i+1), p.Progress, 0.001)
+					assert.InDelta(t, 3.0, p.Total, 0.001)
+					assert.Equal(t, fmt.Sprintf("step-%d", i+1), p.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("canceling call_read callCtx cancels upstream handler", func(t *testing.T) {
+		callCtx, cancelCall := context.WithCancel(ctx)
+		callErrCh := make(chan error, 1)
+		go func() {
+			_, err := sess.CallTool(callCtx, &mcp.CallToolParams{
+				Name:      metaToolCallRead,
+				Arguments: map[string]any{"id": "prog__wait_cancel"},
+			})
+			callErrCh <- err
+		}()
+
+		waitForFile(t, startedFile)
+		cancelCall()
+
+		select {
+		case err := <-callErrCh:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for canceled meta CallTool to return")
+		}
+		waitForFile(t, canceledFile)
+	})
+}
+
+func TestMetaModeHTTPAuthRequiredSessionResetAndRepoTrust(t *testing.T) {
+	runtimeDir := shortTempDir(t)
+	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
+
+	var resetNext atomic.Bool
+	streamSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "meta-stream-ok",
+		resetNextCall: &resetNext,
+	})
+	sseSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		mode: "sse",
+		tag:  "meta-sse-ok",
+	})
+	oauthSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "meta-oauth-ok",
+		requireBearer: "never-present",
+	})
+	bearerSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+		tag:           "meta-bearer-ok",
+		requireBearer: "missing-bearer",
+	})
+
+	const bearerEnv = "TEST_MCP_HUB_META_BEARER"
+	t.Setenv(bearerEnv, "")
+
+	cfg := config.Default()
+	cfg.Servers["stream"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       streamSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["sse"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       sseSrv.server.URL,
+		Auth:      config.AuthNone,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["oa"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       oauthSrv.server.URL,
+		Auth:      config.AuthOAuth,
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["br"] = config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       bearerSrv.server.URL,
+		Auth:      config.AuthBearer,
+		AuthEnv:   bearerEnv,
+		Scope:     config.ScopeShared,
+	}
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	// Trusted repo with one server; untrusted repo with another server.
+	repoTrusted := createTestGitRepo(t, "meta-trusted")
+	repoTrustedCfg := writeRepoConfig(t, repoTrusted, map[string]config.ServerConfig{
+		"repo_ok": mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "meta-repo-ok"),
+	})
+	trustRepoConfig(t, trustPath, repoTrustedCfg)
+
+	repoUntrusted := createTestGitRepo(t, "meta-untrusted")
+	_ = writeRepoConfig(t, repoUntrusted, map[string]config.ServerConfig{
+		"repo_bad": mockUpstreamConfig(config.ScopeSession, "rich", "--tag", "must-not-run"),
+	})
+
+	sockPath, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   cacheDir,
+		AuthDir:    authDir,
+		TrustPath:  trustPath,
+		Version:    "2.0.0",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	// Sync global servers first so oa/br record auth_required in catalog.json.
+	syncRep, err := NewClient(sockPath).Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, syncRep.Failed)
+
+	// Session 1 in untrusted repo: manifest shows oa[auth_required], br[auth_required], repo_bad[untrusted].
+	sessUntrusted := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Cwd:        repoUntrusted,
+		Version:    "2.0.0",
+	}, nil, nil)
+
+	initRes := sessUntrusted.InitializeResult()
+	require.NotNil(t, initRes)
+	assert.Contains(t, initRes.Instructions, "oa[auth_required]")
+	assert.Contains(t, initRes.Instructions, "br[auth_required]")
+	assert.Contains(t, initRes.Instructions, "repo_bad[untrusted]")
+	assert.NotContains(t, initRes.Instructions, "repo_ok")
+
+	// discover_tools(server="*") includes repo_bad[untrusted] and oa[auth_required].
+	starRes, err := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolDiscover,
+		Arguments: map[string]any{"server": "*"},
+	})
+	require.NoError(t, err)
+	var starSearch catalog.SearchResponse
+	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, starRes)), &starSearch))
+	statusByName := make(map[string]catalog.ServerSummary, len(starSearch.Servers))
+	for _, s := range starSearch.Servers {
+		statusByName[s.Name] = s
+	}
+	assert.Equal(t, catalog.StatusUntrusted, statusByName["repo_bad"].Status)
+	assert.Equal(t, catalog.StatusAuthRequired, statusByName["oa"].Status)
+
+	// Calling untrusted repo server via canonical AND dotted ID returns IsError: true mentioning `hub trust`.
+	for _, targetID := range []string{"repo_bad__valid_tool", "repo_bad.valid_tool"} {
+		res, callErr := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+			Name:      metaToolCallRead,
+			Arguments: map[string]any{"id": targetID},
+		})
+		require.NoError(t, callErr)
+		assert.True(t, res.IsError)
+		assert.Contains(t, extractResultText(t, res), "hub trust")
+	}
+
+	// Calling unauthenticated OAuth & Bearer servers returns IsError: true with actionable hints.
+	oaRes, err := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "oa__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, oaRes.IsError)
+	assert.Contains(t, extractResultText(t, oaRes), "hub login oa")
+
+	brRes, err := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "br__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, brRes.IsError)
+	assert.Contains(t, extractResultText(t, brRes), bearerEnv)
+
+	// Streamable HTTP + legacy SSE fallback + post-session 404 reset through meta mode.
+	streamRes, err := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "stream__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, streamRes.IsError)
+	assert.Equal(t, "meta-stream-ok", extractResultText(t, streamRes))
+
+	sseRes, err := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "sse__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, sseRes.IsError)
+	assert.Equal(t, "meta-sse-ok", extractResultText(t, sseRes))
+
+	callsBefore := streamSrv.callCount.Load()
+	resetNext.Store(true)
+	resetRes, err := sessUntrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "stream__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, resetRes.IsError)
+	assert.Contains(t, strings.ToLower(extractResultText(t, resetRes)), "session")
+	assert.Equal(t, callsBefore, streamSrv.callCount.Load(), "meta mode must not retry on session 404")
+
+	// Session 2 in trusted repo sees repo_ok, runs it, and never pollutes global catalog.json.
+	sessTrusted := dialMetaMCPClient(t, DialMCPOptions{
+		SocketPath: sockPath,
+		Mode:       ModeMeta,
+		Cwd:        repoTrusted,
+		Version:    "2.0.0",
+	}, nil, nil)
+	assert.Contains(t, sessTrusted.InitializeResult().Instructions, "repo_ok[unindexed]")
+	assert.NotContains(t, sessTrusted.InitializeResult().Instructions, "repo_bad")
+
+	repoCall, err := sessTrusted.CallTool(ctx, &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "repo_ok__valid_tool"},
+	})
+	require.NoError(t, err)
+	assert.False(t, repoCall.IsError)
+	assert.Equal(t, "meta-repo-ok", decodeRichPayload(t, repoCall).Tag)
+
+	diskCat, err := catalog.Load(config.CatalogPath(cacheDir))
+	require.NoError(t, err)
+	assert.NotContains(t, diskCat.Servers, "repo_ok")
 }

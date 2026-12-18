@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 )
@@ -39,6 +41,18 @@ func (s *stringSliceFlag) Set(v string) error {
 type addArgs struct {
 	name string
 	srv  config.ServerConfig
+}
+
+type rawAddFlags struct {
+	transport   string
+	url         string
+	auth        string
+	authEnv     string
+	scope       string
+	maxInflight int
+	profiles    []string
+	tags        []string
+	envVars     []string
 }
 
 func runAdd(ctx context.Context, args []string, streams appIO) int {
@@ -67,19 +81,31 @@ func runAdd(ctx context.Context, args []string, streams appIO) int {
 
 	bestEffortReload(ctx, streams.stderr)
 
-	if _, err := fmt.Fprintf(streams.stdout, "added server %s (%s, scope=%s)\n", parsed.name, saved.Transport, saved.Scope); err != nil {
+	if err := writeAddConfirmation(streams.stdout, parsed.name, saved); err != nil {
 		writef(streams.stderr, "error: write output: %v\n", err)
 		return exitError
 	}
 	return exitOK
 }
 
+func writeAddConfirmation(w io.Writer, name string, saved config.ServerConfig) error {
+	if saved.Transport == config.TransportHTTP {
+		_, err := fmt.Fprintf(w, "added server %s (%s, scope=%s, auth=%s)\n", name, saved.Transport, saved.Scope, saved.Auth)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "added server %s (%s, scope=%s)\n", name, saved.Transport, saved.Scope)
+	return err
+}
+
 func parseAddArgs(args []string, streams appIO) (addArgs, int, bool) {
 	beforeDash, afterDash, hasDash := splitAtDoubleDash(args)
 
 	fs := newFlagSet("add")
-	transport := fs.String("transport", config.TransportStdio, "upstream transport (stdio)")
-	scope := fs.String("scope", config.ScopeSession, "upstream lifecycle scope (session|shared)")
+	transport := fs.String("transport", "", "upstream transport (stdio|http)")
+	urlFlag := fs.String("url", "", "remote MCP endpoint URL (implies --transport http)")
+	authFlag := fs.String("auth", "", "HTTP auth mode (none|bearer|oauth)")
+	authEnvFlag := fs.String("auth-env", "", "environment variable name for bearer auth token")
+	scope := fs.String("scope", "", "upstream lifecycle scope (session|shared)")
 	maxInflight := fs.Int("max-inflight", 0, "maximum concurrent tool calls (default: 8)")
 	var profiles, tags, envVars stringSliceFlag
 	fs.Var(&profiles, "profile", "profile name (repeatable)")
@@ -97,40 +123,105 @@ func parseAddArgs(args []string, streams appIO) (addArgs, int, bool) {
 		return addArgs{}, exitUsage, true
 	}
 
+	if code, failed := validateAddPositionals(positionals, streams); failed {
+		return addArgs{}, code, true
+	}
+
+	flags := rawAddFlags{
+		transport:   strings.TrimSpace(*transport),
+		url:         strings.TrimSpace(*urlFlag),
+		auth:        strings.TrimSpace(*authFlag),
+		authEnv:     *authEnvFlag,
+		scope:       strings.TrimSpace(*scope),
+		maxInflight: *maxInflight,
+		profiles:    []string(profiles),
+		tags:        []string(tags),
+		envVars:     []string(envVars),
+	}
+	// Reject '=' in --auth-env up front without echoing the secret portion regardless of other flags.
+	if key, _, hasEq := strings.Cut(flags.authEnv, "="); hasEq {
+		writef(streams.stderr, "error: auth_env for %q must be a variable name only (no '=')\n", key)
+		return addArgs{}, exitError, true
+	}
+
+	srv, code, failed := buildAddServerConfig(flags, afterDash, hasDash, streams)
+	if failed {
+		return addArgs{}, code, true
+	}
+	return addArgs{name: positionals[0], srv: srv}, exitOK, false
+}
+
+func validateAddPositionals(positionals []string, streams appIO) (int, bool) {
 	if len(positionals) == 0 {
 		writeString(streams.stderr, "error: server name is required\n\n")
 		printAddUsage(streams.stderr)
-		return addArgs{}, exitUsage, true
+		return exitUsage, true
 	}
 	if len(positionals) > 1 {
 		writef(streams.stderr, "error: unexpected argument %q (use -- before the server command)\n\n", positionals[1])
 		printAddUsage(streams.stderr)
-		return addArgs{}, exitUsage, true
+		return exitUsage, true
 	}
-	if !hasDash || len(afterDash) == 0 {
-		writeString(streams.stderr, "error: command is required after --\n\n")
-		printAddUsage(streams.stderr)
-		return addArgs{}, exitUsage, true
+	return exitOK, false
+}
+
+func buildAddServerConfig(flags rawAddFlags, afterDash []string, hasDash bool, streams appIO) (config.ServerConfig, int, bool) {
+	transport := flags.transport
+	if transport == "" {
+		if flags.url != "" {
+			transport = config.TransportHTTP
+		} else {
+			transport = config.TransportStdio
+		}
 	}
 
-	var cmdArgs []string
-	if len(afterDash) > 1 {
-		cmdArgs = slices.Clone(afterDash[1:])
+	srv := config.ServerConfig{
+		Transport:   transport,
+		URL:         flags.url,
+		Auth:        flags.auth,
+		AuthEnv:     flags.authEnv,
+		Scope:       flags.scope,
+		Profiles:    flags.profiles,
+		Tags:        flags.tags,
+		Env:         flags.envVars,
+		MaxInflight: flags.maxInflight,
 	}
 
-	return addArgs{
-		name: positionals[0],
-		srv: config.ServerConfig{
-			Transport:   *transport,
-			Command:     afterDash[0],
-			Args:        cmdArgs,
-			Scope:       *scope,
-			Profiles:    []string(profiles),
-			Tags:        []string(tags),
-			Env:         []string(envVars),
-			MaxInflight: *maxInflight,
-		},
-	}, exitOK, false
+	switch transport {
+	case config.TransportStdio:
+		if flags.url != "" {
+			writeString(streams.stderr, "error: --url cannot be used with --transport stdio\n\n")
+			printAddUsage(streams.stderr)
+			return config.ServerConfig{}, exitUsage, true
+		}
+		if !hasDash || len(afterDash) == 0 {
+			writeString(streams.stderr, "error: command is required after --\n\n")
+			printAddUsage(streams.stderr)
+			return config.ServerConfig{}, exitUsage, true
+		}
+		srv.Command = afterDash[0]
+		if len(afterDash) > 1 {
+			srv.Args = slices.Clone(afterDash[1:])
+		}
+		if srv.Scope == "" {
+			srv.Scope = config.ScopeSession
+		}
+	case config.TransportHTTP:
+		if hasDash || len(afterDash) > 0 {
+			writeString(streams.stderr, "error: http server must not specify a command after --\n\n")
+			printAddUsage(streams.stderr)
+			return config.ServerConfig{}, exitUsage, true
+		}
+		if flags.url == "" {
+			writeString(streams.stderr, "error: --url is required for http transport\n\n")
+			printAddUsage(streams.stderr)
+			return config.ServerConfig{}, exitUsage, true
+		}
+		if srv.Scope == "" {
+			srv.Scope = config.ScopeShared
+		}
+	}
+	return srv, exitOK, false
 }
 
 // parseInterspersedFlags allows positional arguments (such as the server name
@@ -233,13 +324,14 @@ func runLs(ctx context.Context, args []string, streams appIO) int {
 }
 
 func queryServers(ctx context.Context, profile string) (*daemon.ServersResponse, error) {
+	cwd := currentWorkingDir()
 	if runtimeDir, err := config.RuntimeDir(); err == nil {
 		sockPath := config.SocketPath(runtimeDir)
 		if _, statErr := os.Stat(sockPath); statErr == nil {
 			rpcCtx, cancel := context.WithTimeout(ctx, daemonRPCClientTimeout)
 			defer cancel()
 
-			resp, err := daemon.NewClient(sockPath).Servers(rpcCtx, profile)
+			resp, err := daemon.NewClient(sockPath).ServersForCwd(rpcCtx, profile, cwd)
 			if err == nil {
 				return resp, nil
 			}
@@ -249,10 +341,10 @@ func queryServers(ctx context.Context, profile string) (*daemon.ServersResponse,
 		}
 	}
 
-	return loadStoppedServers(profile)
+	return loadStoppedServers(profile, cwd)
 }
 
-func loadStoppedServers(profile string) (*daemon.ServersResponse, error) {
+func loadStoppedServers(profile, cwd string) (*daemon.ServersResponse, error) {
 	cfgPath, err := config.ConfigPath()
 	if err != nil {
 		return nil, fmt.Errorf("resolve config path: %w", err)
@@ -262,24 +354,108 @@ func loadStoppedServers(profile string) (*daemon.ServersResponse, error) {
 		return nil, err
 	}
 
-	names := cfg.SortedServerNames()
-	servers := make([]daemon.ServerStatus, 0, len(names))
-	for _, name := range names {
-		srv := cfg.Servers[name]
+	merged := resolveOfflineRepoView(cfg, cwd)
+	repoSet := make(map[string]struct{}, len(merged.RepoServers))
+	for _, name := range merged.RepoServers {
+		repoSet[name] = struct{}{}
+	}
+	cat := loadCatalogBestEffort()
+
+	servers := make([]daemon.ServerStatus, 0, len(merged.Config.Servers)+len(merged.UntrustedServers))
+	for _, name := range merged.Config.SortedServerNames() {
+		srv := merged.Config.Servers[name]
+		if profile != "" && !srv.MatchesProfile(profile) {
+			continue
+		}
+		_, isRepo := repoSet[name]
+		servers = append(servers, buildOfflineServerStatus(name, srv, isRepo, cat))
+	}
+
+	for name, srv := range merged.UntrustedServers {
 		if profile != "" && !srv.MatchesProfile(profile) {
 			continue
 		}
 		servers = append(servers, daemon.ServerStatus{
 			Name:        name,
 			Transport:   srv.Transport,
+			URL:         srv.URL,
+			Auth:        srv.Auth,
 			Scope:       srv.Scope,
+			Source:      "repo",
 			Profiles:    slices.Clone(srv.Profiles),
 			Tags:        slices.Clone(srv.Tags),
 			MaxInflight: srv.MaxInflight,
-			State:       "stopped",
+			State:       daemon.StateUntrusted,
+			LastError:   daemon.UntrustedServerMessage(name, merged.TrustStatus),
 		})
 	}
+
+	slices.SortFunc(servers, func(a, b daemon.ServerStatus) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	return &daemon.ServersResponse{Servers: servers}, nil
+}
+
+func buildOfflineServerStatus(name string, srv config.ServerConfig, isRepo bool, cat *catalog.Catalog) daemon.ServerStatus {
+	source := "global"
+	if isRepo {
+		source = "repo"
+	}
+	st := daemon.ServerStatus{
+		Name:        name,
+		Transport:   srv.Transport,
+		URL:         srv.URL,
+		Auth:        srv.Auth,
+		Scope:       srv.Scope,
+		Source:      source,
+		Profiles:    slices.Clone(srv.Profiles),
+		Tags:        slices.Clone(srv.Tags),
+		MaxInflight: srv.MaxInflight,
+		State:       "stopped",
+	}
+	// Global catalog.json never stores repo-local servers; check auth_required only for global servers.
+	if !isRepo && cat != nil {
+		if status, entry := catalog.ServerIndexStatus(cat, name, srv); status == catalog.StatusAuthRequired {
+			st.State = daemon.StateAuthRequired
+			if entry != nil {
+				st.LastError = entry.LastError
+			}
+		}
+	}
+	return st
+}
+
+func resolveOfflineRepoView(global *config.Config, cwd string) *config.MergedConfig {
+	var store *config.TrustStore
+	if trustPath, err := config.DefaultTrustedPath(); err == nil {
+		store = config.NewTrustStore(trustPath)
+	}
+	merged, err := config.ResolveRepoConfig(global, cwd, store)
+	if err != nil {
+		// Mirror daemon.resolveEffectiveView: invalid/forbidden repo config falls back to global.
+		return config.MergeRepoConfig(global, nil, "")
+	}
+	return merged
+}
+
+func loadCatalogBestEffort() *catalog.Catalog {
+	cacheDir, err := config.CacheDir()
+	if err != nil {
+		return nil
+	}
+	cat, err := catalog.Load(config.CatalogPath(cacheDir))
+	if err != nil {
+		return nil
+	}
+	return cat
+}
+
+func currentWorkingDir() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return cwd
 }
 
 func writeServersTable(w io.Writer, servers []daemon.ServerStatus) error {
@@ -288,43 +464,65 @@ func writeServersTable(w io.Writer, servers []daemon.ServerStatus) error {
 		return err
 	}
 
-	hasErrors := false
-	for _, srv := range servers {
-		if srv.LastError != "" {
-			hasErrors = true
-			break
-		}
-	}
-
+	hasErrors, hasRepoSource := inspectServerTableColumns(servers)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if hasErrors {
-		if _, err := fmt.Fprintln(tw, "NAME\tTRANSPORT\tSCOPE\tSTATE\tTOOLS\tINFLIGHT\tPROFILES\tERROR"); err != nil {
-			return err
-		}
-	} else {
-		if _, err := fmt.Fprintln(tw, "NAME\tTRANSPORT\tSCOPE\tSTATE\tTOOLS\tINFLIGHT\tPROFILES"); err != nil {
-			return err
-		}
+	if err := writeServersHeader(tw, hasRepoSource, hasErrors); err != nil {
+		return err
 	}
-
 	for _, srv := range servers {
-		profiles := "-"
-		if len(srv.Profiles) > 0 {
-			profiles = strings.Join(srv.Profiles, ",")
-		}
-		var err error
-		if hasErrors {
-			_, err = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
-				srv.Name, srv.Transport, srv.Scope, srv.State, srv.ToolCount, srv.Inflight, profiles, sanitizeTableError(srv.LastError))
-		} else {
-			_, err = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
-				srv.Name, srv.Transport, srv.Scope, srv.State, srv.ToolCount, srv.Inflight, profiles)
-		}
-		if err != nil {
+		if err := writeServerRow(tw, srv, hasRepoSource, hasErrors); err != nil {
 			return err
 		}
 	}
 	return tw.Flush()
+}
+
+func inspectServerTableColumns(servers []daemon.ServerStatus) (hasErrors, hasRepoSource bool) {
+	for _, srv := range servers {
+		if srv.LastError != "" {
+			hasErrors = true
+		}
+		if srv.Source == "repo" {
+			hasRepoSource = true
+		}
+	}
+	return hasErrors, hasRepoSource
+}
+
+func writeServersHeader(w io.Writer, hasRepoSource, hasErrors bool) error {
+	cols := []string{"NAME", "TRANSPORT", "SCOPE"}
+	if hasRepoSource {
+		cols = append(cols, "SOURCE")
+	}
+	cols = append(cols, "STATE", "TOOLS", "INFLIGHT", "PROFILES")
+	if hasErrors {
+		cols = append(cols, "ERROR")
+	}
+	_, err := fmt.Fprintln(w, strings.Join(cols, "\t"))
+	return err
+}
+
+func writeServerRow(w io.Writer, srv daemon.ServerStatus, hasRepoSource, hasErrors bool) error {
+	profiles := "-"
+	if len(srv.Profiles) > 0 {
+		profiles = strings.Join(srv.Profiles, ",")
+	}
+	source := srv.Source
+	if source == "" {
+		source = "global"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\t%s\t%s", srv.Name, srv.Transport, srv.Scope)
+	if hasRepoSource {
+		fmt.Fprintf(&b, "\t%s", source)
+	}
+	fmt.Fprintf(&b, "\t%s\t%d\t%d\t%s", srv.State, srv.ToolCount, srv.Inflight, profiles)
+	if hasErrors {
+		fmt.Fprintf(&b, "\t%s", sanitizeTableError(srv.LastError))
+	}
+	_, err := fmt.Fprintln(w, b.String())
+	return err
 }
 
 // sanitizeTableError collapses embedded whitespace (including \r, \n, and \t)
@@ -371,13 +569,17 @@ func isDaemonUnreachable(err error) bool {
 
 func printAddUsage(w io.Writer) {
 	writeString(w, `Usage: hub add <name> [options] -- <cmd> [args...]
+       hub add <name> --url <url> [--auth none|bearer|oauth] [--auth-env <VAR>] [options]
 
 Options:
-  --transport       Upstream transport (default: stdio)
-  --scope           Lifecycle scope: session or shared (default: session)
+  --transport       Upstream transport: stdio or http (auto-inferred as http when --url is set)
+  --url             Remote MCP endpoint URL (https:// or loopback http://)
+  --auth            HTTP auth mode: none, bearer, or oauth (default: none)
+  --auth-env        Environment variable name holding Bearer token (--auth bearer only)
+  --scope           Lifecycle scope: session or shared (default: session for stdio, shared for http)
   --profile         Profile name (repeatable)
   --tag             Tag label (repeatable)
-  --env             Environment variable name to forward (repeatable, session scope only)
+  --env             Environment variable name to forward (repeatable, stdio session scope only)
   --max-inflight    Maximum concurrent tool calls (default: 8)
 `)
 }

@@ -288,3 +288,144 @@ func TestCatalogPath(t *testing.T) {
 	dir := filepath.Join("/tmp", "mcphub-cache")
 	assert.Equal(t, filepath.Join(dir, "catalog.json"), CatalogPath(dir))
 }
+
+func TestAuthDir(t *testing.T) {
+	t.Run("MCP_HUB_AUTH_DIR overrides XDG_DATA_HOME", func(t *testing.T) {
+		t.Setenv(EnvAuthDir, "/tmp/custom-auth/")
+		t.Setenv("XDG_DATA_HOME", "/xdg/data")
+
+		got, err := AuthDir()
+		require.NoError(t, err)
+		assert.Equal(t, "/tmp/custom-auth", got)
+	})
+
+	t.Run("XDG_DATA_HOME used when MCP_HUB_AUTH_DIR unset", func(t *testing.T) {
+		t.Setenv(EnvAuthDir, "   ")
+		t.Setenv("XDG_DATA_HOME", "/xdg/data")
+
+		got, err := AuthDir()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/xdg/data", "mcp-hub"), got)
+	})
+
+	t.Run("platform default when env vars unset", func(t *testing.T) {
+		home, err := os.UserHomeDir()
+		require.NoError(t, err)
+		t.Setenv(EnvAuthDir, "")
+		t.Setenv("XDG_DATA_HOME", "")
+
+		got, err := AuthDir()
+		require.NoError(t, err)
+
+		if runtime.GOOS == "darwin" {
+			assert.Equal(t, filepath.Join(home, "Library", "Application Support", "mcp-hub"), got)
+			return
+		}
+		assert.Equal(t, filepath.Join(home, ".local", "share", "mcp-hub"), got)
+	})
+}
+
+func TestResolveAuthDirPlatforms(t *testing.T) {
+	homeErr := errors.New("home lookup failed")
+
+	tests := []struct {
+		name    string
+		goos    string
+		env     map[string]string
+		home    string
+		homeErr error
+		want    string
+		wantErr error
+	}{
+		{
+			name: "MCP_HUB_AUTH_DIR wins on darwin",
+			goos: "darwin",
+			env:  map[string]string{EnvAuthDir: "/override/auth/../hub", "XDG_DATA_HOME": "/xdg/data"},
+			home: "/Users/alice",
+			want: "/override/hub",
+		},
+		{
+			name: "XDG_DATA_HOME wins over linux fallback",
+			goos: "linux",
+			env:  map[string]string{"XDG_DATA_HOME": "/xdg/data"},
+			home: "/home/alice",
+			want: filepath.Join("/xdg/data", "mcp-hub"),
+		},
+		{
+			name: "darwin default uses Library Application Support",
+			goos: "darwin",
+			env:  map[string]string{},
+			home: "/Users/alice",
+			want: filepath.Join("/Users/alice", "Library", "Application Support", "mcp-hub"),
+		},
+		{
+			name: "linux default uses dot-local share",
+			goos: "linux",
+			env:  map[string]string{},
+			home: "/home/alice",
+			want: filepath.Join("/home/alice", ".local", "share", "mcp-hub"),
+		},
+		{
+			name:    "darwin propagates home dir error",
+			goos:    "darwin",
+			env:     map[string]string{},
+			homeErr: homeErr,
+			wantErr: homeErr,
+		},
+		{
+			name:    "linux propagates home dir error",
+			goos:    "linux",
+			env:     map[string]string{},
+			homeErr: homeErr,
+			wantErr: homeErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveAuthDir(
+				tc.goos,
+				func(k string) string { return tc.env[k] },
+				func() (string, error) { return tc.home, tc.homeErr },
+			)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestTokensAndTrustedPaths(t *testing.T) {
+	assert.Equal(t, filepath.Join("/tmp/auth", "tokens.json"), TokensPath("/tmp/auth"))
+	assert.Equal(t, filepath.Join("/tmp/cfg", "trusted.json"), TrustedPath("/tmp/cfg"))
+
+	t.Run("DefaultTrustedPath derives from MCP_HUB_CONFIG dir", func(t *testing.T) {
+		t.Setenv(EnvConfigPath, "/custom/hub/config.toml")
+		t.Setenv("XDG_CONFIG_HOME", "/xdg/config")
+
+		got, err := DefaultTrustedPath()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/custom/hub", "trusted.json"), got)
+	})
+
+	t.Run("DefaultTrustedPath derives from XDG_CONFIG_HOME when MCP_HUB_CONFIG unset", func(t *testing.T) {
+		t.Setenv(EnvConfigPath, "")
+		t.Setenv("XDG_CONFIG_HOME", "/xdg/config")
+
+		got, err := DefaultTrustedPath()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/xdg/config", "mcp-hub", "trusted.json"), got)
+	})
+
+	t.Run("resolveDefaultTrustedPath propagates home error", func(t *testing.T) {
+		homeErr := errors.New("no home")
+		_, err := resolveDefaultTrustedPath(
+			func(string) string { return "" },
+			func() (string, error) { return "", homeErr },
+		)
+		assert.ErrorIs(t, err, homeErr)
+	})
+}

@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,8 +22,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
@@ -32,8 +36,6 @@ const (
 	readHeaderTimeout   = 10 * time.Second
 	idleTimeout         = 30 * time.Second
 	shutdownTimeout     = 5 * time.Second
-	lazySyncTimeout     = 30 * time.Second
-	lazySyncConcurrency = 4
 	maxHTTPRequestBytes = 1 << 20 // 1 MiB
 )
 
@@ -42,30 +44,33 @@ type Options struct {
 	RuntimeDir string
 	ConfigPath string
 	CacheDir   string
+	AuthDir    string // default: config.AuthDir() (respects MCP_HUB_AUTH_DIR)
+	TrustPath  string // default: config.TrustedPath(filepath.Dir(configPath))
 	Version    string
 	Logger     *slog.Logger
 	PoolOpts   pool.Options
 }
 
-type inflightSync struct {
-	configHash string
-	done       chan struct{}
-	err        error
-}
-
-type sharedEviction struct {
-	name    string
-	oldSpec pool.UpstreamSpec
+type daemonPaths struct {
+	runtimeDir string
+	configPath string
+	cacheDir   string
+	authDir    string
+	trustPath  string
 }
 
 // Daemon serves the local mcp-hub HTTP/1.1 Unix socket API and proxies upgraded
-// /v1/mcp sessions to upstream stdio MCP servers managed by an internal pool.
+// /v1/mcp sessions to upstream stdio and HTTP/SSE MCP servers managed by an internal pool.
 type Daemon struct {
 	runtimeDir  string
 	configPath  string
 	cacheDir    string
+	authDir     string
+	trustPath   string
 	version     string
 	logger      *slog.Logger
+	tokenStore  auth.Store
+	trustStore  *config.TrustStore
 	poolOpts    pool.Options
 	pool        *pool.Pool
 	resultCache *guard.ResultCache
@@ -84,13 +89,21 @@ type Daemon struct {
 	catUpdateMu sync.Mutex
 	catMu       sync.RWMutex
 	cat         *catalog.Catalog
+	repoCats    map[string]*catalog.Catalog // keyed by canonical repoPath; never persisted to global catalog.json
 
-	syncMu       sync.Mutex
-	syncInflight map[string]*inflightSync
-	syncWG       sync.WaitGroup
+	repoMu       sync.Mutex
+	trackedRepo  map[string]trackedRepoServer                      // keyed by poolKey
+	repoSessions map[string]map[string]map[string]repoSessionEntry // repoPath -> sessionID -> poolKey -> entry
 
-	errMu        sync.RWMutex
-	serverErrors map[string]string
+	syncMu           sync.Mutex
+	syncShuttingDown bool
+	syncInflight     map[string]*inflightSync
+	syncWG           sync.WaitGroup
+
+	errMu            sync.RWMutex
+	serverErrors     map[string]string
+	serverAuthErrors map[string]bool
+	serverErrorAt    map[string]time.Time
 
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
@@ -104,7 +117,7 @@ type Daemon struct {
 
 // New validates options, loads the initial configuration and catalog, and constructs a Daemon.
 func New(opts Options) (*Daemon, error) {
-	runtimeDir, configPath, cacheDir, err := resolveDaemonPaths(opts)
+	paths, err := resolveDaemonPaths(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -117,70 +130,119 @@ func New(opts Options) (*Daemon, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	cfg, err := config.Load(configPath)
+	cfg, err := config.Load(paths.configPath)
 	if err != nil {
 		return nil, fmt.Errorf("load initial config: %w", err)
 	}
 
-	cat := loadInitialCatalog(config.CatalogPath(cacheDir), logger)
+	cat := loadInitialCatalog(config.CatalogPath(paths.cacheDir), logger)
+	poolOpts, tokenStore := resolvePoolOptions(opts.PoolOpts, paths.authDir, version, logger)
+	trustStore := config.NewTrustStore(paths.trustPath)
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 
-	poolOpts := opts.PoolOpts
+	return &Daemon{
+		runtimeDir: paths.runtimeDir,
+		configPath: paths.configPath,
+		cacheDir:   paths.cacheDir,
+		authDir:    paths.authDir,
+		trustPath:  paths.trustPath,
+		version:    version,
+		logger:     logger,
+		tokenStore: tokenStore,
+		trustStore: trustStore,
+		poolOpts:   poolOpts,
+		pool:       pool.New(poolOpts),
+		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
+			TTL: cfg.Policy.ResultCacheTTLDuration(),
+		}),
+		confirmer:        guard.NewConfirmer(guard.ConfirmerOptions{}),
+		startedAt:        time.Now(),
+		ready:            make(chan struct{}),
+		cfg:              cfg,
+		cat:              cat,
+		repoCats:         make(map[string]*catalog.Catalog),
+		trackedRepo:      make(map[string]trackedRepoServer),
+		repoSessions:     make(map[string]map[string]map[string]repoSessionEntry),
+		syncInflight:     make(map[string]*inflightSync),
+		serverErrors:     make(map[string]string),
+		serverAuthErrors: make(map[string]bool),
+		serverErrorAt:    make(map[string]time.Time),
+		sessionCtx:       sessionCtx,
+		sessionCancel:    sessionCancel,
+		activeConns:      make(map[net.Conn]struct{}),
+	}, nil
+}
+
+func resolveDaemonPaths(opts Options) (daemonPaths, error) {
+	var (
+		p   daemonPaths
+		err error
+	)
+	p.runtimeDir = strings.TrimSpace(opts.RuntimeDir)
+	if p.runtimeDir == "" {
+		p.runtimeDir, err = config.RuntimeDir()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve runtime dir: %w", err)
+		}
+	}
+	p.configPath = strings.TrimSpace(opts.ConfigPath)
+	if p.configPath == "" {
+		p.configPath, err = config.ConfigPath()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve config path: %w", err)
+		}
+	}
+	p.cacheDir = strings.TrimSpace(opts.CacheDir)
+	if p.cacheDir == "" {
+		p.cacheDir, err = config.CacheDir()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve cache dir: %w", err)
+		}
+	}
+	p.authDir = strings.TrimSpace(opts.AuthDir)
+	if p.authDir == "" {
+		p.authDir, err = config.AuthDir()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve auth dir: %w", err)
+		}
+	}
+	p.trustPath = strings.TrimSpace(opts.TrustPath)
+	if p.trustPath == "" {
+		p.trustPath = config.TrustedPath(filepath.Dir(p.configPath))
+	}
+	return p, nil
+}
+
+func resolvePoolOptions(base pool.Options, authDir, version string, logger *slog.Logger) (pool.Options, auth.Store) {
+	poolOpts := base
 	if poolOpts.Logger == nil {
 		poolOpts.Logger = logger
 	}
 	if poolOpts.ClientInfo == nil {
 		poolOpts.ClientInfo = &mcp.Implementation{Name: "mcp-hub", Version: version}
 	}
-
-	sessionCtx, sessionCancel := context.WithCancel(context.Background())
-
-	return &Daemon{
-		runtimeDir: runtimeDir,
-		configPath: configPath,
-		cacheDir:   cacheDir,
-		version:    version,
-		logger:     logger,
-		poolOpts:   poolOpts,
-		pool:       pool.New(poolOpts),
-		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
-			TTL: cfg.Policy.ResultCacheTTLDuration(),
-		}),
-		confirmer:     guard.NewConfirmer(guard.ConfirmerOptions{}),
-		startedAt:     time.Now(),
-		ready:         make(chan struct{}),
-		cfg:           cfg,
-		cat:           cat,
-		syncInflight:  make(map[string]*inflightSync),
-		serverErrors:  make(map[string]string),
-		sessionCtx:    sessionCtx,
-		sessionCancel: sessionCancel,
-		activeConns:   make(map[net.Conn]struct{}),
-	}, nil
-}
-
-func resolveDaemonPaths(opts Options) (runtimeDir, configPath, cacheDir string, err error) {
-	runtimeDir = opts.RuntimeDir
-	if strings.TrimSpace(runtimeDir) == "" {
-		runtimeDir, err = config.RuntimeDir()
-		if err != nil {
-			return "", "", "", fmt.Errorf("resolve runtime dir: %w", err)
+	tokenStore := poolOpts.TokenStore
+	if tokenStore == nil {
+		tokenStore = auth.NewFileStore(config.TokensPath(authDir))
+		poolOpts.TokenStore = tokenStore
+	}
+	if poolOpts.OAuthHandlerFactory == nil {
+		httpClient := poolOpts.HTTPClient
+		poolLogger := poolOpts.Logger
+		// Scope OAuth token lookups by spec.Name (TokenStoreKey for repo servers) while
+		// displaying the logical server name in auth errors and refresh failures.
+		poolOpts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
+			return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+				Server:     logicalServerName(spec.Name),
+				TokenKey:   spec.Name,
+				Endpoint:   spec.URL,
+				Store:      tokenStore,
+				HTTPClient: httpClient,
+				Logger:     poolLogger,
+			})
 		}
 	}
-	configPath = opts.ConfigPath
-	if strings.TrimSpace(configPath) == "" {
-		configPath, err = config.ConfigPath()
-		if err != nil {
-			return "", "", "", fmt.Errorf("resolve config path: %w", err)
-		}
-	}
-	cacheDir = opts.CacheDir
-	if strings.TrimSpace(cacheDir) == "" {
-		cacheDir, err = config.CacheDir()
-		if err != nil {
-			return "", "", "", fmt.Errorf("resolve cache dir: %w", err)
-		}
-	}
-	return runtimeDir, configPath, cacheDir, nil
+	return poolOpts, tokenStore
 }
 
 func loadInitialCatalog(catPath string, logger *slog.Logger) *catalog.Catalog {
@@ -249,6 +311,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 func (d *Daemon) abortStartup() {
 	d.sessionCancel()
+	d.markSyncShuttingDown()
 	_ = d.pool.Close(context.Background())
 }
 
@@ -316,6 +379,7 @@ func (d *Daemon) newHTTPServer() *http.Server {
 
 	return &http.Server{
 		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return d.sessionCtx },
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}
@@ -323,6 +387,7 @@ func (d *Daemon) newHTTPServer() *http.Server {
 
 func (d *Daemon) shutdown(httpServer *http.Server, serveErrCh <-chan error, sockPath string) error {
 	d.sessionCancel()
+	d.markSyncShuttingDown()
 
 	httpCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
@@ -348,6 +413,7 @@ func (d *Daemon) shutdown(httpServer *http.Server, serveErrCh <-chan error, sock
 func (d *Daemon) shutdownResources(sockPath string) error {
 	d.sessionCancel()
 	d.closeActiveConns()
+	d.markSyncShuttingDown()
 	d.sessionWG.Wait()
 	d.syncWG.Wait()
 
@@ -392,231 +458,50 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
-	cfg := d.configSnapshot()
+	cwd := strings.TrimSpace(r.URL.Query().Get("cwd"))
+	view := d.resolveEffectiveView(cwd)
+	cat := d.catalogForView(view)
 	byName := aggregatePoolStatuses(d.pool.Status())
-	lastErrors := d.serverErrorsSnapshot()
+	lastErrors, authErrors := d.serverErrorsSnapshot()
 
-	names := cfg.SortedServerNames()
-	servers := make([]ServerStatus, 0, len(names))
-	for _, name := range names {
-		srvCfg := cfg.Servers[name]
+	servers := make([]ServerStatus, 0, len(view.cfg.Servers)+len(view.untrustedServers))
+	for _, name := range view.cfg.SortedServerNames() {
+		srvCfg := view.cfg.Servers[name]
 		if profile != "" && !srvCfg.MatchesProfile(profile) {
 			continue
 		}
-		servers = append(servers, buildServerStatus(name, srvCfg, byName[name], lastErrors[name]))
-	}
-	writeJSON(w, http.StatusOK, ServersResponse{Servers: servers})
-}
-
-func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodPost) {
-		return
-	}
-
-	d.reloadMu.Lock()
-	defer d.reloadMu.Unlock()
-
-	newCfg, err := config.Load(d.configPath)
-	if err != nil {
-		d.logger.Warn("config reload rejected invalid config",
-			"func", "daemon.handleReload",
-			"config_path", d.configPath,
-			"error", err,
-		)
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		source := sourceGlobal
+		if view.isRepoServer(name) {
+			source = sourceRepo
+		}
+		poolKey := poolServerKey(view, name)
+		poolSt := byName[poolKey]
+		poolSt.lastError = sanitizeRepoKeyMessage(poolSt.lastError, poolKey, name)
+		catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
+		servers = append(servers, buildServerStatus(
+			name,
+			source,
+			srvCfg,
+			poolSt,
+			sanitizeRepoKeyMessage(lastErrors[poolKey], poolKey, name),
+			authErrors[poolKey],
+			catStatus,
+			catEntry,
+		))
 	}
 
-	// Swap active config before evicting so concurrent /v1/mcp sessions cannot
-	// snapshot oldCfg and respawn stale shared upstreams during eviction.
-	d.cfgMu.Lock()
-	oldCfg := d.cfg
-	d.cfg = newCfg
-	d.cfgMu.Unlock()
-	d.pruneServerErrors(oldCfg, newCfg)
-	d.resultCache.SetTTL(newCfg.Policy.ResultCacheTTLDuration())
-	d.reloadCatalogFromDisk()
-
-	evictions := changedSharedServers(oldCfg, newCfg)
-	d.evictSharedServers(evictions)
-
-	evictedNames := make([]string, 0, len(evictions))
-	for _, ev := range evictions {
-		evictedNames = append(evictedNames, ev.name)
+	for _, name := range slices.Sorted(maps.Keys(view.untrustedServers)) {
+		srvCfg := view.untrustedServers[name]
+		if profile != "" && !srvCfg.MatchesProfile(profile) {
+			continue
+		}
+		servers = append(servers, buildUntrustedServerStatus(name, srvCfg, view.trustStatus))
 	}
 
-	d.logger.Info("reloaded daemon configuration",
-		"func", "daemon.handleReload",
-		"servers", len(newCfg.Servers),
-		"evicted_shared", evictedNames,
-	)
-	writeJSON(w, http.StatusOK, ReloadResponse{
-		Status:        "ok",
-		ServerCount:   len(newCfg.Servers),
-		EvictedShared: evictedNames,
+	slices.SortFunc(servers, func(a, b ServerStatus) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
-}
-
-func (d *Daemon) reloadCatalogFromDisk() {
-	catPath := config.CatalogPath(d.cacheDir)
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	loaded, err := catalog.Load(catPath)
-	if err != nil {
-		d.logger.Warn("failed to reload catalog.json; preserving in-memory catalog",
-			"func", "daemon.handleReload",
-			"catalog_path", catPath,
-			"error", err,
-		)
-		return
-	}
-	d.catMu.Lock()
-	d.cat = loaded
-	d.catMu.Unlock()
-}
-
-func (d *Daemon) evictSharedServers(evictions []sharedEviction) {
-	if len(evictions) == 0 {
-		return
-	}
-	// Use a daemon-owned timeout context so a short HTTP caller timeout cannot
-	// cancel eviction mid-loop and leave stale shared upstreams running.
-	evictCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-
-	for _, ev := range evictions {
-		if err := d.pool.EvictSharedIfSpec(evictCtx, ev.name, ev.oldSpec); err != nil {
-			d.logger.Warn("failed to evict changed shared upstream during reload",
-				"func", "daemon.evictSharedServers",
-				"server", ev.name,
-				"error", err,
-			)
-		}
-	}
-}
-
-func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodPost) {
-		return
-	}
-	var req SyncRequest
-	if err := decodeJSONBody(r, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	serverFilter := strings.TrimSpace(req.Server)
-	cwd := strings.TrimSpace(req.Cwd)
-	cfg := d.configSnapshot()
-	if serverFilter != "" {
-		if _, ok := cfg.Servers[serverFilter]; !ok {
-			writeError(w, http.StatusNotFound, fmt.Sprintf("server %q not found in config", serverFilter))
-			return
-		}
-	}
-
-	existing := d.catalogSnapshot()
-	nextCat, report, err := catalog.SyncAll(r.Context(), cfg, existing, serverFilter, cwd, d.poolOpts)
-	if err != nil {
-		writeSyncError(w, err)
-		return
-	}
-	if ctxErr := r.Context().Err(); ctxErr != nil {
-		writeSyncError(w, ctxErr)
-		return
-	}
-
-	if err := d.applySyncResult(r.Context(), serverFilter, nextCat, report); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			writeSyncError(w, err)
-			return
-		}
-		d.logger.Warn("failed to persist catalog after sync",
-			"func", "daemon.handleSync",
-			"error", err,
-		)
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, report)
-}
-
-func writeSyncError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, catalog.ErrServerNotFound):
-		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, context.DeadlineExceeded):
-		writeError(w, http.StatusGatewayTimeout, err.Error())
-	case errors.Is(err, context.Canceled):
-		writeError(w, http.StatusRequestTimeout, err.Error())
-	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
-	}
-}
-
-func (d *Daemon) applySyncResult(
-	ctx context.Context,
-	serverFilter string,
-	syncedCat *catalog.Catalog,
-	report *catalog.SyncReport,
-) error {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	latestCfg := d.configSnapshot()
-	merged := d.catalogSnapshot().Clone()
-	if merged == nil {
-		merged = catalog.NewCatalog()
-	}
-	if serverFilter == "" {
-		for name := range merged.Servers {
-			if _, ok := latestCfg.Servers[name]; !ok {
-				delete(merged.Servers, name)
-			}
-		}
-	}
-
-	committed := make([]catalog.ServerSyncReport, 0, len(report.Servers))
-	for _, srvRep := range report.Servers {
-		entry, ok := syncedCat.Servers[srvRep.Server]
-		if !ok {
-			continue
-		}
-		latestSrv, exists := latestCfg.Servers[srvRep.Server]
-		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
-			d.logger.Debug("skipping stale sync entry after concurrent config reload",
-				"func", "daemon.applySyncResult",
-				"server", srvRep.Server,
-			)
-			continue
-		}
-		merged.Servers[srvRep.Server] = entry
-		committed = append(committed, srvRep)
-	}
-	if serverFilter != "" && len(committed) == 0 {
-		return nil
-	}
-
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), merged); err != nil {
-		return err
-	}
-	d.catMu.Lock()
-	d.cat = merged
-	d.catMu.Unlock()
-
-	for _, srvRep := range committed {
-		if srvRep.Status == "ok" {
-			d.clearServerError(srvRep.Server)
-		} else {
-			d.setServerError(srvRep.Server, srvRep.Error)
-		}
-	}
-	return nil
+	writeJSON(w, http.StatusOK, ServersResponse{Servers: servers})
 }
 
 func (d *Daemon) handleToolsDiscover(w http.ResponseWriter, r *http.Request) {
@@ -846,15 +731,21 @@ func aggregatePoolStatuses(statuses []pool.UpstreamStatus) map[string]aggregated
 }
 
 func buildServerStatus(
-	name string,
+	name, source string,
 	srvCfg config.ServerConfig,
 	poolSt aggregatedPoolStatus,
 	acquireErr string,
+	isAuthErr bool,
+	catStatus string,
+	catEntry *catalog.ServerEntry,
 ) ServerStatus {
 	st := ServerStatus{
 		Name:        name,
 		Transport:   srvCfg.Transport,
+		URL:         srvCfg.URL,
+		Auth:        srvCfg.Auth,
 		Scope:       srvCfg.Scope,
+		Source:      source,
 		Profiles:    slices.Clone(srvCfg.Profiles),
 		Tags:        slices.Clone(srvCfg.Tags),
 		MaxInflight: srvCfg.MaxInflight,
@@ -866,8 +757,27 @@ func buildServerStatus(
 		st.ToolCount = poolSt.toolCount
 		st.Inflight = poolSt.inflight
 		st.LastError = poolSt.lastError
+		if isAuthErr {
+			st.State = StateAuthRequired
+			if acquireErr != "" {
+				st.LastError = acquireErr
+			}
+			return st
+		}
 		if st.State == pool.StateError && st.LastError == "" {
 			st.LastError = acquireErr
+		}
+		return st
+	}
+	if isAuthErr {
+		st.State = StateAuthRequired
+		st.LastError = acquireErr
+		return st
+	}
+	if catStatus == catalog.StatusAuthRequired {
+		st.State = StateAuthRequired
+		if catEntry != nil {
+			st.LastError = catEntry.LastError
 		}
 		return st
 	}
@@ -878,25 +788,20 @@ func buildServerStatus(
 	return st
 }
 
-func changedSharedServers(oldCfg, newCfg *config.Config) []sharedEviction {
-	if oldCfg == nil {
-		return nil
+func buildUntrustedServerStatus(name string, srvCfg config.ServerConfig, trustStatus config.TrustStatus) ServerStatus {
+	return ServerStatus{
+		Name:        name,
+		Transport:   srvCfg.Transport,
+		URL:         srvCfg.URL,
+		Auth:        srvCfg.Auth,
+		Scope:       srvCfg.Scope,
+		Source:      sourceRepo,
+		Profiles:    slices.Clone(srvCfg.Profiles),
+		Tags:        slices.Clone(srvCfg.Tags),
+		MaxInflight: srvCfg.MaxInflight,
+		State:       StateUntrusted,
+		LastError:   UntrustedServerMessage(name, trustStatus),
 	}
-	var evicted []sharedEviction
-	for name, oldSrv := range oldCfg.Servers {
-		if oldSrv.Scope != config.ScopeShared {
-			continue
-		}
-		oldSpec := serverConfigToSpec(name, oldSrv)
-		newSrv, exists := newCfg.Servers[name]
-		if !exists || newSrv.Scope != config.ScopeShared || !oldSpec.Equal(serverConfigToSpec(name, newSrv)) {
-			evicted = append(evicted, sharedEviction{name: name, oldSpec: oldSpec})
-		}
-	}
-	slices.SortFunc(evicted, func(a, b sharedEviction) int {
-		return cmp.Compare(a.name, b.name)
-	})
-	return evicted
 }
 
 func (d *Daemon) configSnapshot() *config.Config {
@@ -915,251 +820,129 @@ func (d *Daemon) nextSessionID(prefix string) string {
 	return prefix + "-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(d.sessionSeq.Add(1), 10)
 }
 
-func (d *Daemon) updateServerCatalogTools(
-	serverName string,
-	srvCfg config.ServerConfig,
-	tools []*mcp.Tool,
-) catalog.ServerEntry {
-	entry := catalog.BuildServerEntry(serverName, srvCfg, tools, time.Now().UTC())
-	d.commitServerCatalogEntry(serverName, entry, "")
-	return entry
-}
-
-func (d *Daemon) commitServerCatalogEntry(serverName string, entry catalog.ServerEntry, syncErr string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	latestSrv, exists := d.configSnapshot().Servers[serverName]
-	if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
-		d.logger.Debug("skipping stale catalog commit after concurrent config reload",
-			"func", "daemon.commitServerCatalogEntry",
-			"server", serverName,
-		)
-		return
-	}
-
-	next := d.catalogSnapshot().Clone()
-	if next == nil {
-		next = catalog.NewCatalog()
-	}
-	next.Servers[serverName] = entry
-
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
-		d.logger.Warn("failed to persist updated catalog.json",
-			"func", "daemon.commitServerCatalogEntry",
-			"server", serverName,
-			"error", err,
-		)
-	}
-	d.catMu.Lock()
-	d.cat = next
-	d.catMu.Unlock()
-
-	if syncErr != "" {
-		d.setServerError(serverName, syncErr)
+func (d *Daemon) setServerError(poolKey, msg string, authRequired bool) {
+	msg = sanitizeRepoKeyMessage(msg, poolKey, logicalServerName(poolKey))
+	d.errMu.Lock()
+	d.serverErrors[poolKey] = msg
+	d.serverErrorAt[poolKey] = time.Now().UTC()
+	if authRequired {
+		d.serverAuthErrors[poolKey] = true
 	} else {
-		d.clearServerError(serverName)
+		delete(d.serverAuthErrors, poolKey)
 	}
+	d.errMu.Unlock()
 }
 
-func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog.SearchResponse {
-	cfg := d.configSnapshot()
-	searchReq := catalog.SearchRequest{
-		Query:  req.Query,
-		Server: req.Server,
-		IDs:    req.IDs,
-		Limit:  req.Limit,
-	}
-	targets := discoverSyncTargets(cfg, req.Profile, searchReq)
-	cat := d.ensureServersIndexed(ctx, cfg, targets, strings.TrimSpace(req.Cwd))
-	return catalog.Search(cat, cfg, req.Profile, searchReq)
+func (d *Daemon) clearServerError(poolKey string) {
+	d.errMu.Lock()
+	delete(d.serverErrors, poolKey)
+	delete(d.serverAuthErrors, poolKey)
+	delete(d.serverErrorAt, poolKey)
+	d.errMu.Unlock()
 }
 
-func discoverSyncTargets(cfg *config.Config, profile string, req catalog.SearchRequest) []string {
-	if cfg == nil {
-		return nil
+func (d *Daemon) clearAuthRequiredError(poolKey string) {
+	d.errMu.Lock()
+	if d.serverAuthErrors[poolKey] {
+		delete(d.serverErrors, poolKey)
+		delete(d.serverAuthErrors, poolKey)
+		delete(d.serverErrorAt, poolKey)
 	}
-	activeNames := matchingServerNames(cfg, profile)
-	if len(activeNames) == 0 {
-		return nil
-	}
-	activeSet := make(map[string]struct{}, len(activeNames))
-	for _, name := range activeNames {
-		activeSet[name] = struct{}{}
-	}
+	d.errMu.Unlock()
+}
 
-	selected := make(map[string]struct{})
-	for _, rawID := range req.IDs {
-		srvName, _, _, err := catalog.ResolveToolID(rawID, activeNames)
-		if err != nil {
+func (d *Daemon) pruneServerErrors(oldCfg, newCfg *config.Config) {
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
+	for name := range d.serverErrors {
+		if isRepoPoolKey(name) {
 			continue
 		}
-		if _, ok := activeSet[srvName]; ok {
-			selected[srvName] = struct{}{}
-		}
-	}
-
-	query := strings.TrimSpace(req.Query)
-	server := strings.TrimSpace(req.Server)
-	wantMatches := query != "" || (server != "" && server != "*") || (server == "" && len(req.IDs) == 0)
-	if wantMatches {
-		if server == "" || server == "*" {
-			for _, name := range activeNames {
-				selected[name] = struct{}{}
-			}
-		} else if _, ok := activeSet[server]; ok {
-			selected[server] = struct{}{}
-		}
-	}
-
-	targets := make([]string, 0, len(selected))
-	for name := range selected {
-		targets = append(targets, name)
-	}
-	slices.Sort(targets)
-	return targets
-}
-
-func (d *Daemon) ensureServersIndexed(
-	ctx context.Context,
-	cfg *config.Config,
-	serverNames []string,
-	cwd string,
-) *catalog.Catalog {
-	cat := d.catalogSnapshot()
-	if cfg == nil || len(serverNames) == 0 {
-		return cat
-	}
-
-	var unindexed []string
-	for _, name := range serverNames {
-		srvCfg, ok := cfg.Servers[name]
-		if !ok {
+		newSrv, exists := newCfg.Servers[name]
+		if !exists {
+			delete(d.serverErrors, name)
+			delete(d.serverAuthErrors, name)
+			delete(d.serverErrorAt, name)
 			continue
 		}
-		status, _ := catalog.ServerIndexStatus(cat, name, srvCfg)
-		if status == "unindexed" {
-			unindexed = append(unindexed, name)
-		}
-	}
-	if len(unindexed) == 0 {
-		return cat
-	}
-
-	if len(unindexed) == 1 {
-		_ = d.syncServerSingleflight(ctx, cfg, unindexed[0], cwd)
-		return d.catalogSnapshot()
-	}
-
-	sem := make(chan struct{}, lazySyncConcurrency)
-	var wg sync.WaitGroup
-	for _, name := range unindexed {
-		wg.Add(1)
-		go func(srvName string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			_ = d.syncServerSingleflight(ctx, cfg, srvName, cwd)
-		}(name)
-	}
-	wg.Wait()
-	return d.catalogSnapshot()
-}
-
-func (d *Daemon) syncServerSingleflight(
-	ctx context.Context,
-	cfg *config.Config,
-	serverName, cwd string,
-) error {
-	srvCfg, ok := cfg.Servers[serverName]
-	if !ok {
-		return nil
-	}
-	wantHash := catalog.StaticConfigHash(srvCfg)
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		d.syncMu.Lock()
-		latestSrv, exists := d.configSnapshot().Servers[serverName]
-		if !exists || catalog.StaticConfigHash(latestSrv) != wantHash {
-			d.syncMu.Unlock()
-			return nil
-		}
-		if status, _ := catalog.ServerIndexStatus(d.catalogSnapshot(), serverName, srvCfg); status != "unindexed" {
-			d.syncMu.Unlock()
-			return nil
-		}
-		if existing, running := d.syncInflight[serverName]; running {
-			sameConfig := existing.configHash == wantHash
-			d.syncMu.Unlock()
-			select {
-			case <-existing.done:
-				if sameConfig {
-					return existing.err
-				}
-				// The completed sync targeted an older config hash; loop to index wantHash.
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
+		if oldSrv, hadOld := oldCfg.Servers[name]; hadOld {
+			if !serverConfigToSpec(name, oldSrv).Equal(serverConfigToSpec(name, newSrv)) {
+				delete(d.serverErrors, name)
+				delete(d.serverAuthErrors, name)
+				delete(d.serverErrorAt, name)
 			}
 		}
-
-		in := &inflightSync{
-			configHash: wantHash,
-			done:       make(chan struct{}),
-		}
-		d.syncInflight[serverName] = in
-		d.syncWG.Add(1)
-		d.syncMu.Unlock()
-
-		go d.runLazyServerSync(serverName, srvCfg, cfg.Policy, cwd, in)
-
-		select {
-		case <-in.done:
-			return in.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
 	}
 }
 
-func (d *Daemon) runLazyServerSync(
-	serverName string,
-	srvCfg config.ServerConfig,
-	policy config.PolicyConfig,
-	cwd string,
-	in *inflightSync,
-) {
-	defer d.syncWG.Done()
-	defer func() {
-		d.syncMu.Lock()
-		if d.syncInflight[serverName] == in {
-			delete(d.syncInflight, serverName)
-		}
-		close(in.done)
-		d.syncMu.Unlock()
-	}()
-
-	syncCtx, cancel := context.WithTimeout(d.sessionCtx, lazySyncTimeout)
-	defer cancel()
-
-	var prev *catalog.ServerEntry
-	if cat := d.catalogSnapshot(); cat != nil {
-		if existing, ok := cat.Servers[serverName]; ok {
-			copied := existing
-			prev = &copied
-		}
-	}
-
-	entry, report := catalog.SyncServer(syncCtx, serverName, srvCfg, policy, prev, cwd, d.poolOpts)
-	if syncCtx.Err() != nil {
-		in.err = syncCtx.Err()
+func (d *Daemon) clearRecoveredServerErrors(cfg *config.Config, cat *catalog.Catalog) {
+	if cfg == nil || cat == nil {
 		return
 	}
-	d.commitServerCatalogEntry(serverName, entry, report.Error)
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
+	for name := range d.serverErrors {
+		if isRepoPoolKey(name) || d.serverAuthErrors[name] {
+			continue
+		}
+		srvCfg, exists := cfg.Servers[name]
+		if !exists {
+			continue
+		}
+		status, entry := catalog.ServerIndexStatus(cat, name, srvCfg)
+		if status != catalog.StatusIndexed || entry == nil {
+			continue
+		}
+		recordedAt := d.serverErrorAt[name]
+		if !recordedAt.IsZero() && (entry.SyncedAt.IsZero() || entry.SyncedAt.Before(recordedAt)) {
+			continue
+		}
+		delete(d.serverErrors, name)
+		delete(d.serverAuthErrors, name)
+		delete(d.serverErrorAt, name)
+	}
+}
+
+func (d *Daemon) serverErrorsSnapshot() (errs map[string]string, authErrs map[string]bool) {
+	d.errMu.RLock()
+	defer d.errMu.RUnlock()
+	return maps.Clone(d.serverErrors), maps.Clone(d.serverAuthErrors)
+}
+
+func formatAuthRequiredMessage(serverName string, srvCfg config.ServerConfig, err error) string {
+	var authErr *auth.AuthRequiredError
+	if errors.As(err, &authErr) && authErr != nil {
+		if authErr.Server == serverName && authErr.Hint != "" {
+			return authErr.Error()
+		}
+		return auth.NewAuthRequiredError(
+			serverName,
+			srvCfg.URL,
+			actionableAuthHint(serverName, srvCfg),
+			authErr.Reason,
+		).Error()
+	}
+	reason := ""
+	if err != nil {
+		reason = err.Error()
+	}
+	return auth.NewAuthRequiredError(
+		serverName,
+		srvCfg.URL,
+		actionableAuthHint(serverName, srvCfg),
+		reason,
+	).Error()
+}
+
+func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
+	if srvCfg.Auth == config.AuthBearer && srvCfg.AuthEnv != "" {
+		return "set environment variable " + srvCfg.AuthEnv
+	}
+	return "run `hub login " + serverName + "`"
+}
+
+func formatSessionResetMessage(serverName string, err error) string {
+	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%v); retry the call to reconnect", serverName, err)
 }
 
 func decodeJSONBody(r *http.Request, dst any, optional bool) error {
@@ -1224,43 +1007,10 @@ func configPolicyToGuard(p config.PolicyConfig) guard.Policy {
 	return out
 }
 
-func (d *Daemon) setServerError(serverName, msg string) {
-	d.errMu.Lock()
-	d.serverErrors[serverName] = msg
-	d.errMu.Unlock()
-}
-
-func (d *Daemon) clearServerError(serverName string) {
-	d.errMu.Lock()
-	delete(d.serverErrors, serverName)
-	d.errMu.Unlock()
-}
-
-func (d *Daemon) pruneServerErrors(oldCfg, newCfg *config.Config) {
-	d.errMu.Lock()
-	defer d.errMu.Unlock()
-	for name := range d.serverErrors {
-		newSrv, exists := newCfg.Servers[name]
-		if !exists {
-			delete(d.serverErrors, name)
-			continue
-		}
-		if oldSrv, hadOld := oldCfg.Servers[name]; hadOld {
-			if !serverConfigToSpec(name, oldSrv).Equal(serverConfigToSpec(name, newSrv)) {
-				delete(d.serverErrors, name)
-			}
-		}
-	}
-}
-
-func (d *Daemon) serverErrorsSnapshot() map[string]string {
-	d.errMu.RLock()
-	defer d.errMu.RUnlock()
-	out := make(map[string]string, len(d.serverErrors))
-	for k, v := range d.serverErrors {
-		out[k] = v
-	}
-	return out
+func (d *Daemon) markSyncShuttingDown() {
+	d.syncMu.Lock()
+	d.syncShuttingDown = true
+	d.syncMu.Unlock()
 }
 
 func (d *Daemon) isShuttingDown() bool {
