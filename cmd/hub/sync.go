@@ -10,15 +10,19 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -38,13 +42,15 @@ func runSync(ctx context.Context, args []string, streams appIO) int {
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	report, err := executeSync(sigCtx, parsed.server)
+	report, syncedViaDaemon, err := executeSync(sigCtx, parsed.server)
 	if err != nil {
 		writef(streams.stderr, "error: %v\n", err)
 		return exitError
 	}
 
-	bestEffortReload(sigCtx, streams.stderr)
+	if !syncedViaDaemon {
+		bestEffortReload(sigCtx, streams.stderr)
+	}
 
 	if code := writeSyncOutput(streams, report, parsed.jsonOut); code != exitOK {
 		return code
@@ -86,52 +92,147 @@ func parseSyncArgs(args []string, streams appIO) (syncArgs, int, bool) {
 	}, exitOK, false
 }
 
-func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport, error) {
+func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	cfgPath, err := config.ConfigPath()
+	cfgPath, cacheDir, authDir, err := resolveSyncPaths()
 	if err != nil {
-		return nil, fmt.Errorf("resolve config path: %w", err)
+		return nil, false, err
 	}
-	cacheDir, err := config.CacheDir()
-	if err != nil {
-		return nil, fmt.Errorf("resolve cache dir: %w", err)
-	}
-
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-
 	catPath := config.CatalogPath(cacheDir)
 	existing, err := catalog.Load(catPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	cwd, err := os.Getwd()
+	cwd := currentWorkingDir()
+	merged, err := resolveSyncRepoView(cfg, cwd, serverFilter)
 	if err != nil {
-		cwd = ""
+		return nil, false, err
+	}
+	if serverFilter != "" {
+		if _, isUntrusted := merged.UntrustedServers[serverFilter]; isUntrusted {
+			return nil, false, errors.New(formatUntrustedServerError(serverFilter, merged.TrustStatus))
+		}
 	}
 
 	poolOpts := pool.Options{
 		Logger:     slog.New(slog.DiscardHandler),
 		ClientInfo: &mcp.Implementation{Name: "mcp-hub", Version: Version},
-	}
-	nextCat, report, err := catalog.SyncAll(ctx, cfg, existing, serverFilter, cwd, poolOpts)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+		TokenStore: auth.NewFileStore(config.TokensPath(authDir)),
 	}
 
-	if err := catalog.Save(catPath, nextCat); err != nil {
-		return nil, err
+	if serverFilter != "" && slices.Contains(merged.RepoServers, serverFilter) {
+		return executeRepoServerSync(ctx, merged.Config, merged.RepoPath, serverFilter, cwd, poolOpts)
 	}
-	return report, nil
+
+	nextCat, report, err := catalog.SyncAll(ctx, cfg, existing, serverFilter, cwd, poolOpts)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := catalog.Save(catPath, nextCat); err != nil {
+		return nil, false, err
+	}
+	return report, false, nil
+}
+
+func resolveSyncPaths() (cfgPath, cacheDir, authDir string, err error) {
+	cfgPath, err = config.ConfigPath()
+	if err != nil {
+		return "", "", "", fmt.Errorf("resolve config path: %w", err)
+	}
+	cacheDir, err = config.CacheDir()
+	if err != nil {
+		return "", "", "", fmt.Errorf("resolve cache dir: %w", err)
+	}
+	authDir, err = config.AuthDir()
+	if err != nil {
+		return "", "", "", fmt.Errorf("resolve auth dir: %w", err)
+	}
+	return cfgPath, cacheDir, authDir, nil
+}
+
+func resolveSyncRepoView(global *config.Config, cwd, serverFilter string) (*config.MergedConfig, error) {
+	var store *config.TrustStore
+	if trustPath, err := config.DefaultTrustedPath(); err == nil {
+		store = config.NewTrustStore(trustPath)
+	}
+	merged, err := config.ResolveRepoConfig(global, cwd, store)
+	if err == nil {
+		return merged, nil
+	}
+	// If the caller explicitly targeted a non-global server, surface the repo config error.
+	if serverFilter != "" {
+		if _, inGlobal := global.Servers[serverFilter]; !inGlobal {
+			return nil, err
+		}
+	}
+	return config.MergeRepoConfig(global, nil, ""), nil
+}
+
+func executeRepoServerSync(
+	ctx context.Context,
+	effectiveCfg *config.Config,
+	repoPath, serverName, cwd string,
+	poolOpts pool.Options,
+) (*catalog.SyncReport, bool, error) {
+	if runtimeDir, err := config.RuntimeDir(); err == nil {
+		sockPath := config.SocketPath(runtimeDir)
+		if _, statErr := os.Stat(sockPath); statErr == nil {
+			report, err := daemon.NewClient(sockPath).Sync(ctx, daemon.SyncRequest{
+				Server: serverName,
+				Cwd:    cwd,
+			})
+			if err == nil {
+				return report, true, nil
+			}
+			if !isDaemonUnreachable(err) {
+				return nil, false, err
+			}
+		}
+	}
+
+	// Scope offline repo OAuth lookups by TokenStoreKey(repoPath, serverName)
+	// so offline `hub sync` reads the same isolated key written by `hub login`.
+	repoPoolOpts := poolOpts
+	repoPoolOpts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
+		return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+			Server:     daemon.TokenStoreKey(repoPath, spec.Name),
+			Endpoint:   spec.URL,
+			Store:      repoPoolOpts.TokenStore,
+			HTTPClient: repoPoolOpts.HTTPClient,
+			Logger:     repoPoolOpts.Logger,
+		})
+	}
+
+	// Offline repo sync runs without writing repo servers into global catalog.json.
+	_, report, err := catalog.SyncAll(ctx, effectiveCfg, catalog.NewCatalog(), serverName, cwd, repoPoolOpts)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	// Display logical server names rather than internal repo token keys in auth errors.
+	storeKey := daemon.TokenStoreKey(repoPath, serverName)
+	if storeKey != serverName {
+		for i := range report.Servers {
+			if report.Servers[i].Error != "" {
+				report.Servers[i].Error = strings.ReplaceAll(report.Servers[i].Error, storeKey, serverName)
+			}
+		}
+	}
+	return report, false, nil
 }
 
 func writeSyncOutput(streams appIO, report *catalog.SyncReport, jsonOut bool) int {
@@ -156,6 +257,9 @@ func writeSyncReport(w io.Writer, report *catalog.SyncReport) error {
 		return err
 	}
 	if err := writeSyncTable(w, report.Servers); err != nil {
+		return err
+	}
+	if err := writeSyncAuthHints(w, report.Servers); err != nil {
 		return err
 	}
 	if err := writeSyncDrift(w, report.Servers); err != nil {
@@ -200,6 +304,38 @@ func writeSyncTable(w io.Writer, servers []catalog.ServerSyncReport) error {
 		}
 	}
 	return tw.Flush()
+}
+
+func writeSyncAuthHints(w io.Writer, servers []catalog.ServerSyncReport) error {
+	var authServers []catalog.ServerSyncReport
+	for _, srv := range servers {
+		if srv.Status == catalog.SyncStatusAuthRequired {
+			authServers = append(authServers, srv)
+		}
+	}
+	if len(authServers) == 0 {
+		return nil
+	}
+
+	if _, err := fmt.Fprintln(w, "\nAUTH REQUIRED:"); err != nil {
+		return err
+	}
+	for _, srv := range authServers {
+		if _, err := fmt.Fprintf(w, "  %s: %s\n", srv.Server, formatAuthRequiredHint(srv)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func formatAuthRequiredHint(srv catalog.ServerSyncReport) string {
+	if strings.Contains(srv.Error, "environment variable") {
+		if _, hint, ok := strings.Cut(srv.Error, "; "); ok && strings.TrimSpace(hint) != "" {
+			return strings.TrimSpace(hint)
+		}
+		return sanitizeTableError(srv.Error)
+	}
+	return "run: hub login " + srv.Server
 }
 
 func formatTierCounts(t catalog.TierCounts) string {

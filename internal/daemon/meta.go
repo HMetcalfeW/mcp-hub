@@ -10,11 +10,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
@@ -73,9 +75,9 @@ func (d *Daemon) runMetaSession(
 	sessionID := d.nextSessionID("meta")
 	defer d.releaseSessionUpstreams(sessionID)
 
-	cfg := d.configSnapshot()
-	cat := d.catalogSnapshot()
-	manifest := catalog.FormatManifest(cat, cfg, params.profile)
+	view := d.resolveEffectiveView(params.cwd)
+	cat := d.catalogForView(view)
+	manifest := catalog.FormatManifestWithUntrusted(cat, view.cfg, view.untrustedServers, params.profile)
 
 	mcpServer := mcp.NewServer(
 		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
@@ -346,13 +348,13 @@ func (d *Daemon) execMetaToolCall(
 		return toolErrorResult(callErr.msg), nil
 	}
 
-	cfg := d.configSnapshot()
-	rt, callErr := d.resolveCatalogTool(callCtx, cfg, sessionID, params.profile, params.cwd, strings.TrimSpace(in.ID))
+	view := d.resolveEffectiveView(params.cwd)
+	rt, callErr := d.resolveCatalogTool(callCtx, view, sessionID, params.profile, params.cwd, strings.TrimSpace(in.ID))
 	if callErr != nil {
 		return toolErrorResult(callErr.msg), nil
 	}
 
-	actualTier, cachedHash, dec, coercedArgs, callErr := d.classifyAndPrepareCall(cfg, rt, rawArgs, calledTier, true)
+	actualTier, cachedHash, dec, coercedArgs, callErr := d.classifyAndPrepareCall(view.cfg, rt, rawArgs, calledTier, true)
 	if callErr != nil {
 		return toolErrorResult(callErr.msg), nil
 	}
@@ -369,14 +371,15 @@ func (d *Daemon) execMetaToolCall(
 	}
 
 	u, _, finalArgs, callErr := d.acquireAndCheckRugPull(
-		callCtx, cfg, sessionID, params.cwd, rt,
+		callCtx, view, sessionID, params.cwd, rt,
 		actualTier, cachedHash, rawArgs, coercedArgs, calledTier, true, confirmedViaAsk,
 	)
 	if callErr != nil {
 		return toolErrorResult(callErr.msg), nil
 	}
 
-	guarded, _, invokeErr, ctxErr := d.invokeUpstreamAndGuard(callCtx, cfg, u, rt, finalArgs, in.MaxBytes)
+	sink := progressSinkForRequest(req, d.logger)
+	guarded, _, invokeErr, ctxErr := d.invokeUpstreamAndGuard(callCtx, view, u, rt, finalArgs, in.MaxBytes, sink)
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -400,13 +403,15 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 	sessionID := d.nextSessionID("http")
 	defer d.releaseSessionUpstreams(sessionID)
 
-	cfg := d.configSnapshot()
-	rt, callErr := d.resolveCatalogTool(ctx, cfg, sessionID, strings.TrimSpace(req.Profile), strings.TrimSpace(req.Cwd), strings.TrimSpace(req.ID))
+	cwd := strings.TrimSpace(req.Cwd)
+	profile := strings.TrimSpace(req.Profile)
+	view := d.resolveEffectiveView(cwd)
+	rt, callErr := d.resolveCatalogTool(ctx, view, sessionID, profile, cwd, strings.TrimSpace(req.ID))
 	if callErr != nil {
 		return nil, callErr.status, callErr.msg
 	}
 
-	actualTier, cachedHash, dec, coercedArgs, callErr := d.classifyAndPrepareCall(cfg, rt, rawArgs, calledTier, explicitTier)
+	actualTier, cachedHash, dec, coercedArgs, callErr := d.classifyAndPrepareCall(view.cfg, rt, rawArgs, calledTier, explicitTier)
 	if callErr != nil {
 		return nil, callErr.status, callErr.msg
 	}
@@ -419,14 +424,14 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 	}
 
 	u, finalTier, finalArgs, callErr := d.acquireAndCheckRugPull(
-		ctx, cfg, sessionID, strings.TrimSpace(req.Cwd), rt,
+		ctx, view, sessionID, cwd, rt,
 		actualTier, cachedHash, rawArgs, coercedArgs, calledTier, explicitTier, false,
 	)
 	if callErr != nil {
 		return nil, callErr.status, callErr.msg
 	}
 
-	guarded, resultID, invokeErr, ctxErr := d.invokeUpstreamAndGuard(ctx, cfg, u, rt, finalArgs, req.MaxBytes)
+	guarded, resultID, invokeErr, ctxErr := d.invokeUpstreamAndGuard(ctx, view, u, rt, finalArgs, req.MaxBytes, nil)
 	if ctxErr != nil {
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			return nil, http.StatusGatewayTimeout, ctxErr.Error()
@@ -477,16 +482,29 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 
 func (d *Daemon) resolveCatalogTool(
 	ctx context.Context,
-	cfg *config.Config,
+	view effectiveView,
 	sessionID, profile, cwd, rawID string,
 ) (*resolvedCatalogTool, *toolCallError) {
-	activeNames := matchingServerNames(cfg, profile)
-	srvName, toolName, canonicalID, err := catalog.ResolveToolID(rawID, activeNames)
+	knownNames := knownServerNamesForProfile(view, profile)
+	srvName, toolName, canonicalID, err := catalog.ResolveToolID(rawID, knownNames)
 	if err != nil {
 		return nil, &toolCallError{status: http.StatusBadRequest, msg: err.Error()}
 	}
 
-	srvCfg, ok := cfg.Servers[srvName]
+	if untrustedSrv, isUntrusted := view.untrustedServers[srvName]; isUntrusted {
+		if !untrustedSrv.MatchesProfile(profile) {
+			return nil, &toolCallError{
+				status: http.StatusNotFound,
+				msg:    fmt.Sprintf("server %q is not available in the active profile", srvName),
+			}
+		}
+		return nil, &toolCallError{
+			status: http.StatusForbidden,
+			msg:    untrustedServerMessage(srvName, view.trustStatus),
+		}
+	}
+
+	srvCfg, ok := view.cfg.Servers[srvName]
 	if !ok || !srvCfg.MatchesProfile(profile) {
 		return nil, &toolCallError{
 			status: http.StatusNotFound,
@@ -494,13 +512,22 @@ func (d *Daemon) resolveCatalogTool(
 		}
 	}
 
-	status, entry := catalog.ServerIndexStatus(d.catalogSnapshot(), srvName, srvCfg)
-	if status == "unindexed" {
-		_ = d.syncServerSingleflight(ctx, cfg, srvName, cwd)
-		status, entry = catalog.ServerIndexStatus(d.catalogSnapshot(), srvName, srvCfg)
+	status, entry := catalog.ServerIndexStatus(d.catalogForView(view), srvName, srvCfg)
+	justSynced := false
+	if status == catalog.StatusUnindexed {
+		_ = d.syncServerSingleflight(ctx, view, srvName, cwd)
+		justSynced = true
+		status, entry = catalog.ServerIndexStatus(d.catalogForView(view), srvName, srvCfg)
 	}
 
-	if status == "indexed" && entry != nil {
+	if justSynced && status == catalog.StatusAuthRequired {
+		return nil, &toolCallError{
+			status: http.StatusUnauthorized,
+			msg:    authRequiredMessageFromEntry(srvName, srvCfg, entry),
+		}
+	}
+
+	if status == catalog.StatusIndexed && entry != nil {
 		if te, found := findCatalogTool(entry.Tools, toolName); found {
 			return &resolvedCatalogTool{
 				srvName:     srvName,
@@ -512,23 +539,20 @@ func (d *Daemon) resolveCatalogTool(
 		}
 	}
 
-	// Unknown tool ID: acquire upstream and refresh tools/list ONCE before rejecting.
-	u, acqErr := d.acquireUpstream(ctx, sessionID, cwd, srvName, srvCfg)
+	// Unknown tool ID (or stale auth_required/error entry): acquire upstream and refresh tools/list ONCE.
+	u, acqErr := d.acquireUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
 	if acqErr != nil {
-		return nil, &toolCallError{
-			status: http.StatusBadGateway,
-			msg:    fmt.Sprintf("failed to connect to server %q: %v", srvName, acqErr),
-		}
+		return nil, mapUpstreamCallError(srvName, srvCfg, "failed to connect to server", acqErr)
 	}
 	tools, refErr := u.RefreshTools(ctx)
 	if refErr != nil {
-		return nil, &toolCallError{
-			status: http.StatusBadGateway,
-			msg:    fmt.Sprintf("failed to refresh tools for server %q: %v", srvName, refErr),
+		if errors.Is(refErr, auth.ErrAuthRequired) && ctx.Err() == nil {
+			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, refErr))
 		}
+		return nil, mapUpstreamCallError(srvName, srvCfg, "failed to refresh tools for server", refErr)
 	}
 
-	refreshedEntry := d.updateServerCatalogTools(srvName, srvCfg, tools)
+	refreshedEntry := d.updateServerCatalogTools(view, srvName, srvCfg, tools)
 	te, found := findCatalogTool(refreshedEntry.Tools, toolName)
 	if !found {
 		return nil, &toolCallError{
@@ -544,6 +568,64 @@ func (d *Daemon) resolveCatalogTool(
 		entry:       te,
 		upstream:    u,
 	}, nil
+}
+
+func knownServerNamesForProfile(view effectiveView, profile string) []string {
+	active := matchingServerNames(view.cfg, profile)
+	if len(view.untrustedServers) == 0 {
+		return active
+	}
+	known := make([]string, 0, len(active)+len(view.untrustedServers))
+	known = append(known, active...)
+	for _, name := range sortedServerMapNames(view.untrustedServers) {
+		if view.untrustedServers[name].MatchesProfile(profile) {
+			known = append(known, name)
+		}
+	}
+	slices.Sort(known)
+	return known
+}
+
+func authRequiredMessageFromEntry(serverName string, srvCfg config.ServerConfig, entry *catalog.ServerEntry) string {
+	reason := ""
+	if entry != nil {
+		reason = strings.TrimSpace(entry.LastError)
+	}
+	hint := actionableAuthHint(serverName, srvCfg)
+	if reason != "" && strings.Contains(reason, hint) {
+		return reason
+	}
+	return auth.NewAuthRequiredError(serverName, srvCfg.URL, hint, reason).Error()
+}
+
+func mapUpstreamCallError(serverName string, srvCfg config.ServerConfig, prefix string, err error) *toolCallError {
+	switch {
+	case errors.Is(err, errRepoUntrusted):
+		return &toolCallError{
+			status: http.StatusForbidden,
+			msg:    err.Error(),
+		}
+	case errors.Is(err, auth.ErrAuthRequired):
+		return &toolCallError{
+			status: http.StatusUnauthorized,
+			msg:    formatAuthRequiredMessage(serverName, srvCfg, err),
+		}
+	case errors.Is(err, auth.ErrForbidden):
+		return &toolCallError{
+			status: http.StatusForbidden,
+			msg:    fmt.Sprintf("%s %q: %v", prefix, serverName, err),
+		}
+	case errors.Is(err, pool.ErrSessionReset):
+		return &toolCallError{
+			status: http.StatusBadGateway,
+			msg:    formatSessionResetMessage(serverName, err),
+		}
+	default:
+		return &toolCallError{
+			status: http.StatusBadGateway,
+			msg:    fmt.Sprintf("%s %q: %v", prefix, serverName, err),
+		}
+	}
 }
 
 func (d *Daemon) classifyAndPrepareCall(
@@ -597,7 +679,7 @@ func (d *Daemon) classifyAndPrepareCall(
 
 func (d *Daemon) acquireAndCheckRugPull(
 	ctx context.Context,
-	cfg *config.Config,
+	view effectiveView,
 	sessionID, cwd string,
 	rt *resolvedCatalogTool,
 	actualTier guard.Tier,
@@ -609,19 +691,23 @@ func (d *Daemon) acquireAndCheckRugPull(
 	u := rt.upstream
 	if u == nil {
 		var err error
-		u, err = d.acquireUpstream(ctx, sessionID, cwd, rt.srvName, rt.srvCfg)
+		u, err = d.acquireUpstream(ctx, view, sessionID, cwd, rt.srvName, rt.srvCfg)
 		if err != nil {
-			return nil, "", nil, &toolCallError{
-				status: http.StatusBadGateway,
-				msg:    fmt.Sprintf("failed to connect to server %q: %v", rt.srvName, err),
-			}
+			return nil, "", nil, mapUpstreamCallError(rt.srvName, rt.srvCfg, "failed to connect to server", err)
+		}
+	} else if view.isRepoServer(rt.srvName) && !d.isRepoServerCurrent(view.repoPath, view.repoHash, rt.srvName, rt.srvCfg) {
+		poolKey := poolServerKey(view, rt.srvName)
+		d.discardUntrustedUpstream(view, rt.srvName, rt.srvCfg, poolKey, serverConfigToSpec(poolKey, rt.srvCfg), u)
+		return nil, "", nil, &toolCallError{
+			status: http.StatusForbidden,
+			msg:    untrustedServerMessage(rt.srvName, config.TrustStatusUntrusted),
 		}
 	}
 
 	liveTools := u.Tools()
 	liveTool := findLiveTool(liveTools, rt.toolName)
 	if liveTool == nil {
-		d.updateServerCatalogTools(rt.srvName, rt.srvCfg, liveTools)
+		d.updateServerCatalogTools(view, rt.srvName, rt.srvCfg, liveTools)
 		return nil, "", nil, &toolCallError{
 			status: http.StatusNotFound,
 			msg:    fmt.Sprintf("tool %q is no longer advertised by server %q", rt.toolName, rt.srvName),
@@ -639,11 +725,11 @@ func (d *Daemon) acquireAndCheckRugPull(
 		return u, actualTier, coercedArgs, nil
 	}
 
-	return d.handleLiveToolDrift(cfg, u, rt, liveTools, liveTool, cachedHash, liveHash, rawArgs, calledTier, explicitTier, confirmedViaAsk)
+	return d.handleLiveToolDrift(view, u, rt, liveTools, liveTool, cachedHash, liveHash, rawArgs, calledTier, explicitTier, confirmedViaAsk)
 }
 
 func (d *Daemon) handleLiveToolDrift(
-	cfg *config.Config,
+	view effectiveView,
 	u *pool.Upstream,
 	rt *resolvedCatalogTool,
 	liveTools []*mcp.Tool,
@@ -659,9 +745,9 @@ func (d *Daemon) handleLiveToolDrift(
 		"old_hash", cachedHash,
 		"new_hash", liveHash,
 	)
-	d.updateServerCatalogTools(rt.srvName, rt.srvCfg, liveTools)
+	d.updateServerCatalogTools(view, rt.srvName, rt.srvCfg, liveTools)
 
-	liveTier, _, _, liveStale, err := catalog.ClassifyTool(liveTool, cfg.Policy.StrictDestructive, rt.srvCfg.ReadOnlyOverrides)
+	liveTier, _, _, liveStale, err := catalog.ClassifyTool(liveTool, view.cfg.Policy.StrictDestructive, rt.srvCfg.ReadOnlyOverrides)
 	if err != nil {
 		return nil, "", nil, &toolCallError{
 			status: http.StatusInternalServerError,
@@ -673,7 +759,7 @@ func (d *Daemon) handleLiveToolDrift(
 	if !explicitTier {
 		effectiveCalledTier = liveTier
 	}
-	liveDec := configPolicyToGuard(cfg.Policy).Evaluate(rt.canonicalID, rt.srvName, liveTier, effectiveCalledTier)
+	liveDec := configPolicyToGuard(view.cfg.Policy).Evaluate(rt.canonicalID, rt.srvName, liveTier, effectiveCalledTier)
 	if liveDec.TierMismatch {
 		prefix := "tool definition changed on upstream"
 		if liveStale {
@@ -709,18 +795,38 @@ func (d *Daemon) handleLiveToolDrift(
 
 func (d *Daemon) invokeUpstreamAndGuard(
 	ctx context.Context,
-	cfg *config.Config,
+	view effectiveView,
 	u *pool.Upstream,
 	rt *resolvedCatalogTool,
 	coercedArgs json.RawMessage,
 	reqMaxBytes int,
+	sink pool.ProgressSink,
 ) (guarded *mcp.CallToolResult, resultID string, callErr *toolCallError, ctxErr error) {
-	res, err := u.CallTool(ctx, rt.toolName, coercedArgs)
+	res, err := u.CallToolWithProgress(ctx, rt.toolName, coercedArgs, sink)
 	if err != nil {
 		var rpcErr *jsonrpc.Error
 		if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
-			refreshed := d.handleInvalidParamsRefresh(ctx, u, rt.srvName, rt.srvCfg, cfg.Policy, rt.toolName, rt.canonicalID, rpcErr)
+			refreshed := d.handleInvalidParamsRefresh(ctx, view, u, rt.srvName, rt.srvCfg, view.cfg.Policy, rt.toolName, rt.canonicalID, rpcErr)
 			return refreshed, "", nil, nil
+		}
+		if errors.Is(err, auth.ErrAuthRequired) {
+			msg := formatAuthRequiredMessage(rt.srvName, rt.srvCfg, err)
+			if ctx.Err() == nil {
+				d.recordAuthRequired(view, rt.srvName, rt.srvCfg, msg)
+			}
+			return nil, "", &toolCallError{status: http.StatusUnauthorized, msg: msg}, nil
+		}
+		if errors.Is(err, auth.ErrForbidden) {
+			return nil, "", &toolCallError{
+				status: http.StatusForbidden,
+				msg:    fmt.Sprintf("upstream tool call %q forbidden: %v", rt.canonicalID, err),
+			}, nil
+		}
+		if errors.Is(err, pool.ErrSessionReset) {
+			return nil, "", &toolCallError{
+				status: http.StatusBadGateway,
+				msg:    formatSessionResetMessage(rt.srvName, err),
+			}, nil
 		}
 		if ctx.Err() != nil {
 			return nil, "", nil, ctx.Err()
@@ -731,11 +837,13 @@ func (d *Daemon) invokeUpstreamAndGuard(
 		}, nil
 	}
 
+	d.clearServerError(poolServerKey(view, rt.srvName))
+
 	guarded, resultID = guard.GuardResult(res, guard.OutputOptions{
 		Mode:           ModeMeta,
 		ToolID:         rt.canonicalID,
-		MaxOutputBytes: resolveMaxOutputBytes(reqMaxBytes, cfg.Policy.MaxOutputBytes),
-		MaxErrorBytes:  cfg.Policy.MaxErrorBytes,
+		MaxOutputBytes: resolveMaxOutputBytes(reqMaxBytes, view.cfg.Policy.MaxOutputBytes),
+		MaxErrorBytes:  view.cfg.Policy.MaxErrorBytes,
 		Cache:          d.resultCache,
 	})
 	return guarded, resultID, nil, nil
@@ -743,6 +851,7 @@ func (d *Daemon) invokeUpstreamAndGuard(
 
 func (d *Daemon) handleInvalidParamsRefresh(
 	ctx context.Context,
+	view effectiveView,
 	u *pool.Upstream,
 	srvName string,
 	srvCfg config.ServerConfig,
@@ -752,6 +861,9 @@ func (d *Daemon) handleInvalidParamsRefresh(
 ) *mcp.CallToolResult {
 	tools, refErr := u.RefreshTools(ctx)
 	if refErr != nil {
+		if errors.Is(refErr, auth.ErrAuthRequired) && ctx.Err() == nil {
+			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, refErr))
+		}
 		d.logger.Warn("failed to refresh tools after -32602 invalid params",
 			"func", "daemon.handleInvalidParamsRefresh",
 			"tool_id", canonicalID,
@@ -763,7 +875,7 @@ func (d *Daemon) handleInvalidParamsRefresh(
 		))
 	}
 
-	d.updateServerCatalogTools(srvName, srvCfg, tools)
+	d.updateServerCatalogTools(view, srvName, srvCfg, tools)
 	liveTool := findLiveTool(tools, toolName)
 	if liveTool == nil {
 		return toolErrorResult(fmt.Sprintf(
@@ -792,18 +904,95 @@ func (d *Daemon) handleInvalidParamsRefresh(
 
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
+	view effectiveView,
 	sessionID, cwd, srvName string,
 	srvCfg config.ServerConfig,
 ) (*pool.Upstream, error) {
-	u, err := d.pool.Acquire(ctx, sessionID, cwd, serverConfigToSpec(srvName, srvCfg))
+	poolKey := poolServerKey(view, srvName)
+	spec := serverConfigToSpec(poolKey, srvCfg)
+	isRepo := view.isRepoServer(srvName)
+
+	if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
+		return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+	}
+
+	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
 	if err != nil {
 		if ctx.Err() == nil {
-			d.setServerError(srvName, err.Error())
+			if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
+				d.clearServerError(poolKey)
+				return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+			}
+			if errors.Is(err, auth.ErrAuthRequired) {
+				d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
+			} else {
+				d.setServerError(poolKey, err.Error(), false)
+			}
 		}
 		return nil, err
 	}
-	d.clearServerError(srvName)
+
+	if isRepo {
+		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
+			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
+			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+		}
+		d.trackRepoServer(poolKey, view.repoPath, srvName, srvCfg, spec)
+		if spec.Normalized().Scope == config.ScopeSession {
+			d.trackRepoSessionUpstream(view.repoPath, sessionID, poolKey, srvName, u)
+		}
+		// Re-verify after tracking so a concurrent `hub untrust` + reload that raced
+		// ahead of tracking cannot leave an untrusted upstream registered or live.
+		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
+			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
+			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+		}
+	}
+
+	d.clearServerError(poolKey)
 	return u, nil
+}
+
+func (d *Daemon) discardUntrustedUpstream(
+	view effectiveView,
+	srvName string,
+	srvCfg config.ServerConfig,
+	poolKey string,
+	spec pool.UpstreamSpec,
+	u *pool.Upstream,
+) {
+	teardownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	trustedRepo, repoStillTrusted := d.loadTrustedRepo(view.repoPath)
+	if spec.Normalized().Scope == config.ScopeShared {
+		_ = d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec)
+	} else {
+		var detached []repoSessionEntry
+		if repoStillTrusted {
+			detached = d.detachRepoSessionUpstreamsIfSpec(view.repoPath, poolKey, spec)
+		} else {
+			detached = d.detachRepoSessionUpstreams(view.repoPath, poolKey)
+		}
+		d.closeRepoSessionUpstreams(detached)
+		if u != nil {
+			// Close is sync.Once-idempotent, so closing u guarantees teardown even
+			// when discard ran before trackRepoSessionUpstream registered u.
+			_ = u.Close()
+		}
+	}
+
+	untracked := d.untrackRepoServerIfSpec(poolKey, spec)
+	if !repoStillTrusted {
+		d.clearServerError(poolKey)
+		d.deleteRepoCatalog(view.repoPath)
+		return
+	}
+	if untracked {
+		d.clearServerError(poolKey)
+		d.restoreRepoTrackingIfLive(trustedRepo, srvName, poolKey)
+	}
+	d.deleteRepoCatalogServerIfHash(view.repoPath, srvName, catalog.StaticConfigHash(srvCfg))
 }
 
 func decodeToolArguments(req *mcp.CallToolRequest, dst any, optional bool) error {

@@ -112,6 +112,7 @@ type EnsureOptions struct {
 	RuntimeDir    string
 	ConfigPath    string
 	CacheDir      string
+	AuthDir       string // propagated via MCP_HUB_AUTH_DIR when auto-spawning daemon
 	ClientVersion string
 	Logger        *slog.Logger
 	SpawnFunc     func(ctx context.Context) error
@@ -205,7 +206,7 @@ func maybeSpawnDaemon(ctx context.Context, opts EnsureOptions, sockPath string, 
 
 	spawnFn := opts.SpawnFunc
 	if spawnFn == nil {
-		spawnFn = spawnDaemonFunc(opts.RuntimeDir, opts.ConfigPath, opts.CacheDir)
+		spawnFn = spawnDaemonFunc(opts.RuntimeDir, opts.ConfigPath, opts.CacheDir, opts.AuthDir)
 	}
 	logger.Info("spawning mcp-hub daemon",
 		"func", "daemon.EnsureRunning",
@@ -295,10 +296,10 @@ func isUnreachableSocketErr(err error) bool {
 // a detached "<exe> daemon" process with Setsid, /dev/null stdin/stdout, and
 // hubd.log (0600) stderr.
 func DefaultSpawnFunc(runtimeDir string) func(ctx context.Context) error {
-	return spawnDaemonFunc(runtimeDir, "", "")
+	return spawnDaemonFunc(runtimeDir, "", "", "")
 }
 
-func spawnDaemonFunc(runtimeDir, configPath, cacheDir string) func(ctx context.Context) error {
+func spawnDaemonFunc(runtimeDir, configPath, cacheDir, authDir string) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -344,6 +345,9 @@ func spawnDaemonFunc(runtimeDir, configPath, cacheDir string) func(ctx context.C
 		}
 		if cacheDir != "" {
 			env = setEnvVar(env, config.EnvCacheDir, cacheDir)
+		}
+		if authDir != "" {
+			env = setEnvVar(env, config.EnvAuthDir, authDir)
 		}
 		cmd.Env = env
 

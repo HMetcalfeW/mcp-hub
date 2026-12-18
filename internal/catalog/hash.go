@@ -43,12 +43,15 @@ type staticConfigPayload struct {
 	Command   string   `json:"command"`
 	Args      []string `json:"args"`
 	URL       string   `json:"url"`
+	Auth      string   `json:"auth,omitempty"`
+	AuthEnv   string   `json:"auth_env,omitempty"`
 	Env       []string `json:"env"`
 }
 
 // StaticConfigHash returns a deterministic SHA-256 hex digest of the static
 // server fields that determine upstream tool discovery: transport, command,
-// args, url, and sorted environment variable names. Live env values are never read.
+// args, url, normalized HTTP auth mode, auth env var name, and sorted
+// environment variable names. Live env values and OAuth tokens are never read.
 func StaticConfigHash(srv config.ServerConfig) string {
 	transport := srv.Transport
 	if transport == "" {
@@ -58,6 +61,13 @@ func StaticConfigHash(srv config.ServerConfig) string {
 	if args == nil {
 		args = []string{}
 	}
+	authMode := srv.Auth
+	if transport == config.TransportHTTP && authMode == "" {
+		authMode = config.AuthNone
+	}
+	// Strip any accidental '=value' suffix so secrets can never enter the hash.
+	authEnv, _, _ := strings.Cut(srv.AuthEnv, "=")
+
 	envNames := make([]string, 0, len(srv.Env))
 	for _, entry := range srv.Env {
 		// Strip any accidental '=value' suffix so secrets can never enter the hash.
@@ -71,6 +81,8 @@ func StaticConfigHash(srv config.ServerConfig) string {
 		Command:   srv.Command,
 		Args:      args,
 		URL:       srv.URL,
+		Auth:      authMode,
+		AuthEnv:   authEnv,
 		Env:       envNames,
 	}
 	// staticConfigPayload contains only strings and string slices, so Marshal cannot fail.

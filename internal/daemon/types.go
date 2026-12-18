@@ -27,7 +27,14 @@ const (
 	// ModeMeta exposes 4 static meta-tools backed by the catalog, policy, and output guardrails.
 	ModeMeta = "meta"
 
-	stateIdle = "idle"
+	// StateAuthRequired indicates a server failed authentication and requires credentials or `hub login`.
+	StateAuthRequired = "auth_required"
+	// StateUntrusted indicates a repo-local server whose .mcp-hub.toml has not been trusted.
+	StateUntrusted = "untrusted"
+
+	stateIdle    = "idle"
+	sourceGlobal = "global"
+	sourceRepo   = "repo"
 )
 
 var (
@@ -77,7 +84,10 @@ type HealthResponse struct {
 type ServerStatus struct {
 	Name        string   `json:"name"`
 	Transport   string   `json:"transport"`
+	URL         string   `json:"url,omitempty"`
+	Auth        string   `json:"auth,omitempty"`
 	Scope       string   `json:"scope"`
+	Source      string   `json:"source,omitempty"` // "global" or "repo"
 	Profiles    []string `json:"profiles,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
 	MaxInflight int      `json:"max_inflight"`

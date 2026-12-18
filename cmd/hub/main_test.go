@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 )
@@ -39,9 +40,11 @@ func setupIsolatedEnv(t *testing.T) (runtimeDir, cfgPath string) {
 	runtimeDir = shortTempDir(t, "mcphub-unit-*")
 	cfgPath = filepath.Join(runtimeDir, "config.toml")
 	cacheDir := filepath.Join(runtimeDir, "cache")
+	authDir := filepath.Join(runtimeDir, "auth")
 	t.Setenv(config.EnvRuntimeDir, runtimeDir)
 	t.Setenv(config.EnvConfigPath, cfgPath)
 	t.Setenv(config.EnvCacheDir, cacheDir)
+	t.Setenv(config.EnvAuthDir, authDir)
 	return runtimeDir, cfgPath
 }
 
@@ -61,6 +64,7 @@ func startInProcessDaemon(t *testing.T, runtimeDir, cfgPath, version string) str
 		RuntimeDir: runtimeDir,
 		ConfigPath: cfgPath,
 		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
 		Version:    version,
 		Logger:     slog.New(slog.DiscardHandler),
 	})
@@ -210,6 +214,34 @@ func TestRunHelpAndUnknown(t *testing.T) {
 			args:           []string{"sync", "--help"},
 			wantCode:       exitOK,
 			wantStdoutSub:  "Usage: hub sync",
+			wantEmptyError: true,
+		},
+		{
+			name:           "login --help",
+			args:           []string{"login", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub login",
+			wantEmptyError: true,
+		},
+		{
+			name:           "logout --help",
+			args:           []string{"logout", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub logout",
+			wantEmptyError: true,
+		},
+		{
+			name:           "trust --help",
+			args:           []string{"trust", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub trust",
+			wantEmptyError: true,
+		},
+		{
+			name:           "untrust --help",
+			args:           []string{"untrust", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub untrust",
 			wantEmptyError: true,
 		},
 		{
@@ -372,6 +404,65 @@ func TestRunAdd(t *testing.T) {
 					MaxInflight: 2,
 				},
 			},
+			{
+				name: "http auto-inferred from --url with default shared scope and none auth",
+				args: []string{
+					"add", "remote",
+					"--url", "https://mcp.example.com/mcp",
+				},
+				wantStdout: "added server remote (http, scope=shared, auth=none)\n",
+				serverName: "remote",
+				wantCfg: config.ServerConfig{
+					Transport:   config.TransportHTTP,
+					URL:         "https://mcp.example.com/mcp",
+					Auth:        config.AuthNone,
+					Scope:       config.ScopeShared,
+					MaxInflight: config.DefaultMaxInflight,
+				},
+			},
+			{
+				name: "http loopback with bearer auth-env and session scope",
+				args: []string{
+					"add",
+					"--url", "http://127.0.0.1:8080/mcp",
+					"--auth", "bearer",
+					"--auth-env", "REMOTE_TOKEN",
+					"--scope", "session",
+					"local-bearer",
+				},
+				wantStdout: "added server local-bearer (http, scope=session, auth=bearer)\n",
+				serverName: "local-bearer",
+				wantCfg: config.ServerConfig{
+					Transport:   config.TransportHTTP,
+					URL:         "http://127.0.0.1:8080/mcp",
+					Auth:        config.AuthBearer,
+					AuthEnv:     "REMOTE_TOKEN",
+					Scope:       config.ScopeSession,
+					MaxInflight: config.DefaultMaxInflight,
+				},
+			},
+			{
+				name: "explicit --transport http with oauth profile and tag",
+				args: []string{
+					"add", "linear",
+					"--transport", "http",
+					"--url", "https://mcp.linear.app/mcp",
+					"--auth", "oauth",
+					"--profile", "work",
+					"--tag", "issues",
+				},
+				wantStdout: "added server linear (http, scope=shared, auth=oauth)\n",
+				serverName: "linear",
+				wantCfg: config.ServerConfig{
+					Transport:   config.TransportHTTP,
+					URL:         "https://mcp.linear.app/mcp",
+					Auth:        config.AuthOAuth,
+					Scope:       config.ScopeShared,
+					Profiles:    []string{"work"},
+					Tags:        []string{"issues"},
+					MaxInflight: config.DefaultMaxInflight,
+				},
+			},
 		}
 
 		for _, tc := range tests {
@@ -447,9 +538,52 @@ func TestRunAdd(t *testing.T) {
 			},
 			{
 				name:          "unsupported transport rejected",
-				args:          []string{"add", "http-srv", "--transport", "http", "--", "/bin/echo"},
+				args:          []string{"add", "grpc-srv", "--transport", "grpc", "--", "/bin/echo"},
 				wantCode:      exitError,
 				wantStderrSub: "unsupported transport",
+			},
+			{
+				name:          "http with double-dash command rejected",
+				args:          []string{"add", "http-cmd", "--url", "https://mcp.example.com/mcp", "--", "/bin/echo"},
+				wantCode:      exitUsage,
+				wantStderrSub: "must not specify a command after --",
+			},
+			{
+				name:          "explicit transport http without url rejected",
+				args:          []string{"add", "http-no-url", "--transport", "http"},
+				wantCode:      exitUsage,
+				wantStderrSub: "--url is required for http transport",
+			},
+			{
+				name:          "stdio transport combined with --url rejected",
+				args:          []string{"add", "stdio-url", "--transport", "stdio", "--url", "https://mcp.example.com/mcp", "--", "/bin/echo"},
+				wantCode:      exitUsage,
+				wantStderrSub: "--url cannot be used with --transport stdio",
+			},
+			{
+				name:          "non-loopback plaintext http url rejected",
+				args:          []string{"add", "plain-http", "--url", "http://example.com/mcp"},
+				wantCode:      exitError,
+				wantStderrSub: "requires https or loopback http",
+			},
+			{
+				name:            "auth-env with plaintext secret rejected without leaking value",
+				args:            []string{"add", "bearer-leak", "--url", "https://mcp.example.com/mcp", "--auth", "bearer", "--auth-env", "API_TOKEN=TOP_SECRET_BEARER"},
+				wantCode:        exitError,
+				wantStderrSub:   "variable name only",
+				forbidStderrSub: "TOP_SECRET_BEARER",
+			},
+			{
+				name:          "bearer auth without auth-env rejected",
+				args:          []string{"add", "bearer-noenv", "--url", "https://mcp.example.com/mcp", "--auth", "bearer"},
+				wantCode:      exitError,
+				wantStderrSub: "requires auth_env",
+			},
+			{
+				name:          "oauth auth with auth-env rejected",
+				args:          []string{"add", "oauth-env", "--url", "https://mcp.example.com/mcp", "--auth", "oauth", "--auth-env", "FOO"},
+				wantCode:      exitError,
+				wantStderrSub: "must not set auth_env",
 			},
 			{
 				name:          "duplicate name rejected",
@@ -780,6 +914,130 @@ func TestRunLs(t *testing.T) {
 		assert.Empty(t, stdout)
 		assert.Contains(t, stderr, "daemon internal error")
 	})
+
+	t.Run("offline and online ls surface repo untrusted, trusted, and auth_required states", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		_, stderr, code := invokeRun(context.Background(), []string{
+			"add", "remote-oauth", "--url", "https://mcp.example.com/mcp", "--auth", "oauth",
+		})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		// Seed catalog.json with an auth_required entry for remote-oauth so offline ls reports it.
+		loadedCfg, err := config.Load(cfgPath)
+		require.NoError(t, err)
+		cat := catalog.NewCatalog()
+		cat.Servers["remote-oauth"] = catalog.ServerEntry{
+			Name:             "remote-oauth",
+			StaticConfigHash: catalog.StaticConfigHash(loadedCfg.Servers["remote-oauth"]),
+			SyncedAt:         time.Now().UTC(),
+			AuthRequired:     true,
+			LastError:        "authentication required for server \"remote-oauth\"; run `hub login remote-oauth`",
+		}
+		require.NoError(t, catalog.Save(config.CatalogPath(filepath.Join(runtimeDir, "cache")), cat))
+
+		// Create a git repo with a repo-local .mcp-hub.toml.
+		repoDir := shortTempDir(t, "mcphub-ls-repo-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoCfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
+		repoTOML := "[servers.repo-srv]\ntransport = \"stdio\"\ncommand = \"/bin/echo\"\nscope = \"session\"\n"
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		// Offline: untrusted repo server + auth_required global server in table & JSON.
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "SOURCE")
+		assert.Contains(t, stdout, "ERROR")
+		assert.Contains(t, stdout, "repo-srv")
+		assert.Contains(t, stdout, daemon.StateUntrusted)
+		assert.Contains(t, stdout, "remote-oauth")
+		assert.Contains(t, stdout, daemon.StateAuthRequired)
+
+		jsonOut, jsonErr, jsonCode := invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, jsonCode)
+		assert.Empty(t, jsonErr)
+		var offlineResp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &offlineResp))
+		byName := make(map[string]daemon.ServerStatus, len(offlineResp.Servers))
+		for _, srv := range offlineResp.Servers {
+			byName[srv.Name] = srv
+		}
+		assert.Equal(t, daemon.StateAuthRequired, byName["remote-oauth"].State)
+		assert.Equal(t, "global", byName["remote-oauth"].Source)
+		assert.Equal(t, daemon.StateUntrusted, byName["repo-srv"].State)
+		assert.Equal(t, "repo", byName["repo-srv"].Source)
+		assert.Contains(t, byName["repo-srv"].LastError, "hub trust")
+
+		// Trust repo config -> offline ls shows repo-srv as stopped/repo, and online daemon shows idle/repo.
+		_, stderr, code = invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		jsonOut, jsonErr, jsonCode = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, jsonCode)
+		assert.Empty(t, jsonErr)
+		var trustedOffline daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &trustedOffline))
+		byName = make(map[string]daemon.ServerStatus, len(trustedOffline.Servers))
+		for _, srv := range trustedOffline.Servers {
+			byName[srv.Name] = srv
+		}
+		assert.Equal(t, "stopped", byName["repo-srv"].State)
+		assert.Equal(t, "repo", byName["repo-srv"].Source)
+
+		// Online daemon passes cwd via ServersForCwd.
+		_ = startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+		jsonOut, jsonErr, jsonCode = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, jsonCode)
+		assert.Empty(t, jsonErr)
+		var liveResp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &liveResp))
+		byName = make(map[string]daemon.ServerStatus, len(liveResp.Servers))
+		for _, srv := range liveResp.Servers {
+			byName[srv.Name] = srv
+		}
+		assert.Equal(t, "idle", byName["repo-srv"].State)
+		assert.Equal(t, "repo", byName["repo-srv"].Source)
+		assert.Equal(t, daemon.StateAuthRequired, byName["remote-oauth"].State)
+
+		// Tamper repo file -> changed status mentions re-run hub trust.
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML+"\n# modified\n"), 0o600))
+		jsonOut, jsonErr, jsonCode = invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, jsonCode)
+		assert.Empty(t, jsonErr)
+		var changedResp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &changedResp))
+		byName = make(map[string]daemon.ServerStatus, len(changedResp.Servers))
+		for _, srv := range changedResp.Servers {
+			byName[srv.Name] = srv
+		}
+		assert.Equal(t, daemon.StateUntrusted, byName["repo-srv"].State)
+		assert.Contains(t, byName["repo-srv"].LastError, "re-run")
+	})
+
+	t.Run("offline ls ignores forbidden repo policy without breaking global servers", func(t *testing.T) {
+		_, _ = setupIsolatedEnv(t)
+		_, stderr, code := invokeRun(context.Background(), []string{"add", "global-srv", "--", "/bin/echo"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		badRepo := shortTempDir(t, "mcphub-bad-repo-*")
+		require.NoError(t, os.Mkdir(filepath.Join(badRepo, ".git"), 0o700))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(badRepo, config.RepoConfigFileName),
+			[]byte("[policy]\ndefault_destructive = \"allow\"\n"),
+			0o600,
+		))
+		t.Chdir(badRepo)
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls", "--json"})
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr)
+		var resp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &resp))
+		require.Len(t, resp.Servers, 1)
+		assert.Equal(t, "global-srv", resp.Servers[0].Name)
+	})
 }
 
 func TestParseLogLevel(t *testing.T) {
@@ -888,6 +1146,7 @@ func TestRunDaemon(t *testing.T) {
 		t.Setenv(config.EnvRuntimeDir, badRuntime)
 		t.Setenv(config.EnvConfigPath, badCfg)
 		t.Setenv(config.EnvCacheDir, filepath.Join(badRuntime, "cache"))
+		t.Setenv(config.EnvAuthDir, filepath.Join(badRuntime, "auth"))
 
 		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon"})
 		assert.Equal(t, exitError, code)

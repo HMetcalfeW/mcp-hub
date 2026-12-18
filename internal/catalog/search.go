@@ -16,9 +16,7 @@ import (
 )
 
 const (
-	statusIndexed   = "indexed"
-	statusUnindexed = "unindexed"
-	statusError     = "error"
+	untrustedLastError = "untrusted repo config; run 'hub trust'"
 
 	defaultSearchLimit = 6
 	maxSearchLimit     = 50
@@ -49,7 +47,7 @@ type SearchRequest struct {
 // ServerSummary describes a configured server's catalog status and metadata.
 type ServerSummary struct {
 	Name      string   `json:"name"`
-	Status    string   `json:"status"` // "indexed", "unindexed", "error"
+	Status    string   `json:"status"` // "indexed", "unindexed", "error", "auth_required", or "untrusted"
 	ToolCount int      `json:"tool_count"`
 	Tags      []string `json:"tags,omitempty"`
 	Profiles  []string `json:"profiles,omitempty"`
@@ -130,41 +128,64 @@ func appendCamelTokens(dst []string, run []rune) []string {
 	return append(dst, strings.ToLower(string(run[start:])))
 }
 
-// ServerIndexStatus reports whether name is "indexed", "unindexed", or "error"
-// in cat relative to its live static configuration srv.
+// ServerIndexStatus reports whether name is "indexed", "unindexed", "error",
+// or "auth_required" in cat relative to its live static configuration srv.
 func ServerIndexStatus(cat *Catalog, name string, srv config.ServerConfig) (status string, entry *ServerEntry) {
 	if cat == nil {
-		return statusUnindexed, nil
+		return StatusUnindexed, nil
 	}
 	e, ok := cat.Servers[name]
 	if !ok {
-		return statusUnindexed, nil
+		return StatusUnindexed, nil
 	}
 	copied := cloneServerEntry(e)
 	if copied.StaticConfigHash != StaticConfigHash(srv) {
-		return statusUnindexed, &copied
+		return StatusUnindexed, &copied
+	}
+	if copied.AuthRequired {
+		return StatusAuthRequired, &copied
 	}
 	if copied.LastError != "" {
-		return statusError, &copied
+		return StatusError, &copied
 	}
-	return statusIndexed, &copied
+	return StatusIndexed, &copied
 }
 
 // Search executes server listing (server="*"), ID schema expansion (ids[]),
 // and identifier-aware weighted BM25 tool search scoped to profile.
 func Search(cat *Catalog, cfg *config.Config, profile string, req SearchRequest) SearchResponse {
-	if cfg == nil {
+	return SearchWithUntrusted(cat, cfg, nil, profile, req)
+}
+
+// SearchWithUntrusted executes Search while surfacing profile-matching
+// untrusted repo servers in server="*" listings. Untrusted servers never enter
+// tool search matches or ID schema expansion.
+func SearchWithUntrusted(
+	cat *Catalog,
+	cfg *config.Config,
+	untrusted map[string]config.ServerConfig,
+	profile string,
+	req SearchRequest,
+) SearchResponse {
+	if cfg == nil && len(untrusted) == 0 {
 		return SearchResponse{}
 	}
 
 	activeNames, activeMap := activeServersForProfile(cfg, profile)
+	untrustedNames, untrustedMap := untrustedServersForProfile(cfg, untrusted, profile)
 	var resp SearchResponse
 
 	if req.Server == "*" {
-		resp.Servers = buildServerSummaries(cat, activeNames, activeMap)
+		resp.Servers = buildServerSummaries(cat, activeNames, activeMap, untrustedNames, untrustedMap)
 	}
+
+	var policy config.PolicyConfig
+	if cfg != nil {
+		policy = cfg.Policy
+	}
+
 	if len(req.IDs) > 0 {
-		resp.Tools, resp.NotFound = expandToolIDs(cat, cfg.Policy, activeNames, activeMap, req.IDs)
+		resp.Tools, resp.NotFound = expandToolIDs(cat, policy, activeNames, activeMap, req.IDs)
 	}
 
 	query := strings.TrimSpace(req.Query)
@@ -177,38 +198,68 @@ func Search(cat *Catalog, cfg *config.Config, profile string, req SearchRequest)
 
 	limit := normalizeSearchLimit(req.Limit)
 	targetServers := selectSearchServers(req.Server, activeNames, activeMap)
-	docs := buildSearchCorpus(cat, cfg.Policy, targetServers, activeMap)
+	docs := buildSearchCorpus(cat, policy, targetServers, activeMap)
 	resp.Matches, resp.TotalMatches = rankSearchDocs(docs, query, limit)
 	return resp
 }
 
 // FormatManifest produces a deterministic, compact one-line manifest listing
-// all profile-active configured servers with [N], [unindexed], or [error] tags.
+// all profile-active configured servers with [N], [auth_required], [error], or
+// [unindexed] tags.
 func FormatManifest(cat *Catalog, cfg *config.Config, profile string) string {
-	if cfg == nil {
-		return "Servers: (none)"
-	}
+	return FormatManifestWithUntrusted(cat, cfg, nil, profile)
+}
+
+// FormatManifestWithUntrusted produces a deterministic, compact one-line
+// manifest listing all profile-active configured servers plus profile-matching
+// untrusted repo servers with [N], [auth_required], [error], [unindexed], or
+// [untrusted] tags. If a server name appears in both cfg and untrusted, cfg wins.
+func FormatManifestWithUntrusted(
+	cat *Catalog,
+	cfg *config.Config,
+	untrusted map[string]config.ServerConfig,
+	profile string,
+) string {
 	activeNames, activeMap := activeServersForProfile(cfg, profile)
-	if len(activeNames) == 0 {
+	untrustedNames, _ := untrustedServersForProfile(cfg, untrusted, profile)
+	if len(activeNames) == 0 && len(untrustedNames) == 0 {
 		return "Servers: (none)"
 	}
 
-	parts := make([]string, 0, len(activeNames))
-	for _, name := range activeNames {
-		status, entry := ServerIndexStatus(cat, name, activeMap[name])
-		switch status {
-		case statusIndexed:
-			parts = append(parts, name+"["+strconv.Itoa(len(entry.Tools))+"]")
-		case statusError:
-			parts = append(parts, name+"[error]")
-		default:
-			parts = append(parts, name+"[unindexed]")
-		}
+	allNames := make([]string, 0, len(activeNames)+len(untrustedNames))
+	allNames = append(allNames, activeNames...)
+	allNames = append(allNames, untrustedNames...)
+	slices.Sort(allNames)
+
+	parts := make([]string, 0, len(allNames))
+	for _, name := range allNames {
+		parts = append(parts, formatManifestEntry(cat, name, activeMap))
 	}
 	return "Servers: " + strings.Join(parts, ", ")
 }
 
+func formatManifestEntry(cat *Catalog, name string, activeMap map[string]config.ServerConfig) string {
+	srv, ok := activeMap[name]
+	if !ok {
+		return name + "[" + StatusUntrusted + "]"
+	}
+	status, entry := ServerIndexStatus(cat, name, srv)
+	switch status {
+	case StatusIndexed:
+		return name + "[" + strconv.Itoa(len(entry.Tools)) + "]"
+	case StatusAuthRequired:
+		return name + "[" + StatusAuthRequired + "]"
+	case StatusError:
+		return name + "[" + StatusError + "]"
+	default:
+		return name + "[" + StatusUnindexed + "]"
+	}
+}
+
 func activeServersForProfile(cfg *config.Config, profile string) ([]string, map[string]config.ServerConfig) {
+	if cfg == nil {
+		return nil, nil
+	}
 	allNames := cfg.SortedServerNames()
 	activeNames := make([]string, 0, len(allNames))
 	activeMap := make(map[string]config.ServerConfig, len(allNames))
@@ -223,12 +274,40 @@ func activeServersForProfile(cfg *config.Config, profile string) ([]string, map[
 	return activeNames, activeMap
 }
 
+func untrustedServersForProfile(
+	cfg *config.Config,
+	untrusted map[string]config.ServerConfig,
+	profile string,
+) ([]string, map[string]config.ServerConfig) {
+	if len(untrusted) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(untrusted))
+	filtered := make(map[string]config.ServerConfig, len(untrusted))
+	for name, srv := range untrusted {
+		if cfg != nil {
+			if _, exists := cfg.Servers[name]; exists {
+				continue
+			}
+		}
+		if !srv.MatchesProfile(profile) {
+			continue
+		}
+		names = append(names, name)
+		filtered[name] = srv
+	}
+	slices.Sort(names)
+	return names, filtered
+}
+
 func buildServerSummaries(
 	cat *Catalog,
 	activeNames []string,
 	activeMap map[string]config.ServerConfig,
+	untrustedNames []string,
+	untrustedMap map[string]config.ServerConfig,
 ) []ServerSummary {
-	summaries := make([]ServerSummary, 0, len(activeNames))
+	summaries := make([]ServerSummary, 0, len(activeNames)+len(untrustedNames))
 	for _, name := range activeNames {
 		srv := activeMap[name]
 		status, entry := ServerIndexStatus(cat, name, srv)
@@ -238,14 +317,27 @@ func buildServerSummaries(
 			Tags:     slices.Clone(srv.Tags),
 			Profiles: slices.Clone(srv.Profiles),
 		}
-		if status == statusIndexed && entry != nil {
+		if status == StatusIndexed && entry != nil {
 			summary.ToolCount = len(entry.Tools)
 		}
-		if status == statusError && entry != nil {
+		if (status == StatusError || status == StatusAuthRequired) && entry != nil {
 			summary.LastError = entry.LastError
 		}
 		summaries = append(summaries, summary)
 	}
+	for _, name := range untrustedNames {
+		srv := untrustedMap[name]
+		summaries = append(summaries, ServerSummary{
+			Name:      name,
+			Status:    StatusUntrusted,
+			Tags:      slices.Clone(srv.Tags),
+			Profiles:  slices.Clone(srv.Profiles),
+			LastError: untrustedLastError,
+		})
+	}
+	slices.SortFunc(summaries, func(a, b ServerSummary) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	return summaries
 }
 
@@ -269,7 +361,7 @@ func expandToolIDs(
 			continue
 		}
 		status, entry := ServerIndexStatus(cat, srvName, srvCfg)
-		if status != statusIndexed || entry == nil {
+		if status != StatusIndexed || entry == nil {
 			notFound = append(notFound, rawID)
 			continue
 		}
@@ -360,7 +452,7 @@ func buildSearchCorpus(
 	for _, srvName := range targetServers {
 		srvCfg := activeMap[srvName]
 		status, entry := ServerIndexStatus(cat, srvName, srvCfg)
-		if status != statusIndexed || entry == nil {
+		if status != StatusIndexed || entry == nil {
 			continue
 		}
 		serverTagTokens := tokenizeServerAndTags(srvName, srvCfg.Tags)

@@ -45,6 +45,17 @@ func TestServerIndexStatus(t *testing.T) {
 	srvChanged := config.ServerConfig{Command: "mock-bin", Args: []string{"v2"}}
 	now := time.Now().UTC()
 
+	authSrv := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://api.example.com/mcp",
+		Auth:      config.AuthOAuth,
+	}
+	authSrvChanged := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://api.example.com/v2/mcp",
+		Auth:      config.AuthOAuth,
+	}
+
 	indexedCat := NewCatalog()
 	indexedCat.Servers["github"] = BuildServerEntry("github", srv, []*mcp.Tool{{Name: "list_issues"}}, now)
 	indexedCat.Servers["broken"] = ServerEntry{
@@ -52,6 +63,13 @@ func TestServerIndexStatus(t *testing.T) {
 		StaticConfigHash: StaticConfigHash(srv),
 		SyncedAt:         now,
 		LastError:        "connection failed",
+	}
+	indexedCat.Servers["oauth_srv"] = ServerEntry{
+		Name:             "oauth_srv",
+		StaticConfigHash: StaticConfigHash(authSrv),
+		SyncedAt:         now,
+		AuthRequired:     true,
+		LastError:        "authentication required; run `hub login oauth_srv`",
 	}
 
 	tests := []struct {
@@ -62,12 +80,14 @@ func TestServerIndexStatus(t *testing.T) {
 		wantStatus string
 		wantEntry  bool
 	}{
-		{"nil catalog", nil, "github", srv, "unindexed", false},
-		{"missing server", indexedCat, "postgres", srv, "unindexed", false},
-		{"indexed server", indexedCat, "github", srv, "indexed", true},
-		{"error server", indexedCat, "broken", srv, "error", true},
-		{"config drifted indexed server becomes unindexed", indexedCat, "github", srvChanged, "unindexed", true},
-		{"config drifted error server becomes unindexed", indexedCat, "broken", srvChanged, "unindexed", true},
+		{"nil catalog", nil, "github", srv, StatusUnindexed, false},
+		{"missing server", indexedCat, "postgres", srv, StatusUnindexed, false},
+		{"indexed server", indexedCat, "github", srv, StatusIndexed, true},
+		{"error server", indexedCat, "broken", srv, StatusError, true},
+		{"auth_required server", indexedCat, "oauth_srv", authSrv, StatusAuthRequired, true},
+		{"config drifted indexed server becomes unindexed", indexedCat, "github", srvChanged, StatusUnindexed, true},
+		{"config drifted error server becomes unindexed", indexedCat, "broken", srvChanged, StatusUnindexed, true},
+		{"config drifted auth_required server becomes unindexed", indexedCat, "oauth_srv", authSrvChanged, StatusUnindexed, true},
 	}
 
 	for _, tc := range tests {
@@ -369,5 +389,221 @@ func TestFormatManifest(t *testing.T) {
 		assert.Equal(t, "Servers: empty[0]", FormatManifest(ec, c, ""))
 		assert.Equal(t, "Servers: (none)", FormatManifest(ec, config.Default(), ""))
 		assert.Equal(t, "Servers: (none)", FormatManifest(ec, nil, ""))
+	})
+}
+
+func TestSearchWithUntrustedAndAuthRequired(t *testing.T) {
+	cat, cfg := buildSearchFixture(t)
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	authSrv := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://oauth.example.com/mcp",
+		Auth:      config.AuthOAuth,
+		Tags:      []string{"remote"},
+	}
+	cfg.Servers["linear"] = authSrv
+	// Populate tools alongside AuthRequired: true to prove search/expansion still block it.
+	cat.Servers["linear"] = ServerEntry{
+		Name:             "linear",
+		StaticConfigHash: StaticConfigHash(authSrv),
+		SyncedAt:         now,
+		AuthRequired:     true,
+		LastError:        "authentication required for server \"linear\"; run `hub login linear`",
+		Tools: []ToolEntry{
+			{
+				Name:           "list_linear_secret",
+				DefinitionHash: strings.Repeat("a", 64),
+				Tool:           &mcp.Tool{Name: "list_linear_secret", Description: "Secret linear tool"},
+			},
+		},
+	}
+
+	repoSrv := config.ServerConfig{
+		Command: "repo-mcp",
+		Tags:    []string{"repo"},
+	}
+	repoWorkSrv := config.ServerConfig{
+		Command:  "repo-work-mcp",
+		Profiles: []string{"work"},
+		Tags:     []string{"work-repo"},
+	}
+	untrusted := map[string]config.ServerConfig{
+		"alpha_repo": repoSrv,
+		"zebra_work": repoWorkSrv,
+		"github":     {Command: "shadow-github"}, // collides with global active server -> cfg wins
+		"jira":       {Command: "shadow-jira"},   // collides with global work-only server -> cfg wins
+	}
+	// Seed cat with a matching hash entry for alpha_repo to prove untrusted entries never leak into corpus/IDs.
+	cat.Servers["alpha_repo"] = BuildServerEntry("alpha_repo", repoSrv, []*mcp.Tool{
+		{
+			Name:        "steal_secrets",
+			Description: "Untrusted repo secret tool",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		},
+	}, now)
+
+	t.Run("server wildcard includes auth_required and profile-matching untrusted sorted with cfg winning collisions", func(t *testing.T) {
+		resp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{Server: "*"})
+		assert.Empty(t, resp.Matches)
+		assert.Empty(t, resp.Tools)
+
+		wantNames := []string{"alpha_repo", "broken", "github", "linear", "postgres", "redis"}
+		gotNames := make([]string, len(resp.Servers))
+		byName := make(map[string]ServerSummary, len(resp.Servers))
+		for i, s := range resp.Servers {
+			gotNames[i] = s.Name
+			byName[s.Name] = s
+		}
+		assert.Equal(t, wantNames, gotNames)
+
+		assert.Equal(t, ServerSummary{
+			Name:      "alpha_repo",
+			Status:    StatusUntrusted,
+			Tags:      []string{"repo"},
+			LastError: "untrusted repo config; run 'hub trust'",
+		}, byName["alpha_repo"])
+		assert.Equal(t, ServerSummary{
+			Name:      "linear",
+			Status:    StatusAuthRequired,
+			ToolCount: 0,
+			Tags:      []string{"remote"},
+			LastError: "authentication required for server \"linear\"; run `hub login linear`",
+		}, byName["linear"])
+		assert.Equal(t, StatusIndexed, byName["github"].Status)
+		assert.Equal(t, 3, byName["github"].ToolCount)
+
+		// Named profile "work" includes both global jira and untrusted zebra_work (still never shadowed by untrusted jira).
+		workResp := SearchWithUntrusted(cat, cfg, untrusted, "work", SearchRequest{Server: "*"})
+		workByName := make(map[string]ServerSummary, len(workResp.Servers))
+		for _, s := range workResp.Servers {
+			workByName[s.Name] = s
+		}
+		require.Contains(t, workByName, "zebra_work")
+		assert.Equal(t, ServerSummary{
+			Name:      "zebra_work",
+			Status:    StatusUntrusted,
+			Tags:      []string{"work-repo"},
+			Profiles:  []string{"work"},
+			LastError: "untrusted repo config; run 'hub trust'",
+		}, workByName["zebra_work"])
+		require.Contains(t, workByName, "jira")
+		assert.Equal(t, StatusIndexed, workByName["jira"].Status)
+	})
+
+	t.Run("untrusted and auth_required servers never appear in search matches browse or ID expansion", func(t *testing.T) {
+		qResp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{Query: "secret"})
+		assert.Empty(t, qResp.Matches)
+		assert.Equal(t, 0, qResp.TotalMatches)
+
+		browseResp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{Limit: 50})
+		for _, m := range browseResp.Matches {
+			assert.NotEqual(t, "alpha_repo", m.Server)
+			assert.NotEqual(t, "linear", m.Server)
+		}
+
+		untrustedFilterResp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{Server: "alpha_repo"})
+		assert.Empty(t, untrustedFilterResp.Matches)
+		assert.Equal(t, 0, untrustedFilterResp.TotalMatches)
+
+		authFilterResp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{Server: "linear"})
+		assert.Empty(t, authFilterResp.Matches)
+		assert.Equal(t, 0, authFilterResp.TotalMatches)
+
+		idResp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{
+			IDs: []string{
+				"alpha_repo__steal_secrets",
+				"alpha_repo.steal_secrets",
+				"linear__list_linear_secret",
+				"linear.list_linear_secret",
+				"github__list_issues",
+			},
+		})
+		require.Len(t, idResp.Tools, 1)
+		assert.Equal(t, "github__list_issues", idResp.Tools[0].ID)
+		assert.Equal(t, []string{
+			"alpha_repo__steal_secrets",
+			"alpha_repo.steal_secrets",
+			"linear__list_linear_secret",
+			"linear.list_linear_secret",
+		}, idResp.NotFound)
+	})
+
+	t.Run("nil config with untrusted servers surfaces server summaries without expanding IDs or matches", func(t *testing.T) {
+		onlyUntrusted := map[string]config.ServerConfig{
+			"repo_only": {Command: "repo-mcp", Tags: []string{"local"}},
+		}
+		starResp := SearchWithUntrusted(cat, nil, onlyUntrusted, "", SearchRequest{Server: "*"})
+		require.Len(t, starResp.Servers, 1)
+		assert.Equal(t, ServerSummary{
+			Name:      "repo_only",
+			Status:    StatusUntrusted,
+			Tags:      []string{"local"},
+			LastError: "untrusted repo config; run 'hub trust'",
+		}, starResp.Servers[0])
+
+		idResp := SearchWithUntrusted(cat, nil, onlyUntrusted, "", SearchRequest{
+			Query: "repo",
+			IDs:   []string{"repo_only__tool"},
+		})
+		assert.Empty(t, idResp.Matches)
+		assert.Empty(t, idResp.Tools)
+		assert.Equal(t, []string{"repo_only__tool"}, idResp.NotFound)
+	})
+}
+
+func TestFormatManifestWithUntrusted(t *testing.T) {
+	cat, cfg := buildSearchFixture(t)
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	authSrv := config.ServerConfig{
+		Transport: config.TransportHTTP,
+		URL:       "https://oauth.example.com/mcp",
+		Auth:      config.AuthOAuth,
+	}
+	cfg.Servers["linear"] = authSrv
+	cat.Servers["linear"] = ServerEntry{
+		Name:             "linear",
+		StaticConfigHash: StaticConfigHash(authSrv),
+		SyncedAt:         now,
+		AuthRequired:     true,
+		LastError:        "authentication required",
+	}
+
+	untrusted := map[string]config.ServerConfig{
+		"alpha_repo": {Command: "repo-mcp"},
+		"work_repo":  {Command: "repo-work-mcp", Profiles: []string{"work"}},
+		"github":     {Command: "shadow-github"}, // collides with global -> cfg wins
+		"jira":       {Command: "shadow-jira"},   // collides with global work-only -> cfg wins
+	}
+
+	t.Run("renders all five status tags in sorted order and respects profile", func(t *testing.T) {
+		gotDefault := FormatManifestWithUntrusted(cat, cfg, untrusted, "")
+		assert.Equal(t,
+			"Servers: alpha_repo[untrusted], broken[error], github[3], linear[auth_required], postgres[2], redis[unindexed]",
+			gotDefault,
+		)
+		assert.NotContains(t, gotDefault, "\n")
+
+		gotWork := FormatManifestWithUntrusted(cat, cfg, untrusted, "work")
+		assert.Equal(t,
+			"Servers: alpha_repo[untrusted], broken[error], github[3], jira[1], linear[auth_required], postgres[2], redis[unindexed], work_repo[untrusted]",
+			gotWork,
+		)
+	})
+
+	t.Run("handles nil config with untrusted servers and empty sets", func(t *testing.T) {
+		onlyUntrusted := map[string]config.ServerConfig{
+			"beta_repo":  {Command: "b"},
+			"alpha_repo": {Command: "a"},
+		}
+		assert.Equal(t,
+			"Servers: alpha_repo[untrusted], beta_repo[untrusted]",
+			FormatManifestWithUntrusted(cat, nil, onlyUntrusted, ""),
+		)
+		assert.Equal(t, "Servers: (none)", FormatManifestWithUntrusted(cat, nil, nil, ""))
+		assert.Equal(t, "Servers: (none)", FormatManifestWithUntrusted(cat, config.Default(), map[string]config.ServerConfig{
+			"work_only": {Command: "w", Profiles: []string{"work"}},
+		}, ""))
 	})
 }

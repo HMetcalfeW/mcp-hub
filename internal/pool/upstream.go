@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
-// Upstream wraps a live stdio MCP client session, its process group, cached tool
-// definitions, and a bounded concurrency semaphore for CallTool invocations.
+// Upstream wraps a live stdio or HTTP/SSE MCP client session, its optional process group,
+// cached tool definitions, progress router, and a bounded concurrency semaphore for CallTool.
 type Upstream struct {
 	spec              UpstreamSpec
 	session           *mcp.ClientSession
@@ -26,6 +28,10 @@ type Upstream struct {
 	listToolsTimeout  time.Duration
 	logger            *slog.Logger
 	stderr            *stderrCollector
+	httpObserver      *httpStatusObserver
+	httpCloseIdleOnce sync.Once
+	httpCloseIdle     func()
+	progress          *progressTracker
 
 	sem      chan struct{}
 	inflight atomic.Int64
@@ -59,7 +65,20 @@ func connectUpstream(
 	opts resolvedOptions,
 ) (*Upstream, error) {
 	spec = spec.Normalized()
-	session, pgid, stderrCol, err := connectWithFallback(ctx, spec, cwd, opts)
+	if spec.Transport == TransportHTTP {
+		return connectHTTP(ctx, spec, opts)
+	}
+	return connectStdio(ctx, spec, cwd, opts)
+}
+
+func connectStdio(
+	ctx context.Context,
+	spec UpstreamSpec,
+	cwd string,
+	opts resolvedOptions,
+) (*Upstream, error) {
+	tracker := newProgressTracker(spec.Name, opts.logger)
+	session, pgid, stderrCol, err := connectWithFallback(ctx, spec, cwd, opts, tracker)
 	if err != nil {
 		return nil, err
 	}
@@ -81,6 +100,7 @@ func connectUpstream(
 		listToolsTimeout:  opts.listToolsTimeout,
 		logger:            opts.logger,
 		stderr:            stderrCol,
+		progress:          tracker,
 		sem:               make(chan struct{}, spec.MaxInflight),
 		tools:             tools,
 		done:              make(chan struct{}),
@@ -94,11 +114,12 @@ func connectWithFallback(
 	spec UpstreamSpec,
 	cwd string,
 	opts resolvedOptions,
+	tracker *progressTracker,
 ) (*mcp.ClientSession, int, *stderrCollector, error) {
 	connectCtx, cancel := context.WithTimeout(ctx, opts.connectTimeout)
 	defer cancel()
 
-	session, pgid, stderrCol, started, err := connectOnce(connectCtx, spec, cwd, opts, nil)
+	session, pgid, stderrCol, started, err := connectOnce(connectCtx, spec, cwd, opts, tracker, nil)
 	if err == nil {
 		return session, pgid, stderrCol, nil
 	}
@@ -119,7 +140,7 @@ func connectWithFallback(
 		"error", err,
 	)
 	legacyOpts := &mcp.ClientSessionOptions{ProtocolVersion: LegacyProtocolVersion}
-	session, pgid, stderrCol, started, err = connectOnce(connectCtx, spec, cwd, opts, legacyOpts)
+	session, pgid, stderrCol, started, err = connectOnce(connectCtx, spec, cwd, opts, tracker, legacyOpts)
 	if err != nil {
 		if started {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
@@ -135,6 +156,7 @@ func connectOnce(
 	spec UpstreamSpec,
 	cwd string,
 	opts resolvedOptions,
+	tracker *progressTracker,
 	sessionOpts *mcp.ClientSessionOptions,
 ) (session *mcp.ClientSession, pgid int, stderrCol *stderrCollector, started bool, err error) {
 	var extra io.Writer
@@ -144,11 +166,7 @@ func connectOnce(
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
-	client := mcp.NewClient(opts.clientInfo, &mcp.ClientOptions{
-		Logger: opts.logger,
-		// Explicitly pass empty capabilities so go-sdk does not advertise roots by default.
-		Capabilities: &mcp.ClientCapabilities{},
-	})
+	client := newMCPClient(opts, tracker)
 	transport := &mcp.CommandTransport{
 		Command:           cmd,
 		TerminateDuration: opts.terminateDuration,
@@ -163,6 +181,18 @@ func connectOnce(
 		return nil, pgid, stderrCol, started, err
 	}
 	return session, pgid, stderrCol, started, nil
+}
+
+func newMCPClient(opts resolvedOptions, tracker *progressTracker) *mcp.Client {
+	clientOpts := &mcp.ClientOptions{
+		Logger: opts.logger,
+		// Explicitly pass empty capabilities so go-sdk does not advertise roots by default.
+		Capabilities: &mcp.ClientCapabilities{},
+	}
+	if tracker != nil {
+		clientOpts.ProgressNotificationHandler = tracker.handleNotification
+	}
+	return mcp.NewClient(opts.clientInfo, clientOpts)
 }
 
 func listTools(ctx context.Context, session *mcp.ClientSession, timeout time.Duration) ([]*mcp.Tool, error) {
@@ -219,10 +249,15 @@ func (u *Upstream) monitor() {
 	u.closeDone()
 
 	if !u.closed.Load() {
-		if err != nil {
-			u.setLastError(err.Error())
-		} else {
-			u.setLastError("upstream process exited")
+		if u.lastError() == "" {
+			switch {
+			case err != nil:
+				u.setLastError(err.Error())
+			case u.spec.Transport == TransportHTTP:
+				u.setLastError("upstream HTTP session closed")
+			default:
+				u.setLastError("upstream process exited")
+			}
 		}
 		u.logger.Warn("upstream exited unexpectedly",
 			"func", "pool.Upstream.monitor",
@@ -239,10 +274,19 @@ func (u *Upstream) monitor() {
 	}
 	if !u.closed.Load() {
 		u.killProcessGroupOnce()
+		u.closeHTTPIdleOnce()
 		if u.stderr != nil {
 			u.stderr.Flush()
 		}
 	}
+}
+
+func (u *Upstream) closeHTTPIdleOnce() {
+	u.httpCloseIdleOnce.Do(func() {
+		if u.httpCloseIdle != nil {
+			u.httpCloseIdle()
+		}
+	})
 }
 
 func (u *Upstream) killProcessGroupOnce() {
@@ -303,10 +347,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	}
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout)
 	if err != nil {
-		if errors.Is(err, mcp.ErrConnectionClosed) {
-			u.healthy.Store(false)
-			u.closeDone()
-		}
+		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err)
 	}
 	u.toolsMu.Lock()
@@ -317,6 +358,18 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 
 // CallTool invokes toolName once with bounded concurrency and zero automatic retries.
 func (u *Upstream) CallTool(ctx context.Context, toolName string, rawArgs json.RawMessage) (*mcp.CallToolResult, error) {
+	return u.CallToolWithProgress(ctx, toolName, rawArgs, nil)
+}
+
+// CallToolWithProgress invokes toolName once with bounded concurrency and zero automatic retries.
+// When sink is non-nil, a unique string upstream progress token is minted and forwarded via a
+// non-blocking per-call queue; canceling ctx automatically propagates notifications/cancelled upstream.
+func (u *Upstream) CallToolWithProgress(
+	ctx context.Context,
+	toolName string,
+	rawArgs json.RawMessage,
+	sink ProgressSink,
+) (*mcp.CallToolResult, error) {
 	if !u.Healthy() {
 		return nil, ErrUpstreamClosed
 	}
@@ -341,15 +394,49 @@ func (u *Upstream) CallTool(ctx context.Context, toolName string, rawArgs json.R
 		return nil, ErrUpstreamClosed
 	}
 
-	res, err := u.session.CallTool(ctx, &mcp.CallToolParams{
+	params := &mcp.CallToolParams{
 		Name:      toolName,
 		Arguments: normalizeToolArgs(rawArgs),
-	})
-	if err != nil && errors.Is(err, mcp.ErrConnectionClosed) {
+	}
+	if sink != nil && u.progress != nil {
+		tok, cleanup := u.progress.register(ctx, sink)
+		params.SetProgressToken(tok)
+		defer cleanup()
+	}
+
+	res, err := u.session.CallTool(ctx, params)
+	if err != nil {
+		return nil, u.classifyCallError(ctx, err)
+	}
+	return res, nil
+}
+
+func (u *Upstream) classifyCallError(ctx context.Context, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return err
+	}
+	if errors.Is(err, mcp.ErrSessionMissing) || (u.httpObserver != nil && u.httpObserver.SessionReset()) {
+		u.markSessionReset()
+		return fmt.Errorf("%w: %w", ErrSessionReset, err)
+	}
+	if errors.Is(err, auth.ErrAuthRequired) {
+		u.setLastError(err.Error())
+		return err
+	}
+	if errors.Is(err, mcp.ErrConnectionClosed) {
 		u.healthy.Store(false)
 		u.closeDone()
 	}
-	return res, err
+	return err
+}
+
+func (u *Upstream) markSessionReset() {
+	u.healthy.Store(false)
+	u.setLastError(ErrSessionReset.Error())
+	u.closeDone()
+	if u.session != nil {
+		_ = u.session.Close()
+	}
 }
 
 // SpecEqual reports whether this upstream was created from a spec equivalent to spec.
@@ -379,6 +466,7 @@ func (u *Upstream) Close() error {
 		if u.monDone != nil {
 			<-u.monDone
 		}
+		u.closeHTTPIdleOnce()
 		if u.stderr != nil {
 			u.stderr.Flush()
 		}

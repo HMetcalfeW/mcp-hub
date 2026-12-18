@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
@@ -64,6 +66,8 @@ func runE2EMockMCP(mode string, extra []string) int {
 		return runMalformedSchemaMockServer()
 	case "m2":
 		return runM2MockServer(extra)
+	case "slow-init":
+		return runSlowInitMockServer(extra)
 	case "multiline-err":
 		_, _ = fmt.Fprint(os.Stderr, "boot error line 1\n\tindented line 2\r\n\tline 3\n")
 		return 1
@@ -516,6 +520,23 @@ type e2eHarness struct {
 	runtimeDir string
 	cfgPath    string
 	cacheDir   string
+	authDir    string
+}
+
+func runSlowInitMockServer(extra []string) int {
+	var pidFile string
+	for i := 0; i < len(extra)-1; i++ {
+		if extra[i] == "--pid-file" {
+			pidFile = extra[i+1]
+		}
+	}
+	if pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	}
+	// Hold initialize open for 10s so F7 early-disconnect tests verify cancellation
+	// triggers the real 3s TerminateDuration + -pgid kill well before startup completes.
+	time.Sleep(10 * time.Second)
+	return runEchoMockServer(nil)
 }
 
 func buildHubBinary(t *testing.T, version string) string {
@@ -544,6 +565,7 @@ func newE2EHarness(t *testing.T, hubBin string) *e2eHarness {
 		runtimeDir: runtimeDir,
 		cfgPath:    filepath.Join(runtimeDir, "config.toml"),
 		cacheDir:   filepath.Join(runtimeDir, "cache"),
+		authDir:    filepath.Join(runtimeDir, "auth"),
 	}
 }
 
@@ -595,11 +617,12 @@ func findDaemonPID(runtimeDir string) int {
 }
 
 func (h *e2eHarness) baseEnv(extra ...string) []string {
-	env := make([]string, 0, len(os.Environ())+3+len(extra))
+	env := make([]string, 0, len(os.Environ())+4+len(extra))
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, config.EnvConfigPath+"=") ||
 			strings.HasPrefix(entry, config.EnvRuntimeDir+"=") ||
 			strings.HasPrefix(entry, config.EnvCacheDir+"=") ||
+			strings.HasPrefix(entry, config.EnvAuthDir+"=") ||
 			strings.HasPrefix(entry, e2eAllowedEnvName+"=") ||
 			strings.HasPrefix(entry, e2eUnlistedEnvName+"=") {
 			continue
@@ -610,6 +633,7 @@ func (h *e2eHarness) baseEnv(extra ...string) []string {
 		config.EnvConfigPath+"="+h.cfgPath,
 		config.EnvRuntimeDir+"="+h.runtimeDir,
 		config.EnvCacheDir+"="+h.cacheDir,
+		config.EnvAuthDir+"="+h.authDir,
 	)
 	env = append(env, extra...)
 	return env
@@ -617,11 +641,17 @@ func (h *e2eHarness) baseEnv(extra ...string) []string {
 
 func (h *e2eHarness) runHub(t *testing.T, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
+	return h.runHubInDirWithEnv(t, "", nil, args...)
+}
+
+func (h *e2eHarness) runHubInDirWithEnv(t *testing.T, cwd string, extraEnv []string, args ...string) (stdout, stderr string, code int) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, h.hubBin, args...)
-	cmd.Env = h.baseEnv()
+	cmd.Dir = cwd
+	cmd.Env = h.baseEnv(extraEnv...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -1029,6 +1059,34 @@ func TestE2E(t *testing.T) {
 
 	t.Run("Milestone 2: rug-pull drift detection and read_only_override invalidation", func(t *testing.T) {
 		runE2EM2RugPullDrift(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 3: Streamable HTTP upstream, sync, passthrough, meta, and post-session 404 reset", func(t *testing.T) {
+		runE2EM3StreamableHTTP(t, hubBin)
+	})
+
+	t.Run("Milestone 3: legacy SSE fallback over HTTP in passthrough and meta modes", func(t *testing.T) {
+		runE2EM3LegacySSE(t, hubBin)
+	})
+
+	t.Run("Milestone 3: Bearer auth auth_required and authenticated calls", func(t *testing.T) {
+		runE2EM3BearerAuth(t, hubBin)
+	})
+
+	t.Run("Milestone 3: full OAuth 2.1 lifecycle (PRM, DCR, PKCE, login, refresh rotation, invalid_grant, logout)", func(t *testing.T) {
+		runE2EM3OAuthLifecycle(t, hubBin)
+	})
+
+	t.Run("Milestone 3: progress and cancellation forwarding in passthrough and meta modes", func(t *testing.T) {
+		runE2EM3ProgressAndCancel(t, hubBin)
+	})
+
+	t.Run("Milestone 3: repo-local .mcp-hub.toml trust lifecycle, isolation, tamper detection, and untrust", func(t *testing.T) {
+		runE2EM3RepoTrustLifecycle(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 3: F7 early client disconnect during slow upstream startup", func(t *testing.T) {
+		runE2EM3F7EarlyDisconnect(t, hubBin, mockBin)
 	})
 }
 
@@ -1646,4 +1704,700 @@ func runE2EM2RugPullDrift(t *testing.T, hubBin, mockBin string) {
 	require.NoError(t, err)
 	assert.True(t, resV2.IsError)
 	assert.Contains(t, extractE2EResultText(t, resV2), "call_write")
+}
+
+func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
+	t.Helper()
+	httpSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, tag: "stream-e2e"})
+	h := newE2EHarness(t, hubBin)
+
+	stdout, stderr, code := h.runHub(t, "add", "http-srv", "--url", httpSrv.endpoint())
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	assert.Equal(t, "added server http-srv (http, scope=shared, auth=none)\n", stdout)
+
+	syncJSON, stderr, code := h.runHub(t, "sync", "http-srv", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	var syncRep catalog.SyncReport
+	require.NoError(t, json.Unmarshal([]byte(syncJSON), &syncRep))
+	assert.Equal(t, 0, syncRep.Failed)
+	require.Len(t, syncRep.Servers, 1)
+	assert.Equal(t, 3, syncRep.Servers[0].ToolCount)
+
+	lsJSON, stderr, code := h.runHub(t, "ls", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	var lsResp daemon.ServersResponse
+	require.NoError(t, json.Unmarshal([]byte(lsJSON), &lsResp))
+	require.Len(t, lsResp.Servers, 1)
+	assert.Equal(t, config.TransportHTTP, lsResp.Servers[0].Transport)
+	assert.Equal(t, config.ScopeShared, lsResp.Servers[0].Scope)
+	assert.Equal(t, config.AuthNone, lsResp.Servers[0].Auth)
+
+	workDir := shortTempDir(t, "mcphub-m3-http-*")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Passthrough mode call succeeds, handles post-session HTTP 404 reset without retry,
+	// and transparently reconnects on the SAME passthrough session (R2/S1).
+	ptSess, closePT := h.connectMCP(t, workDir, nil, "--mode", "passthrough")
+	ptRes, err := ptSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "http-srv__ping",
+		Arguments: map[string]any{"msg": "from-pt"},
+	})
+	require.NoError(t, err)
+	assert.False(t, ptRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, ptRes), "stream-e2e:1:")
+
+	ptCallsBeforeReset := httpSrv.toolCalls.Load()
+	httpSrv.resetNextCall.Store(true)
+	ptResetRes, err := ptSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "http-srv__ping",
+		Arguments: map[string]any{"msg": "trigger-404"},
+	})
+	require.NoError(t, err)
+	assert.True(t, ptResetRes.IsError)
+	assert.Contains(t, strings.ToLower(extractE2EResultText(t, ptResetRes)), "session")
+	assert.Equal(t, ptCallsBeforeReset, httpSrv.toolCalls.Load(), "passthrough post-session 404 must never retry CallTool")
+
+	ptReconnRes, err := ptSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "http-srv__ping",
+		Arguments: map[string]any{"msg": "after-404"},
+	})
+	require.NoError(t, err)
+	assert.False(t, ptReconnRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, ptReconnRes), "stream-e2e:2:")
+	closePT()
+
+	// Meta mode call succeeds and handles post-session HTTP 404 reset without duplicate retry.
+	metaSess, closeMeta := h.connectMCP(t, workDir, nil, "--mode", "meta")
+	defer closeMeta()
+
+	metaRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "http-srv__ping", "args": map[string]any{"msg": "from-meta"}},
+	})
+	require.NoError(t, err)
+	assert.False(t, metaRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, metaRes), "stream-e2e:3:")
+
+	callsBeforeReset := httpSrv.toolCalls.Load()
+	httpSrv.resetNextCall.Store(true)
+	resetRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "http-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, resetRes.IsError)
+	assert.Contains(t, strings.ToLower(extractE2EResultText(t, resetRes)), "session")
+	assert.Equal(t, callsBeforeReset, httpSrv.toolCalls.Load(), "post-session 404 must never retry CallTool")
+
+	// Next call reconnects cleanly.
+	afterResetRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "http-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, afterResetRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, afterResetRes), "stream-e2e:4:")
+}
+
+func runE2EM3LegacySSE(t *testing.T, hubBin string) {
+	t.Helper()
+	sseSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, sseOnly: true, tag: "sse-e2e"})
+	h := newE2EHarness(t, hubBin)
+
+	_, stderr, code := h.runHub(t, "add", "sse-srv", "--url", sseSrv.endpoint())
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	syncJSON, stderr, code := h.runHub(t, "sync", "sse-srv", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	var syncRep catalog.SyncReport
+	require.NoError(t, json.Unmarshal([]byte(syncJSON), &syncRep))
+	assert.Equal(t, 0, syncRep.Failed)
+	require.Len(t, syncRep.Servers, 1)
+	assert.Equal(t, 3, syncRep.Servers[0].ToolCount)
+
+	workDir := shortTempDir(t, "mcphub-m3-sse-*")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	ptSess, closePT := h.connectMCP(t, workDir, nil, "--mode", "passthrough")
+	ptRes, err := ptSess.CallTool(ctx, &mcp.CallToolParams{Name: "sse-srv__ping"})
+	require.NoError(t, err)
+	assert.False(t, ptRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, ptRes), "sse-e2e:1:")
+	closePT()
+
+	metaSess, closeMeta := h.connectMCP(t, workDir, nil, "--mode", "meta")
+	defer closeMeta()
+	metaRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "sse-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, metaRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, metaRes), "sse-e2e:2:")
+}
+
+func runE2EM3BearerAuth(t *testing.T, hubBin string) {
+	t.Helper()
+	const envVar = "E2E_BEARER_TOKEN"
+	const secretTok = "e2e-secret-bearer-token"
+
+	bearerSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{
+		authMode:    config.AuthBearer,
+		bearerToken: secretTok,
+		tag:         "bearer-e2e",
+	})
+	h := newE2EHarness(t, hubBin)
+
+	_, stderr, code := h.runHub(t, "add", "bearer-srv", "--url", bearerSrv.endpoint(), "--auth", "bearer", "--auth-env", envVar)
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	// Phase 1: Missing env var -> sync exits 1 with auth_required, ls reports auth_required, HTTP call returns 401.
+	syncOut, _, code := h.runHub(t, "sync", "bearer-srv")
+	assert.Equal(t, 1, code)
+	assert.Contains(t, syncOut, catalog.SyncStatusAuthRequired)
+	assert.Contains(t, syncOut, envVar)
+
+	workDir := shortTempDir(t, "mcphub-m3-bearer-*")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	unauthSess, closeUnauth := h.connectMCP(t, workDir, nil, "--mode", "meta")
+	assert.Contains(t, unauthSess.InitializeResult().Instructions, "bearer-srv[auth_required]")
+
+	unauthRes, err := unauthSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "bearer-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, unauthRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, unauthRes), envVar)
+
+	_, httpErr := daemon.NewClient(config.SocketPath(h.runtimeDir)).CallTool(ctx, daemon.ToolCallRequest{
+		ID: "bearer-srv__ping",
+	})
+	require.Error(t, httpErr)
+	assert.Contains(t, httpErr.Error(), "status 401")
+	closeUnauth()
+
+	// Restart daemon with bearer env var set -> sync and calls succeed.
+	stopDaemonInDir(t, h.runtimeDir)
+
+	bearerEnv := []string{envVar + "=" + secretTok}
+	syncJSON, stderr, code := h.runHubInDirWithEnv(t, "", bearerEnv, "sync", "bearer-srv", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	var syncRep catalog.SyncReport
+	require.NoError(t, json.Unmarshal([]byte(syncJSON), &syncRep))
+	assert.Equal(t, 0, syncRep.Failed)
+
+	authSess, closeAuth := h.connectMCP(t, workDir, bearerEnv, "--mode", "passthrough")
+	defer closeAuth()
+	callRes, err := authSess.CallTool(ctx, &mcp.CallToolParams{Name: "bearer-srv__ping"})
+	require.NoError(t, err)
+	assert.False(t, callRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, callRes), "bearer-e2e:1:")
+}
+
+func (h *e2eHarness) runHubLoginNoBrowser(t *testing.T, server string, oauthSrv *testHTTPMCPServer) (stdout, stderr string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, h.hubBin, "login", server, "--no-browser")
+	cmd.Env = h.baseEnv()
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	stderrPipe, err := cmd.StderrPipe()
+	require.NoError(t, err)
+
+	require.NoError(t, cmd.Start())
+	stderrDone, visitErrCh := driveNoBrowserAuthURL(t, stderrPipe, oauthSrv.srv.Client())
+
+	waitErr := cmd.Wait()
+	collectedStderr := <-stderrDone
+	require.NoError(t, <-visitErrCh)
+	require.NoError(t, waitErr, "hub login failed; stderr:\n%s", collectedStderr)
+	return outBuf.String(), collectedStderr
+}
+
+func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
+	t.Helper()
+	oauthSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthOAuth, tag: "oauth-e2e"})
+	h := newE2EHarness(t, hubBin)
+
+	_, stderr, code := h.runHub(t, "add", "oauth-srv", "--url", oauthSrv.endpoint(), "--auth", "oauth")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	// Step 1: Pre-login sync, ls, meta manifest, and HTTP 401.
+	syncOut, _, code := h.runHub(t, "sync", "oauth-srv")
+	assert.Equal(t, 1, code)
+	assert.Contains(t, syncOut, catalog.SyncStatusAuthRequired)
+	assert.Contains(t, syncOut, "run: hub login oauth-srv")
+
+	workDir := shortTempDir(t, "mcphub-m3-oauth-*")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	preSess, closePre := h.connectMCP(t, workDir, nil, "--mode", "meta")
+	assert.Contains(t, preSess.InitializeResult().Instructions, "oauth-srv[auth_required]")
+	preCall, err := preSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "oauth-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, preCall.IsError)
+	assert.Contains(t, extractE2EResultText(t, preCall), "hub login oauth-srv")
+
+	sockPath := config.SocketPath(h.runtimeDir)
+	_, httpErr := daemon.NewClient(sockPath).CallTool(ctx, daemon.ToolCallRequest{ID: "oauth-srv__ping"})
+	require.Error(t, httpErr)
+	assert.Contains(t, httpErr.Error(), "status 401")
+	closePre()
+
+	// Step 2: Real-binary `hub login oauth-srv --no-browser` completes PRM + AS + DCR + PKCE and writes 0600 tokens.json.
+	loginOut, loginErr := h.runHubLoginNoBrowser(t, "oauth-srv", oauthSrv)
+	access1, refresh1 := oauthSrv.tokens()
+	require.NotEmpty(t, access1)
+	require.NotEmpty(t, refresh1)
+	assert.Contains(t, loginOut, "authenticated server oauth-srv")
+	assert.NotContains(t, loginOut, access1)
+	assert.NotContains(t, loginOut, refresh1)
+	assert.NotContains(t, loginErr, access1)
+	assert.NotContains(t, loginErr, refresh1)
+	assert.Equal(t, int32(1), oauthSrv.dcrCalls.Load())
+
+	tokensPath := config.TokensPath(h.authDir)
+	tokInfo, err := os.Stat(tokensPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), tokInfo.Mode().Perm())
+
+	// Step 3: Post-login sync + calls succeed.
+	_, stderr, code = h.runHub(t, "sync", "oauth-srv", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	metaSess, closeMeta := h.connectMCP(t, workDir, nil, "--mode", "meta")
+	defer closeMeta()
+	okRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "oauth-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, okRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, okRes), "oauth-e2e:1:")
+
+	// Step 4: Expire access token -> daemon automatically refreshes and persists rotated token.
+	store := auth.NewFileStore(tokensPath)
+	rec, err := store.Get("oauth-srv")
+	require.NoError(t, err)
+	rec.Token.Expiry = time.Now().Add(-time.Minute)
+	rec.UpdatedAt = time.Now().UTC().Add(time.Second)
+	require.NoError(t, store.Put(*rec))
+
+	refRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "oauth-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, refRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, refRes), "oauth-e2e:2:")
+	assert.Equal(t, int32(1), oauthSrv.refreshCalls.Load())
+
+	rotatedAccess, rotatedRefresh := oauthSrv.tokens()
+	assert.NotEqual(t, access1, rotatedAccess)
+	assert.NotEqual(t, refresh1, rotatedRefresh)
+	persisted, err := store.Get("oauth-srv")
+	require.NoError(t, err)
+	assert.Equal(t, rotatedAccess, persisted.Token.AccessToken)
+	assert.Equal(t, rotatedRefresh, persisted.Token.RefreshToken)
+
+	// Step 5: Revoke refresh token (invalid_grant) -> expires -> auth_required.
+	oauthSrv.revokeRefresh.Store(true)
+	persisted.Token.Expiry = time.Now().Add(-time.Minute)
+	persisted.UpdatedAt = time.Now().UTC().Add(2 * time.Second)
+	require.NoError(t, store.Put(*persisted))
+
+	revRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "oauth-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, revRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, revRes), "hub login oauth-srv")
+
+	// Step 6: Re-login, establish active shared connection, then `hub logout` evicts shared conn and returns auth_required.
+	oauthSrv.revokeRefresh.Store(false)
+	_, _ = h.runHubLoginNoBrowser(t, "oauth-srv", oauthSrv)
+
+	reauthRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "oauth-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.False(t, reauthRes.IsError)
+
+	logoutOut, stderr, code := h.runHub(t, "logout", "oauth-srv")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	assert.Equal(t, "logged out of server oauth-srv\n", logoutOut)
+	_, err = store.Get("oauth-srv")
+	require.ErrorIs(t, err, auth.ErrTokenNotFound)
+
+	postLogoutRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "oauth-srv__ping"},
+	})
+	require.NoError(t, err)
+	assert.True(t, postLogoutRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, postLogoutRes), "hub login oauth-srv")
+}
+
+func runE2EM3ProgressAndCancel(t *testing.T, hubBin string) {
+	t.Helper()
+	startedCh := make(chan struct{}, 4)
+	canceledCh := make(chan struct{}, 4)
+
+	progSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{
+		authMode: config.AuthNone,
+		tag:      "prog-e2e",
+		onCancelStart: func() {
+			startedCh <- struct{}{}
+		},
+		onCancelDone: func() {
+			canceledCh <- struct{}{}
+		},
+	})
+	h := newE2EHarness(t, hubBin)
+
+	_, stderr, code := h.runHub(t, "add", "prog-srv", "--url", progSrv.endpoint())
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	_, stderr, code = h.runHub(t, "sync", "prog-srv")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	workDir := shortTempDir(t, "mcphub-m3-prog-*")
+	modes := []struct {
+		mode       string
+		progTool   string
+		progArgs   map[string]any
+		cancelTool string
+		cancelArgs map[string]any
+	}{
+		{
+			mode:       "passthrough",
+			progTool:   "prog-srv__emit_progress",
+			progArgs:   map[string]any{"steps": 3},
+			cancelTool: "prog-srv__wait_cancel",
+		},
+		{
+			mode:       "meta",
+			progTool:   "call_read",
+			progArgs:   map[string]any{"id": "prog-srv__emit_progress", "args": map[string]any{"steps": 3}},
+			cancelTool: "call_read",
+			cancelArgs: map[string]any{"id": "prog-srv__wait_cancel"},
+		},
+	}
+
+	for _, mc := range modes {
+		t.Run(mc.mode, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				received []*mcp.ProgressNotificationParams
+			)
+			clientOpts := &mcp.ClientOptions{
+				ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+					mu.Lock()
+					cp := *req.Params
+					received = append(received, &cp)
+					mu.Unlock()
+				},
+			}
+
+			sess, closeSess := h.connectMCPWithOptions(t, workDir, nil, clientOpts, nil, "--mode", mc.mode)
+			defer closeSess()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			// Test both string and numeric (float64 -> int64) progress tokens.
+			for _, tc := range []struct {
+				name    string
+				token   any
+				wantTok any
+			}{
+				{name: "string token", token: "e2e-str-tok", wantTok: "e2e-str-tok"},
+				{name: "numeric token", token: int64(77), wantTok: float64(77)},
+			} {
+				mu.Lock()
+				received = nil
+				mu.Unlock()
+
+				params := &mcp.CallToolParams{
+					Name:      mc.progTool,
+					Arguments: mc.progArgs,
+				}
+				params.SetProgressToken(tc.token)
+
+				res, err := sess.CallTool(ctx, params)
+				require.NoError(t, err)
+				assert.False(t, res.IsError)
+				assert.Equal(t, "progress-done", extractE2EResultText(t, res))
+
+				require.Eventually(t, func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return len(received) == 3
+				}, 3*time.Second, 20*time.Millisecond, "expected 3 progress notifications for %s", tc.name)
+
+				mu.Lock()
+				got := slices.Clone(received)
+				mu.Unlock()
+				for i, p := range got {
+					assert.Equal(t, tc.wantTok, p.ProgressToken)
+					assert.InDelta(t, float64(i+1), p.Progress, 0.001)
+					assert.InDelta(t, 3.0, p.Total, 0.001)
+					assert.Equal(t, "step-"+strconv.Itoa(i+1), p.Message)
+				}
+			}
+
+			// Mid-call cancellation forwards notifications/cancelled to upstream.
+			callCtx, cancelCall := context.WithCancel(ctx)
+			callErrCh := make(chan error, 1)
+			go func() {
+				_, err := sess.CallTool(callCtx, &mcp.CallToolParams{
+					Name:      mc.cancelTool,
+					Arguments: mc.cancelArgs,
+				})
+				callErrCh <- err
+			}()
+
+			select {
+			case <-startedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for upstream wait_cancel tool to start")
+			}
+
+			cancelCall()
+
+			select {
+			case err := <-callErrCh:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for canceled CallTool to return")
+			}
+
+			select {
+			case <-canceledCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for upstream context cancellation")
+			}
+		})
+	}
+}
+
+func runE2EM3RepoTrustLifecycle(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	h := newE2EHarness(t, hubBin)
+
+	repoDir := shortTempDir(t, "mcphub-m3-repo-*")
+	require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+	otherDir := shortTempDir(t, "mcphub-m3-other-*")
+	repoCfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
+
+	// Step 1: Forbidden [policy] rejected by hub trust.
+	require.NoError(t, os.WriteFile(repoCfgPath, []byte("[policy]\ndefault_destructive = \"allow\"\n"), 0o600))
+	_, stderr, code := h.runHubInDirWithEnv(t, repoDir, nil, "trust")
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr, config.ErrRepoPolicyForbidden.Error())
+
+	// Step 2: Valid repo config (both shared and session scope) starts untrusted -> blocked everywhere.
+	validTOML := fmt.Sprintf(`
+[servers.repo-srv]
+transport = "stdio"
+command = %q
+args = [%q, "echo", "--tag", "repo-e2e"]
+scope = "shared"
+
+[servers.repo-sess]
+transport = "stdio"
+command = %q
+args = [%q, "echo", "--tag", "repo-sess-e2e"]
+scope = "session"
+`, mockBin, e2eMockFlag, mockBin, e2eMockFlag)
+	require.NoError(t, os.WriteFile(repoCfgPath, []byte(validTOML), 0o600))
+
+	lsJSON, stderr, code := h.runHubInDirWithEnv(t, repoDir, nil, "ls", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	var lsResp daemon.ServersResponse
+	require.NoError(t, json.Unmarshal([]byte(lsJSON), &lsResp))
+	require.Len(t, lsResp.Servers, 2)
+	for _, s := range lsResp.Servers {
+		assert.Equal(t, daemon.StateUntrusted, s.State)
+		assert.Equal(t, "repo", s.Source)
+	}
+
+	_, stderr, code = h.runHubInDirWithEnv(t, repoDir, nil, "sync", "repo-srv")
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr, "hub trust")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	untrustedSess, closeUntrusted := h.connectMCP(t, repoDir, nil, "--mode", "meta")
+	assert.Contains(t, untrustedSess.InitializeResult().Instructions, "repo-srv[untrusted]")
+	blockedRes, err := untrustedSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_read",
+		Arguments: map[string]any{"id": "repo-srv__echo"},
+	})
+	require.NoError(t, err)
+	assert.True(t, blockedRes.IsError)
+	assert.Contains(t, extractE2EResultText(t, blockedRes), "hub trust")
+
+	sockPath := config.SocketPath(h.runtimeDir)
+	_, httpErr := daemon.NewClient(sockPath).CallTool(ctx, daemon.ToolCallRequest{
+		ID:  "repo-srv__echo",
+		Cwd: repoDir,
+	})
+	require.Error(t, httpErr)
+	assert.Contains(t, httpErr.Error(), "status 403")
+	closeUntrusted()
+
+	// Step 3: `hub trust` audits and pins SHA-256 -> repo server works in repoDir and is isolated from otherDir.
+	trustOut, stderr, code := h.runHubInDirWithEnv(t, repoDir, nil, "trust")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	assert.Contains(t, trustOut, "repo-srv")
+	assert.Contains(t, trustOut, "sha256:")
+
+	ptRepo, closePTRepo := h.connectMCP(t, repoDir, nil, "--mode", "passthrough")
+	repoCall, err := ptRepo.CallTool(ctx, &mcp.CallToolParams{Name: "repo-srv__echo"})
+	require.NoError(t, err)
+	repoInfo := decodeEchoResult(t, repoCall)
+	assert.Equal(t, "repo-e2e", repoInfo.Tag)
+	closePTRepo()
+
+	ptOther, closePTOther := h.connectMCP(t, otherDir, nil, "--mode", "passthrough")
+	otherTools, err := ptOther.ListTools(ctx, nil)
+	require.NoError(t, err)
+	for _, tool := range otherTools.Tools {
+		assert.NotEqual(t, "repo-srv__echo", tool.Name)
+		assert.NotEqual(t, "repo-sess__echo", tool.Name)
+	}
+	closePTOther()
+
+	// Step 3b (R1): A symlinked .mcp-hub.toml in an untrusted repo pointing at trusted repoDir/.mcp-hub.toml
+	// MUST NOT bypass trust or inherit repoDir's trust pin.
+	symlinkRepo := shortTempDir(t, "mcphub-m3-symlink-*")
+	require.NoError(t, os.Mkdir(filepath.Join(symlinkRepo, ".git"), 0o700))
+	require.NoError(t, os.Symlink(repoCfgPath, filepath.Join(symlinkRepo, config.RepoConfigFileName)))
+
+	_, symTrustErr, symTrustCode := h.runHubInDirWithEnv(t, symlinkRepo, nil, "trust")
+	assert.Equal(t, 1, symTrustCode)
+	assert.Contains(t, symTrustErr, "symlink")
+
+	ptSym, closePTSym := h.connectMCP(t, symlinkRepo, nil, "--mode", "passthrough")
+	symTools, err := ptSym.ListTools(ctx, nil)
+	require.NoError(t, err)
+	for _, tool := range symTools.Tools {
+		assert.NotEqual(t, "repo-srv__echo", tool.Name, "symlinked .mcp-hub.toml must not inherit trust")
+		assert.NotEqual(t, "repo-sess__echo", tool.Name, "symlinked .mcp-hub.toml must not inherit trust")
+	}
+	closePTSym()
+
+	// Step 4: Tamper file -> immediately reverts to untrusted!
+	tamperedTOML := validTOML + "\n# tampered\n"
+	require.NoError(t, os.WriteFile(repoCfgPath, []byte(tamperedTOML), 0o600))
+
+	lsTamperedJSON, stderr, code := h.runHubInDirWithEnv(t, repoDir, nil, "ls", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	var lsTampered daemon.ServersResponse
+	require.NoError(t, json.Unmarshal([]byte(lsTamperedJSON), &lsTampered))
+	require.Len(t, lsTampered.Servers, 2)
+	for _, s := range lsTampered.Servers {
+		assert.Equal(t, daemon.StateUntrusted, s.State)
+		assert.Contains(t, s.LastError, "re-run")
+	}
+
+	// Step 5 (S4): Re-trust, keep a live passthrough session holding both shared & session-scope repo upstreams,
+	// then run `hub untrust` -> BOTH subprocesses terminate and subsequent calls on the live session fail closed!
+	_, stderr, code = h.runHubInDirWithEnv(t, repoDir, nil, "trust")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	ptLive, closePTLive := h.connectMCP(t, repoDir, nil, "--mode", "passthrough")
+	defer closePTLive()
+
+	sharedCall, err := ptLive.CallTool(ctx, &mcp.CallToolParams{Name: "repo-srv__echo"})
+	require.NoError(t, err)
+	liveSharedPID := decodeEchoResult(t, sharedCall).PID
+
+	sessCall, err := ptLive.CallTool(ctx, &mcp.CallToolParams{Name: "repo-sess__echo"})
+	require.NoError(t, err)
+	liveSessPID := decodeEchoResult(t, sessCall).PID
+
+	untrustOut, stderr, code := h.runHubInDirWithEnv(t, repoDir, nil, "untrust")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	assert.Contains(t, untrustOut, "untrusted repo config:")
+	waitForPIDExit(t, liveSharedPID)
+	waitForPIDExit(t, liveSessPID)
+
+	// Next tool call on the still-connected passthrough session MUST fail closed!
+	revokedCall, err := ptLive.CallTool(ctx, &mcp.CallToolParams{Name: "repo-sess__echo"})
+	require.NoError(t, err)
+	assert.True(t, revokedCall.IsError, "call to untrusted repo session server must fail closed")
+	assert.Contains(t, extractE2EResultText(t, revokedCall), "hub trust")
+
+	// Untrusting again exits 1.
+	_, stderr, code = h.runHubInDirWithEnv(t, repoDir, nil, "untrust")
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr, "is not trusted")
+}
+
+func runE2EM3F7EarlyDisconnect(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	h := newE2EHarness(t, hubBin)
+	pidFile := filepath.Join(h.runtimeDir, "slow-init.pid")
+
+	_, stderr, code := h.runHub(t,
+		"add", "slow", "--scope", "session",
+		"--", mockBin, e2eMockFlag, "slow-init", "--pid-file", pidFile,
+	)
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+
+	// Start the real hub daemon via a lightweight meta session so api.sock is live.
+	workDir := shortTempDir(t, "mcphub-m3-f7-*")
+	bootSess, closeBoot := h.connectMCP(t, workDir, nil, "--mode", "meta")
+	closeBoot()
+	_ = bootSess
+
+	// Dial /v1/mcp in passthrough mode (triggers slow upstream startup) and close immediately once spawned.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := daemon.DialMCP(dialCtx, daemon.DialMCPOptions{
+		SocketPath: config.SocketPath(h.runtimeDir),
+		Mode:       daemon.ModePassthrough,
+		Cwd:        workDir,
+		Version:    e2eVersion,
+	})
+	require.NoError(t, err)
+
+	var slowPID int
+	require.Eventually(t, func() bool {
+		raw, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return false
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if convErr != nil || pid <= 0 {
+			return false
+		}
+		slowPID = pid
+		return true
+	}, 4*time.Second, 20*time.Millisecond, "slow upstream did not start")
+
+	disconnectAt := time.Now()
+	require.NoError(t, conn.Close())
+
+	// F7 early-disconnect watcher cancels acquireCtx immediately; the real daemon's
+	// default 3s TerminateDuration + -pgid teardown must kill the 10s hung upstream well before 10s.
+	require.Eventually(t, func() bool {
+		return errors.Is(syscall.Kill(slowPID, 0), syscall.ESRCH)
+	}, 5*time.Second, 25*time.Millisecond, "slow upstream pid %d was not terminated promptly after early client disconnect", slowPID)
+	assert.Less(t, time.Since(disconnectAt), 5500*time.Millisecond)
 }

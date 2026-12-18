@@ -80,6 +80,10 @@ func connectStdioSession(
 	if err != nil {
 		return nil, fmt.Errorf("resolve cache dir: %w", err)
 	}
+	authDir, err := config.AuthDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve auth dir: %w", err)
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		logger.Warn("failed to resolve working directory", "func", "main.connectStdioSession", "error", err)
@@ -90,6 +94,7 @@ func connectStdioSession(
 		RuntimeDir:    runtimeDir,
 		ConfigPath:    configPath,
 		CacheDir:      cacheDir,
+		AuthDir:       authDir,
 		ClientVersion: Version,
 		Logger:        logger,
 	}); err != nil {

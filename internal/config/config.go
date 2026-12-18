@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,9 +18,19 @@ import (
 const (
 	// TransportStdio runs an upstream MCP server as a local subprocess over stdin/stdout.
 	TransportStdio = "stdio"
-	// ScopeSession binds an upstream subprocess to a single client session.
+	// TransportHTTP connects to a remote upstream MCP server over Streamable HTTP (with SSE fallback).
+	TransportHTTP = "http"
+
+	// AuthNone uses no authentication for an HTTP upstream.
+	AuthNone = "none"
+	// AuthBearer authenticates an HTTP upstream using a Bearer token from an environment variable.
+	AuthBearer = "bearer"
+	// AuthOAuth authenticates an HTTP upstream using OAuth 2.1 tokens managed by hub login.
+	AuthOAuth = "oauth"
+
+	// ScopeSession binds an upstream to a single client session.
 	ScopeSession = "session"
-	// ScopeShared shares a single upstream subprocess across client sessions.
+	// ScopeShared shares a single upstream across client sessions.
 	ScopeShared = "shared"
 	// DefaultMaxInflight is the default concurrent tool-call limit per upstream.
 	DefaultMaxInflight = 8
@@ -31,6 +43,13 @@ const (
 	EnvRuntimeDir = "MCP_HUB_RUNTIME_DIR"
 	// EnvCacheDir overrides the default cache directory when set.
 	EnvCacheDir = "MCP_HUB_CACHE_DIR"
+	// EnvAuthDir overrides the default auth directory (tokens.json) when set.
+	EnvAuthDir = "MCP_HUB_AUTH_DIR"
+
+	// RepoConfigFileName is the filename searched for repo-local MCP server configuration.
+	RepoConfigFileName = ".mcp-hub.toml"
+	// CurrentTrustVersion is the current schema version of trusted.json.
+	CurrentTrustVersion = 1
 
 	// PolicyAllow permits matching tool calls without interactive confirmation.
 	PolicyAllow = "allow"
@@ -64,6 +83,12 @@ var (
 	ErrInvalidServer = errors.New("invalid server config")
 	// ErrInvalidPolicy reports an invalid policy configuration.
 	ErrInvalidPolicy = errors.New("invalid policy config")
+	// ErrRepoPolicyForbidden reports a repo-local config attempting to define policy or read_only_overrides.
+	ErrRepoPolicyForbidden = errors.New("repo config forbids policy and read_only_overrides")
+	// ErrRepoServerConflict reports a repo-local server name colliding with global config.
+	ErrRepoServerConflict = errors.New("repo server conflicts with global server")
+	// ErrInvalidTrustStore reports a malformed or invalid trust store.
+	ErrInvalidTrustStore = errors.New("invalid trust store")
 )
 
 var (
@@ -108,6 +133,8 @@ type ServerConfig struct {
 	Command           string             `toml:"command,omitempty"`
 	Args              []string           `toml:"args,omitempty"`
 	URL               string             `toml:"url,omitempty"`
+	Auth              string             `toml:"auth,omitempty"`
+	AuthEnv           string             `toml:"auth_env,omitempty"`
 	Scope             string             `toml:"scope,omitempty"`
 	Profiles          []string           `toml:"profiles,omitempty"`
 	Tags              []string           `toml:"tags,omitempty"`
@@ -290,15 +317,41 @@ func ValidateServer(name string, srv ServerConfig) error {
 	if transport == "" {
 		transport = TransportStdio
 	}
-	if transport != TransportStdio {
-		return fmt.Errorf("%w: unsupported transport %q (Milestone 1 supports %q only)", ErrInvalidServer, transport, TransportStdio)
+	switch transport {
+	case TransportStdio:
+		if err := validateStdioServer(srv); err != nil {
+			return err
+		}
+	case TransportHTTP:
+		if err := validateHTTPServer(srv); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("%w: unsupported transport %q (must be %q or %q)",
+			ErrInvalidServer, transport, TransportStdio, TransportHTTP)
 	}
 
+	if err := validateNonBlankList("profiles", srv.Profiles); err != nil {
+		return err
+	}
+	if err := validateNonBlankList("tags", srv.Tags); err != nil {
+		return err
+	}
+	return validateReadOnlyOverrides(srv.ReadOnlyOverrides)
+}
+
+func validateStdioServer(srv ServerConfig) error {
 	if strings.TrimSpace(srv.Command) == "" {
 		return fmt.Errorf("%w: stdio server requires a non-empty command", ErrInvalidServer)
 	}
 	if srv.URL != "" {
 		return fmt.Errorf("%w: stdio server must not set url", ErrInvalidServer)
+	}
+	if srv.Auth != "" {
+		return fmt.Errorf("%w: stdio server must not set auth", ErrInvalidServer)
+	}
+	if srv.AuthEnv != "" {
+		return fmt.Errorf("%w: stdio server must not set auth_env", ErrInvalidServer)
 	}
 
 	scope := srv.Scope
@@ -315,13 +368,109 @@ func ValidateServer(name string, srv ServerConfig) error {
 	if scope == ScopeShared && len(srv.Env) > 0 {
 		return fmt.Errorf("%w: scope %q forbids forwarded env vars", ErrInvalidServer, ScopeShared)
 	}
-	if err := validateNonBlankList("profiles", srv.Profiles); err != nil {
+	return nil
+}
+
+func validateHTTPServer(srv ServerConfig) error {
+	if srv.Command != "" {
+		return fmt.Errorf("%w: http server must not set command", ErrInvalidServer)
+	}
+	if len(srv.Args) > 0 {
+		return fmt.Errorf("%w: http server must not set args", ErrInvalidServer)
+	}
+	if len(srv.Env) > 0 {
+		return fmt.Errorf("%w: http server must not set env", ErrInvalidServer)
+	}
+	if err := validateHTTPURL(srv.URL); err != nil {
 		return err
 	}
-	if err := validateNonBlankList("tags", srv.Tags); err != nil {
-		return err
+
+	scope := srv.Scope
+	if scope == "" {
+		scope = ScopeShared
 	}
-	return validateReadOnlyOverrides(srv.ReadOnlyOverrides)
+	if scope != ScopeSession && scope != ScopeShared {
+		return fmt.Errorf("%w: unsupported scope %q (must be %q or %q)", ErrInvalidServer, scope, ScopeSession, ScopeShared)
+	}
+
+	return validateHTTPAuth(srv.Auth, srv.AuthEnv)
+}
+
+func validateHTTPURL(rawURL string) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return fmt.Errorf("%w: http server requires a non-empty url", ErrInvalidServer)
+	}
+	if hasWhitespace(rawURL) {
+		return fmt.Errorf("%w: http url must not contain whitespace", ErrInvalidServer)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			// Unwrap *url.Error so malformed credential-bearing URLs never echo rawURL.
+			return fmt.Errorf("%w: invalid http url: %w", ErrInvalidServer, urlErr.Err)
+		}
+		return fmt.Errorf("%w: invalid http url", ErrInvalidServer)
+	}
+	if u.User != nil {
+		// Do not echo rawURL because embedded credentials may contain plaintext secrets.
+		return fmt.Errorf("%w: http url must not contain embedded credentials", ErrInvalidServer)
+	}
+	if u.Fragment != "" || strings.Contains(rawURL, "#") {
+		return fmt.Errorf("%w: http url must not contain a fragment", ErrInvalidServer)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("%w: http url requires a host", ErrInvalidServer)
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if !isLoopbackHost(host) {
+			return fmt.Errorf("%w: http url requires https or loopback http host, got %q", ErrInvalidServer, host)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported http url scheme %q (must be https, or http for loopback)", ErrInvalidServer, u.Scheme)
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func validateHTTPAuth(authMode, authEnv string) error {
+	if authMode == "" {
+		authMode = AuthNone
+	}
+	switch authMode {
+	case AuthNone, AuthOAuth:
+		if authEnv != "" {
+			return fmt.Errorf("%w: auth %q must not set auth_env", ErrInvalidServer, authMode)
+		}
+		return nil
+	case AuthBearer:
+		if authEnv == "" {
+			return fmt.Errorf("%w: auth %q requires auth_env", ErrInvalidServer, AuthBearer)
+		}
+		if key, _, hasEq := strings.Cut(authEnv, "="); hasEq {
+			// Omit the value after '=' so accidental plaintext secrets never reach logs or stderr.
+			return fmt.Errorf("%w: auth_env for %q must be a variable name only (no '=')", ErrInvalidServer, key)
+		}
+		if !envNamePattern.MatchString(authEnv) {
+			return fmt.Errorf("%w: invalid auth_env variable name %q", ErrInvalidServer, authEnv)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported auth %q (must be %q, %q, or %q)",
+			ErrInvalidServer, authMode, AuthNone, AuthBearer, AuthOAuth)
+	}
 }
 
 func validateReadOnlyOverrides(overrides []ReadOnlyOverride) error {
@@ -385,15 +534,23 @@ func (s ServerConfig) clone() ServerConfig {
 }
 
 // Normalized returns a deep-copied ServerConfig with defaults populated for
-// transport, scope, and max_inflight, and read_only_overrides hashes lowercased.
-// Negative max_inflight is preserved so validation still rejects it.
+// transport, scope, auth (for HTTP), and max_inflight, and read_only_overrides
+// hashes lowercased. Negative max_inflight is preserved so validation still rejects it.
 func (s ServerConfig) Normalized() ServerConfig {
 	out := s.clone()
 	if out.Transport == "" {
 		out.Transport = TransportStdio
 	}
-	if out.Transport == TransportStdio && out.Scope == "" {
-		out.Scope = ScopeSession
+	if out.Scope == "" {
+		switch out.Transport {
+		case TransportStdio:
+			out.Scope = ScopeSession
+		case TransportHTTP:
+			out.Scope = ScopeShared
+		}
+	}
+	if out.Transport == TransportHTTP && out.Auth == "" {
+		out.Auth = AuthNone
 	}
 	if out.MaxInflight == 0 {
 		out.MaxInflight = DefaultMaxInflight

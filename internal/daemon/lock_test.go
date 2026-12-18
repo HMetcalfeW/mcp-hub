@@ -16,7 +16,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
@@ -197,6 +199,7 @@ func TestEnsureRunningSlowPathStaleSocketAndAutostart(t *testing.T) {
 			RuntimeDir: runtimeDir,
 			ConfigPath: cfgPath,
 			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
 			Version:    "3.0.0",
 		})
 		if err != nil {
@@ -252,6 +255,7 @@ func TestEnsureRunningConcurrentRace(t *testing.T) {
 			RuntimeDir: runtimeDir,
 			ConfigPath: cfgPath,
 			CacheDir:   filepath.Join(runtimeDir, "cache"),
+			AuthDir:    filepath.Join(runtimeDir, "auth"),
 			Version:    "4.0.0",
 		})
 		if err != nil {
@@ -386,6 +390,7 @@ func TestEnsureRunningErrors(t *testing.T) {
 					RuntimeDir: runtimeDir,
 					ConfigPath: cfgPath,
 					CacheDir:   filepath.Join(runtimeDir, "cache"),
+					AuthDir:    filepath.Join(runtimeDir, "auth"),
 					Version:    "1.0.0",
 				})
 				if newErr != nil {
@@ -433,12 +438,14 @@ func TestDefaultSpawnFunc(t *testing.T) {
 	t.Run("spawns detached daemon and writes 0600 hubd.log", func(t *testing.T) {
 		runtimeDir := shortTempDir(t)
 		cacheDir := filepath.Join(runtimeDir, "cache")
+		authDir := filepath.Join(runtimeDir, "auth")
 		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
 
 		t.Setenv(testSpawnEnv, "1")
 		t.Setenv(config.EnvConfigPath, cfgPath)
 		t.Setenv(config.EnvRuntimeDir, runtimeDir)
 		t.Setenv(config.EnvCacheDir, cacheDir)
+		t.Setenv(config.EnvAuthDir, authDir)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -475,10 +482,12 @@ func TestDefaultSpawnFunc(t *testing.T) {
 	t.Run("default spawn path propagates CacheDir via MCP_HUB_CACHE_DIR", func(t *testing.T) {
 		runtimeDir := shortTempDir(t)
 		cacheDir := filepath.Join(runtimeDir, "isolated-cache")
+		authDir := filepath.Join(runtimeDir, "isolated-auth")
 		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
 
 		t.Setenv(testSpawnEnv, "1")
 		t.Setenv(config.EnvCacheDir, filepath.Join(runtimeDir, "other-cache"))
+		t.Setenv(config.EnvAuthDir, filepath.Join(runtimeDir, "other-auth"))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -487,6 +496,7 @@ func TestDefaultSpawnFunc(t *testing.T) {
 			RuntimeDir:    runtimeDir,
 			ConfigPath:    cfgPath,
 			CacheDir:      cacheDir,
+			AuthDir:       authDir,
 			ClientVersion: "test-spawn-1.0",
 			StartTimeout:  4 * time.Second,
 			PollInterval:  25 * time.Millisecond,
@@ -504,6 +514,63 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		require.NoError(t, err)
 		_, statErr := os.Stat(config.CatalogPath(cacheDir))
 		assert.NoError(t, statErr)
+	})
+
+	t.Run("default spawn path propagates AuthDir via MCP_HUB_AUTH_DIR", func(t *testing.T) {
+		runtimeDir := shortTempDir(t)
+		cacheDir := filepath.Join(runtimeDir, "cache")
+		authDir := filepath.Join(runtimeDir, "propagated-auth")
+
+		httpSrv := startTestHTTPMCPServer(t, testHTTPMCPOptions{
+			tag:           "spawn-auth-ok",
+			requireBearer: "spawn-token-123",
+		})
+		require.NoError(t, auth.NewFileStore(config.TokensPath(authDir)).Put(auth.TokenRecord{
+			Server:   "oauth_spawn",
+			Endpoint: httpSrv.server.URL,
+			Token: &oauth2.Token{
+				AccessToken: "spawn-token-123",
+				TokenType:   "Bearer",
+				Expiry:      time.Now().Add(time.Hour),
+			},
+		}))
+
+		cfg := config.Default()
+		cfg.Servers["oauth_spawn"] = config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       httpSrv.server.URL,
+			Auth:      config.AuthOAuth,
+			Scope:     config.ScopeShared,
+		}
+		cfgPath := writeTestConfig(t, runtimeDir, cfg)
+
+		t.Setenv(testSpawnEnv, "1")
+		// Set ambient env to an empty dir so sync succeeds ONLY if EnsureOptions.AuthDir overrides it.
+		t.Setenv(config.EnvAuthDir, filepath.Join(runtimeDir, "empty-ambient-auth"))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		health, err := EnsureRunning(ctx, EnsureOptions{
+			RuntimeDir:    runtimeDir,
+			ConfigPath:    cfgPath,
+			CacheDir:      cacheDir,
+			AuthDir:       authDir,
+			ClientVersion: "test-spawn-1.0",
+			StartTimeout:  4 * time.Second,
+			PollInterval:  25 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, health)
+		t.Cleanup(func() {
+			_ = syscall.Kill(health.PID, syscall.SIGTERM)
+			reapOrWaitProcessGone(t, health.PID)
+		})
+
+		c := NewClient(config.SocketPath(runtimeDir))
+		callResp, err := c.CallTool(ctx, ToolCallRequest{ID: "oauth_spawn__ping"})
+		require.NoError(t, err)
+		assert.False(t, callResp.IsError)
 	})
 
 	t.Run("negative cases for DefaultSpawnFunc", func(t *testing.T) {
@@ -564,6 +631,7 @@ func TestEnsureRunningF6ShutdownRaceAndRespawn(t *testing.T) {
 					RuntimeDir: runtimeDir,
 					ConfigPath: cfgPath,
 					CacheDir:   cacheDir,
+					AuthDir:    filepath.Join(runtimeDir, "auth"),
 					Version:    "5.0.0",
 				})
 				if newErr != nil {
@@ -622,6 +690,7 @@ func TestEnsureRunningF6ShutdownRaceAndRespawn(t *testing.T) {
 					RuntimeDir: runtimeDir,
 					ConfigPath: cfgPath,
 					CacheDir:   cacheDir,
+					AuthDir:    filepath.Join(runtimeDir, "auth"),
 					Version:    "5.1.0",
 				})
 				if newErr != nil {

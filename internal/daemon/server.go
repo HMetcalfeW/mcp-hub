@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,8 +23,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
@@ -35,6 +40,8 @@ const (
 	lazySyncTimeout     = 30 * time.Second
 	lazySyncConcurrency = 4
 	maxHTTPRequestBytes = 1 << 20 // 1 MiB
+	repoKeyPrefix       = "repo:"
+	repoHashPrefixLen   = 16
 )
 
 // Options configures a Daemon instance.
@@ -42,9 +49,19 @@ type Options struct {
 	RuntimeDir string
 	ConfigPath string
 	CacheDir   string
+	AuthDir    string // default: config.AuthDir() (respects MCP_HUB_AUTH_DIR)
+	TrustPath  string // default: config.TrustedPath(filepath.Dir(configPath))
 	Version    string
 	Logger     *slog.Logger
 	PoolOpts   pool.Options
+}
+
+type daemonPaths struct {
+	runtimeDir string
+	configPath string
+	cacheDir   string
+	authDir    string
+	trustPath  string
 }
 
 type inflightSync struct {
@@ -58,14 +75,56 @@ type sharedEviction struct {
 	oldSpec pool.UpstreamSpec
 }
 
+type trackedRepoServer struct {
+	poolKey    string
+	repoPath   string
+	serverName string
+	srvCfg     config.ServerConfig
+	spec       pool.UpstreamSpec
+}
+
+type repoSessionEntry struct {
+	repoPath   string
+	sessionID  string
+	poolKey    string
+	serverName string
+	upstream   *pool.Upstream
+}
+
+type effectiveView struct {
+	cfg              *config.Config
+	repoPath         string
+	repoHash         string
+	trustStatus      config.TrustStatus
+	repoServers      map[string]struct{}
+	untrustedServers map[string]config.ServerConfig
+	conflicts        []string
+}
+
+var errRepoUntrusted = errors.New("repo server is no longer trusted")
+
+func (v effectiveView) isRepoServer(name string) bool {
+	_, ok := v.repoServers[name]
+	return ok
+}
+
+func (v effectiveView) isUntrustedServer(name string) bool {
+	_, ok := v.untrustedServers[name]
+	return ok
+}
+
 // Daemon serves the local mcp-hub HTTP/1.1 Unix socket API and proxies upgraded
-// /v1/mcp sessions to upstream stdio MCP servers managed by an internal pool.
+// /v1/mcp sessions to upstream stdio and HTTP/SSE MCP servers managed by an internal pool.
 type Daemon struct {
 	runtimeDir  string
 	configPath  string
 	cacheDir    string
+	authDir     string
+	trustPath   string
 	version     string
 	logger      *slog.Logger
+	tokenStore  auth.Store
+	trustStore  *config.TrustStore
 	poolOpts    pool.Options
 	pool        *pool.Pool
 	resultCache *guard.ResultCache
@@ -84,13 +143,19 @@ type Daemon struct {
 	catUpdateMu sync.Mutex
 	catMu       sync.RWMutex
 	cat         *catalog.Catalog
+	repoCats    map[string]*catalog.Catalog // keyed by canonical repoPath; never persisted to global catalog.json
+
+	repoMu       sync.Mutex
+	trackedRepo  map[string]trackedRepoServer                      // keyed by poolKey
+	repoSessions map[string]map[string]map[string]repoSessionEntry // repoPath -> sessionID -> poolKey -> entry
 
 	syncMu       sync.Mutex
 	syncInflight map[string]*inflightSync
 	syncWG       sync.WaitGroup
 
-	errMu        sync.RWMutex
-	serverErrors map[string]string
+	errMu            sync.RWMutex
+	serverErrors     map[string]string
+	serverAuthErrors map[string]bool
 
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
@@ -104,7 +169,7 @@ type Daemon struct {
 
 // New validates options, loads the initial configuration and catalog, and constructs a Daemon.
 func New(opts Options) (*Daemon, error) {
-	runtimeDir, configPath, cacheDir, err := resolveDaemonPaths(opts)
+	paths, err := resolveDaemonPaths(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -117,70 +182,117 @@ func New(opts Options) (*Daemon, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	cfg, err := config.Load(configPath)
+	cfg, err := config.Load(paths.configPath)
 	if err != nil {
 		return nil, fmt.Errorf("load initial config: %w", err)
 	}
 
-	cat := loadInitialCatalog(config.CatalogPath(cacheDir), logger)
+	cat := loadInitialCatalog(config.CatalogPath(paths.cacheDir), logger)
+	poolOpts, tokenStore := resolvePoolOptions(opts.PoolOpts, paths.authDir, version, logger)
+	trustStore := config.NewTrustStore(paths.trustPath)
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 
-	poolOpts := opts.PoolOpts
+	return &Daemon{
+		runtimeDir: paths.runtimeDir,
+		configPath: paths.configPath,
+		cacheDir:   paths.cacheDir,
+		authDir:    paths.authDir,
+		trustPath:  paths.trustPath,
+		version:    version,
+		logger:     logger,
+		tokenStore: tokenStore,
+		trustStore: trustStore,
+		poolOpts:   poolOpts,
+		pool:       pool.New(poolOpts),
+		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
+			TTL: cfg.Policy.ResultCacheTTLDuration(),
+		}),
+		confirmer:        guard.NewConfirmer(guard.ConfirmerOptions{}),
+		startedAt:        time.Now(),
+		ready:            make(chan struct{}),
+		cfg:              cfg,
+		cat:              cat,
+		repoCats:         make(map[string]*catalog.Catalog),
+		trackedRepo:      make(map[string]trackedRepoServer),
+		repoSessions:     make(map[string]map[string]map[string]repoSessionEntry),
+		syncInflight:     make(map[string]*inflightSync),
+		serverErrors:     make(map[string]string),
+		serverAuthErrors: make(map[string]bool),
+		sessionCtx:       sessionCtx,
+		sessionCancel:    sessionCancel,
+		activeConns:      make(map[net.Conn]struct{}),
+	}, nil
+}
+
+func resolveDaemonPaths(opts Options) (daemonPaths, error) {
+	var (
+		p   daemonPaths
+		err error
+	)
+	p.runtimeDir = strings.TrimSpace(opts.RuntimeDir)
+	if p.runtimeDir == "" {
+		p.runtimeDir, err = config.RuntimeDir()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve runtime dir: %w", err)
+		}
+	}
+	p.configPath = strings.TrimSpace(opts.ConfigPath)
+	if p.configPath == "" {
+		p.configPath, err = config.ConfigPath()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve config path: %w", err)
+		}
+	}
+	p.cacheDir = strings.TrimSpace(opts.CacheDir)
+	if p.cacheDir == "" {
+		p.cacheDir, err = config.CacheDir()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve cache dir: %w", err)
+		}
+	}
+	p.authDir = strings.TrimSpace(opts.AuthDir)
+	if p.authDir == "" {
+		p.authDir, err = config.AuthDir()
+		if err != nil {
+			return daemonPaths{}, fmt.Errorf("resolve auth dir: %w", err)
+		}
+	}
+	p.trustPath = strings.TrimSpace(opts.TrustPath)
+	if p.trustPath == "" {
+		p.trustPath = config.TrustedPath(filepath.Dir(p.configPath))
+	}
+	return p, nil
+}
+
+func resolvePoolOptions(base pool.Options, authDir, version string, logger *slog.Logger) (pool.Options, auth.Store) {
+	poolOpts := base
 	if poolOpts.Logger == nil {
 		poolOpts.Logger = logger
 	}
 	if poolOpts.ClientInfo == nil {
 		poolOpts.ClientInfo = &mcp.Implementation{Name: "mcp-hub", Version: version}
 	}
-
-	sessionCtx, sessionCancel := context.WithCancel(context.Background())
-
-	return &Daemon{
-		runtimeDir: runtimeDir,
-		configPath: configPath,
-		cacheDir:   cacheDir,
-		version:    version,
-		logger:     logger,
-		poolOpts:   poolOpts,
-		pool:       pool.New(poolOpts),
-		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
-			TTL: cfg.Policy.ResultCacheTTLDuration(),
-		}),
-		confirmer:     guard.NewConfirmer(guard.ConfirmerOptions{}),
-		startedAt:     time.Now(),
-		ready:         make(chan struct{}),
-		cfg:           cfg,
-		cat:           cat,
-		syncInflight:  make(map[string]*inflightSync),
-		serverErrors:  make(map[string]string),
-		sessionCtx:    sessionCtx,
-		sessionCancel: sessionCancel,
-		activeConns:   make(map[net.Conn]struct{}),
-	}, nil
-}
-
-func resolveDaemonPaths(opts Options) (runtimeDir, configPath, cacheDir string, err error) {
-	runtimeDir = opts.RuntimeDir
-	if strings.TrimSpace(runtimeDir) == "" {
-		runtimeDir, err = config.RuntimeDir()
-		if err != nil {
-			return "", "", "", fmt.Errorf("resolve runtime dir: %w", err)
+	tokenStore := poolOpts.TokenStore
+	if tokenStore == nil {
+		tokenStore = auth.NewFileStore(config.TokensPath(authDir))
+		poolOpts.TokenStore = tokenStore
+	}
+	if poolOpts.OAuthHandlerFactory == nil {
+		httpClient := poolOpts.HTTPClient
+		poolLogger := poolOpts.Logger
+		// Key DaemonOAuthHandler by spec.Name (TokenStoreKey(repoPath, serverName)) so
+		// repo-local OAuth tokens stay isolated per repository in tokens.json.
+		poolOpts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
+			return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+				Server:     spec.Name,
+				Endpoint:   spec.URL,
+				Store:      tokenStore,
+				HTTPClient: httpClient,
+				Logger:     poolLogger,
+			})
 		}
 	}
-	configPath = opts.ConfigPath
-	if strings.TrimSpace(configPath) == "" {
-		configPath, err = config.ConfigPath()
-		if err != nil {
-			return "", "", "", fmt.Errorf("resolve config path: %w", err)
-		}
-	}
-	cacheDir = opts.CacheDir
-	if strings.TrimSpace(cacheDir) == "" {
-		cacheDir, err = config.CacheDir()
-		if err != nil {
-			return "", "", "", fmt.Errorf("resolve cache dir: %w", err)
-		}
-	}
-	return runtimeDir, configPath, cacheDir, nil
+	return poolOpts, tokenStore
 }
 
 func loadInitialCatalog(catPath string, logger *slog.Logger) *catalog.Catalog {
@@ -392,19 +504,47 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
-	cfg := d.configSnapshot()
+	cwd := strings.TrimSpace(r.URL.Query().Get("cwd"))
+	view := d.resolveEffectiveView(cwd)
+	cat := d.catalogForView(view)
 	byName := aggregatePoolStatuses(d.pool.Status())
-	lastErrors := d.serverErrorsSnapshot()
+	lastErrors, authErrors := d.serverErrorsSnapshot()
 
-	names := cfg.SortedServerNames()
-	servers := make([]ServerStatus, 0, len(names))
-	for _, name := range names {
-		srvCfg := cfg.Servers[name]
+	servers := make([]ServerStatus, 0, len(view.cfg.Servers)+len(view.untrustedServers))
+	for _, name := range view.cfg.SortedServerNames() {
+		srvCfg := view.cfg.Servers[name]
 		if profile != "" && !srvCfg.MatchesProfile(profile) {
 			continue
 		}
-		servers = append(servers, buildServerStatus(name, srvCfg, byName[name], lastErrors[name]))
+		source := sourceGlobal
+		if view.isRepoServer(name) {
+			source = sourceRepo
+		}
+		poolKey := poolServerKey(view, name)
+		catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
+		servers = append(servers, buildServerStatus(
+			name,
+			source,
+			srvCfg,
+			byName[poolKey],
+			lastErrors[poolKey],
+			authErrors[poolKey],
+			catStatus,
+			catEntry,
+		))
 	}
+
+	for _, name := range sortedServerMapNames(view.untrustedServers) {
+		srvCfg := view.untrustedServers[name]
+		if profile != "" && !srvCfg.MatchesProfile(profile) {
+			continue
+		}
+		servers = append(servers, buildUntrustedServerStatus(name, srvCfg, view.trustStatus))
+	}
+
+	slices.SortFunc(servers, func(a, b ServerStatus) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	writeJSON(w, http.StatusOK, ServersResponse{Servers: servers})
 }
 
@@ -439,11 +579,10 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 
 	evictions := changedSharedServers(oldCfg, newCfg)
 	d.evictSharedServers(evictions)
+	repoEvicted := d.reconcileReposOnReload(newCfg)
+	oauthEvicted := d.reconcileOAuthOnReload(newCfg)
 
-	evictedNames := make([]string, 0, len(evictions))
-	for _, ev := range evictions {
-		evictedNames = append(evictedNames, ev.name)
-	}
+	evictedNames := collectEvictedNames(evictions, repoEvicted, oauthEvicted)
 
 	d.logger.Info("reloaded daemon configuration",
 		"func", "daemon.handleReload",
@@ -455,6 +594,36 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 		ServerCount:   len(newCfg.Servers),
 		EvictedShared: evictedNames,
 	})
+}
+
+func collectEvictedNames(evictions []sharedEviction, repoEvicted, oauthEvicted []string) []string {
+	total := len(evictions) + len(repoEvicted) + len(oauthEvicted)
+	if total == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, total)
+	out := make([]string, 0, total)
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, ev := range evictions {
+		add(ev.name)
+	}
+	for _, name := range repoEvicted {
+		add(name)
+	}
+	for _, name := range oauthEvicted {
+		add(name)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (d *Daemon) reloadCatalogFromDisk() {
@@ -496,6 +665,298 @@ func (d *Daemon) evictSharedServers(evictions []sharedEviction) {
 	}
 }
 
+func (d *Daemon) reconcileReposOnReload(newCfg *config.Config) []string {
+	trackedByRepo := d.snapshotTrackedReposByPath()
+	repoPaths := d.collectKnownRepoPaths(trackedByRepo)
+	if len(repoPaths) == 0 {
+		return nil
+	}
+
+	evictCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var evicted []string
+	for _, repoPath := range repoPaths {
+		records := trackedByRepo[repoPath]
+		repo, loadErr := config.LoadRepoConfig(repoPath)
+		var (
+			status   config.TrustStatus
+			trustErr error
+		)
+		if loadErr == nil {
+			status, _, trustErr = d.trustStore.CheckTrust(repo.Path, repo.SHA256)
+		}
+		if loadErr != nil || trustErr != nil || status != config.TrustStatusTrusted {
+			evicted = append(evicted, d.evictInvalidRepo(evictCtx, repoPath, records)...)
+			continue
+		}
+		evicted = append(evicted, d.reconcileTrustedRepo(evictCtx, newCfg, repo, records)...)
+	}
+	return evicted
+}
+
+func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records []trackedRepoServer) []string {
+	var evicted []string
+	for _, rec := range records {
+		if rec.spec.Scope == config.ScopeShared {
+			if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
+				d.logger.Warn("failed to evict untrusted or removed shared repo upstream",
+					"func", "daemon.evictInvalidRepo",
+					"repo_path", repoPath,
+					"server", rec.serverName,
+					"error", err,
+				)
+			}
+			evicted = append(evicted, rec.poolKey)
+		}
+		d.untrackRepoServer(rec.poolKey)
+		d.clearServerError(rec.poolKey)
+	}
+	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, ""))
+	d.deleteRepoCatalog(repoPath)
+	return evicted
+}
+
+func (d *Daemon) reconcileTrustedRepo(
+	ctx context.Context,
+	newCfg *config.Config,
+	repo *config.RepoConfig,
+	records []trackedRepoServer,
+) []string {
+	merged := config.MergeRepoConfig(newCfg, repo, config.TrustStatusTrusted)
+	activeRepo := make(map[string]config.ServerConfig, len(merged.RepoServers))
+	for _, name := range merged.RepoServers {
+		activeRepo[name] = merged.Config.Servers[name]
+	}
+
+	var evicted []string
+	for _, rec := range records {
+		newSrv, stillActive := activeRepo[rec.serverName]
+		if !stillActive {
+			if rec.spec.Scope == config.ScopeShared {
+				if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
+					d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
+						"func", "daemon.reconcileTrustedRepo",
+						"repo_path", repo.Path,
+						"server", rec.serverName,
+						"error", err,
+					)
+				}
+				evicted = append(evicted, rec.poolKey)
+			}
+			d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repo.Path, rec.poolKey))
+			d.untrackRepoServer(rec.poolKey)
+			d.clearServerError(rec.poolKey)
+			continue
+		}
+
+		newSpec := serverConfigToSpec(rec.poolKey, newSrv)
+		if !rec.spec.Equal(newSpec) {
+			if rec.spec.Scope == config.ScopeShared {
+				if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
+					d.logger.Warn("failed to evict modified shared repo upstream",
+						"func", "daemon.reconcileTrustedRepo",
+						"repo_path", repo.Path,
+						"server", rec.serverName,
+						"error", err,
+					)
+				}
+				evicted = append(evicted, rec.poolKey)
+			}
+			d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repo.Path, rec.poolKey, rec.spec))
+			if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
+				d.clearServerError(rec.poolKey)
+			}
+			continue
+		}
+		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
+	}
+
+	d.pruneRepoCatalog(repo.Path, activeRepo)
+	return evicted
+}
+
+type oauthTokenState int
+
+const (
+	oauthTokenPresent oauthTokenState = iota
+	oauthTokenAbsent
+	oauthTokenStoreError
+)
+
+func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
+	runningShared := d.runningSharedPoolKeys()
+	evictCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var (
+		evicted           []string
+		clearGlobalAuth   []string
+		clearRepoAuthByRP = make(map[string][]string)
+	)
+
+	for _, name := range newCfg.SortedServerNames() {
+		srvCfg := newCfg.Servers[name]
+		if srvCfg.Transport != config.TransportHTTP || srvCfg.Auth != config.AuthOAuth {
+			continue
+		}
+		state, storeErr := d.checkOAuthToken(name, srvCfg.URL)
+		switch state {
+		case oauthTokenPresent:
+			d.clearAuthRequiredError(name)
+			clearGlobalAuth = append(clearGlobalAuth, name)
+		case oauthTokenStoreError:
+			d.logger.Warn("failed to read OAuth token store during reload; keeping active upstream untouched",
+				"func", "daemon.reconcileOAuthOnReload",
+				"server", name,
+				"error", storeErr,
+			)
+		case oauthTokenAbsent:
+			if srvCfg.Scope == config.ScopeShared {
+				if ev := d.evictLoggedOutOAuth(evictCtx, name, runningShared); ev != "" {
+					evicted = append(evicted, ev)
+				}
+			}
+		}
+	}
+
+	for _, rec := range d.snapshotTrackedRepoServers() {
+		if rec.srvCfg.Transport != config.TransportHTTP || rec.srvCfg.Auth != config.AuthOAuth {
+			continue
+		}
+		state, storeErr := d.checkOAuthToken(rec.poolKey, rec.srvCfg.URL)
+		switch state {
+		case oauthTokenPresent:
+			d.clearAuthRequiredError(rec.poolKey)
+			clearRepoAuthByRP[rec.repoPath] = append(clearRepoAuthByRP[rec.repoPath], rec.serverName)
+		case oauthTokenStoreError:
+			d.logger.Warn("failed to read OAuth token store during reload; keeping active upstream untouched",
+				"func", "daemon.reconcileOAuthOnReload",
+				"server", rec.serverName,
+				"error", storeErr,
+			)
+		case oauthTokenAbsent:
+			if rec.srvCfg.Scope == config.ScopeShared {
+				if ev := d.evictLoggedOutOAuth(evictCtx, rec.poolKey, runningShared); ev != "" {
+					evicted = append(evicted, ev)
+				}
+			}
+		}
+	}
+
+	if len(clearGlobalAuth) > 0 {
+		d.clearCatalogAuthRequired(clearGlobalAuth)
+	}
+	for repoPath, names := range clearRepoAuthByRP {
+		d.clearRepoCatalogAuthRequired(repoPath, names)
+	}
+	return evicted
+}
+
+func (d *Daemon) evictLoggedOutOAuth(ctx context.Context, poolKey string, runningShared map[string]struct{}) string {
+	if err := d.pool.EvictShared(ctx, poolKey); err != nil {
+		d.logger.Warn("failed to evict logged-out shared OAuth upstream",
+			"func", "daemon.reconcileOAuthOnReload",
+			"server", poolKey,
+			"error", err,
+		)
+	}
+	if _, wasRunning := runningShared[poolKey]; wasRunning {
+		return poolKey
+	}
+	return ""
+}
+
+func (d *Daemon) runningSharedPoolKeys() map[string]struct{} {
+	statuses := d.pool.Status()
+	out := make(map[string]struct{}, len(statuses))
+	for _, st := range statuses {
+		if st.Scope == pool.ScopeShared {
+			out[st.Name] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (d *Daemon) checkOAuthToken(tokenKey, endpoint string) (oauthTokenState, error) {
+	if d.tokenStore == nil {
+		return oauthTokenAbsent, nil
+	}
+	rec, err := d.tokenStore.Get(tokenKey)
+	if err != nil {
+		if errors.Is(err, auth.ErrTokenNotFound) {
+			return oauthTokenAbsent, nil
+		}
+		return oauthTokenStoreError, err
+	}
+	if rec == nil || rec.Token == nil {
+		return oauthTokenAbsent, nil
+	}
+	if endpoint != "" && !auth.SameEndpoint(rec.Endpoint, endpoint) {
+		return oauthTokenAbsent, nil
+	}
+	return oauthTokenPresent, nil
+}
+
+func (d *Daemon) clearCatalogAuthRequired(serverNames []string) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+
+	cur := d.catalogSnapshot()
+	if cur == nil {
+		return
+	}
+	changed := false
+	for _, name := range serverNames {
+		if entry, ok := cur.Servers[name]; ok && entry.AuthRequired {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+
+	next := cur.Clone()
+	for _, name := range serverNames {
+		if entry, ok := next.Servers[name]; ok && entry.AuthRequired {
+			delete(next.Servers, name)
+		}
+	}
+	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
+		d.logger.Warn("failed to persist catalog after clearing auth_required entries",
+			"func", "daemon.clearCatalogAuthRequired",
+			"error", err,
+		)
+	}
+	d.catMu.Lock()
+	d.cat = next
+	d.catMu.Unlock()
+}
+
+func (d *Daemon) clearRepoCatalogAuthRequired(repoPath string, serverNames []string) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+
+	d.catMu.Lock()
+	defer d.catMu.Unlock()
+	cur := d.repoCats[repoPath]
+	if cur == nil {
+		return
+	}
+	next := cur.Clone()
+	changed := false
+	for _, name := range serverNames {
+		if entry, ok := next.Servers[name]; ok && entry.AuthRequired {
+			delete(next.Servers, name)
+			changed = true
+		}
+	}
+	if changed {
+		d.repoCats[repoPath] = next
+	}
+}
+
 func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -508,16 +969,20 @@ func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
 
 	serverFilter := strings.TrimSpace(req.Server)
 	cwd := strings.TrimSpace(req.Cwd)
-	cfg := d.configSnapshot()
+	view := d.resolveEffectiveView(cwd)
 	if serverFilter != "" {
-		if _, ok := cfg.Servers[serverFilter]; !ok {
+		if view.isUntrustedServer(serverFilter) {
+			writeError(w, http.StatusForbidden, untrustedServerMessage(serverFilter, view.trustStatus))
+			return
+		}
+		if _, ok := view.cfg.Servers[serverFilter]; !ok {
 			writeError(w, http.StatusNotFound, fmt.Sprintf("server %q not found in config", serverFilter))
 			return
 		}
 	}
 
-	existing := d.catalogSnapshot()
-	nextCat, report, err := catalog.SyncAll(r.Context(), cfg, existing, serverFilter, cwd, d.poolOpts)
+	existing := d.catalogForView(view)
+	nextCat, report, err := catalog.SyncAll(r.Context(), view.cfg, existing, serverFilter, cwd, d.poolOptsForView(view))
 	if err != nil {
 		writeSyncError(w, err)
 		return
@@ -526,8 +991,9 @@ func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeSyncError(w, ctxErr)
 		return
 	}
+	sanitizeSyncAuthErrors(view, nextCat, report)
 
-	if err := d.applySyncResult(r.Context(), serverFilter, nextCat, report); err != nil {
+	if err := d.applySyncResult(r.Context(), view, serverFilter, nextCat, report); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			writeSyncError(w, err)
 			return
@@ -557,6 +1023,7 @@ func writeSyncError(w http.ResponseWriter, err error) {
 
 func (d *Daemon) applySyncResult(
 	ctx context.Context,
+	view effectiveView,
 	serverFilter string,
 	syncedCat *catalog.Catalog,
 	report *catalog.SyncReport,
@@ -568,26 +1035,49 @@ func (d *Daemon) applySyncResult(
 		return err
 	}
 
-	latestCfg := d.configSnapshot()
-	merged := d.catalogSnapshot().Clone()
-	if merged == nil {
-		merged = catalog.NewCatalog()
+	latestGlobal := d.configSnapshot()
+	mergedGlobal := d.catalogSnapshot().Clone()
+	if mergedGlobal == nil {
+		mergedGlobal = catalog.NewCatalog()
 	}
 	if serverFilter == "" {
-		for name := range merged.Servers {
-			if _, ok := latestCfg.Servers[name]; !ok {
-				delete(merged.Servers, name)
+		for name := range mergedGlobal.Servers {
+			if _, ok := latestGlobal.Servers[name]; !ok {
+				delete(mergedGlobal.Servers, name)
 			}
 		}
 	}
 
-	committed := make([]catalog.ServerSyncReport, 0, len(report.Servers))
+	var (
+		globalCommitted []catalog.ServerSyncReport
+		repoCommitted   []catalog.ServerSyncReport
+		mergedRepo      *catalog.Catalog
+	)
+	if view.repoPath != "" {
+		d.catMu.RLock()
+		if existingRepo := d.repoCats[view.repoPath]; existingRepo != nil {
+			mergedRepo = existingRepo.Clone()
+		}
+		d.catMu.RUnlock()
+		if mergedRepo == nil {
+			mergedRepo = catalog.NewCatalog()
+		}
+	}
+
 	for _, srvRep := range report.Servers {
 		entry, ok := syncedCat.Servers[srvRep.Server]
 		if !ok {
 			continue
 		}
-		latestSrv, exists := latestCfg.Servers[srvRep.Server]
+		if view.isRepoServer(srvRep.Server) && view.repoPath != "" {
+			if !d.isRepoServerHashCurrent(view.repoPath, view.repoHash, srvRep.Server, entry.StaticConfigHash) {
+				continue
+			}
+			mergedRepo.Servers[srvRep.Server] = entry
+			repoCommitted = append(repoCommitted, srvRep)
+			continue
+		}
+		latestSrv, exists := latestGlobal.Servers[srvRep.Server]
 		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
 			d.logger.Debug("skipping stale sync entry after concurrent config reload",
 				"func", "daemon.applySyncResult",
@@ -595,28 +1085,49 @@ func (d *Daemon) applySyncResult(
 			)
 			continue
 		}
-		merged.Servers[srvRep.Server] = entry
-		committed = append(committed, srvRep)
-	}
-	if serverFilter != "" && len(committed) == 0 {
-		return nil
+		mergedGlobal.Servers[srvRep.Server] = entry
+		globalCommitted = append(globalCommitted, srvRep)
 	}
 
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), merged); err != nil {
-		return err
+	saveGlobal := serverFilter == "" || len(globalCommitted) > 0
+	if saveGlobal {
+		if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
+			return err
+		}
+		d.catMu.Lock()
+		d.cat = mergedGlobal
+		d.catMu.Unlock()
 	}
-	d.catMu.Lock()
-	d.cat = merged
-	d.catMu.Unlock()
 
-	for _, srvRep := range committed {
-		if srvRep.Status == "ok" {
-			d.clearServerError(srvRep.Server)
-		} else {
-			d.setServerError(srvRep.Server, srvRep.Error)
+	if len(repoCommitted) > 0 && view.repoPath != "" {
+		d.catMu.Lock()
+		d.repoCats[view.repoPath] = mergedRepo
+		d.catMu.Unlock()
+		for _, srvRep := range repoCommitted {
+			if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
+				poolKey := poolServerKey(view, srvRep.Server)
+				d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+			}
 		}
 	}
+
+	d.applySyncReportErrors(view, globalCommitted)
+	d.applySyncReportErrors(view, repoCommitted)
 	return nil
+}
+
+func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.ServerSyncReport) {
+	for _, srvRep := range committed {
+		poolKey := poolServerKey(view, srvRep.Server)
+		switch srvRep.Status {
+		case catalog.SyncStatusOK:
+			d.clearServerError(poolKey)
+		case catalog.SyncStatusAuthRequired:
+			d.setServerError(poolKey, srvRep.Error, true)
+		default:
+			d.setServerError(poolKey, srvRep.Error, false)
+		}
+	}
 }
 
 func (d *Daemon) handleToolsDiscover(w http.ResponseWriter, r *http.Request) {
@@ -846,15 +1357,21 @@ func aggregatePoolStatuses(statuses []pool.UpstreamStatus) map[string]aggregated
 }
 
 func buildServerStatus(
-	name string,
+	name, source string,
 	srvCfg config.ServerConfig,
 	poolSt aggregatedPoolStatus,
 	acquireErr string,
+	isAuthErr bool,
+	catStatus string,
+	catEntry *catalog.ServerEntry,
 ) ServerStatus {
 	st := ServerStatus{
 		Name:        name,
 		Transport:   srvCfg.Transport,
+		URL:         srvCfg.URL,
+		Auth:        srvCfg.Auth,
 		Scope:       srvCfg.Scope,
+		Source:      source,
 		Profiles:    slices.Clone(srvCfg.Profiles),
 		Tags:        slices.Clone(srvCfg.Tags),
 		MaxInflight: srvCfg.MaxInflight,
@@ -866,8 +1383,27 @@ func buildServerStatus(
 		st.ToolCount = poolSt.toolCount
 		st.Inflight = poolSt.inflight
 		st.LastError = poolSt.lastError
+		if isAuthErr {
+			st.State = StateAuthRequired
+			if acquireErr != "" {
+				st.LastError = acquireErr
+			}
+			return st
+		}
 		if st.State == pool.StateError && st.LastError == "" {
 			st.LastError = acquireErr
+		}
+		return st
+	}
+	if isAuthErr {
+		st.State = StateAuthRequired
+		st.LastError = acquireErr
+		return st
+	}
+	if catStatus == catalog.StatusAuthRequired {
+		st.State = StateAuthRequired
+		if catEntry != nil {
+			st.LastError = catEntry.LastError
 		}
 		return st
 	}
@@ -876,6 +1412,22 @@ func buildServerStatus(
 		st.LastError = acquireErr
 	}
 	return st
+}
+
+func buildUntrustedServerStatus(name string, srvCfg config.ServerConfig, trustStatus config.TrustStatus) ServerStatus {
+	return ServerStatus{
+		Name:        name,
+		Transport:   srvCfg.Transport,
+		URL:         srvCfg.URL,
+		Auth:        srvCfg.Auth,
+		Scope:       srvCfg.Scope,
+		Source:      sourceRepo,
+		Profiles:    slices.Clone(srvCfg.Profiles),
+		Tags:        slices.Clone(srvCfg.Tags),
+		MaxInflight: srvCfg.MaxInflight,
+		State:       StateUntrusted,
+		LastError:   untrustedServerMessage(name, trustStatus),
+	}
 }
 
 func changedSharedServers(oldCfg, newCfg *config.Config) []sharedEviction {
@@ -911,23 +1463,226 @@ func (d *Daemon) catalogSnapshot() *catalog.Catalog {
 	return d.cat
 }
 
+func (d *Daemon) resolveEffectiveView(cwd string) effectiveView {
+	globalCfg := d.configSnapshot()
+	trimmedCwd := strings.TrimSpace(cwd)
+	if trimmedCwd == "" {
+		return effectiveView{
+			cfg:              globalCfg,
+			repoServers:      map[string]struct{}{},
+			untrustedServers: map[string]config.ServerConfig{},
+		}
+	}
+
+	repoPath, found, err := config.FindRepoConfig(trimmedCwd)
+	if err != nil {
+		d.logger.Warn("ignoring unreadable repo config path; falling back to global config",
+			"func", "daemon.resolveEffectiveView",
+			"cwd", trimmedCwd,
+			"error", err,
+		)
+		return effectiveView{
+			cfg:              globalCfg,
+			repoServers:      map[string]struct{}{},
+			untrustedServers: map[string]config.ServerConfig{},
+		}
+	}
+	if !found {
+		return effectiveView{
+			cfg:              globalCfg,
+			repoServers:      map[string]struct{}{},
+			untrustedServers: map[string]config.ServerConfig{},
+		}
+	}
+
+	repo, err := config.LoadRepoConfig(repoPath)
+	if err != nil {
+		d.logger.Warn("ignoring invalid or forbidden repo config; falling back to global config",
+			"func", "daemon.resolveEffectiveView",
+			"cwd", trimmedCwd,
+			"error", err,
+		)
+		return effectiveView{
+			cfg:              globalCfg,
+			repoServers:      map[string]struct{}{},
+			untrustedServers: map[string]config.ServerConfig{},
+		}
+	}
+
+	status := config.TrustStatusUntrusted
+	if d.trustStore != nil {
+		status, _, err = d.trustStore.CheckTrust(repo.Path, repo.SHA256)
+		if err != nil {
+			d.logger.Warn("failed to verify repo config trust; falling back to global config",
+				"func", "daemon.resolveEffectiveView",
+				"cwd", trimmedCwd,
+				"error", err,
+			)
+			return effectiveView{
+				cfg:              globalCfg,
+				repoServers:      map[string]struct{}{},
+				untrustedServers: map[string]config.ServerConfig{},
+			}
+		}
+	}
+	merged := config.MergeRepoConfig(globalCfg, repo, status)
+
+	repoSet := make(map[string]struct{}, len(merged.RepoServers))
+	for _, name := range merged.RepoServers {
+		repoSet[name] = struct{}{}
+	}
+	if len(merged.ConflictedServers) > 0 {
+		d.logger.Warn("repo config servers shadowed by global config",
+			"func", "daemon.resolveEffectiveView",
+			"repo_path", merged.RepoPath,
+			"conflicts", merged.ConflictedServers,
+		)
+	}
+	return effectiveView{
+		cfg:              merged.Config,
+		repoPath:         merged.RepoPath,
+		repoHash:         repo.SHA256,
+		trustStatus:      merged.TrustStatus,
+		repoServers:      repoSet,
+		untrustedServers: merged.UntrustedServers,
+		conflicts:        merged.ConflictedServers,
+	}
+}
+
+func (d *Daemon) poolOptsForView(view effectiveView) pool.Options {
+	opts := d.poolOpts
+	if len(view.repoServers) == 0 || view.repoPath == "" {
+		return opts
+	}
+	baseFactory := opts.OAuthHandlerFactory
+	repoPath := view.repoPath
+	repoServers := view.repoServers
+	opts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
+		if !isRepoPoolKey(spec.Name) {
+			if _, isRepo := repoServers[spec.Name]; isRepo {
+				spec.Name = TokenStoreKey(repoPath, spec.Name)
+			}
+		}
+		if baseFactory != nil {
+			return baseFactory(spec)
+		}
+		return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+			Server:     spec.Name,
+			Endpoint:   spec.URL,
+			Store:      d.tokenStore,
+			HTTPClient: opts.HTTPClient,
+			Logger:     opts.Logger,
+		})
+	}
+	return opts
+}
+
+func sanitizeSyncAuthErrors(view effectiveView, syncedCat *catalog.Catalog, report *catalog.SyncReport) {
+	if report == nil || len(view.repoServers) == 0 || view.repoPath == "" {
+		return
+	}
+	for i := range report.Servers {
+		srvRep := &report.Servers[i]
+		if srvRep.Status != catalog.SyncStatusAuthRequired || !view.isRepoServer(srvRep.Server) {
+			continue
+		}
+		clean := strings.ReplaceAll(srvRep.Error, TokenStoreKey(view.repoPath, srvRep.Server), srvRep.Server)
+		srvRep.Error = clean
+		if syncedCat != nil {
+			if entry, ok := syncedCat.Servers[srvRep.Server]; ok {
+				entry.LastError = clean
+				syncedCat.Servers[srvRep.Server] = entry
+			}
+		}
+	}
+}
+
+func (d *Daemon) catalogForView(view effectiveView) *catalog.Catalog {
+	d.catMu.RLock()
+	defer d.catMu.RUnlock()
+
+	if len(view.repoServers) == 0 || view.repoPath == "" {
+		return d.cat
+	}
+	base := d.cat.Clone()
+	if base == nil {
+		base = catalog.NewCatalog()
+	}
+	repoCat := d.repoCats[view.repoPath]
+	for name := range view.repoServers {
+		// Never let stale global catalog entries bleed into a repo-local server.
+		delete(base.Servers, name)
+		if repoCat != nil {
+			if entry, ok := repoCat.Servers[name]; ok {
+				base.Servers[name] = entry
+			}
+		}
+	}
+	return base
+}
+
 func (d *Daemon) nextSessionID(prefix string) string {
 	return prefix + "-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(d.sessionSeq.Add(1), 10)
 }
 
 func (d *Daemon) updateServerCatalogTools(
+	view effectiveView,
 	serverName string,
 	srvCfg config.ServerConfig,
 	tools []*mcp.Tool,
 ) catalog.ServerEntry {
 	entry := catalog.BuildServerEntry(serverName, srvCfg, tools, time.Now().UTC())
-	d.commitServerCatalogEntry(serverName, entry, "")
+	d.commitServerCatalogEntry(view, serverName, entry, "", false)
 	return entry
 }
 
-func (d *Daemon) commitServerCatalogEntry(serverName string, entry catalog.ServerEntry, syncErr string) {
+func (d *Daemon) recordAuthRequired(view effectiveView, serverName string, srvCfg config.ServerConfig, msg string) {
+	entry := catalog.ServerEntry{
+		Name:             serverName,
+		StaticConfigHash: catalog.StaticConfigHash(srvCfg),
+		SyncedAt:         time.Now().UTC(),
+		AuthRequired:     true,
+		LastError:        msg,
+	}
+	d.commitServerCatalogEntry(view, serverName, entry, msg, true)
+}
+
+func (d *Daemon) commitServerCatalogEntry(
+	view effectiveView,
+	serverName string,
+	entry catalog.ServerEntry,
+	syncErr string,
+	isAuthErr bool,
+) {
+	poolKey := poolServerKey(view, serverName)
+
 	d.catUpdateMu.Lock()
 	defer d.catUpdateMu.Unlock()
+
+	if view.isRepoServer(serverName) && view.repoPath != "" {
+		if !d.isRepoServerHashCurrent(view.repoPath, view.repoHash, serverName, entry.StaticConfigHash) {
+			d.logger.Debug("skipping stale repo catalog commit after repo config or trust change",
+				"func", "daemon.commitServerCatalogEntry",
+				"repo_path", view.repoPath,
+				"server", serverName,
+			)
+			return
+		}
+		d.catMu.Lock()
+		nextRepo := d.repoCats[view.repoPath].Clone()
+		if nextRepo == nil {
+			nextRepo = catalog.NewCatalog()
+		}
+		nextRepo.Servers[serverName] = entry
+		d.repoCats[view.repoPath] = nextRepo
+		d.catMu.Unlock()
+
+		if srvCfg, ok := view.cfg.Servers[serverName]; ok {
+			d.trackRepoServer(poolKey, view.repoPath, serverName, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+		}
+		d.updateServerErrorState(poolKey, syncErr, isAuthErr)
+		return
+	}
 
 	latestSrv, exists := d.configSnapshot().Servers[serverName]
 	if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
@@ -955,24 +1710,63 @@ func (d *Daemon) commitServerCatalogEntry(serverName string, entry catalog.Serve
 	d.cat = next
 	d.catMu.Unlock()
 
+	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
+}
+
+func (d *Daemon) updateServerErrorState(poolKey, syncErr string, isAuthErr bool) {
 	if syncErr != "" {
-		d.setServerError(serverName, syncErr)
-	} else {
-		d.clearServerError(serverName)
+		d.setServerError(poolKey, syncErr, isAuthErr)
+		return
 	}
+	d.clearServerError(poolKey)
+}
+
+func (d *Daemon) isRepoServerCurrent(repoPath, wantRepoHash, serverName string, srvCfg config.ServerConfig) bool {
+	return d.isRepoServerHashCurrent(repoPath, wantRepoHash, serverName, catalog.StaticConfigHash(srvCfg))
+}
+
+func (d *Daemon) isRepoServerHashCurrent(repoPath, wantRepoHash, serverName, wantStaticHash string) bool {
+	if repoPath == "" {
+		return false
+	}
+	if _, shadowed := d.configSnapshot().Servers[serverName]; shadowed {
+		return false
+	}
+	repo, err := config.LoadRepoConfig(repoPath)
+	if err != nil {
+		return false
+	}
+	if wantRepoHash != "" && !strings.EqualFold(repo.SHA256, wantRepoHash) {
+		return false
+	}
+	status, _, err := d.trustStore.CheckTrust(repo.Path, repo.SHA256)
+	if err != nil || status != config.TrustStatusTrusted {
+		return false
+	}
+	srv, ok := repo.Servers[serverName]
+	return ok && catalog.StaticConfigHash(srv) == wantStaticHash
+}
+
+func (d *Daemon) isServerConfigCurrent(view effectiveView, serverName, wantHash string) bool {
+	if view.isRepoServer(serverName) {
+		return d.isRepoServerHashCurrent(view.repoPath, view.repoHash, serverName, wantHash)
+	}
+	latestSrv, exists := d.configSnapshot().Servers[serverName]
+	return exists && catalog.StaticConfigHash(latestSrv) == wantHash
 }
 
 func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog.SearchResponse {
-	cfg := d.configSnapshot()
+	cwd := strings.TrimSpace(req.Cwd)
+	view := d.resolveEffectiveView(cwd)
 	searchReq := catalog.SearchRequest{
 		Query:  req.Query,
 		Server: req.Server,
 		IDs:    req.IDs,
 		Limit:  req.Limit,
 	}
-	targets := discoverSyncTargets(cfg, req.Profile, searchReq)
-	cat := d.ensureServersIndexed(ctx, cfg, targets, strings.TrimSpace(req.Cwd))
-	return catalog.Search(cat, cfg, req.Profile, searchReq)
+	targets := discoverSyncTargets(view.cfg, req.Profile, searchReq)
+	cat := d.ensureServersIndexed(ctx, view, targets, cwd)
+	return catalog.SearchWithUntrusted(cat, view.cfg, view.untrustedServers, req.Profile, searchReq)
 }
 
 func discoverSyncTargets(cfg *config.Config, profile string, req catalog.SearchRequest) []string {
@@ -1022,23 +1816,23 @@ func discoverSyncTargets(cfg *config.Config, profile string, req catalog.SearchR
 
 func (d *Daemon) ensureServersIndexed(
 	ctx context.Context,
-	cfg *config.Config,
+	view effectiveView,
 	serverNames []string,
 	cwd string,
 ) *catalog.Catalog {
-	cat := d.catalogSnapshot()
-	if cfg == nil || len(serverNames) == 0 {
+	cat := d.catalogForView(view)
+	if view.cfg == nil || len(serverNames) == 0 {
 		return cat
 	}
 
 	var unindexed []string
 	for _, name := range serverNames {
-		srvCfg, ok := cfg.Servers[name]
+		srvCfg, ok := view.cfg.Servers[name]
 		if !ok {
 			continue
 		}
 		status, _ := catalog.ServerIndexStatus(cat, name, srvCfg)
-		if status == "unindexed" {
+		if status == catalog.StatusUnindexed {
 			unindexed = append(unindexed, name)
 		}
 	}
@@ -1047,8 +1841,8 @@ func (d *Daemon) ensureServersIndexed(
 	}
 
 	if len(unindexed) == 1 {
-		_ = d.syncServerSingleflight(ctx, cfg, unindexed[0], cwd)
-		return d.catalogSnapshot()
+		_ = d.syncServerSingleflight(ctx, view, unindexed[0], cwd)
+		return d.catalogForView(view)
 	}
 
 	sem := make(chan struct{}, lazySyncConcurrency)
@@ -1059,23 +1853,24 @@ func (d *Daemon) ensureServersIndexed(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			_ = d.syncServerSingleflight(ctx, cfg, srvName, cwd)
+			_ = d.syncServerSingleflight(ctx, view, srvName, cwd)
 		}(name)
 	}
 	wg.Wait()
-	return d.catalogSnapshot()
+	return d.catalogForView(view)
 }
 
 func (d *Daemon) syncServerSingleflight(
 	ctx context.Context,
-	cfg *config.Config,
+	view effectiveView,
 	serverName, cwd string,
 ) error {
-	srvCfg, ok := cfg.Servers[serverName]
+	srvCfg, ok := view.cfg.Servers[serverName]
 	if !ok {
 		return nil
 	}
 	wantHash := catalog.StaticConfigHash(srvCfg)
+	poolKey := poolServerKey(view, serverName)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1083,16 +1878,15 @@ func (d *Daemon) syncServerSingleflight(
 		}
 
 		d.syncMu.Lock()
-		latestSrv, exists := d.configSnapshot().Servers[serverName]
-		if !exists || catalog.StaticConfigHash(latestSrv) != wantHash {
+		if !d.isServerConfigCurrent(view, serverName, wantHash) {
 			d.syncMu.Unlock()
 			return nil
 		}
-		if status, _ := catalog.ServerIndexStatus(d.catalogSnapshot(), serverName, srvCfg); status != "unindexed" {
+		if status, _ := catalog.ServerIndexStatus(d.catalogForView(view), serverName, srvCfg); status != catalog.StatusUnindexed {
 			d.syncMu.Unlock()
 			return nil
 		}
-		if existing, running := d.syncInflight[serverName]; running {
+		if existing, running := d.syncInflight[poolKey]; running {
 			sameConfig := existing.configHash == wantHash
 			d.syncMu.Unlock()
 			select {
@@ -1111,11 +1905,11 @@ func (d *Daemon) syncServerSingleflight(
 			configHash: wantHash,
 			done:       make(chan struct{}),
 		}
-		d.syncInflight[serverName] = in
+		d.syncInflight[poolKey] = in
 		d.syncWG.Add(1)
 		d.syncMu.Unlock()
 
-		go d.runLazyServerSync(serverName, srvCfg, cfg.Policy, cwd, in)
+		go d.runLazyServerSync(view, poolKey, serverName, srvCfg, view.cfg.Policy, cwd, in)
 
 		select {
 		case <-in.done:
@@ -1127,7 +1921,8 @@ func (d *Daemon) syncServerSingleflight(
 }
 
 func (d *Daemon) runLazyServerSync(
-	serverName string,
+	view effectiveView,
+	poolKey, serverName string,
 	srvCfg config.ServerConfig,
 	policy config.PolicyConfig,
 	cwd string,
@@ -1136,8 +1931,8 @@ func (d *Daemon) runLazyServerSync(
 	defer d.syncWG.Done()
 	defer func() {
 		d.syncMu.Lock()
-		if d.syncInflight[serverName] == in {
-			delete(d.syncInflight, serverName)
+		if d.syncInflight[poolKey] == in {
+			delete(d.syncInflight, poolKey)
 		}
 		close(in.done)
 		d.syncMu.Unlock()
@@ -1147,19 +1942,25 @@ func (d *Daemon) runLazyServerSync(
 	defer cancel()
 
 	var prev *catalog.ServerEntry
-	if cat := d.catalogSnapshot(); cat != nil {
+	if cat := d.catalogForView(view); cat != nil {
 		if existing, ok := cat.Servers[serverName]; ok {
 			copied := existing
 			prev = &copied
 		}
 	}
 
-	entry, report := catalog.SyncServer(syncCtx, serverName, srvCfg, policy, prev, cwd, d.poolOpts)
+	entry, report := catalog.SyncServer(syncCtx, serverName, srvCfg, policy, prev, cwd, d.poolOptsForView(view))
 	if syncCtx.Err() != nil {
 		in.err = syncCtx.Err()
 		return
 	}
-	d.commitServerCatalogEntry(serverName, entry, report.Error)
+	isAuthErr := report.Status == catalog.SyncStatusAuthRequired
+	if isAuthErr && view.isRepoServer(serverName) && view.repoPath != "" {
+		clean := strings.ReplaceAll(report.Error, TokenStoreKey(view.repoPath, serverName), serverName)
+		report.Error = clean
+		entry.LastError = clean
+	}
+	d.commitServerCatalogEntry(view, serverName, entry, report.Error, isAuthErr)
 }
 
 func decodeJSONBody(r *http.Request, dst any, optional bool) error {
@@ -1224,15 +2025,321 @@ func configPolicyToGuard(p config.PolicyConfig) guard.Policy {
 	return out
 }
 
-func (d *Daemon) setServerError(serverName, msg string) {
+func (d *Daemon) trackRepoServer(
+	poolKey, repoPath, serverName string,
+	srvCfg config.ServerConfig,
+	spec pool.UpstreamSpec,
+) {
+	if repoPath == "" {
+		return
+	}
+	d.repoMu.Lock()
+	d.trackedRepo[poolKey] = trackedRepoServer{
+		poolKey:    poolKey,
+		repoPath:   repoPath,
+		serverName: serverName,
+		srvCfg:     srvCfg,
+		spec:       spec.Normalized(),
+	}
+	d.repoMu.Unlock()
+}
+
+func (d *Daemon) updateTrackedRepoServer(poolKey string, srvCfg config.ServerConfig, spec pool.UpstreamSpec) {
+	d.repoMu.Lock()
+	if rec, ok := d.trackedRepo[poolKey]; ok {
+		rec.srvCfg = srvCfg
+		rec.spec = spec.Normalized()
+		d.trackedRepo[poolKey] = rec
+	}
+	d.repoMu.Unlock()
+}
+
+func (d *Daemon) untrackRepoServer(poolKey string) {
+	d.repoMu.Lock()
+	delete(d.trackedRepo, poolKey)
+	d.repoMu.Unlock()
+}
+
+func (d *Daemon) untrackRepoServerIfSpec(poolKey string, spec pool.UpstreamSpec) bool {
+	norm := spec.Normalized()
+	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	rec, ok := d.trackedRepo[poolKey]
+	if !ok || !rec.spec.Equal(norm) {
+		return false
+	}
+	delete(d.trackedRepo, poolKey)
+	return true
+}
+
+func (d *Daemon) loadTrustedRepo(repoPath string) (*config.RepoConfig, bool) {
+	if repoPath == "" {
+		return nil, false
+	}
+	repo, err := config.LoadRepoConfig(repoPath)
+	if err != nil {
+		return nil, false
+	}
+	status, _, err := d.trustStore.CheckTrust(repo.Path, repo.SHA256)
+	if err != nil || status != config.TrustStatusTrusted {
+		return nil, false
+	}
+	return repo, true
+}
+
+func (d *Daemon) restoreRepoTrackingIfLive(repo *config.RepoConfig, serverName, poolKey string) {
+	if repo == nil {
+		return
+	}
+	merged := config.MergeRepoConfig(d.configSnapshot(), repo, config.TrustStatusTrusted)
+	srvCfg, ok := merged.Config.Servers[serverName]
+	if !ok || !slices.Contains(merged.RepoServers, serverName) {
+		return
+	}
+	for _, st := range d.pool.Status() {
+		if st.Name == poolKey {
+			d.trackRepoServer(poolKey, repo.Path, serverName, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+			return
+		}
+	}
+}
+
+func (d *Daemon) snapshotTrackedRepoServers() []trackedRepoServer {
+	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	out := make([]trackedRepoServer, 0, len(d.trackedRepo))
+	for _, rec := range d.trackedRepo {
+		out = append(out, rec)
+	}
+	return out
+}
+
+func (d *Daemon) snapshotTrackedReposByPath() map[string][]trackedRepoServer {
+	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	byRepo := make(map[string][]trackedRepoServer)
+	for _, rec := range d.trackedRepo {
+		byRepo[rec.repoPath] = append(byRepo[rec.repoPath], rec)
+	}
+	return byRepo
+}
+
+func (d *Daemon) trackRepoSessionUpstream(
+	repoPath, sessionID, poolKey, serverName string,
+	u *pool.Upstream,
+) {
+	if repoPath == "" || sessionID == "" || u == nil {
+		return
+	}
+	d.repoMu.Lock()
+	bySess := d.repoSessions[repoPath]
+	if bySess == nil {
+		bySess = make(map[string]map[string]repoSessionEntry)
+		d.repoSessions[repoPath] = bySess
+	}
+	byKey := bySess[sessionID]
+	if byKey == nil {
+		byKey = make(map[string]repoSessionEntry)
+		bySess[sessionID] = byKey
+	}
+	byKey[poolKey] = repoSessionEntry{
+		repoPath:   repoPath,
+		sessionID:  sessionID,
+		poolKey:    poolKey,
+		serverName: serverName,
+		upstream:   u,
+	}
+	d.repoMu.Unlock()
+}
+
+func (d *Daemon) untrackRepoSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	d.repoMu.Lock()
+	for repoPath, bySess := range d.repoSessions {
+		delete(bySess, sessionID)
+		if len(bySess) == 0 {
+			delete(d.repoSessions, repoPath)
+		}
+	}
+	d.repoMu.Unlock()
+}
+
+func (d *Daemon) detachRepoSessionUpstreams(repoPath, poolKeyFilter string) []repoSessionEntry {
+	return d.detachRepoSessionUpstreamsWhere(repoPath, poolKeyFilter, nil)
+}
+
+func (d *Daemon) detachRepoSessionUpstreamsIfSpec(
+	repoPath, poolKeyFilter string,
+	spec pool.UpstreamSpec,
+) []repoSessionEntry {
+	return d.detachRepoSessionUpstreamsWhere(repoPath, poolKeyFilter, func(entry repoSessionEntry) bool {
+		return entry.upstream == nil || entry.upstream.SpecEqual(spec)
+	})
+}
+
+func (d *Daemon) detachRepoSessionUpstreamsWhere(
+	repoPath, poolKeyFilter string,
+	match func(repoSessionEntry) bool,
+) []repoSessionEntry {
+	if repoPath == "" {
+		return nil
+	}
+	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+
+	bySess := d.repoSessions[repoPath]
+	if len(bySess) == 0 {
+		return nil
+	}
+	var detached []repoSessionEntry
+	for sessionID, byKey := range bySess {
+		for key, entry := range byKey {
+			if poolKeyFilter != "" && key != poolKeyFilter {
+				continue
+			}
+			if match != nil && !match(entry) {
+				continue
+			}
+			detached = append(detached, entry)
+			delete(byKey, key)
+		}
+		if len(byKey) == 0 {
+			delete(bySess, sessionID)
+		}
+	}
+	if len(bySess) == 0 {
+		delete(d.repoSessions, repoPath)
+	}
+	return detached
+}
+
+func (d *Daemon) closeRepoSessionUpstreams(entries []repoSessionEntry) {
+	for _, entry := range entries {
+		if entry.upstream == nil {
+			continue
+		}
+		if err := entry.upstream.Close(); err != nil {
+			d.logger.Warn("failed to close untrusted or modified session repo upstream",
+				"func", "daemon.closeRepoSessionUpstreams",
+				"repo_path", entry.repoPath,
+				"session_id", entry.sessionID,
+				"server", entry.serverName,
+				"error", err,
+			)
+		}
+	}
+}
+
+func (d *Daemon) collectKnownRepoPaths(trackedByRepo map[string][]trackedRepoServer) []string {
+	seen := make(map[string]struct{}, len(trackedByRepo))
+	for repoPath := range trackedByRepo {
+		seen[repoPath] = struct{}{}
+	}
+	d.repoMu.Lock()
+	for repoPath := range d.repoSessions {
+		seen[repoPath] = struct{}{}
+	}
+	d.repoMu.Unlock()
+	d.catMu.RLock()
+	for repoPath := range d.repoCats {
+		seen[repoPath] = struct{}{}
+	}
+	d.catMu.RUnlock()
+
+	paths := make([]string, 0, len(seen))
+	for repoPath := range seen {
+		paths = append(paths, repoPath)
+	}
+	slices.Sort(paths)
+	return paths
+}
+
+func (d *Daemon) deleteRepoCatalog(repoPath string) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+	d.catMu.Lock()
+	delete(d.repoCats, repoPath)
+	d.catMu.Unlock()
+}
+
+func (d *Daemon) deleteRepoCatalogServerIfHash(repoPath, serverName, staleHash string) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+
+	d.catMu.Lock()
+	defer d.catMu.Unlock()
+	cur := d.repoCats[repoPath]
+	if cur == nil {
+		return
+	}
+	entry, ok := cur.Servers[serverName]
+	if !ok || entry.StaticConfigHash != staleHash {
+		return
+	}
+	next := cur.Clone()
+	delete(next.Servers, serverName)
+	if len(next.Servers) == 0 {
+		delete(d.repoCats, repoPath)
+		return
+	}
+	d.repoCats[repoPath] = next
+}
+
+func (d *Daemon) pruneRepoCatalog(repoPath string, activeRepo map[string]config.ServerConfig) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+
+	d.catMu.Lock()
+	defer d.catMu.Unlock()
+	cur := d.repoCats[repoPath]
+	if cur == nil {
+		return
+	}
+	next := cur.Clone()
+	changed := false
+	for name, entry := range next.Servers {
+		srvCfg, ok := activeRepo[name]
+		if !ok || catalog.StaticConfigHash(srvCfg) != entry.StaticConfigHash {
+			delete(next.Servers, name)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if len(next.Servers) == 0 {
+		delete(d.repoCats, repoPath)
+		return
+	}
+	d.repoCats[repoPath] = next
+}
+
+func (d *Daemon) setServerError(poolKey, msg string, authRequired bool) {
 	d.errMu.Lock()
-	d.serverErrors[serverName] = msg
+	d.serverErrors[poolKey] = msg
+	if authRequired {
+		d.serverAuthErrors[poolKey] = true
+	} else {
+		delete(d.serverAuthErrors, poolKey)
+	}
 	d.errMu.Unlock()
 }
 
-func (d *Daemon) clearServerError(serverName string) {
+func (d *Daemon) clearServerError(poolKey string) {
 	d.errMu.Lock()
-	delete(d.serverErrors, serverName)
+	delete(d.serverErrors, poolKey)
+	delete(d.serverAuthErrors, poolKey)
+	d.errMu.Unlock()
+}
+
+func (d *Daemon) clearAuthRequiredError(poolKey string) {
+	d.errMu.Lock()
+	if d.serverAuthErrors[poolKey] {
+		delete(d.serverErrors, poolKey)
+		delete(d.serverAuthErrors, poolKey)
+	}
 	d.errMu.Unlock()
 }
 
@@ -1240,27 +2347,130 @@ func (d *Daemon) pruneServerErrors(oldCfg, newCfg *config.Config) {
 	d.errMu.Lock()
 	defer d.errMu.Unlock()
 	for name := range d.serverErrors {
+		if isRepoPoolKey(name) {
+			continue
+		}
 		newSrv, exists := newCfg.Servers[name]
 		if !exists {
 			delete(d.serverErrors, name)
+			delete(d.serverAuthErrors, name)
 			continue
 		}
 		if oldSrv, hadOld := oldCfg.Servers[name]; hadOld {
 			if !serverConfigToSpec(name, oldSrv).Equal(serverConfigToSpec(name, newSrv)) {
 				delete(d.serverErrors, name)
+				delete(d.serverAuthErrors, name)
 			}
 		}
 	}
 }
 
-func (d *Daemon) serverErrorsSnapshot() map[string]string {
+func (d *Daemon) serverErrorsSnapshot() (errs map[string]string, authErrs map[string]bool) {
 	d.errMu.RLock()
 	defer d.errMu.RUnlock()
-	out := make(map[string]string, len(d.serverErrors))
+	errs = make(map[string]string, len(d.serverErrors))
 	for k, v := range d.serverErrors {
-		out[k] = v
+		errs[k] = v
 	}
-	return out
+	authErrs = make(map[string]bool, len(d.serverAuthErrors))
+	for k, v := range d.serverAuthErrors {
+		authErrs[k] = v
+	}
+	return errs, authErrs
+}
+
+// TokenStoreKey returns the OAuth token store key for a server.
+// Global servers (empty repoPath) use serverName directly; repo-local servers
+// are scoped by canonical repoPath hash to match internal pool keys and prevent
+// cross-repo OAuth token collisions.
+func TokenStoreKey(repoPath, serverName string) string {
+	trimmedRepo := strings.TrimSpace(repoPath)
+	if trimmedRepo == "" {
+		return serverName
+	}
+	return repoKeyPrefix + shortSHA256(trimmedRepo) + ":" + serverName
+}
+
+func poolServerKey(view effectiveView, serverName string) string {
+	if view.isRepoServer(serverName) && view.repoPath != "" {
+		return TokenStoreKey(view.repoPath, serverName)
+	}
+	return serverName
+}
+
+func isRepoPoolKey(poolKey string) bool {
+	return strings.HasPrefix(poolKey, repoKeyPrefix)
+}
+
+func logicalServerName(poolKey string) string {
+	if !strings.HasPrefix(poolKey, repoKeyPrefix) {
+		return poolKey
+	}
+	rest := strings.TrimPrefix(poolKey, repoKeyPrefix)
+	if _, logical, ok := strings.Cut(rest, ":"); ok && logical != "" {
+		return logical
+	}
+	return poolKey
+}
+
+func shortSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:repoHashPrefixLen]
+}
+
+func sortedServerMapNames(m map[string]config.ServerConfig) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func formatAuthRequiredMessage(serverName string, srvCfg config.ServerConfig, err error) string {
+	var authErr *auth.AuthRequiredError
+	if errors.As(err, &authErr) && authErr != nil {
+		if authErr.Server == serverName && authErr.Hint != "" {
+			return authErr.Error()
+		}
+		return auth.NewAuthRequiredError(
+			serverName,
+			srvCfg.URL,
+			actionableAuthHint(serverName, srvCfg),
+			authErr.Reason,
+		).Error()
+	}
+	reason := ""
+	if err != nil {
+		reason = err.Error()
+	}
+	return auth.NewAuthRequiredError(
+		serverName,
+		srvCfg.URL,
+		actionableAuthHint(serverName, srvCfg),
+		reason,
+	).Error()
+}
+
+func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
+	if srvCfg.Auth == config.AuthBearer && srvCfg.AuthEnv != "" {
+		return "set environment variable " + srvCfg.AuthEnv
+	}
+	return "run `hub login " + serverName + "`"
+}
+
+func formatSessionResetMessage(serverName string, err error) string {
+	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%v); retry the call to reconnect", serverName, err)
+}
+
+func untrustedServerMessage(serverName string, status config.TrustStatus) string {
+	if status == config.TrustStatusChanged {
+		return fmt.Sprintf("server %q is in a repo config that changed since it was last trusted; re-run `hub trust`", serverName)
+	}
+	return fmt.Sprintf("server %q is defined in an untrusted repo config; run `hub trust`", serverName)
 }
 
 func (d *Daemon) isShuttingDown() bool {

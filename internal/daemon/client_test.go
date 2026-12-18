@@ -69,6 +69,55 @@ func TestClientHTTPMethods(t *testing.T) {
 		assert.Equal(t, "alpha", other.Servers[0].Name)
 	})
 
+	t.Run("ServersForCwd resolves trusted and untrusted repo servers", func(t *testing.T) {
+		trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+		trustedRepo := createTestGitRepo(t, "client-trusted")
+		trustedCfgPath := writeRepoConfig(t, trustedRepo, map[string]config.ServerConfig{
+			"repo_ok": {
+				Transport: config.TransportStdio,
+				Command:   "/bin/echo",
+				Scope:     config.ScopeSession,
+				Profiles:  []string{"ops"},
+			},
+		})
+		trustRepoConfig(t, trustPath, trustedCfgPath)
+
+		untrustedRepo := createTestGitRepo(t, "client-untrusted")
+		_ = writeRepoConfig(t, untrustedRepo, map[string]config.ServerConfig{
+			"repo_untrusted": {
+				Transport: config.TransportStdio,
+				Command:   "/bin/echo",
+				Scope:     config.ScopeSession,
+			},
+		})
+
+		gotTrusted, err := client.ServersForCwd(ctx, "ops", trustedRepo)
+		require.NoError(t, err)
+		byName := make(map[string]ServerStatus, len(gotTrusted.Servers))
+		for _, s := range gotTrusted.Servers {
+			byName[s.Name] = s
+		}
+		require.Contains(t, byName, "repo_ok")
+		assert.Equal(t, "repo", byName["repo_ok"].Source)
+		assert.Equal(t, stateIdle, byName["repo_ok"].State)
+		assert.Equal(t, "global", byName["alpha"].Source)
+
+		gotUntrusted, err := client.ServersForCwd(ctx, "", untrustedRepo)
+		require.NoError(t, err)
+		byNameU := make(map[string]ServerStatus, len(gotUntrusted.Servers))
+		for _, s := range gotUntrusted.Servers {
+			byNameU[s.Name] = s
+		}
+		require.Contains(t, byNameU, "repo_untrusted")
+		assert.Equal(t, StateUntrusted, byNameU["repo_untrusted"].State)
+		assert.Equal(t, "repo", byNameU["repo_untrusted"].Source)
+
+		badClient := NewClient(filepath.Join(shortTempDir(t), "missing-cwd.sock"))
+		_, err = badClient.ServersForCwd(ctx, "ops", trustedRepo)
+		require.Error(t, err)
+	})
+
 	t.Run("Reload succeeds", func(t *testing.T) {
 		resp, err := client.Reload(ctx)
 		require.NoError(t, err)

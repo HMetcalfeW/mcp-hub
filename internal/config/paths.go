@@ -13,6 +13,8 @@ const (
 	appDirName      = "mcp-hub"
 	configFileName  = "config.toml"
 	catalogFileName = "catalog.json"
+	tokensFileName  = "tokens.json"
+	trustedFileName = "trusted.json"
 	socketFileName  = "api.sock"
 	lockFileName    = "hubd.lock"
 	logFileName     = "hubd.log"
@@ -40,9 +42,31 @@ func CacheDir() (string, error) {
 	return resolveCacheDir(runtime.GOOS, os.Getenv, os.UserHomeDir)
 }
 
+// AuthDir resolves the mcp-hub auth directory using MCP_HUB_AUTH_DIR,
+// $XDG_DATA_HOME/mcp-hub, ~/Library/Application Support/mcp-hub on darwin,
+// or ~/.local/share/mcp-hub on other platforms.
+func AuthDir() (string, error) {
+	return resolveAuthDir(runtime.GOOS, os.Getenv, os.UserHomeDir)
+}
+
 // CatalogPath returns the catalog index file path inside cacheDir.
 func CatalogPath(cacheDir string) string {
 	return filepath.Join(cacheDir, catalogFileName)
+}
+
+// TokensPath returns the OAuth token store file path inside authDir.
+func TokensPath(authDir string) string {
+	return filepath.Join(authDir, tokensFileName)
+}
+
+// TrustedPath returns the repo trust store file path inside configDir.
+func TrustedPath(configDir string) string {
+	return filepath.Join(configDir, trustedFileName)
+}
+
+// DefaultTrustedPath resolves the default trusted.json path alongside ConfigPath().
+func DefaultTrustedPath() (string, error) {
+	return resolveDefaultTrustedPath(os.Getenv, os.UserHomeDir)
 }
 
 // SocketPath returns the daemon Unix socket path inside runtimeDir.
@@ -116,4 +140,36 @@ func resolveCacheDir(
 		return filepath.Join(home, "Library", "Caches", appDirName), nil
 	}
 	return filepath.Join(home, ".cache", appDirName), nil
+}
+
+func resolveAuthDir(
+	goos string,
+	getenv func(string) string,
+	userHomeDir func() (string, error),
+) (string, error) {
+	if v := strings.TrimSpace(getenv(EnvAuthDir)); v != "" {
+		return filepath.Clean(v), nil
+	}
+	if xdg := strings.TrimSpace(getenv("XDG_DATA_HOME")); xdg != "" {
+		return filepath.Join(xdg, appDirName), nil
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	if goos == "darwin" {
+		return filepath.Join(home, "Library", "Application Support", appDirName), nil
+	}
+	return filepath.Join(home, ".local", "share", appDirName), nil
+}
+
+func resolveDefaultTrustedPath(
+	getenv func(string) string,
+	userHomeDir func() (string, error),
+) (string, error) {
+	cfgPath, err := resolveConfigPath(getenv, userHomeDir)
+	if err != nil {
+		return "", err
+	}
+	return TrustedPath(filepath.Dir(cfgPath)), nil
 }

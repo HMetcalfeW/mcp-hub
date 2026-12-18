@@ -1,25 +1,26 @@
 # mcp-hub
 
-`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon. It manages local `stdio` upstream MCP servers and exposes them to MCP clients in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
+`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, and end-to-end progress and cancellation forwarding. Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
 
 ## Architecture
 
 ```text
 MCP Client (Claude Code / Cursor / Codex)
      │  stdin / stdout (MCP JSON-RPC: 2025-11-25 or 2026-07-28)
+     │  forwards _meta.progressToken + notifications/cancelled
      ▼
 hub stdio [--mode passthrough|meta] [--profile <name>]
-     │  1. Ensures local daemon is running via flock on hubd.lock
-     │  2. Upgrades HTTP/1.1 GET /v1/mcp (Upgrade: mcp-jsonrpc, X-Hub-Mode)
+     │  1. Ensures local daemon is running via flock on hubd.lock (propagating MCP_HUB_AUTH_DIR)
+     │  2. Upgrades HTTP/1.1 GET /v1/mcp (Upgrade: mcp-jsonrpc, X-Hub-Mode, X-Hub-Profile, X-Hub-Cwd)
      ▼
 $RUNTIME_DIR/api.sock (0600 inside 0700 directory)
      │
      ▼
 hub daemon
      ├── GET  /v1/health          Daemon version, PID, and uptime
-     ├── GET  /v1/servers         Configured servers and pool status (?profile=)
-     ├── POST /v1/reload          Atomic config.toml + catalog.json reload & shared eviction
-     ├── POST /v1/sync            Cold-sync upstream schemas into catalog.json
+     ├── GET  /v1/servers         Global + per-cwd repo servers and status (?profile=&cwd=)
+     ├── POST /v1/reload          Atomic config.toml + catalog.json reload, OAuth & repo-trust reconciliation
+     ├── POST /v1/sync            Cold-sync upstream schemas into catalog.json (or per-repo overlay)
      ├── POST /v1/tools/discover  Lazy cold sync + identifier-aware tool search
      ├── POST /v1/tools/call      Policy + selective coercion + output guardrails
      ├── GET  /v1/results/{id}    Slice cached oversized output (?select=&offset=&max_bytes=)
@@ -29,22 +30,24 @@ hub daemon
                                   call_write, call_destructive) with frozen manifest
             │
             ▼
-      Upstream Stdio Pool & Guardrails
-            ├── session scope     Per-client subprocess; inherits client cwd & allowlisted env;
-            │                     process group (-pgid) terminated on client disconnect
-            ├── shared scope      Single subprocess reused across sessions; isolated cwd/env;
-            │                     empty client capabilities
+      Upstream Pool, Auth & Guardrails
+            ├── stdio transport   session (per-client cwd & allowlisted env, -pgid teardown) or shared
+            ├── http transport    Streamable HTTP with automatic legacy SSE fallback (400/404/405),
+            │                     Bearer (auth_env) or OAuth 2.1 (tokens.json auto-refresh),
+            │                     post-session 404 reset without duplicate retry
+            ├── repo trust        Per-cwd .mcp-hub.toml hash-pinned in trusted.json; isolated pool/catalog
             ├── catalog.json      Cold-synced tool schemas, SHA-256 definition hashes & drift checks
             └── guard             Policy, HMAC-bound MRTR elicitation, coercion & gojq ResultCache
 ```
 
-### Runtime, Config & Cache Paths
+### Runtime, Config, Cache & Auth Paths
 
 | Purpose | Override Env Var | Default Location |
 |---|---|---|
-| Config file | `MCP_HUB_CONFIG` | `$XDG_CONFIG_HOME/mcp-hub/config.toml` or `~/.config/mcp-hub/config.toml` |
+| Config file & repo trust store (`config.toml`, `trusted.json`) | `MCP_HUB_CONFIG` (`trusted.json` sits beside `config.toml`) | `$XDG_CONFIG_HOME/mcp-hub/` or `~/.config/mcp-hub/` |
 | Runtime dir (`api.sock`, `hubd.lock`, `hubd.log`) | `MCP_HUB_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `$TMPDIR/mcp-hub-<uid>` |
 | Cache dir (`catalog.json`, `0600` in `0700` dir) | `MCP_HUB_CACHE_DIR` | `$XDG_CACHE_HOME/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `~/.cache/mcp-hub` |
+| Auth dir (`tokens.json`, `0600` in `0700` dir) | `MCP_HUB_AUTH_DIR` | `$XDG_DATA_HOME/mcp-hub`, `~/Library/Application Support/mcp-hub` (macOS), or `~/.local/share/mcp-hub` |
 
 ## Build
 
@@ -62,24 +65,44 @@ This compiles `./bin/hub` (embedding `main.Version`) and verifies all packages b
 # Register a session-scoped stdio server with allowlisted environment variables
 hub add fs --scope session --env PROJECT_TOKEN -- npx -y @modelcontextprotocol/server-filesystem .
 
-# Register a shared server reused across client sessions
+# Register a shared stdio server reused across client sessions
 hub add docs --scope shared --max-inflight 4 -- /path/to/docs-mcp
 
-# Register a server scoped to specific profiles (name may appear before or after flags)
-hub add --scope session --profile ops --tag infra k8s -- /path/to/k8s-mcp
+# Register a remote HTTP/SSE server (auto-infers --transport http, default --scope shared)
+hub add remote --url https://mcp.example.com/mcp
+
+# Register a remote HTTP/SSE server using a Bearer token from an environment variable
+hub add sentry --url https://mcp.sentry.io/mcp --auth bearer --auth-env SENTRY_AUTH_TOKEN
+
+# Register a remote HTTP/SSE server using OAuth 2.1
+hub add linear --url https://mcp.linear.app/mcp --auth oauth
+
+# Authenticate and log out of an OAuth 2.1 HTTP server
+hub login linear
+hub login linear --no-browser
+hub login linear --client-id my-app --client-secret-env LINEAR_CLIENT_SECRET
+hub logout linear
+
+# Audit and SHA-256 pin a repo-local .mcp-hub.toml (or list / revoke trusted configs)
+hub trust
+hub trust ./path/to/repo
+hub trust --list
+hub trust --list --json
+hub untrust
+hub untrust ./path/to/repo/.mcp-hub.toml
 
 # Cold-sync upstream tool definitions into catalog.json (spawns once, leaves zero idle processes)
 hub sync
-hub sync docs
+hub sync linear
 hub sync --json
 
-# List servers (queries running daemon, or reads config.toml offline with state=stopped)
+# List servers (queries running daemon for current cwd, or reads global + repo config offline)
 hub ls
 hub ls --profile ops
 hub ls --json
 
 # Remove a server (persists config and best-effort reloads running daemon)
-hub rm k8s
+hub rm sentry
 
 # Bridge stdin/stdout to the local daemon (auto-starts `hub daemon` if needed)
 hub stdio --mode passthrough
@@ -94,11 +117,35 @@ hub version
 hub version --json
 ```
 
-`hub sync` reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, and prints copy-pasteable TOML snippets for candidate read-only tools. If any synced server fails, healthy servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
+`hub sync` reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, highlights unauthenticated servers under `AUTH REQUIRED` (`run: hub login <server>` or Bearer env guidance), and prints copy-pasteable TOML snippets for candidate read-only tools. If any synced server fails or requires authentication, healthy servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
+
+## Remote HTTP/SSE Upstreams & Authentication
+
+- **Streamable HTTP + legacy SSE fallback:** HTTP servers (`transport = "http"`) connect via MCP Streamable HTTP and automatically fall back to legacy SSE (`2025-11-25`) when the initial POST receives HTTP `400`, `404`, or `405`. HTTP `401`/`403` auth errors never fall back to SSE.
+- **URL security:** Only `https://` URLs and loopback `http://` URLs (`localhost`, `127.0.0.0/8`, `[::1]`) are accepted. Embedded credentials (`https://user:pass@...`) and URL fragments (`#...`) are rejected.
+- **Session expiry handling:** A post-initialization HTTP `404` on an active session marks the upstream unhealthy and returns a session-reset error without retrying `tools/call` (preventing duplicate non-idempotent side effects); the next call reconnects cleanly.
+- **Bearer auth (`auth = "bearer"`):** `auth_env` specifies the environment variable name only (values containing `=` are rejected without echoing the secret). `auth_env` is permitted on `scope = "shared"` HTTP servers. Missing variables or HTTP `401` responses report `auth_required` (`[auth_required]` in meta-mode manifest and HTTP `401` on `/v1/tools/call`).
+- **OAuth 2.1 (`auth = "oauth"`):** `hub login <server>` runs an interactive Authorization Code + PKCE S256 flow using RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (or optional `--client-id` / `--client-secret-env`), and an ephemeral `127.0.0.1:0` loopback callback server. Tokens are stored atomically in `$MCP_HUB_AUTH_DIR/tokens.json` (`0600` in a `0700` directory, `flock`-synchronized) and never printed to stdout/stderr. The background daemon automatically refreshes expired tokens (persisting rotated refresh tokens) and surfaces `auth_required` with a `hub login <server>` hint when no token exists or refresh is revoked (`invalid_grant`). `hub logout <server>` deletes stored credentials and reloads the daemon to evict active shared connections.
+
+## Repo-Local `.mcp-hub.toml` & Trust Model
+
+Repositories can check in a `.mcp-hub.toml` file declaring project-scoped MCP servers.
+
+- **Discovery boundary:** Inside a Git repository (`.git` directory or worktree file), `hub` walks upward from `cwd` to the `.git` root (inclusive) for the nearest `.mcp-hub.toml`. Outside a Git repository, `hub` checks `cwd` alone so stray files in parent directories are never picked up.
+- **Explicit SHA-256 hash pinning:** Untrusted or modified `.mcp-hub.toml` files are never executed. Their servers appear as `untrusted` (`[untrusted]` in the meta-mode manifest and HTTP `403` on `/v1/tools/call` and `/v1/sync`). Run `hub trust [path]` to inspect the exact server commands, URLs, auth settings, scopes, and env var references and pin the file's canonical path and SHA-256 digest in `trusted.json`. Any byte change immediately reverts the file to `untrusted` until re-audited with `hub trust`.
+- **Privilege escalation prevention:** Repo-local `.mcp-hub.toml` files strictly forbid `[policy]` tables and `read_only_overrides` (`hub trust` rejects them and the daemon ignores them). Global `config.toml` server names always win name collisions; repo servers never shadow global servers.
+- **Cross-repo isolation:** Trusted repo servers are scoped per `cwd` inside the shared daemon with isolated pool keys and in-memory per-repo catalogs (never persisted to global `catalog.json`). `hub untrust [path]` removes the trust pin (including for already-deleted files) and reloads the daemon to evict running shared repo upstreams.
+
+## Progress & Cancellation Forwarding
+
+Both `passthrough` and `meta` modes forward long-running call lifecycle signals end to end across `stdio` and `http` upstreams:
+
+- **Progress notifications:** Downstream `_meta.progressToken` values (both string and numeric) are mapped through unique upstream progress tokens and relayed back via `notifications/progress` without blocking the JSON-RPC read loop.
+- **Cancellation:** Downstream `notifications/cancelled` cancels the in-flight upstream context and transmits `notifications/cancelled` to the upstream MCP server.
 
 ## Meta-Mode (`hub stdio --mode meta`)
 
-Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
+Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed], linear[auth_required], project[untrusted]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
 
 | Meta-Tool | Purpose |
 |---|---|
@@ -153,6 +200,19 @@ max_inflight = 4
 tool = "get_document"
 definition_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+[servers.sentry]
+transport = "http"
+url = "https://mcp.sentry.io/mcp"
+auth = "bearer"
+auth_env = "SENTRY_AUTH_TOKEN"
+scope = "shared"
+
+[servers.linear]
+transport = "http"
+url = "https://mcp.linear.app/mcp"
+auth = "oauth"
+scope = "shared"
+
 [servers.k8s]
 transport = "stdio"
 command = "/usr/local/bin/k8s-mcp"
@@ -163,9 +223,9 @@ env = ["KUBECONFIG"]
 
 ### Environment Allowlist Rule
 
-- `env` entries must contain **variable names only** (`^[A-Za-z_][A-Za-z0-9_]*$`). Entries containing `=` are rejected so plaintext secrets are never stored in `config.toml`.
-- Upstreams receive a minimal safe baseline environment (`PATH`, `HOME`, `TMPDIR`, locale/XDG/TLS vars). For `session`-scoped servers only, variables named in `env` are resolved from the daemon's environment at spawn time.
-- `scope = "shared"` forbids `env` entries to prevent leaking session secrets across clients.
+- `env` and `auth_env` entries must contain **variable names only** (`^[A-Za-z_][A-Za-z0-9_]*$`). Entries containing `=` are rejected without echoing the secret so plaintext secrets are never stored in `config.toml`.
+- Stdio upstreams receive a minimal safe baseline environment (`PATH`, `HOME`, `TMPDIR`, locale/XDG/TLS vars). For `session`-scoped stdio servers only, variables named in `env` are resolved from the daemon's environment at spawn time; `scope = "shared"` stdio servers and all `http` servers forbid `env`.
+- `auth_env` is used only on `transport = "http"` with `auth = "bearer"` and is allowed on both `shared` and `session` scopes.
 
 ### Profile Matching Semantics
 
