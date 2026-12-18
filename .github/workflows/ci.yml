@@ -44,6 +44,9 @@ jobs:
       - name: Build
         run: make build
 
+      - name: Smoke regression
+        run: make smoke
+
       # Run SDK suites automatically once sdk/ts or sdk/py exists in the tree.
       - name: Set up Node
         if: hashFiles('sdk/ts/package.json') != ''

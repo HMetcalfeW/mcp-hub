@@ -4,7 +4,7 @@
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: help build fmt lint test test-sdk clean
+.PHONY: help build fmt lint test smoke test-sdk clean
 
 help: ## List the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' Makefile
@@ -27,6 +27,9 @@ test: ## Run all tests with race detector and fail under 85.0% total coverage
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%", "", $$3); print $$3}'); \
 	echo "total coverage: $$total%"; \
 	awk -v t="$$total" 'BEGIN {exit !(t + 0 >= 85.0)}' || { echo "coverage $$total% is below 85.0%" >&2; exit 1; }
+
+smoke: build ## Run real-binary CLI smoke regression suite against bin/hub
+	HUB_BIN="$(CURDIR)/bin/hub" go test -v -race -count=1 -run '^TestCLISmokeRegression$$' ./cmd/hub
 
 test-sdk: build ## Run TypeScript and Python SDK tests against bin/hub
 	@command -v node >/dev/null 2>&1 || { echo "missing tool: node; install: brew install node" >&2; exit 1; }

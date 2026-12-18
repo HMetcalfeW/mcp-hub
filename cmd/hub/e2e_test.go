@@ -2906,8 +2906,12 @@ func runE2EM5LoopbackHTTP(t *testing.T, hubBin, mockBin string) {
 
 func verifyE2ELoopbackSecurity(t *testing.T, addr, token string) {
 	t.Helper()
-	client := &http.Client{Timeout: 5 * time.Second}
-	t.Cleanup(client.CloseIdleConnections)
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
