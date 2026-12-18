@@ -378,7 +378,7 @@ func loadStoppedServers(profile, cwd string) (*daemon.ServersResponse, error) {
 		servers = append(servers, daemon.ServerStatus{
 			Name:        name,
 			Transport:   srv.Transport,
-			URL:         srv.URL,
+			URL:         config.RedactURL(srv.URL),
 			Auth:        srv.Auth,
 			Scope:       srv.Scope,
 			Source:      "repo",
@@ -401,10 +401,11 @@ func buildOfflineServerStatus(name string, srv config.ServerConfig, isRepo bool,
 	if isRepo {
 		source = "repo"
 	}
+	redactedURL := config.RedactURL(srv.URL)
 	st := daemon.ServerStatus{
 		Name:        name,
 		Transport:   srv.Transport,
-		URL:         srv.URL,
+		URL:         redactedURL,
 		Auth:        srv.Auth,
 		Scope:       srv.Scope,
 		Source:      source,
@@ -418,11 +419,18 @@ func buildOfflineServerStatus(name string, srv config.ServerConfig, isRepo bool,
 		if status, entry := catalog.ServerIndexStatus(cat, name, srv); status == catalog.StatusAuthRequired {
 			st.State = daemon.StateAuthRequired
 			if entry != nil {
-				st.LastError = entry.LastError
+				st.LastError = redactRawURLInText(entry.LastError, srv.URL, redactedURL)
 			}
 		}
 	}
 	return st
+}
+
+func redactRawURLInText(text, rawURL, redactedURL string) string {
+	if text == "" || rawURL == "" || rawURL == redactedURL {
+		return text
+	}
+	return strings.ReplaceAll(text, rawURL, redactedURL)
 }
 
 func resolveOfflineRepoView(global *config.Config, cwd string) *config.MergedConfig {

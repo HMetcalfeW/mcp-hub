@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -168,4 +169,76 @@ func normalizeEndpoint(raw string) string {
 		out += "?" + u.RawQuery
 	}
 	return out
+}
+
+const redactedInvalidURL = "[redacted-invalid-url]"
+
+// redactEndpointURL strips userinfo, query parameters (including bare '?'), and
+// fragments from raw while preserving scheme, host, port, and path.
+// Non-HTTP(S), opaque, hostless, or unparseable URLs return "[redacted-invalid-url]".
+func redactEndpointURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.Host == "" {
+		return redactedInvalidURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return redactedInvalidURL
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+type redactedURLError struct {
+	msg string
+	err error
+}
+
+func (e *redactedURLError) Error() string {
+	return e.msg
+}
+
+func (e *redactedURLError) Unwrap() error {
+	return e.err
+}
+
+// redactErrorURLs scrubs sensitive URL components embedded in err (such as
+// net/http *url.Error wrappers) while preserving error-chain unwrapping.
+func redactErrorURLs(err error, endpoints ...string) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	msg := orig
+
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		msg = replaceEndpointInMessage(msg, urlErr.URL)
+	}
+	for _, ep := range endpoints {
+		if ep != "" {
+			msg = replaceEndpointInMessage(msg, ep)
+		}
+	}
+	if msg == orig {
+		return err
+	}
+	return &redactedURLError{msg: msg, err: err}
+}
+
+func replaceEndpointInMessage(msg, rawURL string) string {
+	redacted := redactEndpointURL(rawURL)
+	if redacted == rawURL {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(redacted))
+	return strings.ReplaceAll(msg, rawURL, redacted)
 }

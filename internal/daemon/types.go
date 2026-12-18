@@ -72,6 +72,22 @@ func (e *VersionMismatchError) Unwrap() error {
 	return ErrVersionMismatch
 }
 
+// APIError represents a non-200 HTTP response from the daemon Unix socket API.
+type APIError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Message    string
+}
+
+// Error preserves the exact legacy format: "<METHOD> <PATH> failed (status <CODE>): <MESSAGE>".
+func (e *APIError) Error() string {
+	if e == nil {
+		return "daemon API error"
+	}
+	return fmt.Sprintf("%s %s failed (status %d): %s", e.Method, e.Path, e.StatusCode, e.Message)
+}
+
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
 	Status        string `json:"status"`

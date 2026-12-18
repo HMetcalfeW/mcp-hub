@@ -1,11 +1,14 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -794,4 +797,178 @@ func TestSyncAllMixedHTTPAuthAndBroken(t *testing.T) {
 
 	assertPIDExited(t, pidStdio)
 	assertPIDExited(t, pidBroken)
+}
+
+func TestSyncErrorScrubsQueryBearingURLs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dial failure redacts query string from report, catalog.json, and logs", func(t *testing.T) {
+		closedTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		closedBase := closedTS.URL
+		closedTS.Close()
+
+		rawURL := closedBase + "/mcp?api_key=supersecret"
+		redactedURL := closedBase + "/mcp"
+
+		var logBuf bytes.Buffer
+		opts := fastPoolOpts()
+		opts.Logger = slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		cfg := config.Default()
+		cfg.Servers["dial_fail"] = config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       rawURL,
+		}
+
+		nextCat, report, err := SyncAll(ctx, cfg, nil, "", t.TempDir(), opts)
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Failed)
+		require.Len(t, report.Servers, 1)
+
+		sr := report.Servers[0]
+		assert.Equal(t, SyncStatusError, sr.Status)
+		assert.NotEmpty(t, sr.Error)
+		assert.Contains(t, sr.Error, redactedURL)
+		assert.NotContains(t, sr.Error, "supersecret")
+		assert.NotContains(t, sr.Error, "api_key")
+
+		entry := nextCat.Servers["dial_fail"]
+		assert.Equal(t, sr.Error, entry.LastError)
+		assert.NotContains(t, logBuf.String(), "supersecret")
+		assert.NotContains(t, logBuf.String(), "api_key")
+
+		catPath := filepath.Join(t.TempDir(), "catalog.json")
+		require.NoError(t, Save(catPath, nextCat))
+		rawCatalog, err := os.ReadFile(catPath)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawCatalog), "supersecret")
+		assert.NotContains(t, string(rawCatalog), "api_key")
+		assert.Contains(t, string(rawCatalog), redactedURL)
+	})
+
+	t.Run("HTTP 500 failure redacts query string from report, catalog.json, and logs", func(t *testing.T) {
+		errTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "upstream failure at http://"+r.Host+r.URL.RequestURI(), http.StatusInternalServerError)
+		}))
+		t.Cleanup(errTS.Close)
+
+		rawURL := errTS.URL + "/mcp?api_key=supersecret"
+
+		var logBuf bytes.Buffer
+		opts := fastPoolOpts()
+		opts.HTTPClient = errTS.Client()
+		opts.Logger = slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		cfg := config.Default()
+		cfg.Servers["http500"] = config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       rawURL,
+		}
+
+		nextCat, report, err := SyncAll(ctx, cfg, nil, "", t.TempDir(), opts)
+		require.NoError(t, err)
+		require.Equal(t, 1, report.Failed)
+		require.Len(t, report.Servers, 1)
+
+		sr := report.Servers[0]
+		assert.Equal(t, SyncStatusError, sr.Status)
+		assert.NotEmpty(t, sr.Error)
+		assert.NotContains(t, sr.Error, "supersecret")
+		assert.NotContains(t, sr.Error, "api_key")
+
+		entry := nextCat.Servers["http500"]
+		assert.Equal(t, sr.Error, entry.LastError)
+		assert.NotContains(t, logBuf.String(), "supersecret")
+		assert.NotContains(t, logBuf.String(), "api_key")
+
+		catPath := filepath.Join(t.TempDir(), "catalog.json")
+		require.NoError(t, Save(catPath, nextCat))
+		rawCatalog, err := os.ReadFile(catPath)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawCatalog), "supersecret")
+		assert.NotContains(t, string(rawCatalog), "api_key")
+	})
+}
+
+func TestScrubSyncError(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		serverURL   string
+		wantExact   string
+		wantContain []string
+		wantExclude []string
+	}{
+		{
+			name:      "nil error returns empty string",
+			err:       nil,
+			serverURL: "https://example.com/mcp?api_key=secret",
+			wantExact: "",
+		},
+		{
+			name:      "plain error without url is unchanged",
+			err:       errors.New("exec: binary not found"),
+			serverURL: "",
+			wantExact: "exec: binary not found",
+		},
+		{
+			name:      "clean url without sensitive parts is unchanged",
+			err:       fmt.Errorf("connect: %w", &url.Error{Op: "Post", URL: "https://example.com/mcp", Err: errors.New("eof")}),
+			serverURL: "https://example.com/mcp",
+			wantExact: `connect: Post "https://example.com/mcp": eof`,
+		},
+		{
+			name: "nested url.Error chain scrubs redirect and original urls",
+			err: fmt.Errorf("connect HTTP upstream remote: %w", &url.Error{
+				Op:  "Post",
+				URL: "https://example.com/mcp?api_key=outersecret",
+				Err: &url.Error{
+					Op:  "Get",
+					URL: "https://redirect.example.com/sse?token=innersecret#frag",
+					Err: errors.New("connection refused"),
+				},
+			}),
+			serverURL:   "https://example.com/mcp?api_key=outersecret",
+			wantContain: []string{`"https://example.com/mcp"`, `"https://redirect.example.com/sse"`, "connection refused"},
+			wantExclude: []string{"outersecret", "innersecret", "api_key", "token=", "#frag"},
+		},
+		{
+			name:        "non-url.Error embedding raw server url is scrubbed",
+			err:         errors.New(`500 from https://example.com/mcp?api_key=supersecret ("https://example.com/mcp?api_key=supersecret")`),
+			serverURL:   "https://example.com/mcp?api_key=supersecret",
+			wantExact:   `500 from https://example.com/mcp ("https://example.com/mcp")`,
+			wantExclude: []string{"supersecret", "api_key"},
+		},
+		{
+			name:        "whitespace-padded server url scrubs both raw and trimmed forms",
+			err:         errors.New("dial failed for https://user:pw@example.com/mcp?tok=leak"),
+			serverURL:   "  https://user:pw@example.com/mcp?tok=leak  ",
+			wantContain: []string{"https://example.com/mcp"},
+			wantExclude: []string{"user", "pw", "leak"},
+		},
+		{
+			name:        "malformed credential-bearing server url scrubs to sentinel",
+			err:         errors.New("bad endpoint https://user:secret@[::1:bad?tok=abc"),
+			serverURL:   "https://user:secret@[::1:bad?tok=abc",
+			wantContain: []string{"[redacted-invalid-url]"},
+			wantExclude: []string{"user", "secret", "abc"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scrubSyncError(tc.err, tc.serverURL)
+			if tc.wantExact != "" || tc.err == nil {
+				assert.Equal(t, tc.wantExact, got)
+			}
+			for _, sub := range tc.wantContain {
+				assert.Contains(t, got, sub)
+			}
+			for _, forbidden := range tc.wantExclude {
+				assert.NotContains(t, got, forbidden)
+			}
+		})
+	}
 }

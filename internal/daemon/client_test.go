@@ -490,3 +490,158 @@ func TestDialMCPErrors(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	})
 }
+
+func TestAPIErrorFormattingAndClientResponses(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Error preserves legacy format and handles nil receiver", func(t *testing.T) {
+		t.Parallel()
+
+		var nilErr *APIError
+		assert.Equal(t, "daemon API error", nilErr.Error())
+
+		apiErr := &APIError{
+			Method:     http.MethodPost,
+			Path:       "/v1/tools/call",
+			StatusCode: http.StatusUnauthorized,
+			Message:    "authentication required",
+		}
+		assert.Equal(t, "POST /v1/tools/call failed (status 401): authentication required", apiErr.Error())
+	})
+
+	t.Run("Client returns typed *APIError for non-200 responses and non-APIError for transport/decode failures", func(t *testing.T) {
+		t.Parallel()
+
+		dir := shortTempDir(t)
+		sock := filepath.Join(dir, "apierr.sock")
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sock)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/tools/call":
+					writeError(w, http.StatusUnauthorized, "run `hub login oa`")
+				case "/v1/sync":
+					writeError(w, http.StatusForbidden, "server untrusted; run `hub trust`")
+				case "/v1/results/missing":
+					writeError(w, http.StatusNotFound, "result not found")
+				case "/v1/servers":
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte("plain backend error"))
+				case "/v1/reload":
+					w.WriteHeader(http.StatusBadGateway)
+				case "/v1/health":
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("{invalid-json"))
+				}
+			}),
+			ReadHeaderTimeout: time.Second,
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		client := NewClient(sock)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		tests := []struct {
+			name       string
+			call       func() error
+			wantMethod string
+			wantPath   string
+			wantStatus int
+			wantMsg    string
+		}{
+			{
+				name: "401 JSON error",
+				call: func() error {
+					_, err := client.CallTool(ctx, ToolCallRequest{ID: "oa__ping"})
+					return err
+				},
+				wantMethod: http.MethodPost,
+				wantPath:   "/v1/tools/call",
+				wantStatus: http.StatusUnauthorized,
+				wantMsg:    "run `hub login oa`",
+			},
+			{
+				name: "403 JSON error",
+				call: func() error {
+					_, err := client.Sync(ctx, SyncRequest{Server: "repo_srv"})
+					return err
+				},
+				wantMethod: http.MethodPost,
+				wantPath:   "/v1/sync",
+				wantStatus: http.StatusForbidden,
+				wantMsg:    "server untrusted; run `hub trust`",
+			},
+			{
+				name: "404 JSON error",
+				call: func() error {
+					_, err := client.GetResult(ctx, "missing", "", 0, 0)
+					return err
+				},
+				wantMethod: http.MethodGet,
+				wantPath:   "/v1/results/missing",
+				wantStatus: http.StatusNotFound,
+				wantMsg:    "result not found",
+			},
+			{
+				name: "500 plain-text error",
+				call: func() error {
+					_, err := client.Servers(ctx, "")
+					return err
+				},
+				wantMethod: http.MethodGet,
+				wantPath:   "/v1/servers",
+				wantStatus: http.StatusInternalServerError,
+				wantMsg:    "plain backend error",
+			},
+			{
+				name: "502 empty body error",
+				call: func() error {
+					_, err := client.Reload(ctx)
+					return err
+				},
+				wantMethod: http.MethodPost,
+				wantPath:   "/v1/reload",
+				wantStatus: http.StatusBadGateway,
+				wantMsg:    "empty error response",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.call()
+				require.Error(t, err)
+
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, tc.wantMethod, apiErr.Method)
+				assert.Equal(t, tc.wantPath, apiErr.Path)
+				assert.Equal(t, tc.wantStatus, apiErr.StatusCode)
+				assert.Equal(t, tc.wantMsg, apiErr.Message)
+				assert.Equal(t,
+					tc.wantMethod+" "+tc.wantPath+" failed (status "+httpStatusCodeString(tc.wantStatus)+"): "+tc.wantMsg,
+					err.Error(),
+				)
+			})
+		}
+
+		// Negative: 200 decode error and transport dial failure are NOT *APIError.
+		_, decodeErr := client.Health(ctx)
+		require.Error(t, decodeErr)
+		var apiErr *APIError
+		assert.NotErrorAs(t, decodeErr, &apiErr)
+
+		_, dialErr := NewClient(filepath.Join(shortTempDir(t), "absent.sock")).Health(ctx)
+		require.Error(t, dialErr)
+		assert.NotErrorAs(t, dialErr, &apiErr)
+	})
+}
+
+func httpStatusCodeString(code int) string {
+	b, _ := json.Marshal(code)
+	return string(b)
+}

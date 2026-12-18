@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1429,4 +1430,120 @@ func TestMetaModeHTTPAuthRequiredSessionResetAndRepoTrust(t *testing.T) {
 	diskCat, err := catalog.Load(config.CatalogPath(cacheDir))
 	require.NoError(t, err)
 	assert.NotContains(t, diskCat.Servers, "repo_ok")
+}
+
+func TestResolveCatalogToolHelpersAndRedactedEntryAuthError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("authRequiredMessageFromEntry redacts raw URL query and userinfo", func(t *testing.T) {
+		t.Parallel()
+
+		rawURL := "https://alice:secretpw@api.example/mcp?token=entry_secret#frag"
+		srvCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       rawURL,
+			Auth:      config.AuthOAuth,
+		}
+		entry := &catalog.ServerEntry{
+			Name:         "oa",
+			AuthRequired: true,
+			LastError:    "upstream rejected " + rawURL + "; run `hub login oa`",
+		}
+
+		msg := authRequiredMessageFromEntry("oa", srvCfg, entry)
+		assert.Contains(t, msg, "https://api.example/mcp")
+		assert.Contains(t, msg, "hub login oa")
+		assert.NotContains(t, msg, "secretpw")
+		assert.NotContains(t, msg, "entry_secret")
+
+		fallbackMsg := authRequiredMessageFromEntry("oa", srvCfg, &catalog.ServerEntry{
+			Name:         "oa",
+			AuthRequired: true,
+			LastError:    "401 from " + rawURL,
+		})
+		assert.Contains(t, fallbackMsg, "https://api.example/mcp")
+		assert.Contains(t, fallbackMsg, "hub login oa")
+		assert.NotContains(t, fallbackMsg, "secretpw")
+		assert.NotContains(t, fallbackMsg, "entry_secret")
+	})
+
+	t.Run("lookupServerForTool enforces profile and trust boundaries", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := config.Default()
+		cfg.Servers["ops_srv"] = config.ServerConfig{
+			Transport: config.TransportStdio,
+			Command:   "/bin/echo",
+			Profiles:  []string{"ops"},
+		}
+		view := effectiveView{
+			cfg:         cfg,
+			trustStatus: config.TrustStatusUntrusted,
+			repoServers: map[string]struct{}{},
+			untrustedServers: map[string]config.ServerConfig{
+				"untrusted_ops": {
+					Transport: config.TransportStdio,
+					Command:   "/bin/echo",
+					Profiles:  []string{"ops"},
+				},
+			},
+		}
+
+		tests := []struct {
+			name       string
+			profile    string
+			rawID      string
+			wantStatus int
+			wantSrv    string
+			wantTool   string
+		}{
+			{
+				name:       "active server matches profile",
+				profile:    "ops",
+				rawID:      "ops_srv__ping",
+				wantStatus: 0,
+				wantSrv:    "ops_srv",
+				wantTool:   "ping",
+			},
+			{
+				name:       "invalid tool ID returns 400",
+				profile:    "ops",
+				rawID:      "not_a_valid_id",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name:       "untrusted server in active profile returns 403",
+				profile:    "ops",
+				rawID:      "untrusted_ops__ping",
+				wantStatus: http.StatusForbidden,
+			},
+			{
+				name:       "untrusted server outside active profile returns 404",
+				profile:    "other",
+				rawID:      "untrusted_ops__ping",
+				wantStatus: http.StatusNotFound,
+			},
+			{
+				name:       "active server outside active profile returns 404",
+				profile:    "other",
+				rawID:      "ops_srv__ping",
+				wantStatus: http.StatusNotFound,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srvName, toolName, _, _, callErr := lookupServerForTool(view, tc.profile, tc.rawID)
+				if tc.wantStatus == 0 {
+					require.Nil(t, callErr)
+					assert.Equal(t, tc.wantSrv, srvName)
+					assert.Equal(t, tc.wantTool, toolName)
+					return
+				}
+				require.NotNil(t, callErr)
+				assert.Equal(t, tc.wantStatus, callErr.status)
+			})
+		}
+	})
 }

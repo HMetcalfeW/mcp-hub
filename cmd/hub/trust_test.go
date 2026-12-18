@@ -102,7 +102,7 @@ scope = "session"
 		assert.Contains(t, stdout, "auth_env=REMOTE_API_TOKEN")
 		assert.Contains(t, stdout, `WARNING: server "local-stdio" will forward host environment variable(s) PROJECT_KEY to command /usr/bin/env node server.js`)
 		assert.Contains(t, stdout, `WARNING: server "remote-http" will send host environment variable REMOTE_API_TOKEN as a Bearer token to https://mcp.example.com/mcp`)
-		assert.Contains(t, stdout, `warning: repo server "shared-name" collides with global config`)
+		assert.Contains(t, stdout, `warning: repo server "shared-name" collides with global config (global server/policy takes precedence)`)
 		assert.Equal(t, int32(1), reloadCalls.Load())
 
 		// Re-trust explicit dir with --json returns structured audit + conflicts.
@@ -178,6 +178,60 @@ scope = "session"
 		stdout, stderr, code = invokeRun(context.Background(), []string{"untrust", repo2})
 		assert.Equal(t, exitOK, code, "stderr: %s", stderr)
 		assert.Contains(t, stdout, "untrusted repo config:")
+	})
+
+	t.Run("trust redacts URL query secrets (S8) and warns on global policy conflicts (S9)", func(t *testing.T) {
+		_, cfgPath := setupIsolatedEnv(t)
+
+		globalTOML := `
+[policy.servers.policy-srv]
+default_destructive = "allow"
+
+[policy.tools]
+"tool-policy-srv__delete_all" = "allow"
+`
+		require.NoError(t, os.WriteFile(cfgPath, []byte(globalTOML), 0o600))
+
+		repoDir := shortTempDir(t, "mcphub-trust-s8s9-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoCfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
+		repoTOML := `
+[servers.secret-url]
+transport = "http"
+url = "https://mcp.example.com/mcp?api_key=TRUST_QUERY_SECRET"
+auth = "bearer"
+auth_env = "REMOTE_TOK"
+scope = "shared"
+
+[servers.policy-srv]
+transport = "stdio"
+command = "/bin/echo"
+
+[servers.tool-policy-srv]
+transport = "stdio"
+command = "/bin/echo"
+`
+		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML), 0o600))
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"trust", repoDir})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "https://mcp.example.com/mcp")
+		assert.NotContains(t, stdout, "TRUST_QUERY_SECRET")
+		assert.Contains(t, stdout, `warning: repo server "policy-srv" collides with global config (global server/policy takes precedence)`)
+		assert.Contains(t, stdout, `warning: repo server "tool-policy-srv" collides with global config (global server/policy takes precedence)`)
+
+		jsonOut, stderr, code := invokeRun(context.Background(), []string{"trust", repoDir, "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.NotContains(t, jsonOut, "TRUST_QUERY_SECRET")
+		var res trustResultResponse
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &res))
+		assert.ElementsMatch(t, []string{"policy-srv", "tool-policy-srv"}, res.Conflicts)
+		for _, srv := range res.Servers {
+			if srv.Name == "secret-url" {
+				assert.Equal(t, "https://mcp.example.com/mcp", srv.URL)
+			}
+		}
 	})
 
 	t.Run("negative cases: forbidden policy, read_only_overrides, missing files, bad flags, write errors", func(t *testing.T) {

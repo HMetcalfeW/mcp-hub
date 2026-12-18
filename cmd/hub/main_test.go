@@ -213,6 +213,34 @@ func TestRunHelpAndUnknown(t *testing.T) {
 			wantEmptyError: true,
 		},
 		{
+			name:           "discover --help",
+			args:           []string{"discover", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub discover",
+			wantEmptyError: true,
+		},
+		{
+			name:           "schema --help",
+			args:           []string{"schema", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub schema",
+			wantEmptyError: true,
+		},
+		{
+			name:           "call --help",
+			args:           []string{"call", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub call",
+			wantEmptyError: true,
+		},
+		{
+			name:           "import --help",
+			args:           []string{"import", "--help"},
+			wantCode:       exitOK,
+			wantStdoutSub:  "Usage: hub import",
+			wantEmptyError: true,
+		},
+		{
 			name:           "login --help",
 			args:           []string{"login", "--help"},
 			wantCode:       exitOK,
@@ -1010,6 +1038,59 @@ func TestRunLs(t *testing.T) {
 		}
 		assert.Equal(t, daemon.StateUntrusted, byName["repo-srv"].State)
 		assert.Contains(t, byName["repo-srv"].LastError, "re-run")
+	})
+
+	t.Run("offline ls redacts query strings from global, untrusted repo HTTP URLs, and cached LastError (S8/R5)", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+		rawGlobalURL := "https://mcp.example.com/mcp?api_key=GLOBAL_LS_SECRET"
+		_, stderr, code := invokeRun(context.Background(), []string{
+			"add", "global-http", "--url", rawGlobalURL,
+		})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		// Seed catalog.json with a raw query-bearing URL in LastError to verify R5 scrubbing.
+		loadedCfg, err := config.Load(cfgPath)
+		require.NoError(t, err)
+		cat := catalog.NewCatalog()
+		cat.Servers["global-http"] = catalog.ServerEntry{
+			Name:             "global-http",
+			StaticConfigHash: catalog.StaticConfigHash(loadedCfg.Servers["global-http"]),
+			SyncedAt:         time.Now().UTC(),
+			AuthRequired:     true,
+			LastError:        "authentication required for " + rawGlobalURL + "; run hub login global-http",
+		}
+		require.NoError(t, catalog.Save(config.CatalogPath(filepath.Join(runtimeDir, "cache")), cat))
+
+		repoDir := shortTempDir(t, "mcphub-ls-redact-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(repoDir, config.RepoConfigFileName),
+			[]byte("[servers.repo-http]\ntransport = \"http\"\nurl = \"https://repo.example.com/mcp?token=REPO_LS_SECRET\"\n"),
+			0o600,
+		))
+		t.Chdir(repoDir)
+
+		tableOut, stderr, code := invokeRun(context.Background(), []string{"ls"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.NotContains(t, tableOut, "GLOBAL_LS_SECRET")
+		assert.NotContains(t, tableOut, "REPO_LS_SECRET")
+		assert.Contains(t, tableOut, "https://mcp.example.com/mcp")
+
+		stdout, stderr, code := invokeRun(context.Background(), []string{"ls", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.NotContains(t, stdout, "GLOBAL_LS_SECRET")
+		assert.NotContains(t, stdout, "REPO_LS_SECRET")
+
+		var resp daemon.ServersResponse
+		require.NoError(t, json.Unmarshal([]byte(stdout), &resp))
+		byName := make(map[string]daemon.ServerStatus, len(resp.Servers))
+		for _, srv := range resp.Servers {
+			byName[srv.Name] = srv
+		}
+		assert.Equal(t, "https://mcp.example.com/mcp", byName["global-http"].URL)
+		assert.Contains(t, byName["global-http"].LastError, "https://mcp.example.com/mcp")
+		assert.NotContains(t, byName["global-http"].LastError, "GLOBAL_LS_SECRET")
+		assert.Equal(t, "https://repo.example.com/mcp", byName["repo-http"].URL)
 	})
 
 	t.Run("offline ls ignores forbidden repo policy without breaking global servers", func(t *testing.T) {

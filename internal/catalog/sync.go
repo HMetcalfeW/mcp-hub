@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -121,20 +124,60 @@ func handleSyncAcquireError(
 	now time.Time,
 	err error,
 ) (ServerEntry, ServerSyncReport) {
+	errMsg := scrubSyncError(err, norm.URL)
 	if errors.Is(err, auth.ErrAuthRequired) {
 		logger.Warn("cold sync requires authentication",
 			"func", "catalog.SyncServer",
 			"server", name,
-			"err", err,
+			"err", errMsg,
 		)
-		return authRequiredSyncResult(name, norm, now, err.Error())
+		return authRequiredSyncResult(name, norm, now, errMsg)
 	}
 	logger.Warn("cold sync failed",
 		"func", "catalog.SyncServer",
 		"server", name,
-		"err", err,
+		"err", errMsg,
 	)
-	return failedSyncResult(name, norm, now, err.Error())
+	return failedSyncResult(name, norm, now, errMsg)
+}
+
+// scrubSyncError redacts userinfo, query parameters, and fragments from any URLs
+// embedded in err (via *url.Error wrappers or raw serverURL references) so
+// secrets in upstream URLs are never persisted to catalog.json or logs.
+func scrubSyncError(err error, serverURL string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	for cur := err; cur != nil; {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) {
+			break
+		}
+		if urlErr.URL != "" {
+			msg = replaceURLInError(msg, urlErr.URL)
+		}
+		cur = urlErr.Err
+	}
+	if serverURL != "" {
+		msg = replaceURLInError(msg, serverURL)
+	}
+	return msg
+}
+
+func replaceURLInError(msg, rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	redacted := config.RedactURL(trimmed)
+	if redacted == "" || redacted == rawURL {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(redacted))
+	msg = strings.ReplaceAll(msg, rawURL, redacted)
+	if trimmed != rawURL && trimmed != redacted {
+		msg = strings.ReplaceAll(msg, strconv.Quote(trimmed), strconv.Quote(redacted))
+		msg = strings.ReplaceAll(msg, trimmed, redacted)
+	}
+	return msg
 }
 
 // SyncAll cold-syncs all configured servers (or a single server when serverFilter

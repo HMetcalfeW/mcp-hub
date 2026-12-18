@@ -208,11 +208,12 @@ func writeLoginConfirmation(w io.Writer, displayName string, res *auth.LoginResu
 	if res.HasRefresh {
 		details = append(details, "refresh=yes")
 	}
+	endpoint := config.RedactURL(res.Endpoint)
 	if len(details) > 0 {
-		_, err := fmt.Fprintf(w, "authenticated server %s (%s; %s)\n", displayName, res.Endpoint, strings.Join(details, ", "))
+		_, err := fmt.Fprintf(w, "authenticated server %s (%s; %s)\n", displayName, endpoint, strings.Join(details, ", "))
 		return err
 	}
-	_, err := fmt.Fprintf(w, "authenticated server %s (%s)\n", displayName, res.Endpoint)
+	_, err := fmt.Fprintf(w, "authenticated server %s (%s)\n", displayName, endpoint)
 	return err
 }
 

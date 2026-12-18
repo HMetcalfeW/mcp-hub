@@ -218,7 +218,7 @@ func buildTrustResultResponse(entry config.TrustEntry, repo *config.RepoConfig, 
 			Scope:     srv.Scope,
 			Command:   srv.Command,
 			Args:      srv.Args,
-			URL:       srv.URL,
+			URL:       config.RedactURL(srv.URL),
 			Auth:      srv.Auth,
 			AuthEnv:   srv.AuthEnv,
 			Env:       srv.Env,
@@ -280,7 +280,7 @@ func writeTrustAudit(w io.Writer, entry config.TrustEntry, repo *config.RepoConf
 	}
 
 	for _, name := range conflicts {
-		if _, err := fmt.Fprintf(w, "warning: repo server %q collides with global config (global server takes precedence)\n", name); err != nil {
+		if _, err := fmt.Fprintf(w, "warning: repo server %q collides with global config (global server/policy takes precedence)\n", name); err != nil {
 			return err
 		}
 	}
@@ -291,7 +291,7 @@ func writeTrustEnvWarnings(w io.Writer, repo *config.RepoConfig) error {
 	for _, name := range repo.SortedServerNames() {
 		srv := repo.Servers[name]
 		if srv.Transport == config.TransportHTTP && srv.AuthEnv != "" {
-			if _, err := fmt.Fprintf(w, "WARNING: server %q will send host environment variable %s as a Bearer token to %s\n", name, srv.AuthEnv, srv.URL); err != nil {
+			if _, err := fmt.Fprintf(w, "WARNING: server %q will send host environment variable %s as a Bearer token to %s\n", name, srv.AuthEnv, config.RedactURL(srv.URL)); err != nil {
 				return err
 			}
 		}
@@ -324,7 +324,7 @@ func formatServerAuditLine(name string, srv config.ServerConfig) string {
 		meta = append(meta, "tags="+strings.Join(srv.Tags, ","))
 	}
 
-	target := srv.URL
+	target := config.RedactURL(srv.URL)
 	if srv.Transport != config.TransportHTTP {
 		parts := make([]string, 0, 1+len(srv.Args))
 		parts = append(parts, srv.Command)

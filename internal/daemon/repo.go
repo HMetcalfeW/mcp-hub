@@ -12,7 +12,6 @@ import (
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -144,24 +143,18 @@ func (d *Daemon) poolOptsForView(view effectiveView) pool.Options {
 	repoPath := view.repoPath
 	repoServers := view.repoServers
 	opts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
-		storeKey := spec.Name
-		if !isRepoPoolKey(storeKey) {
-			if _, isRepo := repoServers[storeKey]; isRepo {
-				storeKey = TokenStoreKey(repoPath, storeKey)
+		if !isRepoPoolKey(spec.Name) {
+			if _, isRepo := repoServers[spec.Name]; isRepo {
+				spec.Name = TokenStoreKey(repoPath, spec.Name)
 			}
 		}
+		if isRepoPoolKey(spec.Name) {
+			d.recordOAuthRepoPath(spec.Name, repoPath)
+		}
 		if baseFactory != nil {
-			spec.Name = storeKey
 			return baseFactory(spec)
 		}
-		return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-			Server:     logicalServerName(storeKey),
-			TokenKey:   storeKey,
-			Endpoint:   spec.URL,
-			Store:      d.tokenStore,
-			HTTPClient: opts.HTTPClient,
-			Logger:     opts.Logger,
-		})
+		return d.oauthHandlerForSpec(spec)
 	}
 	return opts
 }
@@ -292,10 +285,8 @@ func (d *Daemon) activeTrustedRepoServer(repo *config.RepoConfig, serverName str
 	if repo == nil {
 		return config.ServerConfig{}, false
 	}
-	if global := d.configSnapshot(); global != nil {
-		if _, shadowed := global.Servers[serverName]; shadowed {
-			return config.ServerConfig{}, false
-		}
+	if d.configSnapshot().ShadowsRepoServer(serverName) {
+		return config.ServerConfig{}, false
 	}
 	srvCfg, ok := repo.Servers[serverName]
 	if !ok {
@@ -469,6 +460,11 @@ func (d *Daemon) collectKnownRepoPaths(trackedByRepo map[string][]trackedRepoSer
 		seen[repoPath] = struct{}{}
 	}
 	d.catMu.RUnlock()
+	d.oauthMu.Lock()
+	for _, repoPath := range d.oauthRepoPaths {
+		seen[repoPath] = struct{}{}
+	}
+	d.oauthMu.Unlock()
 
 	return slices.Sorted(maps.Keys(seen))
 }
@@ -533,16 +529,24 @@ func (d *Daemon) pruneRepoCatalog(repoPath string, activeRepo map[string]config.
 	d.repoCats[repoPath] = next
 }
 
+func repoPoolKeyPrefix(repoPath string) string {
+	trimmedRepo := strings.TrimSpace(repoPath)
+	if trimmedRepo == "" {
+		return ""
+	}
+	return repoKeyPrefix + shortSHA256(trimmedRepo) + ":"
+}
+
 // TokenStoreKey returns the OAuth token store key for a server.
 // Global servers (empty repoPath) use serverName directly; repo-local servers
 // are scoped by canonical repoPath hash to match internal pool keys and prevent
 // cross-repo OAuth token collisions.
 func TokenStoreKey(repoPath, serverName string) string {
-	trimmedRepo := strings.TrimSpace(repoPath)
-	if trimmedRepo == "" {
+	prefix := repoPoolKeyPrefix(repoPath)
+	if prefix == "" {
 		return serverName
 	}
-	return repoKeyPrefix + shortSHA256(trimmedRepo) + ":" + serverName
+	return prefix + serverName
 }
 
 func poolServerKey(view effectiveView, serverName string) string {

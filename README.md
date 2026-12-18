@@ -96,6 +96,29 @@ hub sync
 hub sync linear
 hub sync --json
 
+# Search indexed tools or list server catalog status (auto-starts daemon if needed)
+hub discover "list pull requests"
+hub discover --server github --limit 10
+hub discover --server '*'
+hub discover search issues --profile work --json
+
+# Inspect full JSON schema, annotations, and definition hash for a tool
+hub schema github__list_pull_requests
+hub schema github.list_pull_requests --json
+
+# Invoke an upstream tool directly or slice a cached oversized result
+hub call github__list_pull_requests --arg owner=acme --arg repo=app --arg limit=5
+hub call docs__search --args '{"query":"auth","filters":{"active":true}}'
+hub call docs__search --args-file payload.json --arg limit=10
+cat payload.json | hub call docs__search --args-file - --json
+hub call --result-id res_abc123 --select '.items[0:5]'
+hub call --result-id res_abc123 --offset 16384 --max-bytes 8192
+
+# Import MCP server definitions from Claude Code, Cursor, or Codex (strips inline secrets)
+hub import --dry-run
+hub import --from claude,cursor,codex
+hub import --file ./path/to/mcp.json --json
+
 # List servers (queries running daemon for current cwd, or reads global + repo config offline)
 hub ls
 hub ls --profile ops
@@ -118,6 +141,10 @@ hub version --json
 ```
 
 `hub sync` reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, highlights unauthenticated servers under `AUTH REQUIRED` (`run: hub login <server>` or Bearer env guidance), and prints copy-pasteable TOML snippets for candidate read-only tools. If any synced server fails or requires authentication, healthy servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
+
+`hub discover`, `hub schema`, and `hub call` talk to the local Unix-socket daemon (auto-starting it when needed) and support `--profile` and `--json`. `hub call` overlays repeatable `--arg key=value` flags (JSON-parsed with quoted-string fallback) on top of `--args` or `--args-file` (`-` for stdin), writes overflow/truncation hints to `stderr` so `stdout` stays pipe-clean, and exits `1` on HTTP errors (`401`/`403`) or upstream `is_error: true`.
+
+`hub import` scans user-owned Claude Code (`~/.claude.json`), Cursor (`~/.cursor/mcp.json`), and Codex (`~/.codex/config.toml`) configs by default, or an explicit `--file` (such as `hub import --file .mcp.json` for a local project file). Repo-controlled project files are never auto-imported on default scan so untrusted repositories cannot inject servers into global `config.toml`. It skips existing server names, self-referential `hub stdio` entries, and stdio commands with inline credential arguments, and never copies or echoes plaintext secrets: inline `env` maps become variable-name allowlists, inline Bearer tokens become suggested `auth_env` variable names, custom secret headers are omitted, and query parameters are stripped from imported URLs.
 
 ## Remote HTTP/SSE Upstreams & Authentication
 
@@ -250,12 +277,46 @@ Point your MCP client (e.g., Claude Code, Cursor, or Codex) at `hub stdio --mode
 
 Pass `--profile <name>` in `args` to expose profile-specific servers for a particular workspace or workflow.
 
+## TypeScript & Python SDKs
+
+Zero-dependency local clients talk directly to the running daemon over `$RUNTIME_DIR/api.sock`:
+
+### TypeScript / Node.js (`sdk/ts`, `@mcp-hub/client`)
+
+```ts
+import { connectHub, HubError } from "./sdk/ts/index.mjs";
+
+const hub = await connectHub({ cwd: process.cwd() });
+const found = await hub.discover({ query: "list issues", limit: 5 });
+const res = await hub.call({ id: "linear__list_issues", args: { limit: 5 } });
+if (res.result_id) {
+  const slice = await hub.getResult(res.result_id, { select: ".items[0:3]" });
+  console.log(slice.content);
+}
+```
+
+### Python 3.10+ (`sdk/py`, `mcp_hub`)
+
+```python
+from mcp_hub import HubError, connect_hub
+
+with connect_hub(cwd=".") as hub:
+    found = hub.discover(query="list issues", limit=5)
+    res = hub.call("linear__list_issues", {"limit": 5})
+    if res.get("result_id"):
+        sliced = hub.get_result(res["result_id"], select=".items[0:3]")
+        print(sliced["content"])
+```
+
+Both SDKs raise `HubError` on non-200 daemon responses with `authRequired`/`auth_required` (`401`) and `policyDenied`/`policy_denied` (`403`) helpers.
+
 ## Development
 
 ```bash
-make fmt    # Format Go source files with gofmt and goimports via golangci-lint
-make lint   # Verify go.mod/go.sum tidiness and run golangci-lint
-make test   # Run all tests with -race and enforce >= 85.0% total coverage
-make build  # Build bin/hub and all packages
-make clean  # Remove bin/ and coverage.out
+make fmt      # Format Go source files with gofmt and goimports via golangci-lint
+make lint     # Verify go.mod/go.sum tidiness and run golangci-lint
+make test     # Run all tests with -race and enforce >= 85.0% total coverage
+make build    # Build bin/hub and all packages
+make test-sdk # Run TypeScript and Python SDK tests against bin/hub
+make clean    # Remove bin/ and coverage.out
 ```

@@ -4,7 +4,7 @@
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: help build fmt lint test clean
+.PHONY: help build fmt lint test test-sdk clean
 
 help: ## List the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' Makefile
@@ -27,6 +27,13 @@ test: ## Run all tests with race detector and fail under 85.0% total coverage
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%", "", $$3); print $$3}'); \
 	echo "total coverage: $$total%"; \
 	awk -v t="$$total" 'BEGIN {exit !(t + 0 >= 85.0)}' || { echo "coverage $$total% is below 85.0%" >&2; exit 1; }
+
+test-sdk: build ## Run TypeScript and Python SDK tests against bin/hub
+	@command -v node >/dev/null 2>&1 || { echo "missing tool: node; install: brew install node" >&2; exit 1; }
+	@command -v npm >/dev/null 2>&1 || { echo "missing tool: npm; install: brew install node" >&2; exit 1; }
+	@command -v python3 >/dev/null 2>&1 || { echo "missing tool: python3; install: brew install python" >&2; exit 1; }
+	HUB_BIN="$(CURDIR)/bin/hub" npm --prefix sdk/ts test
+	HUB_BIN="$(CURDIR)/bin/hub" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(CURDIR)/sdk/py" python3 -m unittest discover -s sdk/py/tests -v
 
 clean: ## Remove build artifacts and coverage files
 	rm -rf bin coverage.out

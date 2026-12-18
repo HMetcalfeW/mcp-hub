@@ -62,7 +62,7 @@ func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeSyncError(w, ctxErr)
 		return
 	}
-	sanitizeSyncRepoErrors(view, nextCat, report)
+	sanitizeSyncErrors(view, nextCat, report)
 
 	if err := d.applySyncResult(r.Context(), view, serverFilter, nextCat, report); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -107,34 +107,61 @@ func (d *Daemon) applySyncResult(
 	}
 
 	latestGlobal := d.configSnapshot()
+	mergedGlobal := d.cloneGlobalCatalogForSync(latestGlobal, serverFilter)
+	mergedRepo := d.cloneRepoCatalogForSync(view.repoPath)
+	globalCommitted, repoCommitted := d.mergeSyncedCatalogEntries(
+		view, latestGlobal, mergedGlobal, mergedRepo, syncedCat, report,
+	)
+
+	if serverFilter == "" || len(globalCommitted) > 0 {
+		if err := d.commitGlobalSyncCatalog(mergedGlobal); err != nil {
+			return err
+		}
+	}
+	if len(repoCommitted) > 0 && view.repoPath != "" {
+		d.commitRepoSyncCatalog(view, mergedRepo, repoCommitted)
+	}
+
+	d.applySyncReportErrors(view, globalCommitted)
+	d.applySyncReportErrors(view, repoCommitted)
+	return nil
+}
+
+func (d *Daemon) cloneGlobalCatalogForSync(latestGlobal *config.Config, serverFilter string) *catalog.Catalog {
 	mergedGlobal := d.catalogSnapshot().Clone()
 	if mergedGlobal == nil {
 		mergedGlobal = catalog.NewCatalog()
 	}
-	if serverFilter == "" {
-		for name := range mergedGlobal.Servers {
-			if _, ok := latestGlobal.Servers[name]; !ok {
-				delete(mergedGlobal.Servers, name)
-			}
+	if serverFilter != "" {
+		return mergedGlobal
+	}
+	for name := range mergedGlobal.Servers {
+		if _, ok := latestGlobal.Servers[name]; !ok {
+			delete(mergedGlobal.Servers, name)
 		}
 	}
+	return mergedGlobal
+}
 
-	var (
-		globalCommitted []catalog.ServerSyncReport
-		repoCommitted   []catalog.ServerSyncReport
-		mergedRepo      *catalog.Catalog
-	)
-	if view.repoPath != "" {
-		d.catMu.RLock()
-		if existingRepo := d.repoCats[view.repoPath]; existingRepo != nil {
-			mergedRepo = existingRepo.Clone()
-		}
-		d.catMu.RUnlock()
-		if mergedRepo == nil {
-			mergedRepo = catalog.NewCatalog()
-		}
+func (d *Daemon) cloneRepoCatalogForSync(repoPath string) *catalog.Catalog {
+	if repoPath == "" {
+		return nil
 	}
+	d.catMu.RLock()
+	existingRepo := d.repoCats[repoPath]
+	d.catMu.RUnlock()
+	if existingRepo != nil {
+		return existingRepo.Clone()
+	}
+	return catalog.NewCatalog()
+}
 
+func (d *Daemon) mergeSyncedCatalogEntries(
+	view effectiveView,
+	latestGlobal *config.Config,
+	mergedGlobal, mergedRepo, syncedCat *catalog.Catalog,
+	report *catalog.SyncReport,
+) (globalCommitted, repoCommitted []catalog.ServerSyncReport) {
 	for _, srvRep := range report.Servers {
 		entry, ok := syncedCat.Servers[srvRep.Server]
 		if !ok {
@@ -151,7 +178,7 @@ func (d *Daemon) applySyncResult(
 		latestSrv, exists := latestGlobal.Servers[srvRep.Server]
 		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
 			d.logger.Debug("skipping stale sync entry after concurrent config reload",
-				"func", "daemon.applySyncResult",
+				"func", "daemon.mergeSyncedCatalogEntries",
 				"server", srvRep.Server,
 			)
 			continue
@@ -159,32 +186,34 @@ func (d *Daemon) applySyncResult(
 		mergedGlobal.Servers[srvRep.Server] = entry
 		globalCommitted = append(globalCommitted, srvRep)
 	}
+	return globalCommitted, repoCommitted
+}
 
-	saveGlobal := serverFilter == "" || len(globalCommitted) > 0
-	if saveGlobal {
-		if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
-			return err
-		}
-		d.catMu.Lock()
-		d.cat = mergedGlobal
-		d.catMu.Unlock()
+func (d *Daemon) commitGlobalSyncCatalog(mergedGlobal *catalog.Catalog) error {
+	if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
+		return err
 	}
-
-	if len(repoCommitted) > 0 && view.repoPath != "" {
-		d.catMu.Lock()
-		d.repoCats[view.repoPath] = mergedRepo
-		d.catMu.Unlock()
-		for _, srvRep := range repoCommitted {
-			if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
-				poolKey := poolServerKey(view, srvRep.Server)
-				d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-			}
-		}
-	}
-
-	d.applySyncReportErrors(view, globalCommitted)
-	d.applySyncReportErrors(view, repoCommitted)
+	d.catMu.Lock()
+	d.cat = mergedGlobal
+	d.catMu.Unlock()
 	return nil
+}
+
+func (d *Daemon) commitRepoSyncCatalog(
+	view effectiveView,
+	mergedRepo *catalog.Catalog,
+	repoCommitted []catalog.ServerSyncReport,
+) {
+	d.catMu.Lock()
+	d.repoCats[view.repoPath] = mergedRepo
+	d.catMu.Unlock()
+
+	for _, srvRep := range repoCommitted {
+		if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
+			poolKey := poolServerKey(view, srvRep.Server)
+			d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+		}
+	}
 }
 
 func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.ServerSyncReport) {
@@ -201,16 +230,27 @@ func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.S
 	}
 }
 
-func sanitizeSyncRepoErrors(view effectiveView, syncedCat *catalog.Catalog, report *catalog.SyncReport) {
-	if report == nil || len(view.repoServers) == 0 || view.repoPath == "" {
+func sanitizeSyncErrors(view effectiveView, syncedCat *catalog.Catalog, report *catalog.SyncReport) {
+	if report == nil {
 		return
 	}
 	for i := range report.Servers {
 		srvRep := &report.Servers[i]
-		if srvRep.Error == "" || !view.isRepoServer(srvRep.Server) {
+		if srvRep.Error == "" {
 			continue
 		}
-		clean := sanitizeRepoKeyMessage(srvRep.Error, poolServerKey(view, srvRep.Server), srvRep.Server)
+		clean := srvRep.Error
+		if view.isRepoServer(srvRep.Server) && view.repoPath != "" {
+			clean = sanitizeRepoKeyMessage(clean, poolServerKey(view, srvRep.Server), srvRep.Server)
+		}
+		if view.cfg != nil {
+			if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok && srvCfg.URL != "" {
+				clean = redactServerErrorText(clean, srvCfg.URL)
+			}
+		}
+		if clean == srvRep.Error {
+			continue
+		}
 		srvRep.Error = clean
 		if syncedCat != nil {
 			if entry, ok := syncedCat.Servers[srvRep.Server]; ok {
@@ -519,8 +559,12 @@ func (d *Daemon) runLazyServerSync(
 		return
 	}
 	isAuthErr := report.Status == catalog.SyncStatusAuthRequired
-	if report.Error != "" && view.isRepoServer(serverName) {
-		clean := sanitizeRepoKeyMessage(report.Error, poolKey, serverName)
+	if report.Error != "" {
+		clean := report.Error
+		if view.isRepoServer(serverName) {
+			clean = sanitizeRepoKeyMessage(clean, poolKey, serverName)
+		}
+		clean = redactServerErrorText(clean, srvCfg.URL)
 		report.Error = clean
 		entry.LastError = clean
 	}

@@ -82,6 +82,12 @@ func (o *httpStatusObserver) recordPostStatus(statusCode int) {
 	o.mu.Unlock()
 }
 
+func (o *httpStatusObserver) resetStreamableUnsupported() {
+	o.mu.Lock()
+	o.sawStreamableUnsupported = false
+	o.mu.Unlock()
+}
+
 func (o *httpStatusObserver) ShouldFallbackToSSE() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -132,6 +138,9 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
+		if rt.observer.isConnecting() {
+			rt.observer.resetStreamableUnsupported()
+		}
 		if isAuthError(err) {
 			rt.observer.recordAuthError(err)
 		}
@@ -281,7 +290,7 @@ func connectHTTPSession(
 	defer cancelConnect()
 
 	rawOAuth := buildOAuthHandler(spec, opts)
-	closeOAuthIdle := oauthCloseIdle(rawOAuth)
+	closeOAuthIdle := oauthCloseIdleFunc(rawOAuth)
 	succeeded := false
 	defer func() {
 		if !succeeded && closeOAuthIdle != nil {
@@ -295,14 +304,8 @@ func connectHTTPSession(
 		succeeded = true
 		return res, nil
 	}
-	if authErr := resolveAuthError(observer.AuthErr(), err); authErr != nil {
-		return nil, authErr
-	}
-	if connectCtx.Err() != nil {
-		return nil, fmt.Errorf("connect HTTP upstream %s: %w", spec.Name, err)
-	}
-	if !observer.ShouldFallbackToSSE() {
-		return nil, fmt.Errorf("connect HTTP upstream %s: %w", spec.Name, err)
+	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.Name, observer, err); nonFallbackErr != nil {
+		return nil, nonFallbackErr
 	}
 
 	opts.logger.Info("streamable HTTP unsupported; falling back to legacy SSE transport",
@@ -319,6 +322,21 @@ func connectHTTPSession(
 	return res, nil
 }
 
+func streamableFailureWithoutFallback(
+	connectCtx context.Context,
+	serverName string,
+	observer *httpStatusObserver,
+	err error,
+) error {
+	if authErr := resolveAuthError(observer.AuthErr(), err); authErr != nil {
+		return authErr
+	}
+	if connectCtx.Err() != nil || !observer.ShouldFallbackToSSE() {
+		return fmt.Errorf("connect HTTP upstream %s: %w", serverName, err)
+	}
+	return nil
+}
+
 func connectStreamableHTTP(
 	connectCtx context.Context,
 	spec UpstreamSpec,
@@ -330,7 +348,7 @@ func connectStreamableHTTP(
 	defer cancelProbe()
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
-	baseRT, closeIdle := cloneBaseTransport(opts.httpClient)
+	baseRT, baseCloseIdle := cloneBaseTransport(opts.httpClient)
 
 	innerRT := baseRT
 	var oauthHandler mcpauth.OAuthHandler
@@ -367,15 +385,15 @@ func connectStreamableHTTP(
 	client := newMCPClient(opts, tracker)
 	session, err := client.Connect(probeCtx, transport, nil)
 	if err != nil {
-		if closeIdle != nil {
-			closeIdle()
+		if baseCloseIdle != nil {
+			baseCloseIdle()
 		}
 		return nil, observer, err
 	}
 	return &httpConnectResult{
 		session:   session,
 		observer:  observer,
-		closeIdle: closeIdle,
+		closeIdle: baseCloseIdle,
 	}, observer, nil
 }
 
@@ -390,7 +408,7 @@ func connectLegacySSE(
 	defer cancelSSE()
 
 	sseObserver := newHTTPStatusObserver(spec, cancelSSE)
-	baseRT, closeIdle := cloneBaseTransport(opts.httpClient)
+	baseRT, baseCloseIdle := cloneBaseTransport(opts.httpClient)
 
 	innerRT := baseRT
 	switch spec.Auth {
@@ -426,8 +444,8 @@ func connectLegacySSE(
 		ProtocolVersion: LegacyProtocolVersion,
 	})
 	if err != nil {
-		if closeIdle != nil {
-			closeIdle()
+		if baseCloseIdle != nil {
+			baseCloseIdle()
 		}
 		if authErr := resolveAuthError(sseObserver.AuthErr(), err); authErr != nil {
 			return nil, authErr
@@ -437,7 +455,7 @@ func connectLegacySSE(
 	return &httpConnectResult{
 		session:   session,
 		observer:  sseObserver,
-		closeIdle: closeIdle,
+		closeIdle: baseCloseIdle,
 	}, nil
 }
 
@@ -457,23 +475,29 @@ func buildOAuthHandler(spec UpstreamSpec, opts resolvedOptions) mcpauth.OAuthHan
 	})
 }
 
-func oauthCloseIdle(handler mcpauth.OAuthHandler) func() {
-	if closer, ok := handler.(idleConnectionCloser); ok {
-		return closer.CloseIdleConnections
+func oauthCloseIdleFunc(h mcpauth.OAuthHandler) func() {
+	if c, ok := h.(idleConnectionCloser); ok && c != nil {
+		return c.CloseIdleConnections
 	}
 	return nil
 }
 
-func chainCloseIdle(first, second func()) func() {
-	switch {
-	case first == nil:
-		return second
-	case second == nil:
-		return first
-	default:
-		return func() {
-			first()
-			second()
+func chainCloseIdle(fns ...func()) func() {
+	active := make([]func(), 0, len(fns))
+	for _, fn := range fns {
+		if fn != nil {
+			active = append(active, fn)
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	if len(active) == 1 {
+		return active[0]
+	}
+	return func() {
+		for _, fn := range active {
+			fn()
 		}
 	}
 }

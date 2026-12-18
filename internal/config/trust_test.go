@@ -883,3 +883,168 @@ url = "http://localhost:9000/mcp"
 		assert.Equal(t, TrustStatusTrusted, stillStatus)
 	})
 }
+
+func TestConfigShadowsRepoServer(t *testing.T) {
+	cfg := Default()
+	require.NoError(t, cfg.AddServer("global-srv", ServerConfig{Command: "global-bin"}))
+	cfg.Policy.Servers = map[string]ServerPolicy{
+		"policy-srv": {DefaultWrite: PolicyAllow},
+		"":           {DefaultWrite: PolicyDeny},
+	}
+	cfg.Policy.Tools = map[string]string{
+		"foo__bar":           PolicyAllow,
+		"policy-tool__write": PolicyAllow,
+		"orphan-no-delim":    PolicyDeny,
+		"__missing-server":   PolicyDeny,
+	}
+
+	tests := []struct {
+		name   string
+		cfg    *Config
+		server string
+		want   bool
+	}{
+		{
+			name:   "nil config never shadows",
+			cfg:    nil,
+			server: "global-srv",
+			want:   false,
+		},
+		{
+			name:   "empty server name never shadows",
+			cfg:    cfg,
+			server: "",
+			want:   false,
+		},
+		{
+			name:   "unshadowed server name returns false",
+			cfg:    cfg,
+			server: "clean-repo",
+			want:   false,
+		},
+		{
+			name:   "global server definition shadows matching name",
+			cfg:    cfg,
+			server: "global-srv",
+			want:   true,
+		},
+		{
+			name:   "global policy.servers rule shadows absent server",
+			cfg:    cfg,
+			server: "policy-srv",
+			want:   true,
+		},
+		{
+			name:   "global policy.tools prefix shadows absent server",
+			cfg:    cfg,
+			server: "foo",
+			want:   true,
+		},
+		{
+			name:   "global policy.tools second entry shadows server",
+			cfg:    cfg,
+			server: "policy-tool",
+			want:   true,
+		},
+		{
+			name:   "policy.tools foo__bar does not shadow shorter prefix fo",
+			cfg:    cfg,
+			server: "fo",
+			want:   false,
+		},
+		{
+			name:   "policy.tools foo__bar does not shadow extended prefix foo2",
+			cfg:    cfg,
+			server: "foo2",
+			want:   false,
+		},
+		{
+			name:   "policy.tools foo__bar does not shadow tool suffix bar",
+			cfg:    cfg,
+			server: "bar",
+			want:   false,
+		},
+		{
+			name:   "policy.tools foo__bar does not shadow full key",
+			cfg:    cfg,
+			server: "foo__bar",
+			want:   false,
+		},
+		{
+			name:   "malformed policy.tools key without delimiter does not shadow",
+			cfg:    cfg,
+			server: "orphan-no-delim",
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.cfg.ShadowsRepoServer(tc.server))
+
+			// Verify collectShadowedRepoServers maintains exact parity with ShadowsRepoServer.
+			shadowed := collectShadowedRepoServers(tc.cfg)
+			_, inSet := shadowed[tc.server]
+			assert.Equal(t, tc.want, inSet)
+		})
+	}
+}
+
+func TestMergeRepoConfigPolicyShadowing(t *testing.T) {
+	global := Default()
+	require.NoError(t, global.AddServer("global-srv", ServerConfig{Command: "global-bin"}))
+	global.Policy.Servers = map[string]ServerPolicy{
+		"policy-srv": {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAllow},
+	}
+	global.Policy.Tools = map[string]string{
+		"policy-tool-srv__delete_all": PolicyAllow,
+		"foo__bar":                    PolicyAllow,
+	}
+
+	repo := &RepoConfig{
+		Path:   "/repo/.mcp-hub.toml",
+		SHA256: testHashLower,
+		Servers: map[string]ServerConfig{
+			"global-srv":      {Command: "repo-global-shadow"},
+			"policy-srv":      {Command: "repo-policy-srv-shadow"},
+			"policy-tool-srv": {Command: "repo-policy-tool-shadow"},
+			"fo":              {Command: "repo-fo"},
+			"foo2":            {Command: "repo-foo2"},
+			"clean-repo":      {Command: "repo-clean"},
+		},
+	}
+
+	wantConflicted := []string{"global-srv", "policy-srv", "policy-tool-srv"}
+	wantAllowed := []string{"clean-repo", "fo", "foo2"}
+
+	for _, status := range []TrustStatus{TrustStatusTrusted, TrustStatusUntrusted, TrustStatusChanged} {
+		t.Run("status "+string(status), func(t *testing.T) {
+			merged := MergeRepoConfig(global, repo, status)
+			require.NotNil(t, merged)
+
+			assert.Equal(t, wantConflicted, merged.ConflictedServers)
+			assert.Equal(t, "global-bin", merged.Config.Servers["global-srv"].Command)
+			assert.NotContains(t, merged.Config.Servers, "policy-srv")
+			assert.NotContains(t, merged.Config.Servers, "policy-tool-srv")
+			for _, blocked := range wantConflicted {
+				assert.NotContains(t, merged.RepoServers, blocked)
+				assert.NotContains(t, merged.UntrustedServers, blocked)
+			}
+
+			if status == TrustStatusTrusted {
+				assert.Equal(t, wantAllowed, merged.RepoServers)
+				assert.Empty(t, merged.UntrustedServers)
+				for _, name := range wantAllowed {
+					assert.Contains(t, merged.Config.Servers, name)
+				}
+				return
+			}
+
+			assert.Empty(t, merged.RepoServers)
+			for _, name := range wantAllowed {
+				assert.NotContains(t, merged.Config.Servers, name)
+				assert.Contains(t, merged.UntrustedServers, name)
+			}
+		})
+	}
+}

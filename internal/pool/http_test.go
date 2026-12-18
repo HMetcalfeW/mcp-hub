@@ -1463,12 +1463,12 @@ func TestPoolHTTPTransportCloseIdleConnections(t *testing.T) {
 }
 
 func TestPoolHTTPOAuthCloseIdleInMemory(t *testing.T) {
-	t.Run("oauthCloseIdle and chainCloseIdle helpers", func(t *testing.T) {
-		assert.Nil(t, oauthCloseIdle(nil))
-		assert.Nil(t, oauthCloseIdle(&staticOAuthHandler{token: "tok"}))
+	t.Run("oauthCloseIdleFunc and chainCloseIdle helpers", func(t *testing.T) {
+		assert.Nil(t, oauthCloseIdleFunc(nil))
+		assert.Nil(t, oauthCloseIdleFunc(&staticOAuthHandler{token: "tok"}))
 
 		spy := &spyClosingOAuthHandler{staticOAuthHandler: staticOAuthHandler{token: "tok"}}
-		fn := oauthCloseIdle(spy)
+		fn := oauthCloseIdleFunc(spy)
 		require.NotNil(t, fn)
 		fn()
 		assert.Equal(t, int32(1), spy.closeIdleCalls.Load())
@@ -1477,7 +1477,7 @@ func TestPoolHTTPOAuthCloseIdleInMemory(t *testing.T) {
 			Server:   "srv",
 			Endpoint: "https://example.com/mcp",
 		})
-		require.NotNil(t, oauthCloseIdle(daemonHandler))
+		require.NotNil(t, oauthCloseIdleFunc(daemonHandler))
 
 		assert.Nil(t, chainCloseIdle(nil, nil))
 
@@ -1700,4 +1700,523 @@ type spyClosingOAuthHandler struct {
 
 func (h *spyClosingOAuthHandler) CloseIdleConnections() {
 	h.closeIdleCalls.Add(1)
+}
+
+type countingOAuthHandler struct {
+	token     string
+	closeIdle atomic.Int32
+}
+
+func (h *countingOAuthHandler) TokenSource(context.Context) (oauth2.TokenSource, error) {
+	return oauth2.StaticTokenSource(&oauth2.Token{
+		AccessToken: h.token,
+		TokenType:   "Bearer",
+	}), nil
+}
+
+func (h *countingOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp *http.Response) error {
+	if resp != nil && resp.Body != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	return auth.NewAuthRequiredError("oauth-test", "", "run `hub login oauth-test`", "upstream server returned HTTP 401 Unauthorized")
+}
+
+func (h *countingOAuthHandler) CloseIdleConnections() {
+	h.closeIdle.Add(1)
+}
+
+func TestCloseIdleHelpers(t *testing.T) {
+	t.Run("oauthCloseIdleFunc", func(t *testing.T) {
+		closer := &countingOAuthHandler{token: "tok"}
+		tests := []struct {
+			name    string
+			handler mcpauth.OAuthHandler
+			wantNil bool
+		}{
+			{name: "nil handler returns nil", handler: nil, wantNil: true},
+			{name: "non-closer handler returns nil", handler: &staticOAuthHandler{token: "tok"}, wantNil: true},
+			{name: "closer handler returns bound CloseIdleConnections", handler: closer, wantNil: false},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				fn := oauthCloseIdleFunc(tc.handler)
+				if tc.wantNil {
+					assert.Nil(t, fn)
+					return
+				}
+				require.NotNil(t, fn)
+				fn()
+				assert.Equal(t, int32(1), closer.closeIdle.Load())
+			})
+		}
+	})
+
+	t.Run("chainCloseIdle", func(t *testing.T) {
+		assert.Nil(t, chainCloseIdle())
+		assert.Nil(t, chainCloseIdle(nil, nil))
+
+		var order []string
+		chained := chainCloseIdle(
+			nil,
+			func() { order = append(order, "base") },
+			nil,
+			func() { order = append(order, "oauth") },
+		)
+		require.NotNil(t, chained)
+		chained()
+		assert.Equal(t, []string{"base", "oauth"}, order)
+	})
+}
+
+func TestPoolHTTPOAuthCloseIdleConnections(t *testing.T) {
+	const bearerToken = "counting-oauth-token"
+
+	newFactoryPool := func(t *testing.T, handler mcpauth.OAuthHandler, connectTimeout time.Duration) *Pool {
+		t.Helper()
+		return newTestPool(t, Options{
+			ConnectTimeout: connectTimeout,
+			OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
+				return handler
+			},
+		})
+	}
+
+	t.Run("streamable connect success closes OAuth idle connections once on Upstream.Close", func(t *testing.T) {
+		mcpSrv := newTestHTTPMCPServer(nil)
+		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+			Stateless: true,
+		})
+		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+bearerToken {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			streamHandler.ServeHTTP(w, r)
+		}))
+
+		oauthHandler := &countingOAuthHandler{token: bearerToken}
+		p := newFactoryPool(t, oauthHandler, 0)
+
+		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "oauth-close-stream",
+			Transport: TransportHTTP,
+			URL:       ts.URL,
+			Auth:      AuthOAuth,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), oauthHandler.closeIdle.Load(), "must not close OAuth idle connections while upstream is active")
+
+		_, err = u.CallTool(context.Background(), "ping_tool", nil)
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), oauthHandler.closeIdle.Load())
+
+		require.NoError(t, u.Close())
+		require.NoError(t, u.Close())
+		assert.Equal(t, int32(1), oauthHandler.closeIdle.Load(), "Upstream.Close must close OAuth idle connections once idempotently")
+	})
+
+	t.Run("streamable connect success closes OAuth idle connections on listTools failure", func(t *testing.T) {
+		mcpSrv := newTestHTTPMCPServer(nil)
+		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+			Stateless: true,
+		})
+		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+bearerToken {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.Method == http.MethodPost && r.Body != nil {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				if strings.Contains(string(body), `"tools/list"`) {
+					http.Error(w, "list failed", http.StatusInternalServerError)
+					return
+				}
+			}
+			streamHandler.ServeHTTP(w, r)
+		}))
+
+		oauthHandler := &countingOAuthHandler{token: bearerToken}
+		p := newFactoryPool(t, oauthHandler, 0)
+
+		_, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "oauth-list-fail",
+			Transport: TransportHTTP,
+			URL:       ts.URL,
+			Auth:      AuthOAuth,
+		})
+		require.Error(t, err)
+		assert.Equal(t, int32(1), oauthHandler.closeIdle.Load())
+	})
+
+	t.Run("streamable connect failure without SSE fallback closes OAuth idle connections", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			statusCode     int
+			block          bool
+			connectTimeout time.Duration
+			wantErr        error
+		}{
+			{
+				name:       "HTTP 500 closes immediately without SSE fallback",
+				statusCode: http.StatusInternalServerError,
+			},
+			{
+				name:       "HTTP 401 closes immediately without SSE fallback",
+				statusCode: http.StatusUnauthorized,
+				wantErr:    auth.ErrAuthRequired,
+			},
+			{
+				name:           "connect timeout closes immediately without SSE fallback",
+				block:          true,
+				connectTimeout: 120 * time.Millisecond,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				var getHits atomic.Int32
+				unblock := make(chan struct{})
+				ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet {
+						getHits.Add(1)
+					}
+					if tc.block {
+						select {
+						case <-r.Context().Done():
+						case <-unblock:
+						}
+						return
+					}
+					http.Error(w, http.StatusText(tc.statusCode), tc.statusCode)
+				}))
+				t.Cleanup(func() { close(unblock) })
+
+				oauthHandler := &countingOAuthHandler{token: bearerToken}
+				p := newFactoryPool(t, oauthHandler, tc.connectTimeout)
+
+				_, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+					Name:      "oauth-fail-no-fallback",
+					Transport: TransportHTTP,
+					URL:       ts.URL,
+					Auth:      AuthOAuth,
+				})
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.Error(t, err)
+				}
+				assert.Equal(t, int32(0), getHits.Load())
+				assert.Equal(t, int32(1), oauthHandler.closeIdle.Load())
+			})
+		}
+	})
+
+	t.Run("streamable 405 SSE fallback success preserves OAuth handler and closes once on Upstream.Close", func(t *testing.T) {
+		oauthHandler := &countingOAuthHandler{token: bearerToken}
+		var closeIdleAtSSEStart atomic.Int32
+		closeIdleAtSSEStart.Store(-1)
+
+		mcpSrv := newTestHTTPMCPServer(nil)
+		sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
+		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+bearerToken {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.Method == http.MethodGet {
+				closeIdleAtSSEStart.CompareAndSwap(-1, oauthHandler.closeIdle.Load())
+			}
+			sseHandler.ServeHTTP(w, r)
+		}))
+
+		p := newFactoryPool(t, oauthHandler, 0)
+		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "oauth-sse-ok",
+			Transport: TransportHTTP,
+			URL:       ts.URL,
+			Auth:      AuthOAuth,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), closeIdleAtSSEStart.Load(), "OAuth handler must not be closed prematurely between Streamable and SSE attempts")
+		assert.Equal(t, int32(0), oauthHandler.closeIdle.Load())
+
+		_, err = u.CallTool(context.Background(), "ping_tool", nil)
+		require.NoError(t, err)
+		assert.Equal(t, int32(0), oauthHandler.closeIdle.Load())
+
+		require.NoError(t, u.Close())
+		require.NoError(t, u.Close())
+		assert.Equal(t, int32(1), oauthHandler.closeIdle.Load())
+	})
+
+	t.Run("streamable 405 SSE fallback failure closes OAuth idle connections once", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			sseStatusCode int
+			wantErr       error
+		}{
+			{name: "SSE GET 500 closes once", sseStatusCode: http.StatusInternalServerError},
+			{name: "SSE GET 401 closes once", sseStatusCode: http.StatusUnauthorized, wantErr: auth.ErrAuthRequired},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				oauthHandler := &countingOAuthHandler{token: bearerToken}
+				var closeIdleAtSSEStart atomic.Int32
+				closeIdleAtSSEStart.Store(-1)
+
+				ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost {
+						http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+						return
+					}
+					closeIdleAtSSEStart.CompareAndSwap(-1, oauthHandler.closeIdle.Load())
+					http.Error(w, http.StatusText(tc.sseStatusCode), tc.sseStatusCode)
+				}))
+
+				p := newFactoryPool(t, oauthHandler, 0)
+				_, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+					Name:      "oauth-sse-fail",
+					Transport: TransportHTTP,
+					URL:       ts.URL,
+					Auth:      AuthOAuth,
+				})
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.Error(t, err)
+				}
+				assert.Equal(t, int32(0), closeIdleAtSSEStart.Load(), "OAuth handler must stay open until SSE attempt concludes")
+				assert.Equal(t, int32(1), oauthHandler.closeIdle.Load())
+			})
+		}
+	})
+
+	t.Run("real DaemonOAuthHandler closes refresh client idle keep-alive sockets on Upstream.Close", func(t *testing.T) {
+		tokenSrv, openTokenConns := newTrackedConnHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"fresh-refresh-tok","token_type":"Bearer","expires_in":3600}`))
+		}))
+
+		mcpSrv := newTestHTTPMCPServer(nil)
+		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+			Stateless: true,
+		})
+		mcpTS := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer fresh-refresh-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			streamHandler.ServeHTTP(w, r)
+		}))
+
+		store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   "oauth-real-idle",
+			Endpoint: mcpTS.URL,
+			ClientID: "real-client",
+			TokenURL: tokenSrv.URL,
+			Token: &oauth2.Token{
+				AccessToken:  "expired-tok",
+				RefreshToken: "valid-refresh-tok",
+				TokenType:    "Bearer",
+				Expiry:       time.Now().Add(-time.Minute),
+			},
+		}))
+
+		p := newTestPool(t, Options{
+			TokenStore: store,
+			HTTPClient: &http.Client{Transport: &http.Transport{}},
+		})
+		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "oauth-real-idle",
+			Transport: TransportHTTP,
+			URL:       mcpTS.URL,
+			Auth:      AuthOAuth,
+		})
+		require.NoError(t, err)
+		require.Positive(t, openTokenConns(), "expected keep-alive TCP connection to OAuth token endpoint after refresh")
+
+		require.NoError(t, u.Close())
+		require.Eventually(t, func() bool {
+			return openTokenConns() == 0
+		}, 2*time.Second, 10*time.Millisecond, "Upstream.Close must close DaemonOAuthHandler refresh client idle connections")
+	})
+}
+
+func TestPoolHTTPTransportErrorResetsSSEFallback(t *testing.T) {
+	t.Run("observingRoundTripper resets sawStreamableUnsupported on connecting transport error", func(t *testing.T) {
+		errConnReset := errors.New("connection reset")
+		errAuth := auth.NewAuthRequiredError("obs-srv", "http://127.0.0.1:8080/mcp", "hint", "revoked")
+
+		tests := []struct {
+			name             string
+			secondStatus     int
+			secondErr        error
+			wantFallback     bool
+			wantAuthRecorded error
+		}{
+			{
+				name:         "POST 404 then transport error resets ShouldFallbackToSSE to false",
+				secondErr:    errConnReset,
+				wantFallback: false,
+			},
+			{
+				name:             "POST 404 then auth error resets flag and records AuthErr",
+				secondErr:        errAuth,
+				wantFallback:     false,
+				wantAuthRecorded: auth.ErrAuthRequired,
+			},
+			{
+				name:         "POST 404 then POST 405 preserves ShouldFallbackToSSE true",
+				secondStatus: http.StatusMethodNotAllowed,
+				wantFallback: true,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				obs := newHTTPStatusObserver(UpstreamSpec{
+					Name:      "obs-srv",
+					Transport: TransportHTTP,
+					URL:       "http://127.0.0.1:8080/mcp",
+					Auth:      AuthNone,
+				}, nil)
+
+				var call atomic.Int32
+				rt := &observingRoundTripper{
+					observer: obs,
+					base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+						if call.Add(1) == 1 {
+							return &http.Response{
+								StatusCode: http.StatusNotFound,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(strings.NewReader("not found")),
+							}, nil
+						}
+						if tc.secondErr != nil {
+							return nil, tc.secondErr
+						}
+						return &http.Response{
+							StatusCode: tc.secondStatus,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("status")),
+						}, nil
+					}),
+				}
+
+				req1, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+				require.NoError(t, err)
+				resp1, err := rt.RoundTrip(req1)
+				require.NoError(t, err)
+				require.NoError(t, resp1.Body.Close())
+				require.True(t, obs.ShouldFallbackToSSE(), "precondition: POST 404 sets ShouldFallbackToSSE")
+
+				req2, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+				require.NoError(t, err)
+				resp2, err := rt.RoundTrip(req2)
+				if resp2 != nil && resp2.Body != nil {
+					_ = resp2.Body.Close()
+				}
+				if tc.secondErr != nil {
+					require.ErrorIs(t, err, tc.secondErr)
+				} else {
+					require.NoError(t, err)
+				}
+
+				assert.Equal(t, tc.wantFallback, obs.ShouldFallbackToSSE())
+				if tc.wantAuthRecorded != nil {
+					assert.ErrorIs(t, obs.AuthErr(), tc.wantAuthRecorded)
+				} else {
+					assert.NoError(t, obs.AuthErr())
+				}
+			})
+		}
+	})
+
+	t.Run("POST 404 then transport error does not fall back to SSE", func(t *testing.T) {
+		errConnReset := errors.New("connection reset")
+		var postHits, getHits atomic.Int32
+
+		client := &http.Client{
+			Transport: testutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					getHits.Add(1)
+					return nil, errors.New("unexpected SSE GET fallback")
+				}
+				if postHits.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("not found")),
+					}, nil
+				}
+				return nil, errConnReset
+			}),
+		}
+
+		oauthHandler := &countingOAuthHandler{token: "s11-tok"}
+		p := newTestPool(t, Options{
+			HTTPClient: client,
+			OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
+				return oauthHandler
+			},
+		})
+
+		_, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "s11-reset-no-sse",
+			Transport: TransportHTTP,
+			URL:       "http://127.0.0.1:18080/mcp",
+			Auth:      AuthOAuth,
+		})
+		require.ErrorIs(t, err, errConnReset)
+		assert.Equal(t, int32(2), postHits.Load(), "expected server/discover POST #1 (404) and initialize POST #2 (transport error)")
+		assert.Equal(t, int32(0), getHits.Load(), "transport error on POST #2 must reset SSE fallback and issue zero GETs")
+		assert.Equal(t, int32(1), oauthHandler.closeIdle.Load(), "non-fallback failure must close OAuth idle connections")
+	})
+
+	t.Run("positive control: POST 404 then POST 405 still falls back to SSE", func(t *testing.T) {
+		var initialPosts, getHits, toolCalls atomic.Int32
+		mcpSrv := newTestHTTPMCPServer(&toolCalls)
+		sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
+
+		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
+				if initialPosts.Add(1) == 1 {
+					http.Error(w, "not found", http.StatusNotFound)
+					return
+				}
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.Method == http.MethodGet {
+				getHits.Add(1)
+			}
+			sseHandler.ServeHTTP(w, r)
+		}))
+
+		p := newTestPool(t, Options{})
+		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "s11-404-then-405",
+			Transport: TransportHTTP,
+			URL:       ts.URL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), initialPosts.Load())
+		assert.GreaterOrEqual(t, getHits.Load(), int32(1))
+		assert.True(t, u.Healthy())
+
+		res, err := u.CallTool(context.Background(), "ping_tool", json.RawMessage(`{"ok":true}`))
+		require.NoError(t, err)
+		got := decodeTextJSON[map[string]any](t, res)
+		assert.Equal(t, LegacyProtocolVersion, got["protocol_version"])
+		assert.Equal(t, int32(1), toolCalls.Load())
+	})
 }

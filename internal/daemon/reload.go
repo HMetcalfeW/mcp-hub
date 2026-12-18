@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
@@ -57,6 +58,7 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 
 	evictions := changedSharedServers(oldCfg, newCfg)
 	d.evictSharedServers(evictions)
+	d.evictChangedGlobalOAuthHandlers(oldCfg, newCfg)
 	repoEvicted := d.reconcileReposOnReload(newCfg)
 	oauthEvicted := d.reconcileOAuthOnReload(newCfg)
 
@@ -209,10 +211,12 @@ func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records 
 			}
 			evicted = append(evicted, rec.poolKey)
 		}
+		d.evictOAuthHandlers(rec.poolKey, "")
 		d.untrackRepoServer(rec.poolKey)
 		d.clearServerError(rec.poolKey)
 	}
 	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, ""))
+	d.evictOAuthHandlersByPrefix(repoPoolKeyPrefix(repoPath))
 	d.deleteRepoCatalog(repoPath)
 	return evicted
 }
@@ -231,49 +235,82 @@ func (d *Daemon) reconcileTrustedRepo(
 
 	var evicted []string
 	for _, rec := range records {
-		newSrv, stillActive := activeRepo[rec.serverName]
-		if !stillActive {
-			if rec.spec.Scope == config.ScopeShared {
-				if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
-					d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
-						"func", "daemon.reconcileTrustedRepo",
-						"repo_path", repo.Path,
-						"server", rec.serverName,
-						"error", err,
-					)
-				}
-				evicted = append(evicted, rec.poolKey)
-			}
-			d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repo.Path, rec.poolKey))
-			d.untrackRepoServer(rec.poolKey)
-			d.clearServerError(rec.poolKey)
-			continue
+		if ev := d.reconcileTrackedRepoRecord(ctx, repo.Path, rec, activeRepo); ev != "" {
+			evicted = append(evicted, ev)
 		}
-
-		newSpec := serverConfigToSpec(rec.poolKey, newSrv)
-		if !rec.spec.Equal(newSpec) {
-			if rec.spec.Scope == config.ScopeShared {
-				if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
-					d.logger.Warn("failed to evict modified shared repo upstream",
-						"func", "daemon.reconcileTrustedRepo",
-						"repo_path", repo.Path,
-						"server", rec.serverName,
-						"error", err,
-					)
-				}
-				evicted = append(evicted, rec.poolKey)
-			}
-			d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repo.Path, rec.poolKey, rec.spec))
-			if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
-				d.clearServerError(rec.poolKey)
-			}
-			continue
-		}
-		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
 	}
 
+	d.evictStaleRepoOAuthHandlers(repo.Path, activeRepo)
 	d.pruneRepoCatalog(repo.Path, activeRepo)
 	return evicted
+}
+
+func (d *Daemon) reconcileTrackedRepoRecord(
+	ctx context.Context,
+	repoPath string,
+	rec trackedRepoServer,
+	activeRepo map[string]config.ServerConfig,
+) string {
+	newSrv, stillActive := activeRepo[rec.serverName]
+	if !stillActive {
+		return d.evictRemovedRepoRecord(ctx, repoPath, rec)
+	}
+	newSpec := serverConfigToSpec(rec.poolKey, newSrv)
+	if rec.spec.Equal(newSpec) {
+		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
+		return ""
+	}
+	return d.evictModifiedRepoRecord(ctx, repoPath, rec, newSrv)
+}
+
+func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+	var evictedKey string
+	if rec.spec.Scope == config.ScopeShared {
+		if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
+			d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
+				"func", "daemon.evictRemovedRepoRecord",
+				"repo_path", repoPath,
+				"server", rec.serverName,
+				"error", err,
+			)
+		}
+		evictedKey = rec.poolKey
+	}
+	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, rec.poolKey))
+	d.evictOAuthHandlers(rec.poolKey, "")
+	d.untrackRepoServer(rec.poolKey)
+	d.clearServerError(rec.poolKey)
+	return evictedKey
+}
+
+func (d *Daemon) evictModifiedRepoRecord(
+	ctx context.Context,
+	repoPath string,
+	rec trackedRepoServer,
+	newSrv config.ServerConfig,
+) string {
+	var evictedKey string
+	if rec.spec.Scope == config.ScopeShared {
+		if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
+			d.logger.Warn("failed to evict modified shared repo upstream",
+				"func", "daemon.evictModifiedRepoRecord",
+				"repo_path", repoPath,
+				"server", rec.serverName,
+				"error", err,
+			)
+		}
+		evictedKey = rec.poolKey
+	}
+	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repoPath, rec.poolKey, rec.spec))
+	keepEndpoint := ""
+	if newSrv.Transport == config.TransportHTTP && newSrv.Auth == config.AuthOAuth {
+		keepEndpoint = strings.TrimSpace(newSrv.URL)
+	}
+	d.evictOAuthHandlers(rec.poolKey, keepEndpoint)
+	if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
+		d.clearServerError(rec.poolKey)
+	}
+	return evictedKey
 }
 
 func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
@@ -281,12 +318,23 @@ func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
 	evictCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	var (
-		evicted           []string
-		clearGlobalAuth   []string
-		clearRepoAuthByRP = make(map[string][]string)
-	)
+	globalEvicted := d.reconcileGlobalOAuthOnReload(evictCtx, newCfg, runningShared)
+	repoEvicted := d.reconcileRepoOAuthOnReload(evictCtx, runningShared)
+	if len(globalEvicted) == 0 {
+		return repoEvicted
+	}
+	return append(globalEvicted, repoEvicted...)
+}
 
+func (d *Daemon) reconcileGlobalOAuthOnReload(
+	ctx context.Context,
+	newCfg *config.Config,
+	runningShared map[string]struct{},
+) []string {
+	var (
+		evicted         []string
+		clearGlobalAuth []string
+	)
 	for _, name := range newCfg.SortedServerNames() {
 		srvCfg := newCfg.Servers[name]
 		if srvCfg.Transport != config.TransportHTTP || srvCfg.Auth != config.AuthOAuth {
@@ -299,19 +347,33 @@ func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
 			clearGlobalAuth = append(clearGlobalAuth, name)
 		case oauthTokenStoreError:
 			d.logger.Warn("failed to read OAuth token store during reload; keeping active upstream untouched",
-				"func", "daemon.reconcileOAuthOnReload",
+				"func", "daemon.reconcileGlobalOAuthOnReload",
 				"server", name,
 				"error", storeErr,
 			)
 		case oauthTokenAbsent:
 			if srvCfg.Scope == config.ScopeShared {
-				if ev := d.evictLoggedOutOAuth(evictCtx, name, runningShared); ev != "" {
+				if ev := d.evictLoggedOutOAuth(ctx, name, runningShared); ev != "" {
 					evicted = append(evicted, ev)
 				}
 			}
+			d.evictOAuthHandlers(name, "")
 		}
 	}
+	if len(clearGlobalAuth) > 0 {
+		d.clearCatalogAuthRequired(clearGlobalAuth)
+	}
+	return evicted
+}
 
+func (d *Daemon) reconcileRepoOAuthOnReload(
+	ctx context.Context,
+	runningShared map[string]struct{},
+) []string {
+	var (
+		evicted           []string
+		clearRepoAuthByRP = make(map[string][]string)
+	)
 	for _, rec := range d.snapshotTrackedRepoServers() {
 		if rec.srvCfg.Transport != config.TransportHTTP || rec.srvCfg.Auth != config.AuthOAuth {
 			continue
@@ -323,21 +385,18 @@ func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
 			clearRepoAuthByRP[rec.repoPath] = append(clearRepoAuthByRP[rec.repoPath], rec.serverName)
 		case oauthTokenStoreError:
 			d.logger.Warn("failed to read OAuth token store during reload; keeping active upstream untouched",
-				"func", "daemon.reconcileOAuthOnReload",
+				"func", "daemon.reconcileRepoOAuthOnReload",
 				"server", rec.serverName,
 				"error", storeErr,
 			)
 		case oauthTokenAbsent:
 			if rec.srvCfg.Scope == config.ScopeShared {
-				if ev := d.evictLoggedOutOAuth(evictCtx, rec.poolKey, runningShared); ev != "" {
+				if ev := d.evictLoggedOutOAuth(ctx, rec.poolKey, runningShared); ev != "" {
 					evicted = append(evicted, ev)
 				}
 			}
+			d.evictOAuthHandlers(rec.poolKey, "")
 		}
-	}
-
-	if len(clearGlobalAuth) > 0 {
-		d.clearCatalogAuthRequired(clearGlobalAuth)
 	}
 	for repoPath, names := range clearRepoAuthByRP {
 		d.clearRepoCatalogAuthRequired(repoPath, names)

@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,6 +58,11 @@ type daemonPaths struct {
 	cacheDir   string
 	authDir    string
 	trustPath  string
+}
+
+type oauthHandlerKey struct {
+	storeKey string
+	endpoint string
 }
 
 // Daemon serves the local mcp-hub HTTP/1.1 Unix socket API and proxies upgraded
@@ -105,6 +111,10 @@ type Daemon struct {
 	serverAuthErrors map[string]bool
 	serverErrorAt    map[string]time.Time
 
+	oauthMu        sync.Mutex
+	oauthHandlers  map[oauthHandlerKey]*auth.DaemonOAuthHandler
+	oauthRepoPaths map[string]string // storeKey -> canonical repoPath for repo-scoped OAuth handlers
+
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
 	sessionSeq    atomic.Uint64
@@ -140,7 +150,7 @@ func New(opts Options) (*Daemon, error) {
 	trustStore := config.NewTrustStore(paths.trustPath)
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 
-	return &Daemon{
+	d := &Daemon{
 		runtimeDir: paths.runtimeDir,
 		configPath: paths.configPath,
 		cacheDir:   paths.cacheDir,
@@ -151,7 +161,6 @@ func New(opts Options) (*Daemon, error) {
 		tokenStore: tokenStore,
 		trustStore: trustStore,
 		poolOpts:   poolOpts,
-		pool:       pool.New(poolOpts),
 		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
 			TTL: cfg.Policy.ResultCacheTTLDuration(),
 		}),
@@ -167,10 +176,17 @@ func New(opts Options) (*Daemon, error) {
 		serverErrors:     make(map[string]string),
 		serverAuthErrors: make(map[string]bool),
 		serverErrorAt:    make(map[string]time.Time),
+		oauthHandlers:    make(map[oauthHandlerKey]*auth.DaemonOAuthHandler),
+		oauthRepoPaths:   make(map[string]string),
 		sessionCtx:       sessionCtx,
 		sessionCancel:    sessionCancel,
 		activeConns:      make(map[net.Conn]struct{}),
-	}, nil
+	}
+	if d.poolOpts.OAuthHandlerFactory == nil {
+		d.poolOpts.OAuthHandlerFactory = d.oauthHandlerForSpec
+	}
+	d.pool = pool.New(d.poolOpts)
+	return d, nil
 }
 
 func resolveDaemonPaths(opts Options) (daemonPaths, error) {
@@ -226,23 +242,173 @@ func resolvePoolOptions(base pool.Options, authDir, version string, logger *slog
 		tokenStore = auth.NewFileStore(config.TokensPath(authDir))
 		poolOpts.TokenStore = tokenStore
 	}
-	if poolOpts.OAuthHandlerFactory == nil {
-		httpClient := poolOpts.HTTPClient
-		poolLogger := poolOpts.Logger
-		// Scope OAuth token lookups by spec.Name (TokenStoreKey for repo servers) while
-		// displaying the logical server name in auth errors and refresh failures.
-		poolOpts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
-			return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-				Server:     logicalServerName(spec.Name),
-				TokenKey:   spec.Name,
-				Endpoint:   spec.URL,
-				Store:      tokenStore,
-				HTTPClient: httpClient,
-				Logger:     poolLogger,
-			})
+	return poolOpts, tokenStore
+}
+
+func (d *Daemon) oauthHandlerForSpec(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
+	endpoint := strings.TrimSpace(spec.URL)
+	key := oauthHandlerKey{
+		storeKey: spec.Name,
+		endpoint: endpoint,
+	}
+
+	d.oauthMu.Lock()
+	defer d.oauthMu.Unlock()
+
+	if d.oauthHandlers == nil {
+		d.oauthHandlers = make(map[oauthHandlerKey]*auth.DaemonOAuthHandler)
+	}
+	if existing, ok := d.oauthHandlers[key]; ok {
+		return existing
+	}
+
+	// Scope OAuth token lookups by spec.Name (TokenStoreKey for repo servers) while
+	// displaying the logical server name in auth errors and sharing one refresh mutex
+	// across concurrent sessions and syncs per (storeKey, endpoint).
+	h := auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+		Server:     logicalServerName(spec.Name),
+		TokenKey:   spec.Name,
+		Endpoint:   endpoint,
+		Store:      d.tokenStore,
+		HTTPClient: d.poolOpts.HTTPClient,
+		Logger:     d.poolOpts.Logger,
+	})
+	d.oauthHandlers[key] = h
+	return h
+}
+
+func (d *Daemon) recordOAuthRepoPath(storeKey, repoPath string) {
+	if storeKey == "" || repoPath == "" {
+		return
+	}
+	d.oauthMu.Lock()
+	if d.oauthRepoPaths == nil {
+		d.oauthRepoPaths = make(map[string]string)
+	}
+	d.oauthRepoPaths[storeKey] = repoPath
+	d.oauthMu.Unlock()
+}
+
+func (d *Daemon) evictOAuthHandlers(storeKey, keepEndpoint string) {
+	keepEndpoint = strings.TrimSpace(keepEndpoint)
+
+	var (
+		evicted   []*auth.DaemonOAuthHandler
+		remaining bool
+	)
+	d.oauthMu.Lock()
+	for key, h := range d.oauthHandlers {
+		if key.storeKey != storeKey {
+			continue
+		}
+		if keepEndpoint != "" && key.endpoint == keepEndpoint {
+			remaining = true
+			continue
+		}
+		delete(d.oauthHandlers, key)
+		if h != nil {
+			evicted = append(evicted, h)
 		}
 	}
-	return poolOpts, tokenStore
+	if !remaining {
+		delete(d.oauthRepoPaths, storeKey)
+	}
+	d.oauthMu.Unlock()
+
+	for _, h := range evicted {
+		h.CloseIdleConnections()
+	}
+}
+
+func (d *Daemon) evictOAuthHandlersByPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	var evicted []*auth.DaemonOAuthHandler
+	d.oauthMu.Lock()
+	for key, h := range d.oauthHandlers {
+		if !strings.HasPrefix(key.storeKey, prefix) {
+			continue
+		}
+		delete(d.oauthHandlers, key)
+		if h != nil {
+			evicted = append(evicted, h)
+		}
+	}
+	for storeKey := range d.oauthRepoPaths {
+		if strings.HasPrefix(storeKey, prefix) {
+			delete(d.oauthRepoPaths, storeKey)
+		}
+	}
+	d.oauthMu.Unlock()
+
+	for _, h := range evicted {
+		h.CloseIdleConnections()
+	}
+}
+
+func (d *Daemon) evictStaleRepoOAuthHandlers(repoPath string, activeRepo map[string]config.ServerConfig) {
+	prefix := repoPoolKeyPrefix(repoPath)
+	if prefix == "" {
+		return
+	}
+	var keys []string
+	d.oauthMu.Lock()
+	for storeKey, rp := range d.oauthRepoPaths {
+		if rp == repoPath && strings.HasPrefix(storeKey, prefix) {
+			keys = append(keys, storeKey)
+		}
+	}
+	d.oauthMu.Unlock()
+
+	for _, storeKey := range keys {
+		srvCfg, ok := activeRepo[logicalServerName(storeKey)]
+		if !ok || srvCfg.Transport != config.TransportHTTP || srvCfg.Auth != config.AuthOAuth {
+			d.evictOAuthHandlers(storeKey, "")
+			continue
+		}
+		d.evictOAuthHandlers(storeKey, strings.TrimSpace(srvCfg.URL))
+	}
+}
+
+func (d *Daemon) evictChangedGlobalOAuthHandlers(oldCfg, newCfg *config.Config) {
+	if oldCfg == nil {
+		return
+	}
+	for name, oldSrv := range oldCfg.Servers {
+		if oldSrv.Transport != config.TransportHTTP || oldSrv.Auth != config.AuthOAuth {
+			continue
+		}
+		newSrv, exists := newCfg.Servers[name]
+		if !exists || newSrv.Transport != config.TransportHTTP || newSrv.Auth != config.AuthOAuth {
+			d.evictOAuthHandlers(name, "")
+			continue
+		}
+		newURL := strings.TrimSpace(newSrv.URL)
+		if newURL != strings.TrimSpace(oldSrv.URL) {
+			d.evictOAuthHandlers(name, newURL)
+		}
+	}
+}
+
+func (d *Daemon) closeAllOAuthHandlers() {
+	var evicted []*auth.DaemonOAuthHandler
+	d.oauthMu.Lock()
+	if len(d.oauthHandlers) > 0 {
+		evicted = make([]*auth.DaemonOAuthHandler, 0, len(d.oauthHandlers))
+		for key, h := range d.oauthHandlers {
+			delete(d.oauthHandlers, key)
+			if h != nil {
+				evicted = append(evicted, h)
+			}
+		}
+	}
+	clear(d.oauthRepoPaths)
+	d.oauthMu.Unlock()
+
+	for _, h := range evicted {
+		h.CloseIdleConnections()
+	}
 }
 
 func loadInitialCatalog(catPath string, logger *slog.Logger) *catalog.Catalog {
@@ -313,6 +479,7 @@ func (d *Daemon) abortStartup() {
 	d.sessionCancel()
 	d.markSyncShuttingDown()
 	_ = d.pool.Close(context.Background())
+	d.closeAllOAuthHandlers()
 }
 
 func (d *Daemon) releaseLock(lock *Lock) {
@@ -425,6 +592,7 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 			"error", err,
 		)
 	}
+	d.closeAllOAuthHandlers()
 
 	if err := removeStaleSocket(sockPath); err != nil {
 		d.logger.Warn("failed to remove unix socket on shutdown",
@@ -739,10 +907,13 @@ func buildServerStatus(
 	catStatus string,
 	catEntry *catalog.ServerEntry,
 ) ServerStatus {
+	redactedURL := config.RedactURL(srvCfg.URL)
+	acquireErr = redactServerErrorText(acquireErr, srvCfg.URL)
+	poolSt.lastError = redactServerErrorText(poolSt.lastError, srvCfg.URL)
 	st := ServerStatus{
 		Name:        name,
 		Transport:   srvCfg.Transport,
-		URL:         srvCfg.URL,
+		URL:         redactedURL,
 		Auth:        srvCfg.Auth,
 		Scope:       srvCfg.Scope,
 		Source:      source,
@@ -777,7 +948,7 @@ func buildServerStatus(
 	if catStatus == catalog.StatusAuthRequired {
 		st.State = StateAuthRequired
 		if catEntry != nil {
-			st.LastError = catEntry.LastError
+			st.LastError = redactServerErrorText(catEntry.LastError, srvCfg.URL)
 		}
 		return st
 	}
@@ -792,7 +963,7 @@ func buildUntrustedServerStatus(name string, srvCfg config.ServerConfig, trustSt
 	return ServerStatus{
 		Name:        name,
 		Transport:   srvCfg.Transport,
-		URL:         srvCfg.URL,
+		URL:         config.RedactURL(srvCfg.URL),
 		Auth:        srvCfg.Auth,
 		Scope:       srvCfg.Scope,
 		Source:      sourceRepo,
@@ -910,28 +1081,68 @@ func (d *Daemon) serverErrorsSnapshot() (errs map[string]string, authErrs map[st
 }
 
 func formatAuthRequiredMessage(serverName string, srvCfg config.ServerConfig, err error) string {
+	redactedURL := config.RedactURL(srvCfg.URL)
 	var authErr *auth.AuthRequiredError
 	if errors.As(err, &authErr) && authErr != nil {
 		if authErr.Server == serverName && authErr.Hint != "" {
-			return authErr.Error()
+			return redactServerErrorText(redactEmbeddedURLErrors(authErr.Error(), err), srvCfg.URL)
 		}
 		return auth.NewAuthRequiredError(
 			serverName,
-			srvCfg.URL,
+			redactedURL,
 			actionableAuthHint(serverName, srvCfg),
-			authErr.Reason,
+			redactServerErrorText(redactEmbeddedURLErrors(authErr.Reason, err), srvCfg.URL),
 		).Error()
 	}
-	reason := ""
-	if err != nil {
-		reason = err.Error()
-	}
+	reason := redactServerError(err, srvCfg.URL)
 	return auth.NewAuthRequiredError(
 		serverName,
-		srvCfg.URL,
+		redactedURL,
 		actionableAuthHint(serverName, srvCfg),
 		reason,
 	).Error()
+}
+
+func redactServerError(err error, rawURL string) string {
+	if err == nil {
+		return ""
+	}
+	msg := redactEmbeddedURLErrors(err.Error(), err)
+	return redactServerErrorText(msg, rawURL)
+}
+
+func redactEmbeddedURLErrors(msg string, err error) string {
+	for cur := err; cur != nil; {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) || urlErr == nil {
+			break
+		}
+		if urlErr.URL != "" {
+			msg = replaceRawURLWithRedacted(msg, urlErr.URL)
+		}
+		cur = urlErr.Err
+	}
+	return msg
+}
+
+func redactServerErrorText(text, rawURL string) string {
+	if text == "" || rawURL == "" {
+		return text
+	}
+	return replaceRawURLWithRedacted(text, rawURL)
+}
+
+func replaceRawURLWithRedacted(text, rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return text
+	}
+	redacted := config.RedactURL(trimmed)
+	if redacted == trimmed {
+		return text
+	}
+	text = strings.ReplaceAll(text, strconv.Quote(trimmed), strconv.Quote(redacted))
+	return strings.ReplaceAll(text, trimmed, redacted)
 }
 
 func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
@@ -942,7 +1153,7 @@ func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
 }
 
 func formatSessionResetMessage(serverName string, err error) string {
-	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%v); retry the call to reconnect", serverName, err)
+	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect", serverName, redactServerError(err, ""))
 }
 
 func decodeJSONBody(r *http.Request, dst any, optional bool) error {
