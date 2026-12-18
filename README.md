@@ -356,6 +356,7 @@ make fmt      # Format Go source files with gofmt and goimports via golangci-lin
 make lint     # Verify go.mod/go.sum tidiness and run golangci-lint
 make test     # Run all tests with -race and enforce >= 85.0% total coverage
 make build    # Build bin/hub and all packages
+make smoke    # Run real-binary CLI smoke regression suite against bin/hub
 make test-sdk # Run TypeScript and Python SDK tests against bin/hub
 make clean    # Remove bin/ and coverage.out
 ```
