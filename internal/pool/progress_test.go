@@ -18,6 +18,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func newProgressHTTPMCPServer(
@@ -159,13 +161,7 @@ func TestCallToolWithProgressForwardingAcrossTransports(t *testing.T) {
 				sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server {
 					return mcpSrv
 				}, nil)
-				ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
-						http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-						return
-					}
-					sseHandler.ServeHTTP(w, r)
-				}))
+				ts := newTestHTTPServer(t, testutil.LegacySSEHandler(sseHandler, http.StatusMethodNotAllowed))
 				return UpstreamSpec{
 					Name:      "prog-sse",
 					Transport: TransportHTTP,

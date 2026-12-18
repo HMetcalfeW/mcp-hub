@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 type failingPutStore struct {
@@ -29,33 +33,6 @@ type failingPutStore struct {
 
 func (s *failingPutStore) Put(TokenRecord) error {
 	return s.putErr
-}
-
-type trackingReadCloser struct {
-	r      io.Reader
-	closed atomic.Bool
-	readN  atomic.Int64
-}
-
-func newTrackingReadCloser(body string) *trackingReadCloser {
-	return &trackingReadCloser{r: bytes.NewBufferString(body)}
-}
-
-func (t *trackingReadCloser) Read(p []byte) (int, error) {
-	n, err := t.r.Read(p)
-	t.readN.Add(int64(n))
-	return n, err
-}
-
-func (t *trackingReadCloser) Close() error {
-	t.closed.Store(true)
-	return nil
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
 }
 
 func TestNewPersistingTokenSourceValidation(t *testing.T) {
@@ -373,7 +350,7 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		t.Parallel()
 		netErr := errors.New("dial tcp: connection refused")
 		client := &http.Client{
-			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			Transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 				return nil, netErr
 			}),
 		}
@@ -818,7 +795,7 @@ func TestDaemonOAuthHandlerAuthorize(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			body := newTrackingReadCloser("upstream error payload")
+			body := testutil.NewTrackingReadCloser("upstream error payload")
 			header := make(http.Header)
 			for _, v := range tc.wwwAuthHeaders {
 				header.Add("WWW-Authenticate", v)
@@ -832,8 +809,8 @@ func TestDaemonOAuthHandlerAuthorize(t *testing.T) {
 			err := h.Authorize(context.Background(), nil, resp)
 			require.ErrorIs(t, err, tc.wantSentinel)
 			assert.Contains(t, err.Error(), tc.wantSubstr)
-			assert.True(t, body.closed.Load(), "Authorize MUST close resp.Body")
-			assert.Equal(t, int64(len("upstream error payload")), body.readN.Load(), "Authorize MUST drain resp.Body")
+			assert.True(t, body.Closed(), "Authorize MUST close resp.Body")
+			assert.Equal(t, int64(len("upstream error payload")), body.BytesRead(), "Authorize MUST drain resp.Body")
 		})
 	}
 
@@ -845,15 +822,135 @@ func TestDaemonOAuthHandlerAuthorize(t *testing.T) {
 		err = h.Authorize(context.Background(), nil, &http.Response{StatusCode: http.StatusUnauthorized, Body: nil})
 		require.ErrorIs(t, err, ErrAuthRequired)
 
-		oversized := newTrackingReadCloser(string(bytes.Repeat([]byte("x"), 128<<10)))
+		oversized := testutil.NewTrackingReadCloser(string(bytes.Repeat([]byte("x"), 128<<10)))
 		err = h.Authorize(context.Background(), nil, &http.Response{
 			StatusCode: http.StatusUnauthorized,
 			Body:       oversized,
 		})
 		require.ErrorIs(t, err, ErrAuthRequired)
-		assert.True(t, oversized.closed.Load())
-		assert.Equal(t, int64(maxErrorBodyDrainBytes), oversized.readN.Load(), "drain must be bounded to 64 KiB")
+		assert.True(t, oversized.Closed())
+		assert.Equal(t, netutil.DefaultMaxDrainBytes, oversized.BytesRead(), "drain must be bounded to 64 KiB")
 	})
+}
+
+func TestIsInsufficientScope(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		header http.Header
+		want   bool
+	}{
+		{name: "nil header", header: nil, want: false},
+		{name: "empty header", header: http.Header{}, want: false},
+		{
+			name:   "bearer insufficient_scope",
+			header: http.Header{"Www-Authenticate": {`Bearer error="insufficient_scope", scope="mcp:write"`}},
+			want:   true,
+		},
+		{
+			name:   "case-insensitive scheme and error",
+			header: http.Header{"Www-Authenticate": {`bearer error="INSUFFICIENT_SCOPE"`}},
+			want:   true,
+		},
+		{
+			name:   "multi-challenge header containing bearer insufficient_scope",
+			header: http.Header{"Www-Authenticate": {`Basic realm="x", Bearer error="insufficient_scope"`}},
+			want:   true,
+		},
+		{
+			name:   "bearer invalid_token",
+			header: http.Header{"Www-Authenticate": {`Bearer error="invalid_token"`}},
+			want:   false,
+		},
+		{
+			name:   "non-bearer scheme with insufficient_scope",
+			header: http.Header{"Www-Authenticate": {`Basic error="insufficient_scope"`}},
+			want:   false,
+		},
+		{
+			name:   "malformed challenge",
+			header: http.Header{"Www-Authenticate": {`"unterminated`}},
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, IsInsufficientScope(tc.header))
+		})
+	}
+}
+
+func TestClassifyAuthResponse(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		resp         *http.Response
+		wantSentinel error
+		wantAuthErr  bool
+		wantSubstr   string
+	}{
+		{name: "nil response", resp: nil},
+		{name: "200 OK returns nil", resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}},
+		{name: "500 returns nil", resp: &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header)}},
+		{
+			name:         "401 unauthorized",
+			resp:         &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header)},
+			wantSentinel: ErrAuthRequired,
+			wantAuthErr:  true,
+			wantSubstr:   "HTTP 401 Unauthorized",
+		},
+		{
+			name: "403 insufficient_scope",
+			resp: &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     http.Header{"Www-Authenticate": {`Bearer error="insufficient_scope", scope="mcp:write"`}},
+			},
+			wantSentinel: ErrAuthRequired,
+			wantAuthErr:  true,
+			wantSubstr:   "insufficient_scope",
+		},
+		{
+			name:         "403 plain forbidden",
+			resp:         &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header)},
+			wantSentinel: ErrForbidden,
+			wantSubstr:   "403 Forbidden",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var body *testutil.TrackingReadCloser
+			if tc.resp != nil {
+				body = testutil.NewTrackingReadCloser("payload")
+				tc.resp.Body = body
+			}
+
+			err := ClassifyAuthResponse("github", "https://mcp.example.com/mcp", "run `hub login github`", tc.resp)
+			if tc.wantSentinel == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantSentinel)
+				assert.Contains(t, err.Error(), tc.wantSubstr)
+				if tc.wantAuthErr {
+					var authErr *AuthRequiredError
+					require.ErrorAs(t, err, &authErr)
+					assert.Equal(t, "github", authErr.Server)
+					assert.Equal(t, "https://mcp.example.com/mcp", authErr.Endpoint)
+					assert.Equal(t, "run `hub login github`", authErr.Hint)
+				}
+			}
+
+			if body != nil {
+				assert.False(t, body.Closed(), "ClassifyAuthResponse must not close resp.Body")
+				assert.Zero(t, body.BytesRead(), "ClassifyAuthResponse must not drain resp.Body")
+			}
+		})
+	}
 }
 
 func TestStreamableClientTransportInvalidGrantDoesNotSendUnauthenticatedPOST(t *testing.T) {
@@ -908,4 +1005,325 @@ func TestStreamableClientTransportInvalidGrantDoesNotSendUnauthenticatedPOST(t *
 	_, err := client.Connect(ctx, transport, nil)
 	require.ErrorIs(t, err, ErrAuthRequired)
 	assert.Zero(t, mcpHits.Load(), "go-sdk setMCPHeaders must abort without sending an unauthenticated POST")
+}
+
+func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		displayServer = "linear"
+		tokenKey      = "repo:/Users/dev/project::linear"
+		endpoint      = "https://mcp.linear.app/mcp"
+		tokenURL      = "https://auth.linear.app/token"
+	)
+
+	assertDisplaysServerOnly := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), displayServer)
+		assert.NotContains(t, err.Error(), tokenKey)
+	}
+
+	t.Run("defaults blank TokenKey to Server", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			tokenKey string
+		}{
+			{name: "empty", tokenKey: ""},
+			{name: "whitespace", tokenKey: "   "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+				require.NoError(t, store.Put(TokenRecord{
+					Server:   "github",
+					Endpoint: "https://mcp.github.com/mcp",
+					Token:    &oauth2.Token{AccessToken: "gh-tok", Expiry: time.Now().UTC().Add(time.Hour)},
+				}))
+
+				h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+					Server:   "github",
+					TokenKey: tc.tokenKey,
+					Endpoint: "https://mcp.github.com/mcp",
+					Store:    store,
+				})
+				t.Cleanup(h.CloseIdleConnections)
+
+				ts, err := h.TokenSource(context.Background())
+				require.NoError(t, err)
+				tok, err := ts.Token()
+				require.NoError(t, err)
+				assert.Equal(t, "gh-tok", tok.AccessToken)
+			})
+		}
+	})
+
+	t.Run("looks up and refreshes under TokenKey while displaying Server", func(t *testing.T) {
+		t.Parallel()
+		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		var refreshHits atomic.Int32
+		refreshClient := &http.Client{
+			Transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+				refreshHits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"access_token":"refreshed-tok","refresh_token":"refreshed-ref","token_type":"Bearer","expires_in":3600}`,
+					)),
+				}, nil
+			}),
+		}
+
+		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+			Server:     displayServer,
+			TokenKey:   tokenKey,
+			Endpoint:   endpoint,
+			Store:      store,
+			HTTPClient: refreshClient,
+		})
+		t.Cleanup(h.CloseIdleConnections)
+
+		// Missing token reports displayServer and never leaks tokenKey.
+		_, err := h.TokenSource(context.Background())
+		require.ErrorIs(t, err, ErrAuthRequired)
+		assertDisplaysServerOnly(t, err)
+		var authErr *AuthRequiredError
+		require.ErrorAs(t, err, &authErr)
+		assert.Equal(t, displayServer, authErr.Server)
+		assert.Equal(t, "run `hub login linear`", authErr.Hint)
+
+		// Token stored under displayServer (wrong key) must NOT be matched.
+		require.NoError(t, store.Put(TokenRecord{
+			Server:   displayServer,
+			Endpoint: endpoint,
+			Token:    &oauth2.Token{AccessToken: "wrong-key-tok", Expiry: time.Now().UTC().Add(time.Hour)},
+		}))
+		_, err = h.TokenSource(context.Background())
+		require.ErrorIs(t, err, ErrAuthRequired)
+		assertDisplaysServerOnly(t, err)
+
+		// Token stored under tokenKey with wrong endpoint reports displayServer.
+		require.NoError(t, store.Put(TokenRecord{
+			Server:   tokenKey,
+			Endpoint: "https://other.linear.app/mcp",
+			Token:    &oauth2.Token{AccessToken: "other-ep", Expiry: time.Now().UTC().Add(time.Hour)},
+		}))
+		_, err = h.TokenSource(context.Background())
+		require.ErrorIs(t, err, ErrAuthRequired)
+		assertDisplaysServerOnly(t, err)
+
+		// Expired token under tokenKey refreshes and persists via PutIfMatch under tokenKey.
+		require.NoError(t, store.Put(TokenRecord{
+			Server:   tokenKey,
+			Endpoint: endpoint,
+			Token: &oauth2.Token{
+				AccessToken:  "expired-tok",
+				RefreshToken: "old-ref",
+				TokenType:    "Bearer",
+				Expiry:       time.Now().UTC().Add(-time.Minute),
+			},
+			ClientID:  "cid",
+			TokenURL:  tokenURL,
+			AuthStyle: oauth2.AuthStyleInParams,
+		}))
+
+		ts1, err := h.TokenSource(context.Background())
+		require.NoError(t, err)
+		tok, err := ts1.Token()
+		require.NoError(t, err)
+		assert.Equal(t, "refreshed-tok", tok.AccessToken)
+		assert.Equal(t, int32(1), refreshHits.Load())
+
+		// Persisted under tokenKey; displayServer entry remains untouched.
+		persisted, err := store.Get(tokenKey)
+		require.NoError(t, err)
+		assert.Equal(t, "refreshed-tok", persisted.Token.AccessToken)
+		assert.Equal(t, "refreshed-ref", persisted.Token.RefreshToken)
+
+		other, err := store.Get(displayServer)
+		require.NoError(t, err)
+		assert.Equal(t, "wrong-key-tok", other.Token.AccessToken)
+
+		// Subsequent TokenSource reuses cached PersistingTokenSource.
+		ts2, err := h.TokenSource(context.Background())
+		require.NoError(t, err)
+		assert.Same(t, ts1, ts2)
+	})
+
+	t.Run("refresh errors and missing metadata display Server without leaking TokenKey", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name         string
+			rec          TokenRecord
+			transport    http.RoundTripper
+			wantSentinel error
+			wantNotAuth  bool
+		}{
+			{
+				name: "missing refresh token",
+				rec: TokenRecord{
+					Server:   tokenKey,
+					Endpoint: endpoint,
+					Token:    &oauth2.Token{AccessToken: "old", Expiry: time.Now().UTC().Add(-time.Minute)},
+					TokenURL: tokenURL,
+				},
+				wantSentinel: ErrAuthRequired,
+			},
+			{
+				name: "missing token URL",
+				rec: TokenRecord{
+					Server:   tokenKey,
+					Endpoint: endpoint,
+					Token:    &oauth2.Token{AccessToken: "old", RefreshToken: "ref", Expiry: time.Now().UTC().Add(-time.Minute)},
+				},
+				wantSentinel: ErrAuthRequired,
+			},
+			{
+				name: "invalid_grant from token endpoint",
+				rec: TokenRecord{
+					Server:    tokenKey,
+					Endpoint:  endpoint,
+					Token:     &oauth2.Token{AccessToken: "old", RefreshToken: "revoked", Expiry: time.Now().UTC().Add(-time.Minute)},
+					ClientID:  "cid",
+					TokenURL:  tokenURL,
+					AuthStyle: oauth2.AuthStyleInParams,
+				},
+				transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant"}`)),
+					}, nil
+				}),
+				wantSentinel: ErrAuthRequired,
+			},
+			{
+				name: "transient network error",
+				rec: TokenRecord{
+					Server:    tokenKey,
+					Endpoint:  endpoint,
+					Token:     &oauth2.Token{AccessToken: "old", RefreshToken: "ref", Expiry: time.Now().UTC().Add(-time.Minute)},
+					ClientID:  "cid",
+					TokenURL:  tokenURL,
+					AuthStyle: oauth2.AuthStyleInParams,
+				},
+				transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("connection reset")
+				}),
+				wantNotAuth: true,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+				require.NoError(t, store.Put(tc.rec))
+
+				var client *http.Client
+				if tc.transport != nil {
+					client = &http.Client{Transport: tc.transport}
+				}
+				h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+					Server:     displayServer,
+					TokenKey:   tokenKey,
+					Endpoint:   endpoint,
+					Store:      store,
+					HTTPClient: client,
+				})
+				t.Cleanup(h.CloseIdleConnections)
+
+				ts, err := h.TokenSource(context.Background())
+				require.NoError(t, err)
+				_, err = ts.Token()
+				assertDisplaysServerOnly(t, err)
+				if tc.wantNotAuth {
+					assert.NotErrorIs(t, err, ErrAuthRequired)
+					return
+				}
+				require.ErrorIs(t, err, tc.wantSentinel)
+				var authErr *AuthRequiredError
+				require.ErrorAs(t, err, &authErr)
+				assert.Equal(t, displayServer, authErr.Server)
+				assert.Equal(t, "run `hub login linear`", authErr.Hint)
+				var retrieveErr *oauth2.RetrieveError
+				assert.NotErrorAs(t, err, &retrieveErr)
+			})
+		}
+	})
+
+	t.Run("Authorize and corrupt store errors display Server without leaking TokenKey", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "tokens.json")
+		require.NoError(t, os.WriteFile(path, []byte("{corrupt"), 0o600))
+
+		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+			Server:   displayServer,
+			TokenKey: tokenKey,
+			Endpoint: endpoint,
+			Store:    NewFileStore(path),
+		})
+		t.Cleanup(h.CloseIdleConnections)
+
+		_, err := h.TokenSource(context.Background())
+		require.ErrorIs(t, err, ErrInvalidStore)
+		assertDisplaysServerOnly(t, err)
+
+		authCases := []struct {
+			name         string
+			resp         *http.Response
+			wantSentinel error
+			wantAuthErr  bool
+		}{
+			{
+				name:         "nil response",
+				resp:         nil,
+				wantSentinel: ErrAuthRequired,
+				wantAuthErr:  true,
+			},
+			{
+				name:         "401 unauthorized",
+				resp:         &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header)},
+				wantSentinel: ErrAuthRequired,
+				wantAuthErr:  true,
+			},
+			{
+				name: "403 insufficient_scope",
+				resp: &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     http.Header{"Www-Authenticate": {`Bearer error="insufficient_scope"`}},
+				},
+				wantSentinel: ErrAuthRequired,
+				wantAuthErr:  true,
+			},
+			{
+				name:         "plain 403 forbidden",
+				resp:         &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header)},
+				wantSentinel: ErrForbidden,
+			},
+			{
+				name:         "unexpected 407",
+				resp:         &http.Response{StatusCode: http.StatusProxyAuthRequired, Header: make(http.Header)},
+				wantSentinel: ErrAuthRequired,
+				wantAuthErr:  true,
+			},
+		}
+
+		for _, tc := range authCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				err := h.Authorize(context.Background(), nil, tc.resp)
+				require.ErrorIs(t, err, tc.wantSentinel)
+				assertDisplaysServerOnly(t, err)
+				if tc.wantAuthErr {
+					var authErr *AuthRequiredError
+					require.ErrorAs(t, err, &authErr)
+					assert.Equal(t, displayServer, authErr.Server)
+					assert.Equal(t, "run `hub login linear`", authErr.Hint)
+				}
+			})
+		}
+	})
 }

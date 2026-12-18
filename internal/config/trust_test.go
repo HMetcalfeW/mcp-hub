@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -217,6 +219,36 @@ url = "http://127.0.0.1:8080/mcp"
 		assert.Empty(t, repo.Servers)
 	})
 
+	t.Run("resolves symlinked parent directory to canonical path", func(t *testing.T) {
+		realDir := filepath.Join(t.TempDir(), "real-repo")
+		realCfg := filepath.Join(realDir, RepoConfigFileName)
+		content := "[servers.via_parent]\ncommand = \"echo\"\n"
+		writeRawFile(t, realCfg, content)
+
+		linkDir := filepath.Join(t.TempDir(), "link-repo")
+		require.NoError(t, os.Symlink(realDir, linkDir))
+
+		repo, err := LoadRepoConfig(filepath.Join(linkDir, RepoConfigFileName))
+		require.NoError(t, err)
+		assert.Equal(t, evalPath(t, realCfg), repo.Path)
+		assert.Equal(t, sha256OfString(content), repo.SHA256)
+		assert.Equal(t, []string{"via_parent"}, repo.SortedServerNames())
+	})
+
+	t.Run("loads file at exact 1 MiB limit", func(t *testing.T) {
+		header := "[servers.at_limit]\ncommand = \"echo\"\n#"
+		content := header + strings.Repeat("a", int(maxRepoConfigBytes)-len(header))
+		require.Len(t, content, int(maxRepoConfigBytes))
+
+		path := filepath.Join(t.TempDir(), RepoConfigFileName)
+		writeRawFile(t, path, content)
+
+		repo, err := LoadRepoConfig(path)
+		require.NoError(t, err)
+		assert.Equal(t, sha256OfString(content), repo.SHA256)
+		assert.Equal(t, []string{"at_limit"}, repo.SortedServerNames())
+	})
+
 	forbiddenPolicyCases := []struct {
 		name    string
 		content string
@@ -304,11 +336,77 @@ read_only_overrides = []
 			wantErrIs: []error{os.ErrNotExist},
 		},
 		{
+			name: "missing parent directory",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				return filepath.Join(t.TempDir(), "does-not-exist", RepoConfigFileName)
+			},
+			wantErrIs: []error{os.ErrNotExist},
+		},
+		{
 			name: "path is directory",
 			setup: func(t *testing.T) string {
 				t.Helper()
 				return t.TempDir()
 			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "leaf symlink to sibling file in same directory",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				dir := t.TempDir()
+				writeRawFile(t, filepath.Join(dir, "sibling.toml"), "[servers.x]\ncommand = \"echo\"\n")
+				link := filepath.Join(dir, RepoConfigFileName)
+				require.NoError(t, os.Symlink("sibling.toml", link))
+				return link
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "leaf symlink outside repo directory",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				outside := filepath.Join(t.TempDir(), "outside.toml")
+				writeRawFile(t, outside, "[servers.x]\ncommand = \"echo\"\n")
+				link := filepath.Join(t.TempDir(), RepoConfigFileName)
+				require.NoError(t, os.Symlink(outside, link))
+				return link
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "dangling leaf symlink",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				dir := t.TempDir()
+				link := filepath.Join(dir, RepoConfigFileName)
+				require.NoError(t, os.Symlink(filepath.Join(dir, "missing.toml"), link))
+				return link
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "oversized file exceeding 1 MiB",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), RepoConfigFileName)
+				oversized := "#" + strings.Repeat("a", int(maxRepoConfigBytes))
+				require.Len(t, oversized, int(maxRepoConfigBytes)+1)
+				writeRawFile(t, p, oversized)
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
+		},
+		{
+			name: "named pipe (FIFO) rejected without hanging",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				p := filepath.Join(t.TempDir(), RepoConfigFileName)
+				require.NoError(t, syscall.Mkfifo(p, 0o600))
+				return p
+			},
+			wantErrIs: []error{ErrInvalidConfig},
 		},
 		{
 			name: "malformed TOML",

@@ -53,7 +53,8 @@ func runLogin(ctx context.Context, args []string, streams appIO) int {
 	defer stop()
 
 	res, err := auth.Login(sigCtx, auth.LoginOptions{
-		Server:       storeKey,
+		Server:       parsed.server,
+		TokenKey:     storeKey,
 		Endpoint:     srv.URL,
 		Store:        store,
 		ClientID:     parsed.clientID,
@@ -157,7 +158,7 @@ func resolveOAuthServer(serverName string) (config.ServerConfig, string, error) 
 		return config.ServerConfig{}, "", err
 	}
 	if _, isUntrusted := merged.UntrustedServers[serverName]; isUntrusted {
-		return config.ServerConfig{}, "", errors.New(formatUntrustedServerError(serverName, merged.TrustStatus))
+		return config.ServerConfig{}, "", errors.New(daemon.UntrustedServerMessage(serverName, merged.TrustStatus))
 	}
 
 	srv, ok := merged.Config.Servers[serverName]

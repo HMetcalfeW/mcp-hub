@@ -26,6 +26,8 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func newTestHTTPMCPServer(callCount *atomic.Int32) *mcp.Server {
@@ -423,15 +425,7 @@ func TestPoolLegacySSEFallback(t *testing.T) {
 				return mcpSrv
 			}, nil)
 
-			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// Reject initial Streamable HTTP POSTs (those without sessionid query param)
-				// with the configured status code; forward SSE GET and session POSTs to SSEHandler.
-				if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
-					http.Error(w, http.StatusText(tc.postRejectCode), tc.postRejectCode)
-					return
-				}
-				sseHandler.ServeHTTP(w, r)
-			}))
+			ts := newTestHTTPServer(t, testutil.LegacySSEHandler(sseHandler, tc.postRejectCode))
 
 			var logBuf syncBuffer
 			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -517,13 +511,7 @@ func TestPoolHTTPBearerAuth(t *testing.T) {
 	t.Run("streamable HTTP with valid bearer token succeeds", func(t *testing.T) {
 		mcpSrv := newTestHTTPMCPServer(nil)
 		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
-		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer "+validToken {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			streamHandler.ServeHTTP(w, r)
-		}))
+		ts := newTestHTTPServer(t, testutil.RequireBearerAuth(validToken, streamHandler))
 
 		p := newTestPool(t, Options{EnvLookup: envLookup})
 		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
@@ -542,17 +530,10 @@ func TestPoolHTTPBearerAuth(t *testing.T) {
 	t.Run("legacy SSE with valid bearer token succeeds", func(t *testing.T) {
 		mcpSrv := newTestHTTPMCPServer(nil)
 		sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
-		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer "+validToken {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			sseHandler.ServeHTTP(w, r)
-		}))
+		ts := newTestHTTPServer(t, testutil.RequireBearerAuth(
+			validToken,
+			testutil.LegacySSEHandler(sseHandler, http.StatusMethodNotAllowed),
+		))
 
 		p := newTestPool(t, Options{EnvLookup: envLookup})
 		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
@@ -756,13 +737,7 @@ func TestPoolHTTPOAuthEndToEndAndRefresh(t *testing.T) {
 
 		mcpSrv := newTestHTTPMCPServer(nil)
 		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
-		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer fresh-access-tok" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			streamHandler.ServeHTTP(w, r)
-		}))
+		ts := newTestHTTPServer(t, testutil.RequireBearerAuth("fresh-access-tok", streamHandler))
 
 		store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		require.NoError(t, store.Put(auth.TokenRecord{
@@ -807,17 +782,10 @@ func TestPoolHTTPOAuthEndToEndAndRefresh(t *testing.T) {
 
 		mcpSrv := newTestHTTPMCPServer(nil)
 		sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
-		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer sse-fresh-tok" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			sseHandler.ServeHTTP(w, r)
-		}))
+		ts := newTestHTTPServer(t, testutil.RequireBearerAuth(
+			"sse-fresh-tok",
+			testutil.LegacySSEHandler(sseHandler, http.StatusMethodNotAllowed),
+		))
 
 		store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		require.NoError(t, store.Put(auth.TokenRecord{
@@ -908,13 +876,7 @@ func TestPoolHTTPOAuthEndToEndAndRefresh(t *testing.T) {
 	t.Run("custom OAuthHandlerFactory is invoked", func(t *testing.T) {
 		mcpSrv := newTestHTTPMCPServer(nil)
 		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
-		ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer factory-token" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			streamHandler.ServeHTTP(w, r)
-		}))
+		ts := newTestHTTPServer(t, testutil.RequireBearerAuth("factory-token", streamHandler))
 
 		p := newTestPool(t, Options{
 			OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
@@ -1127,12 +1089,9 @@ func TestPoolLegacySSEPostSession404ResetNoRetryAndReconnect(t *testing.T) {
 	mcpSrv := newTestHTTPMCPServer(&toolExecs)
 	sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
 
+	sseFallback := testutil.LegacySSEHandler(sseHandler, http.StatusMethodNotAllowed)
 	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sid := r.URL.Query().Get("sessionid")
-		if r.Method == http.MethodPost && sid == "" {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
 		if r.Method == http.MethodPost && sid != "" {
 			rawBody, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(rawBody))
@@ -1158,7 +1117,7 @@ func TestPoolLegacySSEPostSession404ResetNoRetryAndReconnect(t *testing.T) {
 				return
 			}
 		}
-		sseHandler.ServeHTTP(w, r)
+		sseFallback.ServeHTTP(w, r)
 	}))
 
 	p := newTestPool(t, Options{})
@@ -1315,6 +1274,345 @@ func TestPoolHTTPTransportCloseIdleConnections(t *testing.T) {
 			return openConns() == 0
 		}, 2*time.Second, 10*time.Millisecond, "failed listTools must close cloned transport idle sockets")
 	})
+
+	t.Run("OAuthHandler CloseIdleConnections lifecycle", func(t *testing.T) {
+		const validTok = "oauth-close-tok"
+		tests := []struct {
+			name        string
+			handler     func() http.Handler
+			customRT    bool
+			wantAcquire bool
+		}{
+			{
+				name: "streamable HTTP upstream close invokes OAuthHandler.CloseIdleConnections once",
+				handler: func() http.Handler {
+					mcpSrv := newTestHTTPMCPServer(nil)
+					h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+						Stateless: true,
+					})
+					return testutil.RequireBearerAuth(validTok, h)
+				},
+				wantAcquire: true,
+			},
+			{
+				name: "legacy SSE fallback upstream close invokes OAuthHandler.CloseIdleConnections once",
+				handler: func() http.Handler {
+					mcpSrv := newTestHTTPMCPServer(nil)
+					sse := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
+					return testutil.RequireBearerAuth(validTok, testutil.LegacySSEHandler(sse, http.StatusMethodNotAllowed))
+				},
+				wantAcquire: true,
+			},
+			{
+				name: "custom non-http.Transport client still closes OAuthHandler idle connections",
+				handler: func() http.Handler {
+					mcpSrv := newTestHTTPMCPServer(nil)
+					h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+						Stateless: true,
+					})
+					return testutil.RequireBearerAuth(validTok, h)
+				},
+				customRT:    true,
+				wantAcquire: true,
+			},
+			{
+				name: "streamable HTTP connect failure invokes OAuthHandler.CloseIdleConnections once",
+				handler: func() http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						http.Error(w, "unauthorized", http.StatusUnauthorized)
+					})
+				},
+				wantAcquire: false,
+			},
+			{
+				name: "legacy SSE fallback connect failure invokes OAuthHandler.CloseIdleConnections once",
+				handler: func() http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodPost {
+							http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+							return
+						}
+						http.Error(w, "sse unavailable", http.StatusInternalServerError)
+					})
+				},
+				wantAcquire: false,
+			},
+			{
+				name: "listTools failure invokes OAuthHandler.CloseIdleConnections once",
+				handler: func() http.Handler {
+					mcpSrv := newTestHTTPMCPServer(nil)
+					h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+						Stateless: true,
+					})
+					return testutil.RequireBearerAuth(validTok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodPost && r.Body != nil {
+							body, _ := io.ReadAll(r.Body)
+							r.Body = io.NopCloser(bytes.NewReader(body))
+							if strings.Contains(string(body), `"tools/list"`) {
+								http.Error(w, "list failed", http.StatusInternalServerError)
+								return
+							}
+						}
+						h.ServeHTTP(w, r)
+					}))
+				},
+				wantAcquire: false,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				ts, openConns := newTrackedConnHTTPServer(t, tc.handler())
+				spy := &spyClosingOAuthHandler{staticOAuthHandler: staticOAuthHandler{token: validTok}}
+
+				opts := Options{
+					OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
+						return spy
+					},
+				}
+				if tc.customRT {
+					opts.HTTPClient = &http.Client{
+						Transport: testutil.RoundTripFunc(ts.Client().Transport.RoundTrip),
+					}
+				}
+				p := newTestPool(t, opts)
+
+				u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+					Name:      "oauth-idle",
+					Transport: TransportHTTP,
+					URL:       ts.URL,
+					Auth:      AuthOAuth,
+				})
+				if !tc.wantAcquire {
+					require.Error(t, err)
+					assert.Equal(t, int32(1), spy.closeIdleCalls.Load(), "connect failure must close OAuthHandler idle connections once")
+					if !tc.customRT {
+						require.Eventually(t, func() bool {
+							return openConns() == 0
+						}, 2*time.Second, 10*time.Millisecond)
+					}
+					return
+				}
+
+				require.NoError(t, err)
+				assert.Equal(t, int32(0), spy.closeIdleCalls.Load(), "OAuthHandler idle connections must stay open while upstream is active")
+
+				_, err = u.CallTool(context.Background(), "ping_tool", nil)
+				require.NoError(t, err)
+
+				require.NoError(t, u.Close())
+				require.NoError(t, u.Close())
+				assert.Equal(t, int32(1), spy.closeIdleCalls.Load(), "Upstream.Close must close OAuthHandler idle connections once")
+				if !tc.customRT {
+					require.Eventually(t, func() bool {
+						return openConns() == 0
+					}, 2*time.Second, 10*time.Millisecond)
+				}
+			})
+		}
+	})
+
+	t.Run("DaemonOAuthHandler closes refresh client idle keep-alive sockets on Upstream.Close", func(t *testing.T) {
+		tokenSrv, refreshOpenConns := newTrackedConnHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"refreshed-idle-tok","token_type":"Bearer","expires_in":3600}`))
+		}))
+
+		mcpSrv := newTestHTTPMCPServer(nil)
+		streamHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+			Stateless: true,
+		})
+		mcpTS, mcpOpenConns := newTrackedConnHTTPServer(t, testutil.RequireBearerAuth("refreshed-idle-tok", streamHandler))
+
+		store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		require.NoError(t, store.Put(auth.TokenRecord{
+			Server:   "oauth-refresh-idle",
+			Endpoint: mcpTS.URL,
+			ClientID: "idle-client",
+			TokenURL: tokenSrv.URL,
+			Token: &oauth2.Token{
+				AccessToken:  "expired-idle-tok",
+				RefreshToken: "refresh-idle-tok",
+				TokenType:    "Bearer",
+				Expiry:       time.Now().Add(-time.Minute),
+			},
+		}))
+
+		baseTR, ok := http.DefaultTransport.(*http.Transport)
+		require.True(t, ok)
+		p := newTestPool(t, Options{
+			TokenStore: store,
+			HTTPClient: &http.Client{Transport: baseTR.Clone()},
+		})
+
+		u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+			Name:      "oauth-refresh-idle",
+			Transport: TransportHTTP,
+			URL:       mcpTS.URL,
+			Auth:      AuthOAuth,
+		})
+		require.NoError(t, err)
+		require.Positive(t, refreshOpenConns(), "expected keep-alive socket to OAuth token endpoint")
+		require.Positive(t, mcpOpenConns(), "expected keep-alive socket to MCP endpoint")
+
+		require.NoError(t, u.Close())
+		require.Eventually(t, func() bool {
+			return refreshOpenConns() == 0 && mcpOpenConns() == 0
+		}, 2*time.Second, 10*time.Millisecond, "Upstream.Close must close both MCP and OAuth refresh idle sockets")
+	})
+}
+
+func TestPoolHTTPOAuthCloseIdleInMemory(t *testing.T) {
+	t.Run("oauthCloseIdle and chainCloseIdle helpers", func(t *testing.T) {
+		assert.Nil(t, oauthCloseIdle(nil))
+		assert.Nil(t, oauthCloseIdle(&staticOAuthHandler{token: "tok"}))
+
+		spy := &spyClosingOAuthHandler{staticOAuthHandler: staticOAuthHandler{token: "tok"}}
+		fn := oauthCloseIdle(spy)
+		require.NotNil(t, fn)
+		fn()
+		assert.Equal(t, int32(1), spy.closeIdleCalls.Load())
+
+		daemonHandler := auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+			Server:   "srv",
+			Endpoint: "https://example.com/mcp",
+		})
+		require.NotNil(t, oauthCloseIdle(daemonHandler))
+
+		assert.Nil(t, chainCloseIdle(nil, nil))
+
+		var order []string
+		first := func() { order = append(order, "first") }
+		second := func() { order = append(order, "second") }
+
+		chainCloseIdle(first, nil)()
+		assert.Equal(t, []string{"first"}, order)
+
+		order = nil
+		chainCloseIdle(nil, second)()
+		assert.Equal(t, []string{"second"}, order)
+
+		order = nil
+		chainCloseIdle(first, second)()
+		assert.Equal(t, []string{"first", "second"}, order)
+	})
+
+	t.Run("in-memory connect lifecycle closes OAuthHandler idle connections", func(t *testing.T) {
+		const validTok = "mem-oauth-tok"
+		inMemoryClient := func(h http.Handler) *http.Client {
+			return &http.Client{
+				Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					return rec.Result(), nil
+				}),
+			}
+		}
+
+		tests := []struct {
+			name        string
+			handler     func() http.Handler
+			wantAcquire bool
+		}{
+			{
+				name: "stateless streamable HTTP closes OAuthHandler on Upstream.Close",
+				handler: func() http.Handler {
+					mcpSrv := newTestHTTPMCPServer(nil)
+					h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+						Stateless: true,
+					})
+					return testutil.RequireBearerAuth(validTok, h)
+				},
+				wantAcquire: true,
+			},
+			{
+				name: "streamable HTTP 401 connect failure closes OAuthHandler immediately",
+				handler: func() http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						http.Error(w, "unauthorized", http.StatusUnauthorized)
+					})
+				},
+				wantAcquire: false,
+			},
+			{
+				name: "streamable HTTP 500 connect failure closes OAuthHandler immediately",
+				handler: func() http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						http.Error(w, "boom", http.StatusInternalServerError)
+					})
+				},
+				wantAcquire: false,
+			},
+			{
+				name: "SSE fallback connect failure closes OAuthHandler once",
+				handler: func() http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodPost {
+							http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+							return
+						}
+						http.Error(w, "sse failed", http.StatusInternalServerError)
+					})
+				},
+				wantAcquire: false,
+			},
+			{
+				name: "listTools failure closes OAuthHandler immediately",
+				handler: func() http.Handler {
+					mcpSrv := newTestHTTPMCPServer(nil)
+					h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+						Stateless: true,
+					})
+					return testutil.RequireBearerAuth(validTok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method == http.MethodPost && r.Body != nil {
+							body, _ := io.ReadAll(r.Body)
+							r.Body = io.NopCloser(bytes.NewReader(body))
+							if strings.Contains(string(body), `"tools/list"`) {
+								http.Error(w, "list failed", http.StatusInternalServerError)
+								return
+							}
+						}
+						h.ServeHTTP(w, r)
+					}))
+				},
+				wantAcquire: false,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				spy := &spyClosingOAuthHandler{staticOAuthHandler: staticOAuthHandler{token: validTok}}
+				p := newTestPool(t, Options{
+					HTTPClient: inMemoryClient(tc.handler()),
+					OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
+						return spy
+					},
+				})
+
+				u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+					Name:      "mem-oauth",
+					Transport: TransportHTTP,
+					URL:       "http://127.0.0.1/mcp",
+					Auth:      AuthOAuth,
+				})
+				if !tc.wantAcquire {
+					require.Error(t, err)
+					assert.Equal(t, int32(1), spy.closeIdleCalls.Load())
+					return
+				}
+
+				require.NoError(t, err)
+				assert.Equal(t, int32(0), spy.closeIdleCalls.Load())
+
+				_, err = u.CallTool(context.Background(), "ping_tool", nil)
+				require.NoError(t, err)
+
+				require.NoError(t, u.Close())
+				require.NoError(t, u.Close())
+				assert.Equal(t, int32(1), spy.closeIdleCalls.Load())
+			})
+		}
+	})
 }
 
 func TestObservingRoundTripperAuthBodyGuards(t *testing.T) {
@@ -1327,7 +1625,7 @@ func TestObservingRoundTripperAuthBodyGuards(t *testing.T) {
 		}, nil)
 		rt := &observingRoundTripper{
 			observer: obs,
-			base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusUnauthorized,
 					Header:     make(http.Header),
@@ -1346,7 +1644,7 @@ func TestObservingRoundTripperAuthBodyGuards(t *testing.T) {
 	})
 
 	t.Run("oversized 401 body drain is bounded and closed", func(t *testing.T) {
-		body := &countingReadCloser{remaining: 256 << 10}
+		body := testutil.NewTrackingReadCloser(strings.Repeat("a", 256<<10))
 		obs := newHTTPStatusObserver(UpstreamSpec{
 			Name:      "huge-body",
 			Transport: TransportHTTP,
@@ -1355,7 +1653,7 @@ func TestObservingRoundTripperAuthBodyGuards(t *testing.T) {
 		}, nil)
 		rt := &observingRoundTripper{
 			observer: obs,
-			base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusUnauthorized,
 					Header:     make(http.Header),
@@ -1371,39 +1669,9 @@ func TestObservingRoundTripperAuthBodyGuards(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 		require.ErrorIs(t, err, auth.ErrAuthRequired)
-		assert.True(t, body.closed)
-		assert.LessOrEqual(t, body.readBytes, maxAuthErrorDrainBytes)
+		assert.True(t, body.Closed())
+		assert.LessOrEqual(t, body.BytesRead(), netutil.DefaultMaxDrainBytes)
 	})
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
-}
-
-type countingReadCloser struct {
-	remaining int
-	readBytes int
-	closed    bool
-}
-
-func (c *countingReadCloser) Read(p []byte) (int, error) {
-	if c.remaining <= 0 {
-		return 0, io.EOF
-	}
-	n := min(len(p), c.remaining)
-	for i := range n {
-		p[i] = 'a'
-	}
-	c.remaining -= n
-	c.readBytes += n
-	return n, nil
-}
-
-func (c *countingReadCloser) Close() error {
-	c.closed = true
-	return nil
 }
 
 type staticOAuthHandler struct {
@@ -1423,4 +1691,13 @@ func (h *staticOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp 
 		_ = resp.Body.Close()
 	}
 	return errors.New("unexpected authorize")
+}
+
+type spyClosingOAuthHandler struct {
+	staticOAuthHandler
+	closeIdleCalls atomic.Int32
+}
+
+func (h *spyClosingOAuthHandler) CloseIdleConnections() {
+	h.closeIdleCalls.Add(1)
 }

@@ -14,6 +14,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 type stubOAuthHandler struct {
@@ -44,11 +47,11 @@ func TestBearerRoundTripper(t *testing.T) {
 	t.Run("injects bearer header without mutating caller request", func(t *testing.T) {
 		t.Parallel()
 		var gotAuth string
-		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		base := testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			gotAuth = req.Header.Get("Authorization")
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Body:       newTrackingReadCloser("ok"),
+				Body:       testutil.NewTrackingReadCloser("ok"),
 				Header:     make(http.Header),
 			}, nil
 		})
@@ -104,7 +107,7 @@ func TestBearerRoundTripper(t *testing.T) {
 					EnvLookup: func(string) (string, bool) {
 						return tc.val, tc.ok
 					},
-					Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 						baseCalls.Add(1)
 						return nil, errors.New("should not be called")
 					}),
@@ -149,7 +152,7 @@ func TestBearerRoundTripper(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				body := newTrackingReadCloser("error body")
+				body := testutil.NewTrackingReadCloser("error body")
 				rt := NewBearerRoundTripper(BearerRoundTripperOptions{
 					Server:   "api",
 					Endpoint: "https://api.example.com/mcp",
@@ -157,7 +160,7 @@ func TestBearerRoundTripper(t *testing.T) {
 					EnvLookup: func(string) (string, bool) {
 						return "tok", true
 					},
-					Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 						hdr := make(http.Header)
 						if tc.wwwAuth != "" {
 							hdr.Set("WWW-Authenticate", tc.wwwAuth)
@@ -179,8 +182,8 @@ func TestBearerRoundTripper(t *testing.T) {
 				}
 				assert.Nil(t, resp)
 				require.ErrorIs(t, err, tc.wantSentinel)
-				assert.True(t, body.closed.Load())
-				assert.Equal(t, int64(len("error body")), body.readN.Load())
+				assert.True(t, body.Closed())
+				assert.Equal(t, int64(len("error body")), body.BytesRead())
 			})
 		}
 
@@ -193,7 +196,7 @@ func TestBearerRoundTripper(t *testing.T) {
 					Endpoint:  "https://api.example.com/mcp",
 					EnvVar:    "API_TOKEN",
 					EnvLookup: func(string) (string, bool) { return "tok", true },
-					Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 						return &http.Response{StatusCode: status, Header: make(http.Header), Body: nil}, nil
 					}),
 				})
@@ -207,13 +210,13 @@ func TestBearerRoundTripper(t *testing.T) {
 				require.Error(t, err)
 
 				// Oversized body must drain at most 64 KiB and close.
-				oversized := newTrackingReadCloser(string(bytes.Repeat([]byte("a"), 128<<10)))
+				oversized := testutil.NewTrackingReadCloser(string(bytes.Repeat([]byte("a"), 128<<10)))
 				rtBig := NewBearerRoundTripper(BearerRoundTripperOptions{
 					Server:    "api",
 					Endpoint:  "https://api.example.com/mcp",
 					EnvVar:    "API_TOKEN",
 					EnvLookup: func(string) (string, bool) { return "tok", true },
-					Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 						return &http.Response{StatusCode: status, Header: make(http.Header), Body: oversized}, nil
 					}),
 				})
@@ -223,8 +226,8 @@ func TestBearerRoundTripper(t *testing.T) {
 				}
 				assert.Nil(t, resp)
 				require.Error(t, err)
-				assert.True(t, oversized.closed.Load())
-				assert.Equal(t, int64(maxErrorBodyDrainBytes), oversized.readN.Load())
+				assert.True(t, oversized.Closed())
+				assert.Equal(t, netutil.DefaultMaxDrainBytes, oversized.BytesRead())
 			}
 		})
 
@@ -235,7 +238,7 @@ func TestBearerRoundTripper(t *testing.T) {
 				Server:    "api",
 				EnvVar:    "API_TOKEN",
 				EnvLookup: func(string) (string, bool) { return "tok", true },
-				Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 					return nil, wantErr
 				}),
 			})
@@ -344,12 +347,12 @@ func TestOAuthRoundTripper(t *testing.T) {
 					Store:    store,
 				})
 
-				body := newTrackingReadCloser("rejected")
+				body := testutil.NewTrackingReadCloser("rejected")
 				rt := NewOAuthRoundTripper(OAuthRoundTripperOptions{
 					Server:   "sse-srv",
 					Endpoint: "https://sse.example.com/sse",
 					Handler:  handler,
-					Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 						hdr := make(http.Header)
 						if tc.wwwAuth != "" {
 							hdr.Set("WWW-Authenticate", tc.wwwAuth)
@@ -371,7 +374,7 @@ func TestOAuthRoundTripper(t *testing.T) {
 				}
 				assert.Nil(t, resp)
 				require.ErrorIs(t, err, tc.wantSentinel)
-				assert.True(t, body.closed.Load())
+				assert.True(t, body.Closed())
 			})
 		}
 	})
@@ -432,7 +435,7 @@ func TestOAuthRoundTripper(t *testing.T) {
 						return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok"}), nil
 					},
 				},
-				base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 					return nil, netErr
 				}),
 				wantErr: netErr,
@@ -448,8 +451,8 @@ func TestOAuthRoundTripper(t *testing.T) {
 						return nil
 					},
 				},
-				base: roundTripFunc(func(*http.Request) (*http.Response, error) {
-					return &http.Response{StatusCode: http.StatusUnauthorized, Body: newTrackingReadCloser("401")}, nil
+				base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusUnauthorized, Body: testutil.NewTrackingReadCloser("401")}, nil
 				}),
 				wantErr: ErrAuthRequired,
 			},
@@ -482,7 +485,7 @@ func TestOAuthRoundTripper(t *testing.T) {
 
 		t.Run("Authorize returning nil without closing oversized body still drains bounded 64KiB and closes", func(t *testing.T) {
 			t.Parallel()
-			oversized := newTrackingReadCloser(string(bytes.Repeat([]byte("z"), 128<<10)))
+			oversized := testutil.NewTrackingReadCloser(string(bytes.Repeat([]byte("z"), 128<<10)))
 			rt := NewOAuthRoundTripper(OAuthRoundTripperOptions{
 				Server:   "srv",
 				Endpoint: "https://example.com/sse",
@@ -494,7 +497,7 @@ func TestOAuthRoundTripper(t *testing.T) {
 						return nil
 					},
 				},
-				Base: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				Base: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 					return &http.Response{StatusCode: http.StatusUnauthorized, Body: oversized}, nil
 				}),
 			})
@@ -507,8 +510,8 @@ func TestOAuthRoundTripper(t *testing.T) {
 			}
 			assert.Nil(t, resp)
 			require.ErrorIs(t, err, ErrAuthRequired)
-			assert.True(t, oversized.closed.Load())
-			assert.Equal(t, int64(maxErrorBodyDrainBytes), oversized.readN.Load())
+			assert.True(t, oversized.Closed())
+			assert.Equal(t, netutil.DefaultMaxDrainBytes, oversized.BytesRead())
 		})
 	})
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestRunSync(t *testing.T) {
@@ -499,16 +500,16 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 	t.Run("syncs HTTP, SSE, Bearer, and OAuth servers with auth_required hints", func(t *testing.T) {
 		runtimeDir, _ := setupIsolatedEnv(t)
 
-		streamSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, tag: "stream"})
-		sseSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, sseOnly: true, tag: "sse"})
-		bearerSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthBearer, bearerToken: "sync-bearer-tok"})
-		oauthSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthOAuth})
+		streamSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, Tag: "stream"})
+		sseSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, SSEOnly: true, Tag: "sse"})
+		bearerSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthBearer, BearerToken: "sync-bearer-tok"})
+		oauthSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth})
 
 		for _, args := range [][]string{
-			{"add", "http-open", "--url", streamSrv.endpoint()},
-			{"add", "http-sse", "--url", sseSrv.endpoint()},
-			{"add", "http-bearer", "--url", bearerSrv.endpoint(), "--auth", "bearer", "--auth-env", "SYNC_BEARER_TEST_TOK"},
-			{"add", "http-oauth", "--url", oauthSrv.endpoint(), "--auth", "oauth"},
+			{"add", "http-open", "--url", streamSrv.Endpoint()},
+			{"add", "http-sse", "--url", sseSrv.Endpoint()},
+			{"add", "http-bearer", "--url", bearerSrv.Endpoint(), "--auth", "bearer", "--auth-env", "SYNC_BEARER_TEST_TOK"},
+			{"add", "http-oauth", "--url", oauthSrv.Endpoint(), "--auth", "oauth"},
 		} {
 			_, stderr, code := invokeRun(context.Background(), args)
 			require.Equal(t, exitOK, code, "args=%v stderr=%s", args, stderr)
@@ -542,13 +543,11 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 
 		// Authenticate Bearer (env var) + OAuth (store token matching mock server) -> full sync succeeds!
 		t.Setenv("SYNC_BEARER_TEST_TOK", "sync-bearer-tok")
-		oauthSrv.mu.Lock()
-		oauthSrv.activeAccessToken = "seeded-oauth-access-token"
-		oauthSrv.mu.Unlock()
+		oauthSrv.SetTokens("seeded-oauth-access-token", "")
 		store := auth.NewFileStore(config.TokensPath(filepath.Join(runtimeDir, "auth")))
 		require.NoError(t, store.Put(auth.TokenRecord{
 			Server:   "http-oauth",
-			Endpoint: oauthSrv.endpoint(),
+			Endpoint: oauthSrv.Endpoint(),
 			Token: &oauth2.Token{
 				AccessToken: "seeded-oauth-access-token",
 				TokenType:   "Bearer",
@@ -571,12 +570,12 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 
 	t.Run("repo-local server sync blocks untrusted, runs trusted offline and online without polluting catalog.json", func(t *testing.T) {
 		runtimeDir, cfgPath := setupIsolatedEnv(t)
-		repoHTTP := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, tag: "repo-sync"})
+		repoHTTP := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, Tag: "repo-sync"})
 
 		repoDir := shortTempDir(t, "mcphub-sync-repo-*")
 		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
 		repoCfgPath := filepath.Join(repoDir, config.RepoConfigFileName)
-		repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"http\"\nurl = %q\n", repoHTTP.endpoint())
+		repoTOML := fmt.Sprintf("[servers.repo-srv]\ntransport = \"http\"\nurl = %q\n", repoHTTP.Endpoint())
 		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML), 0o600))
 		t.Chdir(repoDir)
 
@@ -634,21 +633,17 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 
 	t.Run("offline repo OAuth sync uses repo-scoped token keys across two repos (R3)", func(t *testing.T) {
 		runtimeDir, _ := setupIsolatedEnv(t)
-		oauthA := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthOAuth, tag: "sync-a"})
-		oauthB := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthOAuth, tag: "sync-b"})
+		oauthA := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "sync-a"})
+		oauthB := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "sync-b"})
 
-		oauthA.mu.Lock()
-		oauthA.activeAccessToken = "tok-repo-a"
-		oauthA.mu.Unlock()
-		oauthB.mu.Lock()
-		oauthB.activeAccessToken = "tok-repo-b"
-		oauthB.mu.Unlock()
+		oauthA.SetTokens("tok-repo-a", "")
+		oauthB.SetTokens("tok-repo-b", "")
 
 		repoA := shortTempDir(t, "mcphub-sync-r3a-*")
 		require.NoError(t, os.Mkdir(filepath.Join(repoA, ".git"), 0o700))
 		repoACfg := filepath.Join(repoA, config.RepoConfigFileName)
 		require.NoError(t, os.WriteFile(repoACfg, []byte(fmt.Sprintf(
-			"[servers.repo-oauth]\ntransport = \"http\"\nurl = %q\nauth = \"oauth\"\n", oauthA.endpoint(),
+			"[servers.repo-oauth]\ntransport = \"http\"\nurl = %q\nauth = \"oauth\"\n", oauthA.Endpoint(),
 		)), 0o600))
 		canonicalA, err := filepath.EvalSymlinks(repoACfg)
 		require.NoError(t, err)
@@ -657,7 +652,7 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 		require.NoError(t, os.Mkdir(filepath.Join(repoB, ".git"), 0o700))
 		repoBCfg := filepath.Join(repoB, config.RepoConfigFileName)
 		require.NoError(t, os.WriteFile(repoBCfg, []byte(fmt.Sprintf(
-			"[servers.repo-oauth]\ntransport = \"http\"\nurl = %q\nauth = \"oauth\"\n", oauthB.endpoint(),
+			"[servers.repo-oauth]\ntransport = \"http\"\nurl = %q\nauth = \"oauth\"\n", oauthB.Endpoint(),
 		)), 0o600))
 		canonicalB, err := filepath.EvalSymlinks(repoBCfg)
 		require.NoError(t, err)
@@ -682,12 +677,12 @@ func TestRunSyncHTTPAuthAndRepoServers(t *testing.T) {
 		keyB := daemon.TokenStoreKey(canonicalB, "repo-oauth")
 		require.NoError(t, store.Put(auth.TokenRecord{
 			Server:   keyA,
-			Endpoint: oauthA.endpoint(),
+			Endpoint: oauthA.Endpoint(),
 			Token:    &oauth2.Token{AccessToken: "tok-repo-a", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
 		}))
 		require.NoError(t, store.Put(auth.TokenRecord{
 			Server:   keyB,
-			Endpoint: oauthB.endpoint(),
+			Endpoint: oauthB.Endpoint(),
 			Token:    &oauth2.Token{AccessToken: "tok-repo-b", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
 		}))
 

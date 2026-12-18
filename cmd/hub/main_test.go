@@ -23,16 +23,12 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func shortTempDir(t *testing.T, prefix string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", prefix)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
-	})
-	return dir
+	return testutil.ShortTempDir(t, prefix)
 }
 
 func setupIsolatedEnv(t *testing.T) (runtimeDir, cfgPath string) {

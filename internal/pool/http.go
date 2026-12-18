@@ -4,24 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const (
-	mcpSessionIDHeader     = "Mcp-Session-Id"
-	streamableMaxRetries   = 2
-	maxAuthErrorDrainBytes = 64 << 10
+	mcpSessionIDHeader   = "Mcp-Session-Id"
+	streamableMaxRetries = 2
 )
 
 type httpStatusObserver struct {
@@ -100,28 +97,7 @@ func (o *httpStatusObserver) SessionReset() bool {
 }
 
 func (o *httpStatusObserver) classifyAuthStatus(resp *http.Response) error {
-	hint := o.authHint()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		return auth.NewAuthRequiredError(
-			o.server,
-			o.endpoint,
-			hint,
-			"upstream server returned HTTP 401 Unauthorized",
-		)
-	case http.StatusForbidden:
-		if hasInsufficientScope(resp.Header) {
-			return auth.NewAuthRequiredError(
-				o.server,
-				o.endpoint,
-				hint,
-				"upstream server requires additional OAuth scopes (insufficient_scope)",
-			)
-		}
-		return fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", auth.ErrForbidden, o.server)
-	default:
-		return nil
-	}
+	return auth.ClassifyAuthResponse(o.server, o.endpoint, o.authHint(), resp)
 }
 
 func (o *httpStatusObserver) authHint() string {
@@ -165,10 +141,7 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		if !rt.delegateOAuth {
 			authErr := rt.observer.classifyAuthStatus(resp)
-			if resp.Body != nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxAuthErrorDrainBytes))
-				_ = resp.Body.Close()
-			}
+			netutil.DrainAndClose(resp.Body, 0)
 			rt.observer.recordAuthError(authErr)
 			return nil, authErr
 		}
@@ -245,6 +218,12 @@ func (s *observingTokenSource) Token() (*oauth2.Token, error) {
 	return tok, err
 }
 
+type idleConnectionCloser interface {
+	CloseIdleConnections()
+}
+
+var _ idleConnectionCloser = (*auth.DaemonOAuthHandler)(nil)
+
 type httpConnectResult struct {
 	session   *mcp.ClientSession
 	observer  *httpStatusObserver
@@ -302,8 +281,18 @@ func connectHTTPSession(
 	defer cancelConnect()
 
 	rawOAuth := buildOAuthHandler(spec, opts)
+	closeOAuthIdle := oauthCloseIdle(rawOAuth)
+	succeeded := false
+	defer func() {
+		if !succeeded && closeOAuthIdle != nil {
+			closeOAuthIdle()
+		}
+	}()
+
 	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, rawOAuth)
 	if err == nil {
+		res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
+		succeeded = true
 		return res, nil
 	}
 	if authErr := resolveAuthError(observer.AuthErr(), err); authErr != nil {
@@ -321,7 +310,13 @@ func connectHTTPSession(
 		"server", spec.Name,
 		"error", err,
 	)
-	return connectLegacySSE(connectCtx, spec, opts, tracker, rawOAuth)
+	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, rawOAuth)
+	if err != nil {
+		return nil, err
+	}
+	res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
+	succeeded = true
+	return res, nil
 }
 
 func connectStreamableHTTP(
@@ -462,6 +457,27 @@ func buildOAuthHandler(spec UpstreamSpec, opts resolvedOptions) mcpauth.OAuthHan
 	})
 }
 
+func oauthCloseIdle(handler mcpauth.OAuthHandler) func() {
+	if closer, ok := handler.(idleConnectionCloser); ok {
+		return closer.CloseIdleConnections
+	}
+	return nil
+}
+
+func chainCloseIdle(first, second func()) func() {
+	switch {
+	case first == nil:
+		return second
+	case second == nil:
+		return first
+	default:
+		return func() {
+			first()
+			second()
+		}
+	}
+}
+
 func cloneBaseTransport(base *http.Client) (http.RoundTripper, func()) {
 	if base != nil && base.Transport != nil {
 		if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
@@ -492,22 +508,6 @@ func isStreamableUnsupportedStatus(statusCode int) bool {
 	return statusCode == http.StatusBadRequest ||
 		statusCode == http.StatusNotFound ||
 		statusCode == http.StatusMethodNotAllowed
-}
-
-func hasInsufficientScope(header http.Header) bool {
-	if header == nil {
-		return false
-	}
-	challenges, err := oauthex.ParseWWWAuthenticate(header.Values("WWW-Authenticate"))
-	if err != nil {
-		return false
-	}
-	for _, c := range challenges {
-		if strings.EqualFold(c.Scheme, "bearer") && strings.EqualFold(c.Params["error"], "insufficient_scope") {
-			return true
-		}
-	}
-	return false
 }
 
 func isAuthError(err error) bool {

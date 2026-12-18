@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const (
@@ -93,7 +93,6 @@ var (
 
 var (
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
-	envNamePattern    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	sha256HexPattern  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
@@ -397,52 +396,10 @@ func validateHTTPServer(srv ServerConfig) error {
 }
 
 func validateHTTPURL(rawURL string) error {
-	if strings.TrimSpace(rawURL) == "" {
-		return fmt.Errorf("%w: http server requires a non-empty url", ErrInvalidServer)
+	if err := netutil.ValidateHTTPURL(rawURL); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidServer, err)
 	}
-	if hasWhitespace(rawURL) {
-		return fmt.Errorf("%w: http url must not contain whitespace", ErrInvalidServer)
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Err != nil {
-			// Unwrap *url.Error so malformed credential-bearing URLs never echo rawURL.
-			return fmt.Errorf("%w: invalid http url: %w", ErrInvalidServer, urlErr.Err)
-		}
-		return fmt.Errorf("%w: invalid http url", ErrInvalidServer)
-	}
-	if u.User != nil {
-		// Do not echo rawURL because embedded credentials may contain plaintext secrets.
-		return fmt.Errorf("%w: http url must not contain embedded credentials", ErrInvalidServer)
-	}
-	if u.Fragment != "" || strings.Contains(rawURL, "#") {
-		return fmt.Errorf("%w: http url must not contain a fragment", ErrInvalidServer)
-	}
-	host := u.Hostname()
-	if host == "" {
-		return fmt.Errorf("%w: http url requires a host", ErrInvalidServer)
-	}
-
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return nil
-	case "http":
-		if !isLoopbackHost(host) {
-			return fmt.Errorf("%w: http url requires https or loopback http host, got %q", ErrInvalidServer, host)
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unsupported http url scheme %q (must be https, or http for loopback)", ErrInvalidServer, u.Scheme)
-	}
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.IsLoopback()
+	return nil
 }
 
 func validateHTTPAuth(authMode, authEnv string) error {
@@ -459,12 +416,8 @@ func validateHTTPAuth(authMode, authEnv string) error {
 		if authEnv == "" {
 			return fmt.Errorf("%w: auth %q requires auth_env", ErrInvalidServer, AuthBearer)
 		}
-		if key, _, hasEq := strings.Cut(authEnv, "="); hasEq {
-			// Omit the value after '=' so accidental plaintext secrets never reach logs or stderr.
-			return fmt.Errorf("%w: auth_env for %q must be a variable name only (no '=')", ErrInvalidServer, key)
-		}
-		if !envNamePattern.MatchString(authEnv) {
-			return fmt.Errorf("%w: invalid auth_env variable name %q", ErrInvalidServer, authEnv)
+		if err := netutil.ValidateEnvVarName("auth_env", authEnv); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidServer, err)
 		}
 		return nil
 	default:
@@ -497,19 +450,8 @@ func validateReadOnlyOverrides(overrides []ReadOnlyOverride) error {
 }
 
 func validateEnvNames(env []string) error {
-	seen := make(map[string]struct{}, len(env))
-	for _, entry := range env {
-		if key, _, hasEq := strings.Cut(entry, "="); hasEq {
-			// Omit the value after '=' so accidental plaintext secrets never reach logs or stderr.
-			return fmt.Errorf("%w: env entry for %q must be a variable name only (no '=')", ErrInvalidServer, key)
-		}
-		if !envNamePattern.MatchString(entry) {
-			return fmt.Errorf("%w: invalid env variable name %q", ErrInvalidServer, entry)
-		}
-		if _, dup := seen[entry]; dup {
-			return fmt.Errorf("%w: duplicate env variable %q", ErrInvalidServer, entry)
-		}
-		seen[entry] = struct{}{}
+	if err := netutil.ValidateEnvVarNames("env", env); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidServer, err)
 	}
 	return nil
 }
@@ -625,12 +567,7 @@ func (c *Config) SortedServerNames() []string {
 	if c == nil || len(c.Servers) == 0 {
 		return []string{}
 	}
-	names := make([]string, 0, len(c.Servers))
-	for name := range c.Servers {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return slices.Sorted(maps.Keys(c.Servers))
 }
 
 // Clone returns a deep copy of the configuration.
