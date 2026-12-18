@@ -6,7 +6,6 @@ package auth
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -83,7 +82,9 @@ func loginHint(server string) string {
 	return "run `hub login " + server + "`"
 }
 
-func isInsufficientScope(header http.Header) bool {
+// IsInsufficientScope reports whether header contains a Bearer
+// WWW-Authenticate challenge with error="insufficient_scope".
+func IsInsufficientScope(header http.Header) bool {
 	if header == nil {
 		return false
 	}
@@ -99,14 +100,35 @@ func isInsufficientScope(header http.Header) bool {
 	return false
 }
 
-const maxErrorBodyDrainBytes = 64 << 10
-
-func drainAndClose(body io.ReadCloser) {
-	if body == nil {
-		return
+// ClassifyAuthResponse maps HTTP 401 and 403 responses to *AuthRequiredError
+// (for 401 Unauthorized or 403 insufficient_scope) or ErrForbidden (for plain
+// 403 Forbidden). Returns nil for all other status codes or a nil response.
+// Does not drain or close resp.Body.
+func ClassifyAuthResponse(server, endpoint, hint string, resp *http.Response) error {
+	if resp == nil {
+		return nil
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxErrorBodyDrainBytes))
-	_ = body.Close()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return NewAuthRequiredError(
+			server,
+			endpoint,
+			hint,
+			"upstream server returned HTTP 401 Unauthorized",
+		)
+	case http.StatusForbidden:
+		if IsInsufficientScope(resp.Header) {
+			return NewAuthRequiredError(
+				server,
+				endpoint,
+				hint,
+				"upstream server requires additional OAuth scopes (insufficient_scope)",
+			)
+		}
+		return fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, server)
+	default:
+		return nil
+	}
 }
 
 // SameEndpoint reports whether two endpoint URLs refer to the same normalized

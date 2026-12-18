@@ -155,8 +155,8 @@ func (d *Daemon) registerDiscoverTool(mcpServer *mcp.Server, params passthroughP
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    true,
 			IdempotentHint:  true,
-			DestructiveHint: boolPtr(false),
-			OpenWorldHint:   boolPtr(false),
+			DestructiveHint: new(false),
+			OpenWorldHint:   new(false),
 		},
 	}
 
@@ -201,7 +201,7 @@ func (d *Daemon) registerCallReadTool(mcpServer *mcp.Server, sessionID string, p
 		},
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    true,
-			DestructiveHint: boolPtr(false),
+			DestructiveHint: new(false),
 		},
 	}
 
@@ -242,7 +242,7 @@ func (d *Daemon) registerCallTierTool(
 		},
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
-			DestructiveHint: boolPtr(destructive),
+			DestructiveHint: new(destructive),
 		},
 	}
 
@@ -515,7 +515,7 @@ func lookupServerForTool(
 		}
 		return "", "", "", config.ServerConfig{}, &toolCallError{
 			status: http.StatusForbidden,
-			msg:    untrustedServerMessage(srvName, view.trustStatus),
+			msg:    UntrustedServerMessage(srvName, view.trustStatus),
 		}
 	}
 
@@ -577,6 +577,7 @@ func (d *Daemon) refreshAndResolveCatalogTool(
 	}
 	tools, refErr := u.RefreshTools(ctx)
 	if refErr != nil {
+		refErr = sanitizeRepoKeyError(refErr, poolServerKey(view, srvName), srvName)
 		if errors.Is(refErr, auth.ErrAuthRequired) && ctx.Err() == nil {
 			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, refErr))
 		}
@@ -733,7 +734,7 @@ func (d *Daemon) acquireAndCheckRugPull(
 		d.discardUntrustedUpstream(view, rt.srvName, rt.srvCfg, poolKey, serverConfigToSpec(poolKey, rt.srvCfg), u)
 		return nil, "", nil, &toolCallError{
 			status: http.StatusForbidden,
-			msg:    untrustedServerMessage(rt.srvName, config.TrustStatusUntrusted),
+			msg:    UntrustedServerMessage(rt.srvName, config.TrustStatusUntrusted),
 		}
 	}
 
@@ -837,6 +838,7 @@ func (d *Daemon) invokeUpstreamAndGuard(
 ) (guarded *mcp.CallToolResult, resultID string, callErr *toolCallError, ctxErr error) {
 	res, err := u.CallToolWithProgress(ctx, rt.toolName, coercedArgs, sink)
 	if err != nil {
+		err = sanitizeRepoKeyError(err, poolServerKey(view, rt.srvName), rt.srvName)
 		var rpcErr *jsonrpc.Error
 		if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
 			refreshed := d.handleInvalidParamsRefresh(ctx, view, u, rt.srvName, rt.srvCfg, view.cfg.Policy, rt.toolName, rt.canonicalID, rpcErr)
@@ -894,6 +896,7 @@ func (d *Daemon) handleInvalidParamsRefresh(
 ) *mcp.CallToolResult {
 	tools, refErr := u.RefreshTools(ctx)
 	if refErr != nil {
+		refErr = sanitizeRepoKeyError(refErr, poolServerKey(view, srvName), srvName)
 		if errors.Is(refErr, auth.ErrAuthRequired) && ctx.Err() == nil {
 			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, refErr))
 		}
@@ -946,7 +949,7 @@ func (d *Daemon) acquireUpstream(
 	isRepo := view.isRepoServer(srvName)
 
 	if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
-		return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+		return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 	}
 	if isRepo && srvCfg.Transport == config.TransportHTTP && srvCfg.Auth == config.AuthOAuth {
 		d.recordOAuthRepoPath(poolKey, view.repoPath)
@@ -954,10 +957,11 @@ func (d *Daemon) acquireUpstream(
 
 	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
 	if err != nil {
+		err = sanitizeRepoKeyError(err, poolKey, srvName)
 		if ctx.Err() == nil {
 			if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
 				d.clearServerError(poolKey)
-				return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+				return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 			}
 			if errors.Is(err, auth.ErrAuthRequired) {
 				d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
@@ -971,7 +975,7 @@ func (d *Daemon) acquireUpstream(
 	if isRepo {
 		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
 			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 		}
 		d.trackRepoServer(poolKey, view.repoPath, srvName, srvCfg, spec)
 		if spec.Normalized().Scope == config.ScopeSession {
@@ -981,7 +985,7 @@ func (d *Daemon) acquireUpstream(
 		// ahead of tracking cannot leave an untrusted upstream registered or live.
 		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
 			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, untrustedServerMessage(srvName, config.TrustStatusUntrusted))
+			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 		}
 	}
 
@@ -997,10 +1001,19 @@ func (d *Daemon) discardUntrustedUpstream(
 	spec pool.UpstreamSpec,
 	u *pool.Upstream,
 ) {
+	trustedRepo, repoStillTrusted := d.loadTrustedRepo(view.repoPath)
+	activeSrv, stillActive := d.activeTrustedRepoServer(trustedRepo, srvName)
+	if stillActive && spec.Equal(serverConfigToSpec(poolKey, activeSrv)) {
+		// Server srvName is still actively trusted under the same upstream spec
+		// (for example after re-trusting an unrelated .mcp-hub.toml edit). Keep
+		// live shared/session upstreams, tracking, and catalog entries intact.
+		d.updateTrackedRepoServer(poolKey, activeSrv, serverConfigToSpec(poolKey, activeSrv))
+		return
+	}
+
 	teardownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	trustedRepo, repoStillTrusted := d.loadTrustedRepo(view.repoPath)
 	if spec.Normalized().Scope == config.ScopeShared {
 		_ = d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec)
 	} else {
@@ -1029,7 +1042,10 @@ func (d *Daemon) discardUntrustedUpstream(
 		d.clearServerError(poolKey)
 		d.restoreRepoTrackingIfLive(trustedRepo, srvName, poolKey)
 	}
-	d.deleteRepoCatalogServerIfHash(view.repoPath, srvName, catalog.StaticConfigHash(srvCfg))
+	staleHash := catalog.StaticConfigHash(srvCfg)
+	if !stillActive || catalog.StaticConfigHash(activeSrv) != staleHash {
+		d.deleteRepoCatalogServerIfHash(view.repoPath, srvName, staleHash)
+	}
 }
 
 func decodeToolArguments(req *mcp.CallToolRequest, dst any, optional bool) error {
@@ -1119,8 +1135,4 @@ func toolErrorResult(msg string) *mcp.CallToolResult {
 		IsError: true,
 		Content: []mcp.Content{&mcp.TextContent{Text: msg}},
 	}
-}
-
-func boolPtr(v bool) *bool {
-	return &v
 }

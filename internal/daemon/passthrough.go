@@ -224,7 +224,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 			!d.isRepoServerCurrent(curView.repoPath, curView.repoHash, handle.serverName, curSrv) {
 			handle.closeLocalSessionUpstream()
 			if curView.isUntrustedServer(handle.serverName) {
-				return effectiveView{}, config.ServerConfig{}, nil, untrustedServerMessage(handle.serverName, curView.trustStatus), nil
+				return effectiveView{}, config.ServerConfig{}, nil, UntrustedServerMessage(handle.serverName, curView.trustStatus), nil
 			}
 			return effectiveView{}, config.ServerConfig{}, nil, fmt.Sprintf("repo server %q is no longer trusted or configured", handle.serverName), nil
 		}
@@ -315,6 +315,7 @@ func (d *Daemon) registerUpstreamTools(
 			sink := progressSinkForRequest(req, d.logger)
 			res, err := upstream.CallToolWithProgress(callCtx, origName, rawArgs, sink)
 			if err != nil {
+				err = sanitizeRepoKeyError(err, poolServerKey(curView, handle.serverName), handle.serverName)
 				if errors.Is(err, auth.ErrAuthRequired) {
 					msg := formatAuthRequiredMessage(handle.serverName, curSrvCfg, err)
 					d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)

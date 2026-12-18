@@ -27,6 +27,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 const mockCatalogFlag = "--mock-catalog-mcp-server"
@@ -151,21 +152,6 @@ func newMockCatalogMCPServer(mode string) (*mcp.Server, bool) {
 	return server, true
 }
 
-func requireBearerAuth(expectedToken string, next http.Handler) http.Handler {
-	if expectedToken == "" {
-		return next
-	}
-	wantHeader := "Bearer " + expectedToken
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != wantHeader {
-			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 func newStreamableTestServer(t *testing.T, mode, expectedToken string) *httptest.Server {
 	t.Helper()
 	mcpSrv, ok := newMockCatalogMCPServer(mode)
@@ -173,7 +159,7 @@ func newStreamableTestServer(t *testing.T, mode, expectedToken string) *httptest
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpSrv
 	}, nil)
-	ts := httptest.NewServer(requireBearerAuth(expectedToken, handler))
+	ts := httptest.NewServer(testutil.RequireBearerAuth(expectedToken, handler))
 	t.Cleanup(ts.Close)
 	return ts
 }
@@ -185,15 +171,8 @@ func newSSETestServer(t *testing.T, mode, expectedToken string) *httptest.Server
 	sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server {
 		return mcpSrv
 	}, nil)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Reject initial Streamable HTTP POST probes with 405 so pool falls back to legacy SSE.
-		if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
-			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-			return
-		}
-		sseHandler.ServeHTTP(w, r)
-	})
-	ts := httptest.NewServer(requireBearerAuth(expectedToken, handler))
+	handler := testutil.LegacySSEHandler(sseHandler, http.StatusMethodNotAllowed)
+	ts := httptest.NewServer(testutil.RequireBearerAuth(expectedToken, handler))
 	t.Cleanup(ts.Close)
 	return ts
 }

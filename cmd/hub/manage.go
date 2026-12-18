@@ -386,7 +386,7 @@ func loadStoppedServers(profile, cwd string) (*daemon.ServersResponse, error) {
 			Tags:        slices.Clone(srv.Tags),
 			MaxInflight: srv.MaxInflight,
 			State:       daemon.StateUntrusted,
-			LastError:   formatUntrustedServerError(name, merged.TrustStatus),
+			LastError:   daemon.UntrustedServerMessage(name, merged.TrustStatus),
 		})
 	}
 
@@ -456,13 +456,6 @@ func loadCatalogBestEffort() *catalog.Catalog {
 		return nil
 	}
 	return cat
-}
-
-func formatUntrustedServerError(serverName string, status config.TrustStatus) string {
-	if status == config.TrustStatusChanged {
-		return fmt.Sprintf("server %q is in a repo config that changed since it was last trusted; re-run `hub trust`", serverName)
-	}
-	return fmt.Sprintf("server %q is defined in an untrusted repo config; run `hub trust`", serverName)
 }
 
 func currentWorkingDir() string {

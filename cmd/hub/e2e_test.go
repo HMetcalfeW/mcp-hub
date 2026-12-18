@@ -31,6 +31,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 const (
@@ -1712,10 +1713,10 @@ func runE2EM2RugPullDrift(t *testing.T, hubBin, mockBin string) {
 
 func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
 	t.Helper()
-	httpSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, tag: "stream-e2e"})
+	httpSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, Tag: "stream-e2e"})
 	h := newE2EHarness(t, hubBin)
 
-	stdout, stderr, code := h.runHub(t, "add", "http-srv", "--url", httpSrv.endpoint())
+	stdout, stderr, code := h.runHub(t, "add", "http-srv", "--url", httpSrv.Endpoint())
 	require.Equal(t, 0, code, "stderr: %s", stderr)
 	assert.Equal(t, "added server http-srv (http, scope=shared, auth=none)\n", stdout)
 
@@ -1751,8 +1752,8 @@ func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
 	assert.False(t, ptRes.IsError)
 	assert.Contains(t, extractE2EResultText(t, ptRes), "stream-e2e:1:")
 
-	ptCallsBeforeReset := httpSrv.toolCalls.Load()
-	httpSrv.resetNextCall.Store(true)
+	ptCallsBeforeReset := httpSrv.ToolCalls.Load()
+	httpSrv.ResetNextCall.Store(true)
 	ptResetRes, err := ptSess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "http-srv__ping",
 		Arguments: map[string]any{"msg": "trigger-404"},
@@ -1760,7 +1761,7 @@ func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
 	require.NoError(t, err)
 	assert.True(t, ptResetRes.IsError)
 	assert.Contains(t, strings.ToLower(extractE2EResultText(t, ptResetRes)), "session")
-	assert.Equal(t, ptCallsBeforeReset, httpSrv.toolCalls.Load(), "passthrough post-session 404 must never retry CallTool")
+	assert.Equal(t, ptCallsBeforeReset, httpSrv.ToolCalls.Load(), "passthrough post-session 404 must never retry CallTool")
 
 	ptReconnRes, err := ptSess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "http-srv__ping",
@@ -1783,8 +1784,8 @@ func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
 	assert.False(t, metaRes.IsError)
 	assert.Contains(t, extractE2EResultText(t, metaRes), "stream-e2e:3:")
 
-	callsBeforeReset := httpSrv.toolCalls.Load()
-	httpSrv.resetNextCall.Store(true)
+	callsBeforeReset := httpSrv.ToolCalls.Load()
+	httpSrv.ResetNextCall.Store(true)
 	resetRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "call_read",
 		Arguments: map[string]any{"id": "http-srv__ping"},
@@ -1792,7 +1793,7 @@ func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
 	require.NoError(t, err)
 	assert.True(t, resetRes.IsError)
 	assert.Contains(t, strings.ToLower(extractE2EResultText(t, resetRes)), "session")
-	assert.Equal(t, callsBeforeReset, httpSrv.toolCalls.Load(), "post-session 404 must never retry CallTool")
+	assert.Equal(t, callsBeforeReset, httpSrv.ToolCalls.Load(), "post-session 404 must never retry CallTool")
 
 	// Next call reconnects cleanly.
 	afterResetRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
@@ -1806,10 +1807,10 @@ func runE2EM3StreamableHTTP(t *testing.T, hubBin string) {
 
 func runE2EM3LegacySSE(t *testing.T, hubBin string) {
 	t.Helper()
-	sseSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthNone, sseOnly: true, tag: "sse-e2e"})
+	sseSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthNone, SSEOnly: true, Tag: "sse-e2e"})
 	h := newE2EHarness(t, hubBin)
 
-	_, stderr, code := h.runHub(t, "add", "sse-srv", "--url", sseSrv.endpoint())
+	_, stderr, code := h.runHub(t, "add", "sse-srv", "--url", sseSrv.Endpoint())
 	require.Equal(t, 0, code, "stderr: %s", stderr)
 
 	syncJSON, stderr, code := h.runHub(t, "sync", "sse-srv", "--json")
@@ -1847,14 +1848,14 @@ func runE2EM3BearerAuth(t *testing.T, hubBin string) {
 	const envVar = "E2E_BEARER_TOKEN"
 	const secretTok = "e2e-secret-bearer-token"
 
-	bearerSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{
-		authMode:    config.AuthBearer,
-		bearerToken: secretTok,
-		tag:         "bearer-e2e",
+	bearerSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+		AuthMode:    config.AuthBearer,
+		BearerToken: secretTok,
+		Tag:         "bearer-e2e",
 	})
 	h := newE2EHarness(t, hubBin)
 
-	_, stderr, code := h.runHub(t, "add", "bearer-srv", "--url", bearerSrv.endpoint(), "--auth", "bearer", "--auth-env", envVar)
+	_, stderr, code := h.runHub(t, "add", "bearer-srv", "--url", bearerSrv.Endpoint(), "--auth", "bearer", "--auth-env", envVar)
 	require.Equal(t, 0, code, "stderr: %s", stderr)
 
 	// Phase 1: Missing env var -> sync exits 1 with auth_required, ls reports auth_required, HTTP call returns 401.
@@ -1903,7 +1904,7 @@ func runE2EM3BearerAuth(t *testing.T, hubBin string) {
 	assert.Contains(t, extractE2EResultText(t, callRes), "bearer-e2e:1:")
 }
 
-func (h *e2eHarness) runHubLoginNoBrowser(t *testing.T, server string, oauthSrv *testHTTPMCPServer) (stdout, stderr string) {
+func (h *e2eHarness) runHubLoginNoBrowser(t *testing.T, server string, oauthSrv *testutil.MockOAuthMCPServer) (stdout, stderr string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -1916,7 +1917,7 @@ func (h *e2eHarness) runHubLoginNoBrowser(t *testing.T, server string, oauthSrv 
 	require.NoError(t, err)
 
 	require.NoError(t, cmd.Start())
-	stderrDone, visitErrCh := driveNoBrowserAuthURL(t, stderrPipe, oauthSrv.srv.Client())
+	stderrDone, visitErrCh := testutil.DriveNoBrowserAuthURL(t, stderrPipe, oauthSrv.Server.Client())
 
 	waitErr := cmd.Wait()
 	collectedStderr := <-stderrDone
@@ -1927,10 +1928,10 @@ func (h *e2eHarness) runHubLoginNoBrowser(t *testing.T, server string, oauthSrv 
 
 func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	t.Helper()
-	oauthSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{authMode: config.AuthOAuth, tag: "oauth-e2e"})
+	oauthSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth, Tag: "oauth-e2e"})
 	h := newE2EHarness(t, hubBin)
 
-	_, stderr, code := h.runHub(t, "add", "oauth-srv", "--url", oauthSrv.endpoint(), "--auth", "oauth")
+	_, stderr, code := h.runHub(t, "add", "oauth-srv", "--url", oauthSrv.Endpoint(), "--auth", "oauth")
 	require.Equal(t, 0, code, "stderr: %s", stderr)
 
 	// Step 1: Pre-login sync, ls, meta manifest, and HTTP 401.
@@ -1961,7 +1962,7 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 
 	// Step 2: Real-binary `hub login oauth-srv --no-browser` completes PRM + AS + DCR + PKCE and writes 0600 tokens.json.
 	loginOut, loginErr := h.runHubLoginNoBrowser(t, "oauth-srv", oauthSrv)
-	access1, refresh1 := oauthSrv.tokens()
+	access1, refresh1 := oauthSrv.Tokens()
 	require.NotEmpty(t, access1)
 	require.NotEmpty(t, refresh1)
 	assert.Contains(t, loginOut, "authenticated server oauth-srv")
@@ -1969,7 +1970,7 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	assert.NotContains(t, loginOut, refresh1)
 	assert.NotContains(t, loginErr, access1)
 	assert.NotContains(t, loginErr, refresh1)
-	assert.Equal(t, int32(1), oauthSrv.dcrCalls.Load())
+	assert.Equal(t, int32(1), oauthSrv.DCRCalls.Load())
 
 	tokensPath := config.TokensPath(h.authDir)
 	tokInfo, err := os.Stat(tokensPath)
@@ -2005,9 +2006,9 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	require.NoError(t, err)
 	assert.False(t, refRes.IsError)
 	assert.Contains(t, extractE2EResultText(t, refRes), "oauth-e2e:2:")
-	assert.Equal(t, int32(1), oauthSrv.refreshCalls.Load())
+	assert.Equal(t, int32(1), oauthSrv.RefreshCalls.Load())
 
-	rotatedAccess, rotatedRefresh := oauthSrv.tokens()
+	rotatedAccess, rotatedRefresh := oauthSrv.Tokens()
 	assert.NotEqual(t, access1, rotatedAccess)
 	assert.NotEqual(t, refresh1, rotatedRefresh)
 	persisted, err := store.Get("oauth-srv")
@@ -2016,7 +2017,7 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	assert.Equal(t, rotatedRefresh, persisted.Token.RefreshToken)
 
 	// Step 5: Revoke refresh token (invalid_grant) -> expires -> auth_required.
-	oauthSrv.revokeRefresh.Store(true)
+	oauthSrv.RevokeRefresh.Store(true)
 	persisted.Token.Expiry = time.Now().Add(-time.Minute)
 	persisted.UpdatedAt = time.Now().UTC().Add(2 * time.Second)
 	require.NoError(t, store.Put(*persisted))
@@ -2030,7 +2031,7 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	assert.Contains(t, extractE2EResultText(t, revRes), "hub login oauth-srv")
 
 	// Step 6: Re-login, establish active shared connection, then `hub logout` evicts shared conn and returns auth_required.
-	oauthSrv.revokeRefresh.Store(false)
+	oauthSrv.RevokeRefresh.Store(false)
 	_, _ = h.runHubLoginNoBrowser(t, "oauth-srv", oauthSrv)
 
 	reauthRes, err := metaSess.CallTool(ctx, &mcp.CallToolParams{
@@ -2060,19 +2061,19 @@ func runE2EM3ProgressAndCancel(t *testing.T, hubBin string) {
 	startedCh := make(chan struct{}, 4)
 	canceledCh := make(chan struct{}, 4)
 
-	progSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{
-		authMode: config.AuthNone,
-		tag:      "prog-e2e",
-		onCancelStart: func() {
+	progSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+		AuthMode: config.AuthNone,
+		Tag:      "prog-e2e",
+		OnCancelStart: func() {
 			startedCh <- struct{}{}
 		},
-		onCancelDone: func() {
+		OnCancelDone: func() {
 			canceledCh <- struct{}{}
 		},
 	})
 	h := newE2EHarness(t, hubBin)
 
-	_, stderr, code := h.runHub(t, "add", "prog-srv", "--url", progSrv.endpoint())
+	_, stderr, code := h.runHub(t, "add", "prog-srv", "--url", progSrv.Endpoint())
 	require.Equal(t, 0, code, "stderr: %s", stderr)
 	_, stderr, code = h.runHub(t, "sync", "prog-srv")
 	require.Equal(t, 0, code, "stderr: %s", stderr)
@@ -2409,10 +2410,10 @@ func runE2EM3F7EarlyDisconnect(t *testing.T, hubBin, mockBin string) {
 func runE2EM4CLIToolsAndImport(t *testing.T, hubBin, mockBin string) {
 	t.Helper()
 	h := newE2EHarness(t, hubBin)
-	bearerSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{
-		authMode:    config.AuthBearer,
-		bearerToken: "valid-bearer-e2e-token",
-		tag:         "m4-bearer",
+	bearerSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+		AuthMode:    config.AuthBearer,
+		BearerToken: "valid-bearer-e2e-token",
+		Tag:         "m4-bearer",
 	})
 
 	homeDir := shortTempDir(t, "mcphub-m4-home-*")
@@ -2441,7 +2442,7 @@ func runE2EM4CLIToolsAndImport(t *testing.T, hubBin, mockBin string) {
 				"args":    []string{"stdio", "--mode", "meta"},
 			},
 			"bearer-http": map[string]any{
-				"url": bearerSrv.endpoint(),
+				"url": bearerSrv.Endpoint(),
 				"headers": map[string]string{
 					"Authorization": "Bearer E2E_BEARER_SECRET_402",
 					"X-Custom":      "E2E_HDR_SECRET_403",

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -14,6 +13,8 @@ import (
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const defaultRefreshTimeout = 15 * time.Second
@@ -21,20 +22,21 @@ const defaultRefreshTimeout = 15 * time.Second
 // PersistingTokenSource wraps an OAuth token with mutex-serialized refresh and
 // atomic persistence back to a Store when a refresh succeeds.
 type PersistingTokenSource struct {
-	mu         sync.Mutex
-	store      Store
-	record     TokenRecord
-	httpClient *http.Client
-	logger     *slog.Logger
-	current    *oauth2.Token
-	onPersist  func(ts *PersistingTokenSource, updatedAt time.Time)
+	mu            sync.Mutex
+	store         Store
+	record        TokenRecord
+	displayServer string
+	httpClient    *http.Client
+	logger        *slog.Logger
+	current       *oauth2.Token
+	onPersist     func(ts *PersistingTokenSource, updatedAt time.Time)
 }
 
 var _ oauth2.TokenSource = (*PersistingTokenSource)(nil)
 
 // NewPersistingTokenSource builds a PersistingTokenSource initialized from record.
 func NewPersistingTokenSource(store Store, record TokenRecord, httpClient *http.Client, logger *slog.Logger) (*PersistingTokenSource, error) {
-	return newPersistingTokenSourceWithClient(store, record, cloneRefreshHTTPClient(httpClient), logger, nil)
+	return newPersistingTokenSourceWithClient(store, record, cloneRefreshHTTPClient(httpClient), logger, record.Server, nil)
 }
 
 func newPersistingTokenSourceWithClient(
@@ -42,6 +44,7 @@ func newPersistingTokenSourceWithClient(
 	record TokenRecord,
 	refreshClient *http.Client,
 	logger *slog.Logger,
+	displayServer string,
 	onPersist func(ts *PersistingTokenSource, updatedAt time.Time),
 ) (*PersistingTokenSource, error) {
 	if strings.TrimSpace(record.Server) == "" {
@@ -58,13 +61,18 @@ func newPersistingTokenSourceWithClient(
 	}
 
 	cp := record.Clone()
+	display := strings.TrimSpace(displayServer)
+	if display == "" {
+		display = cp.Server
+	}
 	return &PersistingTokenSource{
-		store:      store,
-		record:     cp,
-		httpClient: refreshClient,
-		logger:     logger,
-		current:    cloneToken(cp.Token),
-		onPersist:  onPersist,
+		store:         store,
+		record:        cp,
+		displayServer: display,
+		httpClient:    refreshClient,
+		logger:        logger,
+		current:       cloneToken(cp.Token),
+		onPersist:     onPersist,
 	}, nil
 }
 
@@ -80,17 +88,17 @@ func (s *PersistingTokenSource) Token() (*oauth2.Token, error) {
 	}
 	if s.current == nil || s.current.RefreshToken == "" {
 		return nil, NewAuthRequiredError(
-			s.record.Server,
+			s.displayServer,
 			s.record.Endpoint,
-			loginHint(s.record.Server),
+			loginHint(s.displayServer),
 			"access token expired without refresh token",
 		)
 	}
 	if strings.TrimSpace(s.record.TokenURL) == "" {
 		return nil, NewAuthRequiredError(
-			s.record.Server,
+			s.displayServer,
 			s.record.Endpoint,
-			loginHint(s.record.Server),
+			loginHint(s.displayServer),
 			"access token expired and token endpoint is unavailable",
 		)
 	}
@@ -146,7 +154,7 @@ func (s *PersistingTokenSource) persistRefreshedLocked(nextRecord TokenRecord, p
 		if err != nil {
 			s.logger.Warn("failed to persist refreshed OAuth token",
 				"func", "auth.PersistingTokenSource.persistRefreshedLocked",
-				"server", s.record.Server,
+				"server", s.displayServer,
 				"err", err,
 			)
 			return false
@@ -154,7 +162,7 @@ func (s *PersistingTokenSource) persistRefreshedLocked(nextRecord TokenRecord, p
 		if !written {
 			s.logger.Info("skipped persisting refreshed OAuth token because stored record changed concurrently",
 				"func", "auth.PersistingTokenSource.persistRefreshedLocked",
-				"server", s.record.Server,
+				"server", s.displayServer,
 			)
 			return false
 		}
@@ -164,7 +172,7 @@ func (s *PersistingTokenSource) persistRefreshedLocked(nextRecord TokenRecord, p
 	if err := s.store.Put(nextRecord.Clone()); err != nil {
 		s.logger.Warn("failed to persist refreshed OAuth token",
 			"func", "auth.PersistingTokenSource.persistRefreshedLocked",
-			"server", s.record.Server,
+			"server", s.displayServer,
 			"err", err,
 		)
 		return false
@@ -184,18 +192,19 @@ func (s *PersistingTokenSource) classifyRefreshError(err error) error {
 			}
 		}
 		return NewAuthRequiredError(
-			s.record.Server,
+			s.displayServer,
 			s.record.Endpoint,
-			loginHint(s.record.Server),
+			loginHint(s.displayServer),
 			"token refresh failed ("+code+")",
 		)
 	}
-	return fmt.Errorf("refresh token for server %q: %w", s.record.Server, err)
+	return fmt.Errorf("refresh token for server %q: %w", s.displayServer, err)
 }
 
 // DaemonOAuthHandlerOptions configures a non-interactive DaemonOAuthHandler.
 type DaemonOAuthHandlerOptions struct {
 	Server     string
+	TokenKey   string // optional storage key in Store; defaults to Server when empty
 	Endpoint   string
 	Store      Store
 	HTTPClient *http.Client
@@ -206,6 +215,7 @@ type DaemonOAuthHandlerOptions struct {
 // It never initiates interactive browser flows and never returns nil from Authorize.
 type DaemonOAuthHandler struct {
 	server        string
+	tokenKey      string
 	endpoint      string
 	store         Store
 	refreshClient *http.Client
@@ -225,8 +235,14 @@ func NewDaemonOAuthHandler(opts DaemonOAuthHandlerOptions) *DaemonOAuthHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	server := strings.TrimSpace(opts.Server)
+	tokenKey := strings.TrimSpace(opts.TokenKey)
+	if tokenKey == "" {
+		tokenKey = server
+	}
 	return &DaemonOAuthHandler{
-		server:        opts.Server,
+		server:        server,
+		tokenKey:      tokenKey,
 		endpoint:      opts.Endpoint,
 		store:         opts.Store,
 		refreshClient: cloneRefreshHTTPClient(opts.HTTPClient),
@@ -258,7 +274,7 @@ func (h *DaemonOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSourc
 		)
 	}
 
-	rec, err := h.store.Get(h.server)
+	rec, err := h.store.Get(h.tokenKey)
 	if err != nil {
 		if errors.Is(err, ErrTokenNotFound) {
 			return nil, NewAuthRequiredError(
@@ -280,6 +296,9 @@ func (h *DaemonOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSourc
 		)
 	}
 
+	if strings.TrimSpace(rec.Server) == "" {
+		rec.Server = h.tokenKey
+	}
 	return h.cachedTokenSource(*rec)
 }
 
@@ -291,7 +310,7 @@ func (h *DaemonOAuthHandler) cachedTokenSource(rec TokenRecord) (*PersistingToke
 		return h.cachedTS, nil
 	}
 
-	ts, err := newPersistingTokenSourceWithClient(h.store, rec, h.refreshClient, h.logger, h.onTokenPersisted)
+	ts, err := newPersistingTokenSourceWithClient(h.store, rec, h.refreshClient, h.logger, h.server, h.onTokenPersisted)
 	if err != nil {
 		return nil, err
 	}
@@ -313,11 +332,8 @@ func (h *DaemonOAuthHandler) onTokenPersisted(ts *PersistingTokenSource, updated
 // to *AuthRequiredError, and non-insufficient_scope 403 to ErrForbidden.
 // It always returns a non-nil error so StreamableClientTransport never retries POST.
 func (h *DaemonOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp *http.Response) error {
-	if resp != nil && resp.Body != nil {
-		defer func() {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyDrainBytes))
-			_ = resp.Body.Close()
-		}()
+	if resp != nil {
+		defer netutil.DrainAndClose(resp.Body, 0)
 	}
 	if resp == nil {
 		return NewAuthRequiredError(
@@ -328,32 +344,16 @@ func (h *DaemonOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp 
 		)
 	}
 
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		return NewAuthRequiredError(
-			h.server,
-			h.endpoint,
-			loginHint(h.server),
-			"upstream server returned HTTP 401 Unauthorized",
-		)
-	case http.StatusForbidden:
-		if isInsufficientScope(resp.Header) {
-			return NewAuthRequiredError(
-				h.server,
-				h.endpoint,
-				loginHint(h.server),
-				"upstream server requires additional OAuth scopes (insufficient_scope)",
-			)
-		}
-		return fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, h.server)
-	default:
-		return NewAuthRequiredError(
-			h.server,
-			h.endpoint,
-			loginHint(h.server),
-			"upstream server returned HTTP "+strconv.Itoa(resp.StatusCode),
-		)
+	hint := loginHint(h.server)
+	if err := ClassifyAuthResponse(h.server, h.endpoint, hint, resp); err != nil {
+		return err
 	}
+	return NewAuthRequiredError(
+		h.server,
+		h.endpoint,
+		hint,
+		"upstream server returned HTTP "+strconv.Itoa(resp.StatusCode),
+	)
 }
 
 func cloneRefreshHTTPClient(base *http.Client) *http.Client {

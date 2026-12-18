@@ -5,16 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
 )
 
 // CurrentStoreVersion is the on-disk JSON schema version for tokens.json.
@@ -136,7 +135,7 @@ func (s *FileStore) Put(record TokenRecord) error {
 		return err
 	}
 
-	unlock, err := lockTokenFile(s.path)
+	unlock, err := s.lock()
 	if err != nil {
 		return err
 	}
@@ -147,7 +146,7 @@ func (s *FileStore) Put(record TokenRecord) error {
 		return err
 	}
 	envelope.Tokens[cp.Server] = cp
-	return writeTokenFileAtomic(s.path, envelope)
+	return s.writeEnvelope(envelope)
 }
 
 // PutIfMatch atomically writes record only if an entry for record.Server currently
@@ -162,7 +161,7 @@ func (s *FileStore) PutIfMatch(record TokenRecord, expectedUpdatedAt time.Time) 
 		return false, nil
 	}
 
-	unlock, err := lockTokenFile(s.path)
+	unlock, err := s.lock()
 	if err != nil {
 		return false, err
 	}
@@ -181,7 +180,7 @@ func (s *FileStore) PutIfMatch(record TokenRecord, expectedUpdatedAt time.Time) 
 	}
 
 	envelope.Tokens[cp.Server] = cp
-	if err := writeTokenFileAtomic(s.path, envelope); err != nil {
+	if err := s.writeEnvelope(envelope); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -219,7 +218,7 @@ func (s *FileStore) Delete(server string) error {
 		return nil
 	}
 
-	unlock, err := lockTokenFile(s.path)
+	unlock, err := s.lock()
 	if err != nil {
 		return err
 	}
@@ -236,7 +235,7 @@ func (s *FileStore) Delete(server string) error {
 		return nil
 	}
 	delete(envelope.Tokens, server)
-	return writeTokenFileAtomic(s.path, envelope)
+	return s.writeEnvelope(envelope)
 }
 
 // List returns cloned TokenRecords sorted lexicographically by server name.
@@ -301,118 +300,21 @@ func (s *FileStore) readFile() (*tokenStoreFile, bool, error) {
 	return &envelope, true, nil
 }
 
-func ensureStoreDir(path string) (string, error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create token store directory %q: %w", dir, err)
+func (s *FileStore) lock() (func(), error) {
+	// Tighten pre-existing auth directories to 0700 before creating lock or token files.
+	if err := atomicfile.EnsurePrivateDir(filepath.Dir(s.path)); err != nil {
+		return nil, err
 	}
-	// Explicitly enforce 0700 even if the directory pre-existed with looser permissions.
-	//nolint:gosec // G302: dir is a directory requiring 0700 owner rwx traversal permissions
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", fmt.Errorf("chmod token store directory %q: %w", dir, err)
-	}
-	return dir, nil
+	return atomicfile.Lock(s.path)
 }
 
-func writeTokenFileAtomic(path string, envelope *tokenStoreFile) error {
-	dir, err := ensureStoreDir(path)
-	if err != nil {
-		return err
-	}
-
+func (s *FileStore) writeEnvelope(envelope *tokenStoreFile) error {
 	data, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode token store: %w", err)
 	}
 	data = append(data, '\n')
-
-	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp token file in %q: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-
-	if err := writeAndSyncTempToken(tmpFile, data); err != nil {
-		removeTempTokenFile(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		removeTempTokenFile(tmpPath)
-		return fmt.Errorf("rename token store %q: %w", path, err)
-	}
-	return nil
-}
-
-func writeAndSyncTempToken(f *os.File, data []byte) (retErr error) {
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && retErr == nil {
-			retErr = fmt.Errorf("close temp token file: %w", closeErr)
-		}
-	}()
-
-	if err := f.Chmod(0o600); err != nil {
-		return fmt.Errorf("chmod temp token file: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		return fmt.Errorf("write temp token file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync temp token file: %w", err)
-	}
-	return nil
-}
-
-func removeTempTokenFile(tmpPath string) {
-	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("failed to remove temp token file", "func", "auth.removeTempTokenFile", "path", tmpPath, "err", err)
-	}
-}
-
-func lockTokenFile(path string) (func(), error) {
-	if _, err := ensureStoreDir(path); err != nil {
-		return nil, err
-	}
-
-	lockPath := path + ".lock"
-	//nolint:gosec // G304: lockPath is a sibling of the configured mcp-hub tokens.json file
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open token store lock %q: %w", lockPath, err)
-	}
-	if err := lockFile.Chmod(0o600); err != nil {
-		_ = lockFile.Close()
-		return nil, fmt.Errorf("chmod token store lock %q: %w", lockPath, err)
-	}
-
-	rawFD := lockFile.Fd()
-	if rawFD > math.MaxInt {
-		_ = lockFile.Close()
-		return nil, fmt.Errorf("invalid lock file descriptor for %q", lockPath)
-	}
-	fd := int(rawFD)
-
-	if err := flockExclusive(fd); err != nil {
-		_ = lockFile.Close()
-		return nil, fmt.Errorf("lock token store %q: %w", lockPath, err)
-	}
-
-	return func() {
-		if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
-			slog.Warn("failed to unlock token store lock file", "func", "auth.lockTokenFile", "path", lockPath, "err", err)
-		}
-		if err := lockFile.Close(); err != nil {
-			slog.Warn("failed to close token store lock file", "func", "auth.lockTokenFile", "path", lockPath, "err", err)
-		}
-	}, nil
-}
-
-func flockExclusive(fd int) error {
-	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
+	return atomicfile.WriteFile(s.path, data)
 }
 
 func cloneToken(tok *oauth2.Token) *oauth2.Token {

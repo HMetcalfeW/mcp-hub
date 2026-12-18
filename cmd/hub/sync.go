@@ -118,7 +118,7 @@ func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport,
 	}
 	if serverFilter != "" {
 		if _, isUntrusted := merged.UntrustedServers[serverFilter]; isUntrusted {
-			return nil, false, errors.New(formatUntrustedServerError(serverFilter, merged.TrustStatus))
+			return nil, false, errors.New(daemon.UntrustedServerMessage(serverFilter, merged.TrustStatus))
 		}
 	}
 
@@ -202,11 +202,13 @@ func executeRepoServerSync(
 	}
 
 	// Scope offline repo OAuth lookups by TokenStoreKey(repoPath, serverName)
-	// so offline `hub sync` reads the same isolated key written by `hub login`.
+	// so offline `hub sync` reads the same isolated key written by `hub login`
+	// while keeping user-facing auth errors on the logical server name.
 	repoPoolOpts := poolOpts
 	repoPoolOpts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
 		return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-			Server:     daemon.TokenStoreKey(repoPath, spec.Name),
+			Server:     spec.Name,
+			TokenKey:   daemon.TokenStoreKey(repoPath, spec.Name),
 			Endpoint:   spec.URL,
 			Store:      repoPoolOpts.TokenStore,
 			HTTPClient: repoPoolOpts.HTTPClient,
@@ -221,16 +223,6 @@ func executeRepoServerSync(
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
-	}
-
-	// Display logical server names rather than internal repo token keys in auth errors.
-	storeKey := daemon.TokenStoreKey(repoPath, serverName)
-	if storeKey != serverName {
-		for i := range report.Servers {
-			if report.Servers[i].Error != "" {
-				report.Servers[i].Error = strings.ReplaceAll(report.Servers[i].Error, storeKey, serverName)
-			}
-		}
 	}
 	return report, false, nil
 }

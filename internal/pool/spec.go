@@ -4,11 +4,10 @@ package pool
 import (
 	"errors"
 	"fmt"
-	"net/netip"
-	"net/url"
 	"slices"
 	"strings"
-	"unicode"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const (
@@ -169,52 +168,10 @@ func validateHTTPSpec(s UpstreamSpec) error {
 }
 
 func validateHTTPURL(rawURL string) error {
-	if strings.TrimSpace(rawURL) == "" {
-		return fmt.Errorf("%w: url is required for http upstream", ErrInvalidSpec)
+	if err := netutil.ValidateHTTPURL(rawURL); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSpec, err)
 	}
-	if strings.IndexFunc(rawURL, unicode.IsSpace) >= 0 {
-		return fmt.Errorf("%w: http url must not contain whitespace", ErrInvalidSpec)
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Err != nil {
-			// Omit urlErr.URL so malformed credential-bearing URLs never leak secrets.
-			return fmt.Errorf("%w: invalid http url: %w", ErrInvalidSpec, urlErr.Err)
-		}
-		return fmt.Errorf("%w: invalid http url", ErrInvalidSpec)
-	}
-	if u.User != nil {
-		// Omit rawURL so embedded credentials never reach logs or error output.
-		return fmt.Errorf("%w: http url must not contain embedded credentials", ErrInvalidSpec)
-	}
-	if u.Fragment != "" || strings.Contains(rawURL, "#") {
-		return fmt.Errorf("%w: http url must not contain a fragment", ErrInvalidSpec)
-	}
-	host := u.Hostname()
-	if host == "" {
-		return fmt.Errorf("%w: http url requires a host", ErrInvalidSpec)
-	}
-
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return nil
-	case "http":
-		if !isLoopbackHost(host) {
-			return fmt.Errorf("%w: http url requires https or loopback http host, got %q", ErrInvalidSpec, host)
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unsupported http url scheme %q", ErrInvalidSpec, u.Scheme)
-	}
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.IsLoopback()
+	return nil
 }
 
 func validateHTTPAuth(authMode, authEnv string) error {
@@ -231,12 +188,8 @@ func validateHTTPAuth(authMode, authEnv string) error {
 		if authEnv == "" {
 			return fmt.Errorf("%w: auth %q requires auth_env", ErrInvalidSpec, AuthBearer)
 		}
-		if key, _, hasEq := strings.Cut(authEnv, "="); hasEq {
-			// Omit the value after '=' so accidental plaintext secrets never reach logs or errors.
-			return fmt.Errorf("%w: auth_env for %q must be a variable name only (no '=')", ErrInvalidSpec, key)
-		}
-		if !isValidEnvName(authEnv) {
-			return fmt.Errorf("%w: invalid auth_env var name %q", ErrInvalidSpec, authEnv)
+		if err := netutil.ValidateEnvVarName("auth_env", authEnv); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidSpec, err)
 		}
 		return nil
 	default:
@@ -245,19 +198,8 @@ func validateHTTPAuth(authMode, authEnv string) error {
 }
 
 func validateEnvNames(env []string) error {
-	seen := make(map[string]struct{}, len(env))
-	for _, entry := range env {
-		if key, _, hasEq := strings.Cut(entry, "="); hasEq {
-			// Omit the value after '=' so accidental plaintext secrets never reach logs or errors.
-			return fmt.Errorf("%w: env entry for %q must be a variable name only (no '=')", ErrInvalidSpec, key)
-		}
-		if !isValidEnvName(entry) {
-			return fmt.Errorf("%w: invalid env var name %q", ErrInvalidSpec, entry)
-		}
-		if _, dup := seen[entry]; dup {
-			return fmt.Errorf("%w: duplicate env var name %q", ErrInvalidSpec, entry)
-		}
-		seen[entry] = struct{}{}
+	if err := netutil.ValidateEnvVarNames("env", env); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSpec, err)
 	}
 	return nil
 }
@@ -276,22 +218,4 @@ func (s UpstreamSpec) Equal(other UpstreamSpec) bool {
 		a.MaxInflight == b.MaxInflight &&
 		slices.Equal(a.Args, b.Args) &&
 		slices.Equal(a.Env, b.Env)
-}
-
-func isValidEnvName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := range len(name) {
-		c := name[i]
-		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
 }

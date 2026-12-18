@@ -53,16 +53,16 @@ func runLogin(ctx context.Context, args []string, streams appIO) int {
 	defer stop()
 
 	res, err := auth.Login(sigCtx, auth.LoginOptions{
-		Server:        storeKey,
-		DisplayServer: parsed.server,
-		Endpoint:      srv.URL,
-		Store:         store,
-		ClientID:      parsed.clientID,
-		ClientSecret:  parsed.clientSecret,
-		NoBrowser:     parsed.noBrowser,
-		OpenBrowser:   loginOpenBrowser,
-		PromptOut:     streams.stderr,
-		Logger:        slog.New(slog.DiscardHandler),
+		Server:       parsed.server,
+		TokenKey:     storeKey,
+		Endpoint:     srv.URL,
+		Store:        store,
+		ClientID:     parsed.clientID,
+		ClientSecret: parsed.clientSecret,
+		NoBrowser:    parsed.noBrowser,
+		OpenBrowser:  loginOpenBrowser,
+		PromptOut:    streams.stderr,
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		writef(streams.stderr, "error: login failed for %q: %v\n", parsed.server, err)
@@ -158,7 +158,7 @@ func resolveOAuthServer(serverName string) (config.ServerConfig, string, error) 
 		return config.ServerConfig{}, "", err
 	}
 	if _, isUntrusted := merged.UntrustedServers[serverName]; isUntrusted {
-		return config.ServerConfig{}, "", errors.New(formatUntrustedServerError(serverName, merged.TrustStatus))
+		return config.ServerConfig{}, "", errors.New(daemon.UntrustedServerMessage(serverName, merged.TrustStatus))
 	}
 
 	srv, ok := merged.Config.Servers[serverName]

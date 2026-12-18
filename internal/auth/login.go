@@ -25,6 +25,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const (
@@ -39,7 +41,8 @@ const (
 
 // LoginOptions configures the interactive OAuth 2.1 loopback login flow.
 type LoginOptions struct {
-	Server          string // storage key in Store (e.g. "linear" or "repo:<hash>:linear")
+	Server          string
+	TokenKey        string // optional storage key in Store; defaults to Server when empty
 	DisplayServer   string // optional human-facing server name for prompts/errors; defaults to Server
 	Endpoint        string
 	Store           Store
@@ -69,6 +72,7 @@ func Login(ctx context.Context, opts LoginOptions) (*LoginResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer resolved.oauthClient.CloseIdleConnections()
 
 	cbServer, err := startCallbackServer(ctx)
 	if err != nil {
@@ -128,7 +132,7 @@ func probeStreamableLogin(
 	}
 
 	if rec := state.savedRecord(); rec != nil {
-		return loginResultFromRecord(rec), false, nil
+		return loginResultFromRecord(resolved.server, rec), false, nil
 	}
 	if authErr := wrappedHandler.authErr(); authErr != nil {
 		return nil, false, redactErrorURLs(authErr, resolved.endpoint)
@@ -156,6 +160,7 @@ func Logout(store Store, server string) error {
 
 type resolvedLoginOpts struct {
 	server          string
+	tokenKey        string
 	displayServer   string
 	endpoint        string
 	store           Store
@@ -170,9 +175,13 @@ type resolvedLoginOpts struct {
 }
 
 func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
-	server, endpoint, clientID, err := validateLoginOptions(opts)
+	server, clientID, err := validateLoginOptions(opts)
 	if err != nil {
 		return nil, err
+	}
+	tokenKey := strings.TrimSpace(opts.TokenKey)
+	if tokenKey == "" {
+		tokenKey = server
 	}
 	displayServer := strings.TrimSpace(opts.DisplayServer)
 	if displayServer == "" {
@@ -198,8 +207,9 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 
 	return &resolvedLoginOpts{
 		server:          server,
+		tokenKey:        tokenKey,
 		displayServer:   displayServer,
-		endpoint:        endpoint,
+		endpoint:        opts.Endpoint,
 		store:           opts.Store,
 		clientID:        clientID,
 		clientSecret:    opts.ClientSecret,
@@ -212,27 +222,22 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 	}, nil
 }
 
-func validateLoginOptions(opts LoginOptions) (server, endpoint, clientID string, err error) {
+func validateLoginOptions(opts LoginOptions) (server, clientID string, err error) {
 	server = strings.TrimSpace(opts.Server)
 	if server == "" {
-		return "", "", "", errors.New("server name is required")
+		return "", "", errors.New("server name is required")
 	}
-	endpoint = strings.TrimSpace(opts.Endpoint)
-	if endpoint == "" {
-		return "", "", "", errors.New("endpoint URL is required")
-	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", "", "", fmt.Errorf("invalid endpoint URL %q", redactEndpointURL(endpoint))
+	if err := netutil.ValidateHTTPURL(opts.Endpoint); err != nil {
+		return "", "", fmt.Errorf("invalid endpoint URL: %w", err)
 	}
 	if opts.Store == nil {
-		return "", "", "", errors.New("token store is required")
+		return "", "", errors.New("token store is required")
 	}
 	clientID = strings.TrimSpace(opts.ClientID)
 	if opts.ClientSecret != "" && clientID == "" {
-		return "", "", "", errors.New("client_secret requires client_id")
+		return "", "", errors.New("client_secret requires client_id")
 	}
-	return server, endpoint, clientID, nil
+	return server, clientID, nil
 }
 
 func cloneLoginHTTPClient(base *http.Client) *http.Client {
@@ -375,7 +380,7 @@ func persistLoginToken(
 	}
 
 	rec := TokenRecord{
-		Server:       opts.server,
+		Server:       opts.tokenKey,
 		Endpoint:     opts.endpoint,
 		Token:        cloneToken(tok),
 		ClientID:     oauthCfg.ClientID,
@@ -391,7 +396,7 @@ func persistLoginToken(
 		return nil, fmt.Errorf("persist OAuth token: %w", err)
 	}
 
-	ts, err := NewPersistingTokenSource(opts.store, rec, opts.oauthClient, opts.logger)
+	ts, err := newPersistingTokenSourceWithClient(opts.store, rec, opts.oauthClient, opts.logger, opts.displayServer, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -422,8 +427,8 @@ func probeSSELogin(
 			return nil, redactErrorURLs(err, opts.endpoint)
 		}
 	case http.StatusForbidden:
-		if !isInsufficientScope(resp.Header) {
-			drainAndClose(resp.Body)
+		if !IsInsufficientScope(resp.Header) {
+			netutil.DrainAndClose(resp.Body, 0)
 			return nil, fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, opts.displayServer)
 		}
 		if err := acHandler.Authorize(ctx, req, resp); err != nil {
@@ -434,13 +439,12 @@ func probeSSELogin(
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("server %q did not require OAuth authentication (HTTP 200)", opts.displayServer)
 	default:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
+		netutil.DrainAndClose(resp.Body, 4096)
 		return nil, fmt.Errorf("server %q returned HTTP %d during OAuth discovery", opts.displayServer, resp.StatusCode)
 	}
 
 	if rec := state.savedRecord(); rec != nil {
-		return loginResultFromRecord(rec), nil
+		return loginResultFromRecord(opts.server, rec), nil
 	}
 	return nil, fmt.Errorf("OAuth authorization completed for %q without persisting a token", opts.displayServer)
 }
@@ -459,9 +463,9 @@ func classifyUnchallengedLogin(server, endpoint string, observer *loginProbeRoun
 	return fmt.Errorf("server %q did not require OAuth authentication", server)
 }
 
-func loginResultFromRecord(rec *TokenRecord) *LoginResult {
+func loginResultFromRecord(server string, rec *TokenRecord) *LoginResult {
 	res := &LoginResult{
-		Server:   rec.Server,
+		Server:   server,
 		Endpoint: rec.Endpoint,
 		Scopes:   slices.Clone(rec.Scopes),
 	}
@@ -510,8 +514,8 @@ func (h *loginOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSource
 }
 
 func (h *loginOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
-	if resp != nil && resp.StatusCode == http.StatusForbidden && !isInsufficientScope(resp.Header) {
-		drainAndClose(resp.Body)
+	if resp != nil && resp.StatusCode == http.StatusForbidden && !IsInsufficientScope(resp.Header) {
+		netutil.DrainAndClose(resp.Body, 0)
 		err := fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, h.server)
 		h.recordErr(err)
 		h.cancelProbe()
@@ -623,8 +627,13 @@ func (cb *callbackServer) matchesExpectedState(got string) bool {
 
 func (cb *callbackServer) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
+		setCallbackSecurityHeaders(w.Header())
 		w.Header().Set("Allow", http.MethodGet)
-		writeCallbackHTML(w, http.StatusMethodNotAllowed, "Method not allowed", "OAuth callback requires GET.", "")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, "method not allowed\n")
+		}
 		return
 	}
 	if !isValidCallbackHost(r.Host, cb.listenPort) {
@@ -638,7 +647,15 @@ func (cb *callbackServer) handleCallback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if rawErr := q.Get("error"); rawErr != "" {
+	rawErr := q.Get("error")
+	code := q.Get("code")
+	// Ignore stray local requests or browser prefetches missing both OAuth parameters
+	// so they cannot permanently abort the in-flight login.
+	if rawErr == "" && code == "" {
+		writeCallbackHTML(w, http.StatusBadRequest, "Invalid callback", "Missing OAuth callback parameters.", "")
+		return
+	}
+	if rawErr != "" {
 		oauthErr := sanitizeCallbackText(rawErr, maxCallbackErrorBytes)
 		if oauthErr == "" {
 			oauthErr = "unknown_error"
@@ -650,13 +667,6 @@ func (cb *callbackServer) handleCallback(w http.ResponseWriter, r *http.Request)
 		}
 		cb.deliver(callbackPayload{err: err})
 		writeCallbackHTML(w, http.StatusBadRequest, "Authentication failed", oauthErr, desc)
-		return
-	}
-
-	code := q.Get("code")
-	if code == "" {
-		cb.deliver(callbackPayload{err: errors.New("authorization callback missing code parameter")})
-		writeCallbackHTML(w, http.StatusBadRequest, "Authentication failed", "missing authorization code", "")
 		return
 	}
 
@@ -749,7 +759,16 @@ func (cb *callbackServer) Close() {
 	<-cb.done
 }
 
+func setCallbackSecurityHeaders(h http.Header) {
+	h.Set("Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+}
+
 func writeCallbackHTML(w http.ResponseWriter, status int, title, primary, detail string) {
+	setCallbackSecurityHeaders(w.Header())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 
@@ -778,15 +797,15 @@ func openBrowserDefault(ctx context.Context, rawURL string) error {
 	launchCtx, cancel := context.WithTimeout(ctx, browserLaunchTimeout)
 	defer cancel()
 
-	//nolint:gosec // G204: browser launcher binary is fixed by OS and rawURL is validated as http/https
+	//nolint:gosec // G204: browser launcher binary is fixed by OS and rawURL is validated by netutil.ValidateHTTPURL
 	cmd := exec.CommandContext(launchCtx, name, args...)
 	return cmd.Run()
 }
 
 func browserCommandForOS(goos, rawURL string) (string, []string, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", nil, fmt.Errorf("refusing to open non-HTTP URL %q in browser", redactEndpointURL(rawURL))
+	if err := netutil.ValidateHTTPURL(rawURL); err != nil {
+		// Omit rawURL so embedded credentials or query tokens never reach errors or logs.
+		return "", nil, fmt.Errorf("refusing to open URL in browser: %w", err)
 	}
 
 	switch goos {

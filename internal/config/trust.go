@@ -7,13 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
 )
 
 // TrustStatus classifies whether a repo-local .mcp-hub.toml matches the trust store.
@@ -28,6 +33,9 @@ const (
 	TrustStatusChanged TrustStatus = "changed"
 )
 
+// maxRepoConfigBytes bounds repo-local .mcp-hub.toml reads to 1 MiB.
+const maxRepoConfigBytes int64 = 1 << 20
+
 // RepoConfig holds a loaded and validated repo-local .mcp-hub.toml file.
 type RepoConfig struct {
 	Path    string                  // canonical absolute path to .mcp-hub.toml
@@ -40,12 +48,7 @@ func (r *RepoConfig) SortedServerNames() []string {
 	if r == nil || len(r.Servers) == 0 {
 		return []string{}
 	}
-	names := make([]string, 0, len(r.Servers))
-	for name := range r.Servers {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return slices.Sorted(maps.Keys(r.Servers))
 }
 
 // TrustEntry records a single hash-pinned trusted repo-local config file.
@@ -95,9 +98,9 @@ func (s *TrustStore) Trust(repoConfigPath, sha256Hex string) (TrustEntry, error)
 		return TrustEntry{}, err
 	}
 
-	unlock, err := lockConfigFile(s.path)
+	unlock, err := atomicfile.Lock(s.path)
 	if err != nil {
-		return TrustEntry{}, err
+		return TrustEntry{}, fmt.Errorf("lock trust store %q: %w", s.path, err)
 	}
 	defer unlock()
 
@@ -131,9 +134,9 @@ func (s *TrustStore) Untrust(repoConfigPath string) (removed bool, err error) {
 		return false, err
 	}
 
-	unlock, err := lockConfigFile(s.path)
+	unlock, err := atomicfile.Lock(s.path)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("lock trust store %q: %w", s.path, err)
 	}
 	defer unlock()
 
@@ -258,15 +261,14 @@ func LoadRepoConfig(path string) (*RepoConfig, error) {
 		return nil, fmt.Errorf("%w: repo config path is required", ErrInvalidConfig)
 	}
 
-	canonical, err := canonicalNonSymlinkFilePath(path)
+	canonical, err := canonicalParentFilePath(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve repo config %q: %w", path, err)
 	}
 
-	//nolint:gosec // G304: canonical is the resolved repo-local .mcp-hub.toml file path
-	data, err := os.ReadFile(canonical)
+	data, err := readRegularFileNoFollow(canonical, maxRepoConfigBytes)
 	if err != nil {
-		return nil, fmt.Errorf("read repo config %q: %w", canonical, err)
+		return nil, err
 	}
 
 	sum := sha256.Sum256(data)
@@ -449,49 +451,14 @@ func (s *TrustStore) loadUnlocked() (*trustStoreFile, error) {
 }
 
 func (s *TrustStore) saveUnlocked(data *trustStoreFile) error {
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create trust store directory %q: %w", dir, err)
-	}
-
 	encoded, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode trust store: %w", err)
 	}
 	encoded = append(encoded, '\n')
 
-	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(s.path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp trust store file in %q: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-
-	if err := writeTempBytes(tmpFile, encoded); err != nil {
-		removeTempFile(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		removeTempFile(tmpPath)
-		return fmt.Errorf("rename trust store %q: %w", s.path, err)
-	}
-	return nil
-}
-
-func writeTempBytes(f *os.File, payload []byte) (retErr error) {
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && retErr == nil {
-			retErr = fmt.Errorf("close temp trust store file: %w", closeErr)
-		}
-	}()
-
-	if err := f.Chmod(0o600); err != nil {
-		return fmt.Errorf("chmod temp trust store file: %w", err)
-	}
-	if _, err := f.Write(payload); err != nil {
-		return fmt.Errorf("write temp trust store file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync temp trust store file: %w", err)
+	if err := atomicfile.WriteFile(s.path, encoded); err != nil {
+		return fmt.Errorf("write trust store %q: %w", s.path, err)
 	}
 	return nil
 }
@@ -521,28 +488,56 @@ func canonicalExistingDir(cwd string) (string, bool, error) {
 	return filepath.Clean(resolved), true, nil
 }
 
-func canonicalNonSymlinkFilePath(p string) (string, error) {
+// canonicalParentFilePath resolves symlinks on the parent directory only
+// (e.g. macOS /var -> /private/var) without statting or following the leaf,
+// leaving leaf validation to readRegularFileNoFollow's atomic O_NOFOLLOW open.
+func canonicalParentFilePath(p string) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", fmt.Errorf("resolve absolute path %q: %w", p, err)
-	}
-	info, err := os.Lstat(abs)
-	if err != nil {
-		return "", err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		// Reject symlinked .mcp-hub.toml files so an untrusted repo cannot
-		// alias another repo's trusted config path.
-		return "", fmt.Errorf("%w: repo config %q must not be a symlink", ErrInvalidConfig, abs)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%w: repo config %q must be a regular file", ErrInvalidConfig, abs)
 	}
 	parentDir, err := filepath.EvalSymlinks(filepath.Dir(abs))
 	if err != nil {
 		return "", fmt.Errorf("resolve parent directory for %q: %w", abs, err)
 	}
 	return filepath.Clean(filepath.Join(parentDir, filepath.Base(abs))), nil
+}
+
+// readRegularFileNoFollow atomically opens canonical without following a leaf
+// symlink and without blocking on FIFOs, verifies on the open descriptor that
+// the target is a regular file, and reads at most maxBytes.
+func readRegularFileNoFollow(canonical string, maxBytes int64) ([]byte, error) {
+	// O_NOFOLLOW rejects any leaf symlink atomically in the kernel (including
+	// relative symlinks inside the same directory); O_NONBLOCK prevents open(2)
+	// from hanging on a FIFO before fstat verifies Mode().IsRegular().
+	//nolint:gosec // G304: canonical is the parent-resolved repo-local .mcp-hub.toml path opened with O_NOFOLLOW
+	f, err := os.OpenFile(canonical, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			// Reject symlinked .mcp-hub.toml files so an untrusted repo cannot
+			// alias another repo's trusted config path.
+			return nil, fmt.Errorf("%w: repo config %q must not be a symlink", ErrInvalidConfig, canonical)
+		}
+		return nil, fmt.Errorf("read repo config %q: %w", canonical, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat repo config %q: %w", canonical, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: repo config %q must be a regular file", ErrInvalidConfig, canonical)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read repo config %q: %w", canonical, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: repo config %q exceeds %d bytes", ErrInvalidConfig, canonical, maxBytes)
+	}
+	return data, nil
 }
 
 func canonicalPath(p string, rejectSymlinkLeaf bool) (string, error) {

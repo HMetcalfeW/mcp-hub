@@ -32,6 +32,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 const (
@@ -277,12 +278,7 @@ func runRichMockUpstream(extra []string) int {
 // 104-byte Unix domain socket sun_path limit.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "mcphub-*")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
-	})
-	return dir
+	return testutil.ShortTempDir(t, "mcphub-*")
 }
 
 func mockUpstreamConfig(scope, mode string, extraArgs ...string) config.ServerConfig {

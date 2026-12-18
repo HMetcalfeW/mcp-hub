@@ -3,8 +3,6 @@ package auth
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,382 +22,122 @@ import (
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
-type mockOAuthServerConfig struct {
-	sseOnly              bool
-	noAuth               bool
-	plainForbidden       bool
-	insufficientScope    bool
-	serverError          bool
-	expectedClientID     string
-	expectedClientSecret string
-	tamperState          bool
-	callbackError        string
-	callbackErrorDesc    string
-	omitCode             bool
-	hangAuthorize        bool
-	endpointQuery        string
-	onRegister           func(redirectURI string)
-}
-
-type mockOAuthServer struct {
-	t   *testing.T
-	cfg mockOAuthServerConfig
-	srv *httptest.Server
-
-	mu             sync.Mutex
-	dcrCalls       int
-	authorizeCalls int
-	tokenCalls     int
-	sseGetCalls    int
-	lastAuthParams url.Values
-	issuedCodes    map[string]issuedAuthCode
-	registeredID   string
-}
-
-type issuedAuthCode struct {
-	clientID      string
-	redirectURI   string
-	codeChallenge string
-	resource      string
-	scopes        string
-}
-
-func newMockOAuthServer(t *testing.T, cfg mockOAuthServerConfig) *mockOAuthServer {
-	t.Helper()
-	m := &mockOAuthServer{
-		t:           t,
-		cfg:         cfg,
-		issuedCodes: make(map[string]issuedAuthCode),
+// statePreservingBrowserClient wraps base so /authorize error redirects from
+// testutil.MockOAuthMCPServer echo the request's state parameter per RFC 6749 §4.1.2.1.
+func statePreservingBrowserClient(base *http.Client) *http.Client {
+	cp := *base
+	baseRT := base.Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp", m.handleMCP)
-	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", m.handlePRM)
-	mux.HandleFunc("/.well-known/oauth-authorization-server", m.handleASMeta)
-	mux.HandleFunc("/register", m.handleRegister)
-	mux.HandleFunc("/authorize", m.handleAuthorize)
-	mux.HandleFunc("/token", m.handleToken)
-	m.srv = httptest.NewServer(mux)
-	t.Cleanup(m.srv.Close)
-	return m
-}
-
-func (m *mockOAuthServer) endpoint() string {
-	if m.cfg.endpointQuery != "" {
-		return m.srv.URL + "/mcp?" + m.cfg.endpointQuery
-	}
-	return m.srv.URL + "/mcp"
-}
-
-func (m *mockOAuthServer) handleMCP(w http.ResponseWriter, r *http.Request) {
-	if m.cfg.sseOnly && r.Method == http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	if m.cfg.sseOnly && r.Method == http.MethodGet {
-		m.mu.Lock()
-		m.sseGetCalls++
-		m.mu.Unlock()
-	}
-	if m.cfg.noAuth {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
-		return
-	}
-	if m.cfg.plainForbidden {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte("forbidden"))
-		return
-	}
-	if m.cfg.serverError {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("internal error"))
-		return
-	}
-	if m.cfg.insufficientScope && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		prmURL := m.srv.URL + "/.well-known/oauth-protected-resource/mcp"
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", resource_metadata=%q, scope="mcp:write"`, prmURL))
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
-		return
-	}
-
-	prmURL := m.srv.URL + "/.well-known/oauth-protected-resource/mcp"
-	w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata=%q, scope="mcp:read"`, prmURL))
-	w.WriteHeader(http.StatusUnauthorized)
-}
-
-func (m *mockOAuthServer) handlePRM(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"resource":              m.endpoint(),
-		"authorization_servers": []string{m.srv.URL},
-		"scopes_supported":      []string{"mcp:read", "mcp:write"},
-	})
-}
-
-func (m *mockOAuthServer) handleASMeta(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"issuer":                                         m.srv.URL,
-		"authorization_endpoint":                         m.srv.URL + "/authorize",
-		"token_endpoint":                                 m.srv.URL + "/token",
-		"registration_endpoint":                          m.srv.URL + "/register",
-		"jwks_uri":                                       m.srv.URL + "/jwks.json",
-		"response_types_supported":                       []string{"code"},
-		"grant_types_supported":                          []string{"authorization_code", "refresh_token"},
-		"code_challenge_methods_supported":               []string{"S256"},
-		"scopes_supported":                               []string{"mcp:read", "mcp:write", "offline_access"},
-		"token_endpoint_auth_methods_supported":          []string{"none", "client_secret_post", "client_secret_basic"},
-		"authorization_response_iss_parameter_supported": true,
-	})
-}
-
-func (m *mockOAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RedirectURIs            []string `json:"redirect_uris"`
-		GrantTypes              []string `json:"grant_types"`
-		ResponseTypes           []string `json:"response_types"`
-		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
-		ClientName              string   `json:"client_name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if len(body.RedirectURIs) == 0 ||
-		!slices.Contains(body.GrantTypes, "authorization_code") ||
-		!slices.Contains(body.GrantTypes, "refresh_token") ||
-		!slices.Contains(body.ResponseTypes, "code") ||
-		body.TokenEndpointAuthMethod != "none" ||
-		body.ClientName != "mcp-hub" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	m.mu.Lock()
-	m.dcrCalls++
-	m.registeredID = "dcr-client-001"
-	m.mu.Unlock()
-
-	if m.cfg.onRegister != nil {
-		m.cfg.onRegister(body.RedirectURIs[0])
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"client_id":                  "dcr-client-001",
-		"redirect_uris":              body.RedirectURIs,
-		"grant_types":                body.GrantTypes,
-		"response_types":             body.ResponseTypes,
-		"token_endpoint_auth_method": "none",
-		"client_name":                body.ClientName,
-	})
-}
-
-func (m *mockOAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	m.mu.Lock()
-	m.authorizeCalls++
-	m.lastAuthParams = q
-	m.mu.Unlock()
-
-	if m.cfg.hangAuthorize {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	redirectURI := q.Get("redirect_uri")
-	u, err := url.Parse(redirectURI)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	outQ := u.Query()
-	if m.cfg.callbackError != "" {
-		outQ.Set("error", m.cfg.callbackError)
-		if m.cfg.callbackErrorDesc != "" {
-			outQ.Set("error_description", m.cfg.callbackErrorDesc)
+	cp.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := baseRT.RoundTrip(req)
+		if err != nil || req.URL.Path != "/authorize" || resp.StatusCode != http.StatusFound {
+			return resp, err
 		}
-		if state := q.Get("state"); state != "" {
-			outQ.Set("state", state)
+		state := req.URL.Query().Get("state")
+		if state == "" {
+			return resp, nil
 		}
-		u.RawQuery = outQ.Encode()
-		http.Redirect(w, r, u.String(), http.StatusFound)
-		return
-	}
-
-	state := q.Get("state")
-	if m.cfg.tamperState {
-		state = "tampered-state"
-	}
-	outQ.Set("state", state)
-	outQ.Set("iss", m.srv.URL)
-
-	if !m.cfg.omitCode {
-		code := "auth-code-999"
-		m.mu.Lock()
-		m.issuedCodes[code] = issuedAuthCode{
-			clientID:      q.Get("client_id"),
-			redirectURI:   redirectURI,
-			codeChallenge: q.Get("code_challenge"),
-			resource:      q.Get("resource"),
-			scopes:        q.Get("scope"),
+		loc, parseErr := url.Parse(resp.Header.Get("Location"))
+		if parseErr != nil {
+			return resp, nil
 		}
-		m.mu.Unlock()
-		outQ.Set("code", code)
-	}
-	u.RawQuery = outQ.Encode()
-	http.Redirect(w, r, u.String(), http.StatusFound)
-}
-
-func (m *mockOAuthServer) handleToken(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	m.mu.Lock()
-	m.tokenCalls++
-	code := r.Form.Get("code")
-	issued, ok := m.issuedCodes[code]
-	m.mu.Unlock()
-
-	if r.Form.Get("grant_type") != "authorization_code" || !ok {
-		writeOAuthTokenError(w, "invalid_grant", "unknown code")
-		return
-	}
-
-	clientID := r.Form.Get("client_id")
-	clientSecret := r.Form.Get("client_secret")
-	if basicID, basicSecret, hasBasic := r.BasicAuth(); hasBasic {
-		clientID = basicID
-		clientSecret = basicSecret
-	}
-	if clientID != issued.clientID {
-		writeOAuthTokenError(w, "invalid_client", "client_id mismatch")
-		return
-	}
-	if m.cfg.expectedClientID != "" && clientID != m.cfg.expectedClientID {
-		writeOAuthTokenError(w, "invalid_client", "unexpected client_id")
-		return
-	}
-	if m.cfg.expectedClientSecret != "" && clientSecret != m.cfg.expectedClientSecret {
-		writeOAuthTokenError(w, "invalid_client", "client_secret mismatch")
-		return
-	}
-
-	// Verify real PKCE S256 challenge.
-	verifier := r.Form.Get("code_verifier")
-	sum := sha256.Sum256([]byte(verifier))
-	computedChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
-	if computedChallenge != issued.codeChallenge {
-		writeOAuthTokenError(w, "invalid_grant", "PKCE S256 verification failed")
-		return
-	}
-	if r.Form.Get("resource") != issued.resource {
-		writeOAuthTokenError(w, "invalid_target", "resource mismatch")
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"access_token":  "issued-access-token",
-		"refresh_token": "issued-refresh-token",
-		"token_type":    "Bearer",
-		"expires_in":    3600,
-		"scope":         issued.scopes,
+		q := loc.Query()
+		if q.Get("error") != "" && q.Get("state") == "" {
+			q.Set("state", state)
+			loc.RawQuery = q.Encode()
+			resp.Header.Set("Location", loc.String())
+		}
+		return resp, nil
 	})
+	return &cp
 }
 
-func writeOAuthTokenError(w http.ResponseWriter, code, desc string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusBadRequest)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error":             code,
-		"error_description": desc,
-	})
-}
-
-// simulateBrowser visits rawURL asynchronously just as a user browser does,
-// following the AS redirect to the local loopback /callback server.
-func simulateBrowser(t *testing.T, client *http.Client) (func(context.Context, string) error, func() (int, string)) {
-	t.Helper()
-	var mu sync.Mutex
-	var cbStatus int
-	var cbBody string
-	var started atomic.Bool
-	done := make(chan struct{})
-
-	opener := func(_ context.Context, rawURL string) error {
-		started.Store(true)
-		go func() {
-			defer close(done)
-			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
-			if err != nil {
-				return
+// dcrHookClient wraps base to invoke onRegister synchronously during POST /register
+// before the OAuth flow receives an authorization URL and sets expected state.
+func dcrHookClient(base *http.Client, onRegister func(redirectURI string)) *http.Client {
+	cp := *base
+	baseRT := base.Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	cp.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && req.URL.Path == "/register" && req.Body != nil {
+			bodyBytes, readErr := io.ReadAll(req.Body)
+			if readErr == nil {
+				_ = req.Body.Close()
+				req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				var reg struct {
+					RedirectURIs []string `json:"redirect_uris"`
+				}
+				if json.Unmarshal(bodyBytes, &reg) == nil && len(reg.RedirectURIs) > 0 {
+					onRegister(reg.RedirectURIs[0])
+				}
 			}
-			resp, err := client.Do(req)
-			if err != nil {
-				return
-			}
-			data, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-
-			mu.Lock()
-			cbStatus = resp.StatusCode
-			cbBody = string(data)
-			mu.Unlock()
-		}()
-		return nil
-	}
-
-	waitResult := func() (int, string) {
-		t.Helper()
-		if !started.Load() {
-			return 0, ""
 		}
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for simulated browser callback")
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		return cbStatus, cbBody
-	}
-	return opener, waitResult
+		return baseRT.RoundTrip(req)
+	})
+	return &cp
 }
 
+// prmResourceClient wraps base to rewrite the "resource" field of PRM metadata
+// responses so query-bearing MCP endpoints match the protected resource URI.
+func prmResourceClient(base *http.Client, resource string) *http.Client {
+	cp := *base
+	baseRT := base.Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	cp.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := baseRT.RoundTrip(req)
+		if err != nil || !strings.HasPrefix(req.URL.Path, "/.well-known/oauth-protected-resource") || resp.StatusCode != http.StatusOK {
+			return resp, err
+		}
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		var doc map[string]any
+		if json.Unmarshal(bodyBytes, &doc) == nil {
+			doc["resource"] = resource
+			if rewritten, marshalErr := json.Marshal(doc); marshalErr == nil {
+				bodyBytes = rewritten
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		resp.ContentLength = int64(len(bodyBytes))
+		resp.Header.Del("Content-Length")
+		return resp, nil
+	})
+	return &cp
+}
 func TestLoginFullOAuth21FlowDCRAndLogout(t *testing.T) {
 	t.Parallel()
 
-	mock := newMockOAuthServer(t, mockOAuthServerConfig{})
+	mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 	storePath := filepath.Join(t.TempDir(), "tokens.json")
 	store := NewFileStore(storePath)
 
 	var promptBuf bytes.Buffer
-	opener, waitCB := simulateBrowser(t, mock.srv.Client())
+	opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 
 	res, err := Login(ctx, LoginOptions{
 		Server:          "github",
-		Endpoint:        mock.endpoint(),
+		Endpoint:        mock.Endpoint(),
 		Store:           store,
 		OpenBrowser:     opener,
 		PromptOut:       &promptBuf,
-		HTTPClient:      mock.srv.Client(),
+		HTTPClient:      mock.Server.Client(),
 		CallbackTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
@@ -411,28 +148,31 @@ func TestLoginFullOAuth21FlowDCRAndLogout(t *testing.T) {
 	assert.Contains(t, cbBody, "Authentication complete")
 
 	assert.Equal(t, "github", res.Server)
-	assert.Equal(t, mock.endpoint(), res.Endpoint)
+	assert.Equal(t, mock.Endpoint(), res.Endpoint)
 	assert.True(t, res.HasRefresh)
 	assert.False(t, res.ExpiresAt.IsZero())
 	assert.Contains(t, res.Scopes, "mcp:read")
 	assert.Contains(t, res.Scopes, "offline_access")
 	assert.Contains(t, promptBuf.String(), "/authorize")
 
-	mock.mu.Lock()
-	assert.Equal(t, 1, mock.dcrCalls)
-	assert.Equal(t, 1, mock.authorizeCalls)
-	assert.Equal(t, 1, mock.tokenCalls)
-	assert.Equal(t, "S256", mock.lastAuthParams.Get("code_challenge_method"))
-	assert.Equal(t, mock.endpoint(), mock.lastAuthParams.Get("resource"))
-	mock.mu.Unlock()
+	assert.Equal(t, int32(1), mock.DCRCalls.Load())
+	assert.Equal(t, int32(1), mock.AuthorizeCalls.Load())
+	assert.Equal(t, int32(1), mock.TokenCalls.Load())
+	authParams := mock.LastAuthParams()
+	assert.Equal(t, "S256", authParams.Get("code_challenge_method"))
+	assert.Equal(t, mock.Endpoint(), authParams.Get("resource"))
+
+	wantAccess, wantRefresh := mock.Tokens()
+	require.NotEmpty(t, wantAccess)
+	require.NotEmpty(t, wantRefresh)
 
 	rec, err := store.Get("github")
 	require.NoError(t, err)
-	assert.Equal(t, "issued-access-token", rec.Token.AccessToken)
-	assert.Equal(t, "issued-refresh-token", rec.Token.RefreshToken)
+	assert.Equal(t, wantAccess, rec.Token.AccessToken)
+	assert.Equal(t, wantRefresh, rec.Token.RefreshToken)
 	assert.Equal(t, "dcr-client-001", rec.ClientID)
-	assert.Equal(t, mock.endpoint(), rec.Resource)
-	assert.Equal(t, mock.srv.URL+"/token", rec.TokenURL)
+	assert.Equal(t, mock.Endpoint(), rec.Resource)
+	assert.Equal(t, mock.Server.URL+"/token", rec.TokenURL)
 
 	info, err := os.Stat(storePath)
 	require.NoError(t, err)
@@ -448,21 +188,22 @@ func TestLoginFullOAuth21FlowDCRAndLogout(t *testing.T) {
 func TestLoginPreregisteredClient(t *testing.T) {
 	t.Parallel()
 
-	mock := newMockOAuthServer(t, mockOAuthServerConfig{
-		expectedClientID:     "pre-client-42",
-		expectedClientSecret: "pre-secret-99",
+	mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+		AuthMode:             "oauth",
+		ExpectedClientID:     "pre-client-42",
+		ExpectedClientSecret: "pre-secret-99",
 	})
 	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-	opener, waitCB := simulateBrowser(t, mock.srv.Client())
+	opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 	res, err := Login(context.Background(), LoginOptions{
 		Server:          "enterprise",
-		Endpoint:        mock.endpoint(),
+		Endpoint:        mock.Endpoint(),
 		Store:           store,
 		ClientID:        "pre-client-42",
 		ClientSecret:    "pre-secret-99",
 		OpenBrowser:     opener,
-		HTTPClient:      mock.srv.Client(),
+		HTTPClient:      mock.Server.Client(),
 		CallbackTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
@@ -470,9 +211,7 @@ func TestLoginPreregisteredClient(t *testing.T) {
 	cbStatus, _ := waitCB()
 	assert.Equal(t, http.StatusOK, cbStatus)
 
-	mock.mu.Lock()
-	assert.Zero(t, mock.dcrCalls, "preregistered client must skip DCR")
-	mock.mu.Unlock()
+	assert.Zero(t, mock.DCRCalls.Load(), "preregistered client must skip DCR")
 
 	rec, err := store.Get("enterprise")
 	require.NoError(t, err)
@@ -485,16 +224,19 @@ func TestLoginLegacySSEOnlyServer(t *testing.T) {
 
 	t.Run("SSE-only server returning 401 on GET", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{sseOnly: true})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode: "oauth",
+			SSEOnly:  true,
+		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		res, err := Login(context.Background(), LoginOptions{
 			Server:          "legacy-sse",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.NoError(t, err)
@@ -504,27 +246,32 @@ func TestLoginLegacySSEOnlyServer(t *testing.T) {
 		cbStatus, _ := waitCB()
 		assert.Equal(t, http.StatusOK, cbStatus)
 
-		mock.mu.Lock()
-		assert.Equal(t, 1, mock.sseGetCalls)
-		mock.mu.Unlock()
+		assert.Equal(t, int32(1), mock.SSEGetCalls.Load())
+
+		wantAccess, _ := mock.Tokens()
+		require.NotEmpty(t, wantAccess)
 
 		rec, err := store.Get("legacy-sse")
 		require.NoError(t, err)
-		assert.Equal(t, "issued-access-token", rec.Token.AccessToken)
+		assert.Equal(t, wantAccess, rec.Token.AccessToken)
 	})
 
 	t.Run("SSE-only server returning 403 insufficient_scope completes OAuth flow", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{sseOnly: true, insufficientScope: true})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode:          "oauth",
+			SSEOnly:           true,
+			InsufficientScope: true,
+		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		res, err := Login(context.Background(), LoginOptions{
 			Server:          "sse-stepup",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.NoError(t, err)
@@ -539,96 +286,66 @@ func TestLoginNoBrowserAndFallbackOnOpenerError(t *testing.T) {
 
 	t.Run("NoBrowser skips opener and prints auth URL", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
 		var openerCalled atomic.Bool
-		urlCh := make(chan string, 1)
-		writer := funcWriter(func(p []byte) (int, error) {
-			for line := range strings.SplitSeq(string(p), "\n") {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "http://") {
-					select {
-					case urlCh <- line:
-					default:
-					}
-				}
-			}
-			return len(p), nil
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
 		})
-
-		// Simulate manual user visiting the printed URL.
-		visitCtx, cancelVisit := context.WithCancel(context.Background())
-		t.Cleanup(cancelVisit)
-		go func() {
-			var rawURL string
-			select {
-			case rawURL = <-urlCh:
-			case <-visitCtx.Done():
-				return
-			}
-			req, err := http.NewRequestWithContext(visitCtx, http.MethodGet, rawURL, nil)
-			if err != nil {
-				return
-			}
-			resp, err := mock.srv.Client().Do(req)
-			if err == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-			}
-		}()
+		promptCh, visitErrCh := testutil.DriveNoBrowserAuthURL(t, pr, mock.Server.Client())
 
 		res, err := Login(context.Background(), LoginOptions{
 			Server:    "headless",
-			Endpoint:  mock.endpoint(),
+			Endpoint:  mock.Endpoint(),
 			Store:     store,
 			NoBrowser: true,
 			OpenBrowser: func(context.Context, string) error {
 				openerCalled.Store(true)
 				return nil
 			},
-			PromptOut:       writer,
-			HTTPClient:      mock.srv.Client(),
+			PromptOut:       pw,
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
+		_ = pw.Close()
 		require.NoError(t, err)
+		require.NoError(t, <-visitErrCh)
+		assert.Contains(t, <-promptCh, "/authorize")
 		assert.Equal(t, "headless", res.Server)
 		assert.False(t, openerCalled.Load())
 	})
 
 	t.Run("browser launch error falls back to manual URL", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
-		var promptBuf bytes.Buffer
-		opener := func(_ context.Context, rawURL string) error {
-			go func() {
-				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, rawURL, nil)
-				if err != nil {
-					return
-				}
-				resp, err := mock.srv.Client().Do(req)
-				if err == nil {
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-				}
-			}()
-			return errors.New("xdg-open not found")
-		}
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+		promptCh, visitErrCh := testutil.DriveNoBrowserAuthURL(t, pr, mock.Server.Client())
 
 		res, err := Login(context.Background(), LoginOptions{
-			Server:          "fallback",
-			Endpoint:        mock.endpoint(),
-			Store:           store,
-			OpenBrowser:     opener,
-			PromptOut:       &promptBuf,
-			HTTPClient:      mock.srv.Client(),
+			Server:   "fallback",
+			Endpoint: mock.Endpoint(),
+			Store:    store,
+			OpenBrowser: func(context.Context, string) error {
+				return errors.New("xdg-open not found")
+			},
+			PromptOut:       pw,
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
+		_ = pw.Close()
 		require.NoError(t, err)
+		require.NoError(t, <-visitErrCh)
 		assert.Equal(t, "fallback", res.Server)
-		assert.Contains(t, promptBuf.String(), "xdg-open not found")
+		assert.Contains(t, <-promptCh, "xdg-open not found")
 	})
 }
 
@@ -639,12 +356,22 @@ func TestLoginNegativeCases(t *testing.T) {
 		t.Parallel()
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		tests := []struct {
-			name string
-			opts LoginOptions
+			name   string
+			opts   LoginOptions
+			redact []string
 		}{
 			{name: "empty server", opts: LoginOptions{Endpoint: "https://example.com/mcp", Store: store}},
 			{name: "empty endpoint", opts: LoginOptions{Server: "srv", Store: store}},
 			{name: "invalid endpoint", opts: LoginOptions{Server: "srv", Endpoint: "://bad", Store: store}},
+			{name: "plaintext non-loopback http", opts: LoginOptions{Server: "srv", Endpoint: "http://example.com/mcp", Store: store}},
+			{
+				name:   "embedded credentials redacted",
+				opts:   LoginOptions{Server: "srv", Endpoint: "https://alice:super-secret-pass@example.com/mcp", Store: store},
+				redact: []string{"super-secret-pass", "alice"},
+			},
+			{name: "non-HTTP scheme", opts: LoginOptions{Server: "srv", Endpoint: "ftp://localhost/mcp", Store: store}},
+			{name: "fragment in endpoint", opts: LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp#frag", Store: store}},
+			{name: "whitespace in endpoint", opts: LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp ", Store: store}},
 			{name: "nil store", opts: LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp"}},
 			{name: "secret without client id", opts: LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp", Store: store, ClientSecret: "sec"}},
 		}
@@ -653,6 +380,9 @@ func TestLoginNegativeCases(t *testing.T) {
 				t.Parallel()
 				_, err := Login(context.Background(), tc.opts)
 				require.Error(t, err)
+				for _, secret := range tc.redact {
+					assert.NotContains(t, err.Error(), secret)
+				}
 			})
 		}
 	})
@@ -667,16 +397,19 @@ func TestLoginNegativeCases(t *testing.T) {
 
 	t.Run("state mismatch fails without persisting", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{tamperState: true})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode:    "oauth",
+			TamperState: true,
+		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "bad-state",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 200 * time.Millisecond,
 		})
 		require.Error(t, err)
@@ -692,19 +425,20 @@ func TestLoginNegativeCases(t *testing.T) {
 
 	t.Run("callback OAuth error escapes HTML and fails login", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{
-			callbackError:     "access_denied",
-			callbackErrorDesc: "<script>alert(1)</script>",
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode:          "oauth",
+			CallbackError:     "access_denied",
+			CallbackErrorDesc: "<script>alert(1)</script>",
 		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, statePreservingBrowserClient(mock.Server.Client()))
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "denied",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.Error(t, err)
@@ -716,37 +450,55 @@ func TestLoginNegativeCases(t *testing.T) {
 		assert.Contains(t, cbBody, "&lt;script&gt;")
 	})
 
-	t.Run("callback missing code fails login", func(t *testing.T) {
+	t.Run("callback missing code returns 400 without aborting login", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{omitCode: true})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode: "oauth",
+			OmitCode: true,
+		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		var cbStatus atomic.Int32
 
 		_, err := Login(context.Background(), LoginOptions{
-			Server:          "no-code",
-			Endpoint:        mock.endpoint(),
-			Store:           store,
-			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
-			CallbackTimeout: 5 * time.Second,
+			Server:   "no-code",
+			Endpoint: mock.Endpoint(),
+			Store:    store,
+			OpenBrowser: func(ctx context.Context, rawURL string) error {
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+				if reqErr != nil {
+					return reqErr
+				}
+				resp, doErr := mock.Server.Client().Do(req)
+				if doErr != nil {
+					return doErr
+				}
+				defer func() { _ = resp.Body.Close() }()
+				_, _ = io.Copy(io.Discard, resp.Body)
+				cbStatus.Store(int32(resp.StatusCode))
+				return nil
+			},
+			HTTPClient:      mock.Server.Client(),
+			CallbackTimeout: 60 * time.Millisecond,
 		})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "missing code")
-		cbStatus, _ := waitCB()
-		assert.Equal(t, http.StatusBadRequest, cbStatus)
+		assert.Contains(t, err.Error(), "timed out")
+		assert.Equal(t, int32(http.StatusBadRequest), cbStatus.Load())
 	})
 
 	t.Run("callback timeout fails cleanly", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{hangAuthorize: true})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode:      "oauth",
+			HangAuthorize: true,
+		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "timeout-srv",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			NoBrowser:       true,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 60 * time.Millisecond,
 		})
 		require.Error(t, err)
@@ -755,19 +507,22 @@ func TestLoginNegativeCases(t *testing.T) {
 
 	t.Run("context cancel aborts callback wait", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{hangAuthorize: true})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode:      "oauth",
+			HangAuthorize: true,
+		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
 		ctx, cancel := context.WithCancel(context.Background())
 		_, err := Login(ctx, LoginOptions{
 			Server:   "cancel-srv",
-			Endpoint: mock.endpoint(),
+			Endpoint: mock.Endpoint(),
 			Store:    store,
 			OpenBrowser: func(context.Context, string) error {
 				cancel()
 				return nil
 			},
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.Error(t, err)
@@ -783,15 +538,18 @@ func TestLoginNegativeCases(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				mock := newMockOAuthServer(t, mockOAuthServerConfig{noAuth: true, sseOnly: sseOnly})
+				mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+					NoAuthChallenge: true,
+					SSEOnly:         sseOnly,
+				})
 				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
 				_, err := Login(context.Background(), LoginOptions{
 					Server:          "open-srv",
-					Endpoint:        mock.endpoint(),
+					Endpoint:        mock.Endpoint(),
 					Store:           store,
 					NoBrowser:       true,
-					HTTPClient:      mock.srv.Client(),
+					HTTPClient:      mock.Server.Client(),
 					CallbackTimeout: time.Second,
 				})
 				require.Error(t, err)
@@ -809,15 +567,18 @@ func TestLoginNegativeCases(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				mock := newMockOAuthServer(t, mockOAuthServerConfig{plainForbidden: true, sseOnly: sseOnly})
+				mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+					PlainForbidden: true,
+					SSEOnly:        sseOnly,
+				})
 				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
 				_, err := Login(context.Background(), LoginOptions{
 					Server:          "forbidden-srv",
-					Endpoint:        mock.endpoint(),
+					Endpoint:        mock.Endpoint(),
 					Store:           store,
 					NoBrowser:       true,
-					HTTPClient:      mock.srv.Client(),
+					HTTPClient:      mock.Server.Client(),
 					CallbackTimeout: time.Second,
 				})
 				require.Error(t, err)
@@ -828,17 +589,17 @@ func TestLoginNegativeCases(t *testing.T) {
 
 	t.Run("store Put failure fails login", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 		baseStore := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		store := &failingPutStore{Store: baseStore, putErr: errors.New("permission denied")}
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "unwritable",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.Error(t, err)
@@ -855,14 +616,17 @@ func TestLoginNegativeCases(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				mock := newMockOAuthServer(t, mockOAuthServerConfig{serverError: true, sseOnly: sseOnly})
+				mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+					ServerError: true,
+					SSEOnly:     sseOnly,
+				})
 				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 				_, err := Login(context.Background(), LoginOptions{
 					Server:          "broken-srv",
-					Endpoint:        mock.endpoint(),
+					Endpoint:        mock.Endpoint(),
 					Store:           store,
 					NoBrowser:       true,
-					HTTPClient:      mock.srv.Client(),
+					HTTPClient:      mock.Server.Client(),
 					CallbackTimeout: time.Second,
 				})
 				require.Error(t, err)
@@ -898,12 +662,63 @@ func TestBrowserCommandForOS(t *testing.T) {
 		rawURL  string
 		wantBin string
 		wantErr bool
+		redact  []string
 	}{
 		{name: "darwin https", goos: "darwin", rawURL: "https://auth.example.com/authorize", wantBin: "open"},
+		{name: "darwin uppercase HTTPS", goos: "darwin", rawURL: "HTTPS://AUTH.EXAMPLE.COM/authorize?state=ok", wantBin: "open"},
 		{name: "linux http loopback", goos: "linux", rawURL: "http://127.0.0.1:8080/authorize", wantBin: "xdg-open"},
+		{name: "linux uppercase HTTP loopback", goos: "linux", rawURL: "HTTP://127.0.0.1:8080/authorize", wantBin: "xdg-open"},
+		{name: "darwin http localhost", goos: "darwin", rawURL: "http://localhost:8080/authorize", wantBin: "open"},
 		{name: "unsupported OS", goos: "windows", rawURL: "https://auth.example.com/authorize", wantErr: true},
-		{name: "disallowed file scheme", goos: "darwin", rawURL: "file:///etc/passwd", wantErr: true},
-		{name: "disallowed javascript scheme", goos: "linux", rawURL: "javascript:alert(1)", wantErr: true},
+		{
+			name:    "disallowed file scheme",
+			goos:    "darwin",
+			rawURL:  "file:///etc/passwd?token=file-secret",
+			wantErr: true,
+			redact:  []string{"file-secret", "/etc/passwd"},
+		},
+		{
+			name:    "disallowed javascript scheme",
+			goos:    "linux",
+			rawURL:  "javascript:alert(1)",
+			wantErr: true,
+			redact:  []string{"alert(1)"},
+		},
+		{
+			name:    "disallowed ftp scheme",
+			goos:    "darwin",
+			rawURL:  "ftp://auth.example.com/authorize?token=ftp-secret",
+			wantErr: true,
+			redact:  []string{"ftp-secret"},
+		},
+		{
+			name:    "plaintext non-loopback http",
+			goos:    "darwin",
+			rawURL:  "http://auth.example.com/authorize?token=plain-secret",
+			wantErr: true,
+			redact:  []string{"plain-secret"},
+		},
+		{
+			name:    "embedded credentials redacted",
+			goos:    "linux",
+			rawURL:  "https://alice:browser-secret-pass@auth.example.com/authorize",
+			wantErr: true,
+			redact:  []string{"browser-secret-pass", "alice"},
+		},
+		{
+			name:    "fragment redacted",
+			goos:    "darwin",
+			rawURL:  "https://auth.example.com/authorize#secret-frag",
+			wantErr: true,
+			redact:  []string{"secret-frag"},
+		},
+		{
+			name:    "whitespace redacted",
+			goos:    "linux",
+			rawURL:  "https://auth.example.com/authorize bad-secret",
+			wantErr: true,
+			redact:  []string{"bad-secret"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -912,6 +727,9 @@ func TestBrowserCommandForOS(t *testing.T) {
 			bin, args, err := browserCommandForOS(tc.goos, tc.rawURL)
 			if tc.wantErr {
 				require.Error(t, err)
+				for _, secret := range tc.redact {
+					assert.NotContains(t, err.Error(), secret)
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -921,10 +739,475 @@ func TestBrowserCommandForOS(t *testing.T) {
 	}
 }
 
-type funcWriter func(p []byte) (int, error)
+type closeIdleTrackingRoundTripper struct {
+	roundTrip      func(*http.Request) (*http.Response, error)
+	closeIdleCalls atomic.Int32
+}
 
-func (f funcWriter) Write(p []byte) (int, error) {
-	return f(p)
+func (rt *closeIdleTrackingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt.roundTrip(req)
+}
+
+func (rt *closeIdleTrackingRoundTripper) CloseIdleConnections() {
+	rt.closeIdleCalls.Add(1)
+}
+
+func TestLoginClosesIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defers CloseIdleConnections on cloned login client", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name      string
+			roundTrip func(*http.Request) (*http.Response, error)
+			wantErr   string
+		}{
+			{
+				name: "unchallenged 200 closes idle connections",
+				roundTrip: func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+					}, nil
+				},
+				wantErr: "did not require OAuth",
+			},
+			{
+				name: "transport error closes idle connections",
+				roundTrip: func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("synthetic dial failure")
+				},
+				wantErr: "synthetic dial failure",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				rt := &closeIdleTrackingRoundTripper{roundTrip: tc.roundTrip}
+				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+
+				_, err := Login(context.Background(), LoginOptions{
+					Server:     "github",
+					Endpoint:   "https://mcp.example.com/mcp",
+					Store:      store,
+					NoBrowser:  true,
+					HTTPClient: &http.Client{Transport: rt},
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Equal(t, int32(1), rt.closeIdleCalls.Load(), "Login must close idle connections on exit")
+			})
+		}
+	})
+
+	t.Run("cloneLoginHTTPClient clones *http.Transport without mutating caller", func(t *testing.T) {
+		t.Parallel()
+		baseTransport := &http.Transport{}
+		callerClient := &http.Client{Transport: baseTransport, Timeout: 0}
+
+		cloned := cloneLoginHTTPClient(callerClient)
+		require.NotNil(t, cloned)
+		assert.Zero(t, callerClient.Timeout)
+		assert.Equal(t, defaultLoginHTTPTimeout, cloned.Timeout)
+		assert.NotSame(t, baseTransport, cloned.Transport)
+		cloned.CloseIdleConnections()
+	})
+}
+
+func assertCallbackSecurityHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	assert.Equal(t, "no-store", h.Get("Cache-Control"))
+	assert.Equal(t, "no-cache", h.Get("Pragma"))
+	assert.Equal(t, "no-referrer", h.Get("Referrer-Policy"))
+	assert.Equal(t, "nosniff", h.Get("X-Content-Type-Options"))
+	assert.Equal(t, "default-src 'none'; style-src 'unsafe-inline'", h.Get("Content-Security-Policy"))
+}
+
+func TestCallbackServerHardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects non-GET methods with 405 and Allow GET without aborting", func(t *testing.T) {
+		t.Parallel()
+		methods := []string{http.MethodPost, http.MethodHead, http.MethodOptions}
+		for _, method := range methods {
+			t.Run(method, func(t *testing.T) {
+				t.Parallel()
+				cb := &callbackServer{
+					listenPort:    "8080",
+					expectedState: "xyz",
+					ch:            make(chan callbackPayload, 1),
+				}
+				req := httptest.NewRequestWithContext(context.Background(), method, "http://127.0.0.1:8080/callback?code=abc&state=xyz", nil)
+				rec := httptest.NewRecorder()
+
+				cb.handleCallback(rec, req)
+
+				assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+				assert.Equal(t, http.MethodGet, rec.Header().Get("Allow"))
+				assertCallbackSecurityHeaders(t, rec.Header())
+				if method == http.MethodHead {
+					assert.Empty(t, rec.Body.String())
+				}
+				assert.Empty(t, cb.ch, "non-GET callback must not deliver to login waiter")
+			})
+		}
+	})
+
+	t.Run("rejects GET missing both code and error with 400 without aborting", func(t *testing.T) {
+		t.Parallel()
+		targets := []struct {
+			name   string
+			target string
+		}{
+			{name: "bare callback", target: "http://127.0.0.1:8080/callback"},
+			{name: "wrong state without code or error", target: "http://127.0.0.1:8080/callback?state=stray"},
+			{name: "valid state without code or error", target: "http://127.0.0.1:8080/callback?state=real-state"},
+		}
+		for _, tc := range targets {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cb := &callbackServer{
+					listenPort:    "8080",
+					expectedState: "real-state",
+					ch:            make(chan callbackPayload, 1),
+				}
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, tc.target, nil)
+				rec := httptest.NewRecorder()
+
+				cb.handleCallback(rec, req)
+
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				assertCallbackSecurityHeaders(t, rec.Header())
+				assert.Empty(t, cb.ch, "callback missing code and error must not deliver to login waiter")
+			})
+		}
+	})
+
+	t.Run("stray non-GET and empty GET requests do not block subsequent valid callback", func(t *testing.T) {
+		t.Parallel()
+		cb := &callbackServer{
+			listenPort:    "8080",
+			expectedState: "real-state",
+			ch:            make(chan callbackPayload, 1),
+		}
+
+		stray := []struct {
+			method     string
+			target     string
+			wantStatus int
+		}{
+			{method: http.MethodPost, target: "http://127.0.0.1:8080/callback?code=wrong&state=real-state", wantStatus: http.StatusMethodNotAllowed},
+			{method: http.MethodHead, target: "http://127.0.0.1:8080/callback", wantStatus: http.StatusMethodNotAllowed},
+			{method: http.MethodOptions, target: "http://127.0.0.1:8080/callback", wantStatus: http.StatusMethodNotAllowed},
+			{method: http.MethodGet, target: "http://127.0.0.1:8080/callback", wantStatus: http.StatusBadRequest},
+			{method: http.MethodGet, target: "http://127.0.0.1:8080/callback?state=prefetch", wantStatus: http.StatusBadRequest},
+			{method: http.MethodGet, target: "http://127.0.0.1:8080/callback?state=real-state", wantStatus: http.StatusBadRequest},
+		}
+		for _, tc := range stray {
+			req := httptest.NewRequestWithContext(context.Background(), tc.method, tc.target, nil)
+			rec := httptest.NewRecorder()
+			cb.handleCallback(rec, req)
+			assert.Equal(t, tc.wantStatus, rec.Code)
+			assertCallbackSecurityHeaders(t, rec.Header())
+		}
+
+		validReq := httptest.NewRequestWithContext(
+			context.Background(),
+			http.MethodGet,
+			"http://127.0.0.1:8080/callback?code=real-code&state=real-state&iss=https://issuer.example",
+			nil,
+		)
+		validRec := httptest.NewRecorder()
+		cb.handleCallback(validRec, validReq)
+
+		assert.Equal(t, http.StatusOK, validRec.Code)
+		assertCallbackSecurityHeaders(t, validRec.Header())
+		assert.Contains(t, validRec.Body.String(), "Authentication complete")
+
+		res, err := cb.Wait(context.Background(), time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, "real-code", res.Code)
+		assert.Equal(t, "real-state", res.State)
+		assert.Equal(t, "https://issuer.example", res.Iss)
+	})
+
+	t.Run("OAuth error callback delivers error with security headers and escaped HTML", func(t *testing.T) {
+		t.Parallel()
+		cb := &callbackServer{
+			listenPort:    "8080",
+			expectedState: "real-state",
+			ch:            make(chan callbackPayload, 1),
+		}
+		req := httptest.NewRequestWithContext(
+			context.Background(),
+			http.MethodGet,
+			"http://127.0.0.1:8080/callback?state=real-state&error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E",
+			nil,
+		)
+		rec := httptest.NewRecorder()
+
+		cb.handleCallback(rec, req)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assertCallbackSecurityHeaders(t, rec.Header())
+		assert.NotContains(t, rec.Body.String(), "<script>")
+		assert.Contains(t, rec.Body.String(), "&lt;script&gt;")
+
+		_, err := cb.Wait(context.Background(), time.Second)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "access_denied")
+	})
+}
+
+func TestResolveLoginOptionsEndpointsAndTokenKey(t *testing.T) {
+	t.Parallel()
+
+	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+
+	t.Run("accepts case-insensitive HTTPS and loopback HTTP endpoints", func(t *testing.T) {
+		t.Parallel()
+		endpoints := []string{
+			"https://mcp.example.com/mcp",
+			"HTTPS://MCP.EXAMPLE.COM:8443/mcp",
+			"http://127.0.0.1:8080/mcp",
+			"HTTP://127.0.0.1:8080/mcp",
+			"http://localhost:8080/mcp",
+			"http://[::1]:8080/mcp",
+		}
+		for _, ep := range endpoints {
+			t.Run(ep, func(t *testing.T) {
+				t.Parallel()
+				resolved, err := resolveLoginOptions(LoginOptions{
+					Server:   "srv",
+					Endpoint: ep,
+					Store:    store,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, ep, resolved.endpoint)
+				assert.Equal(t, "srv", resolved.server)
+				assert.Equal(t, "srv", resolved.tokenKey)
+			})
+		}
+	})
+
+	t.Run("defaults blank TokenKey and DisplayServer to Server and preserves distinct values", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name              string
+			server            string
+			tokenKey          string
+			displayServer     string
+			wantServer        string
+			wantTokenKey      string
+			wantDisplayServer string
+		}{
+			{
+				name:              "empty defaults to Server",
+				server:            "linear",
+				wantServer:        "linear",
+				wantTokenKey:      "linear",
+				wantDisplayServer: "linear",
+			},
+			{
+				name:              "whitespace defaults to Server",
+				server:            "linear",
+				tokenKey:          "   ",
+				displayServer:     "   ",
+				wantServer:        "linear",
+				wantTokenKey:      "linear",
+				wantDisplayServer: "linear",
+			},
+			{
+				name:              "distinct TokenKey preserved",
+				server:            "linear",
+				tokenKey:          "repo:/work/app::linear",
+				wantServer:        "linear",
+				wantTokenKey:      "repo:/work/app::linear",
+				wantDisplayServer: "linear",
+			},
+			{
+				name:              "distinct DisplayServer preserved",
+				server:            "repo:deadbeef:linear",
+				displayServer:     "linear",
+				wantServer:        "repo:deadbeef:linear",
+				wantTokenKey:      "repo:deadbeef:linear",
+				wantDisplayServer: "linear",
+			},
+			{
+				name:              "distinct TokenKey and DisplayServer preserved together",
+				server:            "linear",
+				tokenKey:          "repo:/work/app::linear",
+				displayServer:     "Linear Workspace",
+				wantServer:        "linear",
+				wantTokenKey:      "repo:/work/app::linear",
+				wantDisplayServer: "Linear Workspace",
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				resolved, err := resolveLoginOptions(LoginOptions{
+					Server:        tc.server,
+					TokenKey:      tc.tokenKey,
+					DisplayServer: tc.displayServer,
+					Endpoint:      "https://mcp.linear.app/mcp",
+					Store:         store,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantServer, resolved.server)
+				assert.Equal(t, tc.wantTokenKey, resolved.tokenKey)
+				assert.Equal(t, tc.wantDisplayServer, resolved.displayServer)
+			})
+		}
+	})
+}
+
+func TestLoginTokenKeySeparation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		displayServer = "linear"
+		tokenKey      = "repo:/Users/dev/project::linear"
+		endpoint      = "https://mcp.linear.app/mcp"
+	)
+
+	t.Run("persists under TokenKey while prompt, result, and errors display Server", func(t *testing.T) {
+		t.Parallel()
+		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		var promptBuf bytes.Buffer
+
+		resolved, err := resolveLoginOptions(LoginOptions{
+			Server:    displayServer,
+			TokenKey:  tokenKey,
+			Endpoint:  endpoint,
+			Store:     store,
+			NoBrowser: true,
+			PromptOut: &promptBuf,
+		})
+		require.NoError(t, err)
+
+		cb := &callbackServer{ch: make(chan callbackPayload, 1)}
+		cb.deliver(callbackPayload{code: "auth-code-1", state: "state-1"})
+		state := &loginState{}
+
+		authRes, err := fetchAuthorizationCode(
+			context.Background(),
+			resolved,
+			cb,
+			state,
+			&mcpauth.AuthorizationArgs{URL: "https://auth.linear.app/authorize?state=state-1&resource=" + endpoint},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "auth-code-1", authRes.Code)
+		assert.Contains(t, promptBuf.String(), displayServer)
+		assert.NotContains(t, promptBuf.String(), tokenKey)
+
+		oauthCfg := &oauth2.Config{
+			ClientID: "cid-1",
+			Endpoint: oauth2.Endpoint{
+				AuthURL:  "https://auth.linear.app/authorize",
+				TokenURL: "https://auth.linear.app/token",
+			},
+			Scopes: []string{"mcp:read"},
+		}
+		expiredNoRefresh := &oauth2.Token{
+			AccessToken: "tok-access",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().UTC().Add(-time.Minute),
+		}
+		ts, err := persistLoginToken(resolved, state, oauthCfg, expiredNoRefresh)
+		require.NoError(t, err)
+
+		// Stored under tokenKey, NOT displayServer.
+		stored, err := store.Get(tokenKey)
+		require.NoError(t, err)
+		assert.Equal(t, tokenKey, stored.Server)
+		assert.Equal(t, "tok-access", stored.Token.AccessToken)
+		_, err = store.Get(displayServer)
+		require.ErrorIs(t, err, ErrTokenNotFound)
+
+		// LoginResult displays Server, NOT TokenKey.
+		saved := state.savedRecord()
+		require.NotNil(t, saved)
+		loginRes := loginResultFromRecord(resolved.server, saved)
+		assert.Equal(t, displayServer, loginRes.Server)
+
+		// TokenSource errors display Server, NOT TokenKey.
+		_, err = ts.Token()
+		require.ErrorIs(t, err, ErrAuthRequired)
+		var authErr *AuthRequiredError
+		require.ErrorAs(t, err, &authErr)
+		assert.Equal(t, displayServer, authErr.Server)
+		assert.Equal(t, "run `hub login linear`", authErr.Hint)
+		assert.NotContains(t, err.Error(), tokenKey)
+	})
+
+	t.Run("Login 403 error displays Server and omits TokenKey", func(t *testing.T) {
+		t.Parallel()
+		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		client := &http.Client{
+			Transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("forbidden")),
+				}, nil
+			}),
+		}
+
+		_, err := Login(context.Background(), LoginOptions{
+			Server:     displayServer,
+			TokenKey:   tokenKey,
+			Endpoint:   endpoint,
+			Store:      store,
+			NoBrowser:  true,
+			HTTPClient: client,
+		})
+		require.ErrorIs(t, err, ErrForbidden)
+		assert.Contains(t, err.Error(), displayServer)
+		assert.NotContains(t, err.Error(), tokenKey)
+	})
+}
+
+func TestLoginWithSeparateTokenKey(t *testing.T) {
+	t.Parallel()
+
+	const (
+		displayServer = "linear"
+		tokenKey      = "repo:/tmp/worktree::linear"
+	)
+
+	mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
+	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+	var promptBuf bytes.Buffer
+	opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
+
+	res, err := Login(context.Background(), LoginOptions{
+		Server:          displayServer,
+		TokenKey:        tokenKey,
+		Endpoint:        mock.Endpoint(),
+		Store:           store,
+		OpenBrowser:     opener,
+		PromptOut:       &promptBuf,
+		HTTPClient:      mock.Server.Client(),
+		CallbackTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	cbStatus, _ := waitCB()
+	assert.Equal(t, http.StatusOK, cbStatus)
+
+	assert.Equal(t, displayServer, res.Server)
+	assert.Contains(t, promptBuf.String(), displayServer)
+	assert.NotContains(t, promptBuf.String(), tokenKey)
+
+	rec, err := store.Get(tokenKey)
+	require.NoError(t, err)
+	assert.Equal(t, tokenKey, rec.Server)
+
+	_, err = store.Get(displayServer)
+	assert.ErrorIs(t, err, ErrTokenNotFound)
 }
 
 func TestLoginDisplayServerPromptErrorsAndStorageKey(t *testing.T) {
@@ -932,19 +1215,19 @@ func TestLoginDisplayServerPromptErrorsAndStorageKey(t *testing.T) {
 
 	t.Run("uses DisplayServer in prompt while storing under Server key", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		var promptBuf bytes.Buffer
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		res, err := Login(context.Background(), LoginOptions{
 			Server:          "repo:deadbeef:linear",
 			DisplayServer:   "linear",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
 			PromptOut:       &promptBuf,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.NoError(t, err)
@@ -957,9 +1240,12 @@ func TestLoginDisplayServerPromptErrorsAndStorageKey(t *testing.T) {
 		assert.NotContains(t, promptBuf.String(), "repo:deadbeef:linear")
 		assert.Equal(t, "repo:deadbeef:linear", res.Server)
 
+		wantAccess, _ := mock.Tokens()
+		require.NotEmpty(t, wantAccess)
+
 		rec, err := store.Get("repo:deadbeef:linear")
 		require.NoError(t, err)
-		assert.Equal(t, "issued-access-token", rec.Token.AccessToken)
+		assert.Equal(t, wantAccess, rec.Token.AccessToken)
 		_, err = store.Get("linear")
 		assert.ErrorIs(t, err, ErrTokenNotFound)
 	})
@@ -968,27 +1254,27 @@ func TestLoginDisplayServerPromptErrorsAndStorageKey(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
 			name string
-			cfg  mockOAuthServerConfig
+			cfg  testutil.MockOAuthMCPConfig
 		}{
-			{name: "streamable 403", cfg: mockOAuthServerConfig{plainForbidden: true}},
-			{name: "sse 403", cfg: mockOAuthServerConfig{plainForbidden: true, sseOnly: true}},
-			{name: "streamable 200", cfg: mockOAuthServerConfig{noAuth: true}},
-			{name: "sse 200", cfg: mockOAuthServerConfig{noAuth: true, sseOnly: true}},
-			{name: "sse 500", cfg: mockOAuthServerConfig{serverError: true, sseOnly: true}},
+			{name: "streamable 403", cfg: testutil.MockOAuthMCPConfig{PlainForbidden: true}},
+			{name: "sse 403", cfg: testutil.MockOAuthMCPConfig{PlainForbidden: true, SSEOnly: true}},
+			{name: "streamable 200", cfg: testutil.MockOAuthMCPConfig{NoAuthChallenge: true}},
+			{name: "sse 200", cfg: testutil.MockOAuthMCPConfig{NoAuthChallenge: true, SSEOnly: true}},
+			{name: "sse 500", cfg: testutil.MockOAuthMCPConfig{ServerError: true, SSEOnly: true}},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				mock := newMockOAuthServer(t, tc.cfg)
+				mock := testutil.NewMockOAuthMCPServer(t, tc.cfg)
 				store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 
 				_, err := Login(context.Background(), LoginOptions{
 					Server:          "repo:deadbeef:linear",
 					DisplayServer:   "linear",
-					Endpoint:        mock.endpoint(),
+					Endpoint:        mock.Endpoint(),
 					Store:           store,
 					NoBrowser:       true,
-					HTTPClient:      mock.srv.Client(),
+					HTTPClient:      mock.Server.Client(),
 					CallbackTimeout: time.Second,
 				})
 				require.Error(t, err)
@@ -1002,9 +1288,9 @@ func TestLoginDisplayServerPromptErrorsAndStorageKey(t *testing.T) {
 func TestLoginCallbackHardeningStrayProbesDoNotAbortLogin(t *testing.T) {
 	t.Parallel()
 
-	mock := newMockOAuthServer(t, mockOAuthServerConfig{})
+	mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-	client := mock.srv.Client()
+	client := mock.Server.Client()
 
 	type probeOutcome struct {
 		name   string
@@ -1077,7 +1363,7 @@ func TestLoginCallbackHardeningStrayProbesDoNotAbortLogin(t *testing.T) {
 
 	res, err := Login(context.Background(), LoginOptions{
 		Server:          "hardened",
-		Endpoint:        mock.endpoint(),
+		Endpoint:        mock.Endpoint(),
 		Store:           store,
 		OpenBrowser:     opener,
 		HTTPClient:      client,
@@ -1105,9 +1391,12 @@ func TestLoginCallbackHardeningStrayProbesDoNotAbortLogin(t *testing.T) {
 	assert.Contains(t, outcomes[4].body, "invalid or missing OAuth state parameter")
 	assert.Equal(t, http.StatusOK, validCB.status)
 
+	wantAccess, _ := mock.Tokens()
+	require.NotEmpty(t, wantAccess)
+
 	rec, getErr := store.Get("hardened")
 	require.NoError(t, getErr)
-	assert.Equal(t, "issued-access-token", rec.Token.AccessToken)
+	assert.Equal(t, wantAccess, rec.Token.AccessToken)
 }
 
 func TestLoginCallbackErrorSanitizesControlChars(t *testing.T) {
@@ -1115,19 +1404,20 @@ func TestLoginCallbackErrorSanitizesControlChars(t *testing.T) {
 
 	t.Run("strips ANSI escapes and CRLF from error_description", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{
-			callbackError:     "access_denied",
-			callbackErrorDesc: "\x1b[31mANSI\x1b[0m\r\nforged",
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{
+			AuthMode:          "oauth",
+			CallbackError:     "access_denied",
+			CallbackErrorDesc: "\x1b[31mANSI\x1b[0m\r\nforged",
 		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, statePreservingBrowserClient(mock.Server.Client()))
 
 		_, err := Login(context.Background(), LoginOptions{
 			Server:          "ansi-err",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      mock.Server.Client(),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.Error(t, err)
@@ -1229,43 +1519,42 @@ func TestLoginCallbackErrorSanitizesControlChars(t *testing.T) {
 			earlyStatuses []int
 			earlyBodies   []string
 		)
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{
-			onRegister: func(redirectURI string) {
-				probeClient := &http.Client{Timeout: 5 * time.Second}
-				for _, query := range []string{
-					"?error=access_denied&error_description=early-abort",
-					"?code=hijacked&state=guess",
-				} {
-					reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, redirectURI+query, nil)
-					if reqErr != nil {
-						cancel()
-						continue
-					}
-					resp, doErr := probeClient.Do(req)
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
+		loginClient := dcrHookClient(mock.Server.Client(), func(redirectURI string) {
+			probeClient := &http.Client{Timeout: 5 * time.Second}
+			for _, query := range []string{
+				"?error=access_denied&error_description=early-abort",
+				"?code=hijacked&state=guess",
+			} {
+				reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, redirectURI+query, nil)
+				if reqErr != nil {
 					cancel()
-					if doErr != nil {
-						continue
-					}
-					data, _ := io.ReadAll(resp.Body)
-					_ = resp.Body.Close()
-
-					mu.Lock()
-					earlyStatuses = append(earlyStatuses, resp.StatusCode)
-					earlyBodies = append(earlyBodies, string(data))
-					mu.Unlock()
+					continue
 				}
-			},
+				resp, doErr := probeClient.Do(req)
+				cancel()
+				if doErr != nil {
+					continue
+				}
+				data, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+
+				mu.Lock()
+				earlyStatuses = append(earlyStatuses, resp.StatusCode)
+				earlyBodies = append(earlyBodies, string(data))
+				mu.Unlock()
+			}
 		})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
 		res, err := Login(context.Background(), LoginOptions{
 			Server:          "pre-state-probe",
-			Endpoint:        mock.endpoint(),
+			Endpoint:        mock.Endpoint(),
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      loginClient,
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.NoError(t, err)
@@ -1282,9 +1571,12 @@ func TestLoginCallbackErrorSanitizesControlChars(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, earlyStatuses[1])
 		assert.Contains(t, earlyBodies[1], "invalid or missing OAuth state parameter")
 
+		wantAccess, _ := mock.Tokens()
+		require.NotEmpty(t, wantAccess)
+
 		rec, getErr := store.Get("pre-state-probe")
 		require.NoError(t, getErr)
-		assert.Equal(t, "issued-access-token", rec.Token.AccessToken)
+		assert.Equal(t, wantAccess, rec.Token.AccessToken)
 	})
 
 	t.Run("fetchAuthorizationCode rejects missing state or invalid auth URL", func(t *testing.T) {
@@ -1481,7 +1773,7 @@ func TestRedactEndpointURLAndLoginErrorRedaction(t *testing.T) {
 	t.Run("SSE transport failure never leaks query secret", func(t *testing.T) {
 		t.Parallel()
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rt := testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodPost {
 				return &http.Response{
 					StatusCode: http.StatusMethodNotAllowed,
@@ -1507,17 +1799,17 @@ func TestRedactEndpointURLAndLoginErrorRedaction(t *testing.T) {
 
 	t.Run("successful Login preserves full endpoint in TokenRecord and LoginResult", func(t *testing.T) {
 		t.Parallel()
-		mock := newMockOAuthServer(t, mockOAuthServerConfig{endpointQuery: "tenant=acme"})
+		mock := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		opener, waitCB := simulateBrowser(t, mock.srv.Client())
-		fullEndpoint := mock.endpoint()
+		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
+		fullEndpoint := mock.Endpoint() + "?tenant=acme"
 
 		res, err := Login(context.Background(), LoginOptions{
 			Server:          "query-ok",
 			Endpoint:        fullEndpoint,
 			Store:           store,
 			OpenBrowser:     opener,
-			HTTPClient:      mock.srv.Client(),
+			HTTPClient:      prmResourceClient(mock.Server.Client(), fullEndpoint),
 			CallbackTimeout: 5 * time.Second,
 		})
 		require.NoError(t, err)

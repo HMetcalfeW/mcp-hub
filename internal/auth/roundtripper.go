@@ -1,13 +1,13 @@
 package auth
 
 import (
-	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 // BearerRoundTripperOptions configures an HTTP RoundTripper that injects a
@@ -77,36 +77,11 @@ func (rt *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return nil, err
 	}
 
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		if resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyDrainBytes))
-			_ = resp.Body.Close()
-		}
-		return nil, NewAuthRequiredError(
-			rt.server,
-			rt.endpoint,
-			"set environment variable "+rt.envVar,
-			"upstream server returned HTTP 401 Unauthorized",
-		)
-	case http.StatusForbidden:
-		insufficient := isInsufficientScope(resp.Header)
-		if resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyDrainBytes))
-			_ = resp.Body.Close()
-		}
-		if insufficient {
-			return nil, NewAuthRequiredError(
-				rt.server,
-				rt.endpoint,
-				"set environment variable "+rt.envVar,
-				"upstream server returned HTTP 403 insufficient_scope",
-			)
-		}
-		return nil, fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, rt.server)
-	default:
-		return resp, nil
+	if authErr := ClassifyAuthResponse(rt.server, rt.endpoint, "set environment variable "+rt.envVar, resp); authErr != nil {
+		netutil.DrainAndClose(resp.Body, 0)
+		return nil, authErr
 	}
+	return resp, nil
 }
 
 // OAuthRoundTripperOptions configures an HTTP RoundTripper backed by an
@@ -188,10 +163,7 @@ func (rt *oauthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		authErr := rt.handler.Authorize(req.Context(), cloned, resp)
 		// Guard against custom OAuthHandler implementations that return without
 		// draining/closing resp.Body.
-		if resp.Body != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyDrainBytes))
-			_ = resp.Body.Close()
-		}
+		netutil.DrainAndClose(resp.Body, 0)
 		if authErr != nil {
 			return nil, authErr
 		}
