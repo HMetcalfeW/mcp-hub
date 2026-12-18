@@ -1088,6 +1088,10 @@ func TestE2E(t *testing.T) {
 	t.Run("Milestone 3: F7 early client disconnect during slow upstream startup", func(t *testing.T) {
 		runE2EM3F7EarlyDisconnect(t, hubBin, mockBin)
 	})
+
+	t.Run("Milestone 4: hub import, discover, schema, call, result slicing, and auth/policy exits", func(t *testing.T) {
+		runE2EM4CLIToolsAndImport(t, hubBin, mockBin)
+	})
 }
 
 var resultIDPattern = regexp.MustCompile(`result_id="([^"]+)"`)
@@ -2400,4 +2404,194 @@ func runE2EM3F7EarlyDisconnect(t *testing.T, hubBin, mockBin string) {
 		return errors.Is(syscall.Kill(slowPID, 0), syscall.ESRCH)
 	}, 5*time.Second, 25*time.Millisecond, "slow upstream pid %d was not terminated promptly after early client disconnect", slowPID)
 	assert.Less(t, time.Since(disconnectAt), 5500*time.Millisecond)
+}
+
+func runE2EM4CLIToolsAndImport(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	h := newE2EHarness(t, hubBin)
+	bearerSrv := newTestHTTPMCPServer(t, testHTTPServerConfig{
+		authMode:    config.AuthBearer,
+		bearerToken: "valid-bearer-e2e-token",
+		tag:         "m4-bearer",
+	})
+
+	homeDir := shortTempDir(t, "mcphub-m4-home-*")
+	workDir := shortTempDir(t, "mcphub-m4-work-*")
+	baseEnv := []string{"HOME=" + homeDir}
+
+	sentinels := []string{
+		"E2E_ENV_SECRET_401",
+		"E2E_BEARER_SECRET_402",
+		"E2E_HDR_SECRET_403",
+		"E2E_URL_SECRET_404",
+		"E2E_ARG_TOKEN_405",
+		"E2E_ARG_E_406",
+		"E2E_ARG_HDR_407",
+	}
+
+	mcpJSON, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"m2": map[string]any{
+				"command": mockBin,
+				"args":    []string{e2eMockFlag, "m2"},
+				"env":     map[string]string{"INLINE_ENV_VAR": "E2E_ENV_SECRET_401"},
+			},
+			"self-hub": map[string]any{
+				"command": hubBin,
+				"args":    []string{"stdio", "--mode", "meta"},
+			},
+			"bearer-http": map[string]any{
+				"url": bearerSrv.endpoint(),
+				"headers": map[string]string{
+					"Authorization": "Bearer E2E_BEARER_SECRET_402",
+					"X-Custom":      "E2E_HDR_SECRET_403",
+				},
+			},
+			"bad-creds": map[string]any{
+				"url": "https://u:E2E_URL_SECRET_404@example.com/mcp",
+			},
+			"secret-arg-token": map[string]any{
+				"command": mockBin,
+				"args":    []string{"--token=E2E_ARG_TOKEN_405"},
+			},
+			"secret-arg-env": map[string]any{
+				"command": "docker",
+				"args":    []string{"run", "-e", "API_KEY=E2E_ARG_E_406", "img"},
+			},
+			"secret-arg-hdr": map[string]any{
+				"command": "npx",
+				"args":    []string{"mcp-remote", "--header", "Authorization: Bearer E2E_ARG_HDR_407"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	localMCPFile := filepath.Join(workDir, ".mcp.json")
+	require.NoError(t, os.WriteFile(localMCPFile, mcpJSON, 0o600))
+
+	// Step 0 (S2): default hub import does NOT auto-import untrusted <cwd>/.mcp.json.
+	defOut, defErr, defCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "import")
+	require.Equal(t, 0, defCode, "stderr: %s", defErr)
+	assert.Contains(t, defOut, "no source configs found")
+	_, statErr := os.Stat(h.cfgPath)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+
+	// Step 1: explicit hub import --file .mcp.json --dry-run previews without creating config.toml or leaking secrets.
+	dryOut, dryErr, dryCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "import", "--file", localMCPFile, "--dry-run")
+	require.Equal(t, 0, dryCode, "stderr: %s", dryErr)
+	assert.Contains(t, dryOut, "dry run: would import 2 server(s)")
+	_, statErr = os.Stat(h.cfgPath)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+
+	// Step 2: real hub import --file .mcp.json writes config.toml with zero plaintext secrets, then second run is idempotent.
+	impJSON, impErr, impCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "import", "--file", localMCPFile, "--json")
+	require.Equal(t, 0, impCode, "stderr: %s", impErr)
+	assert.Empty(t, impErr)
+
+	rawCfg, err := os.ReadFile(h.cfgPath)
+	require.NoError(t, err)
+	for _, secret := range sentinels {
+		assert.NotContains(t, string(rawCfg), secret)
+		assert.NotContains(t, dryOut+dryErr+impJSON+impErr, secret)
+	}
+
+	var impReport importReport
+	require.NoError(t, json.Unmarshal([]byte(impJSON), &impReport))
+	assert.Len(t, impReport.Imported, 2)
+	assert.Len(t, impReport.Skipped, 5)
+
+	idempOut, idempErr, idempCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "import", "--file", localMCPFile)
+	require.Equal(t, 0, idempCode, "stderr: %s", idempErr)
+	assert.Contains(t, idempOut, "imported 0 server(s)")
+
+	// Step 3: hub discover auto-starts daemon, lazily syncs, supports query/--server */--limit/--json.
+	discOut, discErr, discCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "discover", "read", "items")
+	require.Equal(t, 0, discCode, "stderr: %s", discErr)
+	assert.Empty(t, discErr)
+	assert.Contains(t, discOut, "m2__read_items")
+	assert.Contains(t, discOut, "[read]")
+	assert.Equal(t, 1, strings.Count(discOut, "m2__read_items"))
+
+	starOut, starErr, starCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "discover", "--server", "*")
+	require.Equal(t, 0, starCode, "stderr: %s", starErr)
+	assert.Contains(t, starOut, "SERVER")
+	assert.Contains(t, starOut, "m2")
+	assert.Contains(t, starOut, "bearer-http")
+	assert.Contains(t, starOut, catalog.StatusAuthRequired)
+
+	limOut, limErr, limCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "discover", "--server", "m2", "--limit", "1")
+	require.Equal(t, 0, limCode, "stderr: %s", limErr)
+	assert.Contains(t, limOut, "showing 1 of")
+
+	// Step 4: hub schema (canonical text, dotted --json, and auth_required failure).
+	schemaOut, schemaErr, schemaCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "schema", "m2__read_items")
+	require.Equal(t, 0, schemaCode, "stderr: %s", schemaErr)
+	assert.Contains(t, schemaOut, "ID: m2__read_items")
+	assert.Contains(t, schemaOut, "Tier: read")
+	assert.Contains(t, schemaOut, "Input Schema:")
+	assert.Contains(t, schemaOut, "Output Schema:")
+
+	schemaJSON, schemaErr, schemaCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "schema", "m2.read_items", "--json")
+	require.Equal(t, 0, schemaCode, "stderr: %s", schemaErr)
+	var detail catalog.ToolDetail
+	require.NoError(t, json.Unmarshal([]byte(schemaJSON), &detail))
+	assert.Equal(t, "m2__read_items", detail.ID)
+
+	_, authSchemaErr, authSchemaCode := h.runHubInDirWithEnv(t, workDir, baseEnv, "schema", "bearer-http__ping")
+	assert.Equal(t, 1, authSchemaCode)
+	assert.Contains(t, authSchemaErr, "BEARER_HTTP_TOKEN")
+
+	// Step 5: hub call normal invocation with --arg coercion.
+	writeOut, writeErr, writeCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "m2__write_doc",
+		"--arg", `payload={"k":"v"}`,
+		"--arg", `tags=["a","b"]`,
+		"--arg", "content=hello",
+	)
+	require.Equal(t, 0, writeCode, "stderr: %s", writeErr)
+	assert.Empty(t, writeErr)
+	assert.JSONEq(t, `{"payload":{"k":"v"},"tags":["a","b"],"content":"hello"}`, writeOut)
+
+	// Step 6: hub call overflow -> result_id hint on stderr -> hub call --result-id --select & --offset.
+	overOut, overErr, overCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "m2__read_items", "--arg", "count=400", "--max-bytes", "1024",
+	)
+	require.Equal(t, 0, overCode, "stderr: %s", overErr)
+	assert.Contains(t, overErr, "overflow cached as result_id=")
+	resID := extractE2EResultID(t, overOut)
+
+	selOut, selErr, selCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "--result-id", resID, "--select", ".items[0].name",
+	)
+	require.Equal(t, 0, selCode, "stderr: %s", selErr)
+	assert.Empty(t, selErr)
+	assert.Equal(t, "\"item-1\"\n", selOut)
+
+	sliceOut, sliceErr, sliceCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "--result-id", resID, "--offset", "0", "--max-bytes", "128",
+	)
+	require.Equal(t, 0, sliceCode, "stderr: %s", sliceErr)
+	assert.NotEmpty(t, sliceOut)
+	assert.Contains(t, sliceErr, "[truncated:")
+
+	// Step 7: upstream is_error: true, policy 403 deny, and 401 auth_required all exit 1.
+	errToolOut, errToolErr, errToolCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "m2__read_items", "--arg", "is_error=true",
+	)
+	assert.Equal(t, 1, errToolCode)
+	assert.Contains(t, errToolOut, "ERR_HEAD:")
+	assert.Empty(t, errToolErr)
+
+	denyOut, denyErr, denyCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "m2__delete_records", "--arg", "target=prod",
+	)
+	assert.Equal(t, 1, denyCode)
+	assert.Empty(t, denyOut)
+	assert.Contains(t, denyErr, "denied")
+
+	unauthOut, unauthErr, unauthCode := h.runHubInDirWithEnv(t, workDir, baseEnv,
+		"call", "bearer-http__ping",
+	)
+	assert.Equal(t, 1, unauthCode)
+	assert.Empty(t, unauthOut)
+	assert.Contains(t, unauthErr, "BEARER_HTTP_TOKEN")
 }

@@ -54,8 +54,16 @@ func run(ctx context.Context, args []string, streams appIO) int {
 		return runStdio(ctx, args[1:], streams)
 	case "sync":
 		return runSync(ctx, args[1:], streams)
+	case "discover":
+		return runDiscover(ctx, args[1:], streams)
+	case "schema":
+		return runSchema(ctx, args[1:], streams)
+	case "call":
+		return runCall(ctx, args[1:], streams)
 	case "add":
 		return runAdd(ctx, args[1:], streams)
+	case "import":
+		return runImport(ctx, args[1:], streams)
 	case "rm":
 		return runRm(ctx, args[1:], streams)
 	case "ls":
@@ -137,7 +145,11 @@ Subcommands:
   daemon    Run the mcp-hub Unix-socket daemon in the foreground
   stdio     Bridge MCP JSON-RPC over stdin/stdout to the local daemon
   sync      Cold-sync configured upstream tool schemas into catalog.json
+  discover  Search tools and list server catalog status
+  schema    Inspect the full schema and annotations of a tool
+  call      Invoke a tool or slice a cached oversized result
   add       Register an upstream MCP server in config.toml
+  import    Import MCP server definitions from Claude, Cursor, or Codex
   rm        Remove a configured upstream MCP server
   ls        List configured upstream MCP servers and runtime status
   login     Authenticate an OAuth 2.1 HTTP upstream MCP server

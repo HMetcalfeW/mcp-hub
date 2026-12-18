@@ -178,7 +178,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload, out a
 		return fmt.Errorf("read response %s %s: %w", method, path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s %s failed (status %d): %s", method, path, resp.StatusCode, decodeErrorMessage(body))
+		return &APIError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Message:    decodeErrorMessage(body),
+		}
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decode response %s %s: %w", method, path, err)

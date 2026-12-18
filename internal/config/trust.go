@@ -297,9 +297,53 @@ func LoadRepoConfig(path string) (*RepoConfig, error) {
 	}, nil
 }
 
+// ShadowsRepoServer reports whether name collides with a global server definition
+// or any global policy rule ([policy.servers.<name>] or [policy.tools] "<name>__*").
+func (c *Config) ShadowsRepoServer(name string) bool {
+	if c == nil || name == "" {
+		return false
+	}
+	if _, exists := c.Servers[name]; exists {
+		return true
+	}
+	if _, exists := c.Policy.Servers[name]; exists {
+		return true
+	}
+	for key := range c.Policy.Tools {
+		if srv, _, ok := strings.Cut(key, "__"); ok && srv == name {
+			return true
+		}
+	}
+	return false
+}
+
+func collectShadowedRepoServers(c *Config) map[string]struct{} {
+	if c == nil {
+		return nil
+	}
+	shadowed := make(map[string]struct{}, len(c.Servers)+len(c.Policy.Servers)+len(c.Policy.Tools))
+	for name := range c.Servers {
+		if name != "" {
+			shadowed[name] = struct{}{}
+		}
+	}
+	for name := range c.Policy.Servers {
+		if name != "" {
+			shadowed[name] = struct{}{}
+		}
+	}
+	for key := range c.Policy.Tools {
+		if srv, _, ok := strings.Cut(key, "__"); ok && srv != "" {
+			shadowed[srv] = struct{}{}
+		}
+	}
+	return shadowed
+}
+
 // MergeRepoConfig merges a repo-local config onto a cloned copy of global.
-// Global policy is always preserved untouched, global server names always win
-// collisions, and untrusted or changed repo servers never enter Config.Servers.
+// Global policy is always preserved untouched, global server names and global
+// policy rules always win collisions, and untrusted or changed repo servers
+// never enter Config.Servers.
 func MergeRepoConfig(global *Config, repo *RepoConfig, status TrustStatus) *MergedConfig {
 	base := Default()
 	if global != nil {
@@ -316,9 +360,12 @@ func MergeRepoConfig(global *Config, repo *RepoConfig, status TrustStatus) *Merg
 
 	merged.RepoPath = repo.Path
 	merged.TrustStatus = status
+	// Precompute shadowed names (global servers + policy rules) so repo servers
+	// cannot inherit relaxed global [policy.servers] or [policy.tools] entries.
+	shadowed := collectShadowedRepoServers(base)
 
 	for _, name := range repo.SortedServerNames() {
-		if _, exists := base.Servers[name]; exists {
+		if _, blocked := shadowed[name]; blocked {
 			merged.ConflictedServers = append(merged.ConflictedServers, name)
 			continue
 		}

@@ -445,6 +445,35 @@ func isLoopbackHost(host string) bool {
 	return err == nil && addr.IsLoopback()
 }
 
+const redactedInvalidURL = "[redacted-invalid-url]"
+
+// RedactURL returns rawURL with userinfo, query parameters (including bare '?'),
+// and fragments stripped while preserving scheme, host, port, and path.
+// Empty strings return "". Unparseable, opaque, hostless, or non-HTTP(S) URLs
+// return "[redacted-invalid-url]".
+func RedactURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.Host == "" {
+		// Return a fixed sentinel so malformed, opaque, or schemeless
+		// credential-bearing inputs never echo into output.
+		return redactedInvalidURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return redactedInvalidURL
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 func validateHTTPAuth(authMode, authEnv string) error {
 	if authMode == "" {
 		authMode = AuthNone

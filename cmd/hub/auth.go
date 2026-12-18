@@ -53,15 +53,16 @@ func runLogin(ctx context.Context, args []string, streams appIO) int {
 	defer stop()
 
 	res, err := auth.Login(sigCtx, auth.LoginOptions{
-		Server:       storeKey,
-		Endpoint:     srv.URL,
-		Store:        store,
-		ClientID:     parsed.clientID,
-		ClientSecret: parsed.clientSecret,
-		NoBrowser:    parsed.noBrowser,
-		OpenBrowser:  loginOpenBrowser,
-		PromptOut:    streams.stderr,
-		Logger:       slog.New(slog.DiscardHandler),
+		Server:        storeKey,
+		DisplayServer: parsed.server,
+		Endpoint:      srv.URL,
+		Store:         store,
+		ClientID:      parsed.clientID,
+		ClientSecret:  parsed.clientSecret,
+		NoBrowser:     parsed.noBrowser,
+		OpenBrowser:   loginOpenBrowser,
+		PromptOut:     streams.stderr,
+		Logger:        slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		writef(streams.stderr, "error: login failed for %q: %v\n", parsed.server, err)
@@ -207,11 +208,12 @@ func writeLoginConfirmation(w io.Writer, displayName string, res *auth.LoginResu
 	if res.HasRefresh {
 		details = append(details, "refresh=yes")
 	}
+	endpoint := config.RedactURL(res.Endpoint)
 	if len(details) > 0 {
-		_, err := fmt.Fprintf(w, "authenticated server %s (%s; %s)\n", displayName, res.Endpoint, strings.Join(details, ", "))
+		_, err := fmt.Fprintf(w, "authenticated server %s (%s; %s)\n", displayName, endpoint, strings.Join(details, ", "))
 		return err
 	}
-	_, err := fmt.Fprintf(w, "authenticated server %s (%s)\n", displayName, res.Endpoint)
+	_, err := fmt.Fprintf(w, "authenticated server %s (%s)\n", displayName, endpoint)
 	return err
 }
 

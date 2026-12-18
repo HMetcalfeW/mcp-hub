@@ -85,6 +85,12 @@ func (o *httpStatusObserver) recordPostStatus(statusCode int) {
 	o.mu.Unlock()
 }
 
+func (o *httpStatusObserver) resetStreamableUnsupported() {
+	o.mu.Lock()
+	o.sawStreamableUnsupported = false
+	o.mu.Unlock()
+}
+
 func (o *httpStatusObserver) ShouldFallbackToSSE() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -156,6 +162,9 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
+		if rt.observer.isConnecting() {
+			rt.observer.resetStreamableUnsupported()
+		}
 		if isAuthError(err) {
 			rt.observer.recordAuthError(err)
 		}
@@ -306,14 +315,11 @@ func connectHTTPSession(
 	if err == nil {
 		return res, nil
 	}
-	if authErr := resolveAuthError(observer.AuthErr(), err); authErr != nil {
-		return nil, authErr
-	}
-	if connectCtx.Err() != nil {
-		return nil, fmt.Errorf("connect HTTP upstream %s: %w", spec.Name, err)
-	}
-	if !observer.ShouldFallbackToSSE() {
-		return nil, fmt.Errorf("connect HTTP upstream %s: %w", spec.Name, err)
+	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.Name, observer, err); nonFallbackErr != nil {
+		if closeOAuth := oauthCloseIdleFunc(rawOAuth); closeOAuth != nil {
+			closeOAuth()
+		}
+		return nil, nonFallbackErr
 	}
 
 	opts.logger.Info("streamable HTTP unsupported; falling back to legacy SSE transport",
@@ -322,6 +328,21 @@ func connectHTTPSession(
 		"error", err,
 	)
 	return connectLegacySSE(connectCtx, spec, opts, tracker, rawOAuth)
+}
+
+func streamableFailureWithoutFallback(
+	connectCtx context.Context,
+	serverName string,
+	observer *httpStatusObserver,
+	err error,
+) error {
+	if authErr := resolveAuthError(observer.AuthErr(), err); authErr != nil {
+		return authErr
+	}
+	if connectCtx.Err() != nil || !observer.ShouldFallbackToSSE() {
+		return fmt.Errorf("connect HTTP upstream %s: %w", serverName, err)
+	}
+	return nil
 }
 
 func connectStreamableHTTP(
@@ -335,7 +356,7 @@ func connectStreamableHTTP(
 	defer cancelProbe()
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
-	baseRT, closeIdle := cloneBaseTransport(opts.httpClient)
+	baseRT, baseCloseIdle := cloneBaseTransport(opts.httpClient)
 
 	innerRT := baseRT
 	var oauthHandler mcpauth.OAuthHandler
@@ -372,15 +393,15 @@ func connectStreamableHTTP(
 	client := newMCPClient(opts, tracker)
 	session, err := client.Connect(probeCtx, transport, nil)
 	if err != nil {
-		if closeIdle != nil {
-			closeIdle()
+		if baseCloseIdle != nil {
+			baseCloseIdle()
 		}
 		return nil, observer, err
 	}
 	return &httpConnectResult{
 		session:   session,
 		observer:  observer,
-		closeIdle: closeIdle,
+		closeIdle: chainCloseIdle(baseCloseIdle, oauthCloseIdleFunc(rawOAuth)),
 	}, observer, nil
 }
 
@@ -395,7 +416,7 @@ func connectLegacySSE(
 	defer cancelSSE()
 
 	sseObserver := newHTTPStatusObserver(spec, cancelSSE)
-	baseRT, closeIdle := cloneBaseTransport(opts.httpClient)
+	baseRT, baseCloseIdle := cloneBaseTransport(opts.httpClient)
 
 	innerRT := baseRT
 	switch spec.Auth {
@@ -426,6 +447,7 @@ func connectLegacySSE(
 		HTTPClient: newStreamingHTTPClient(opts.httpClient, obsRT),
 	}
 
+	closeIdle := chainCloseIdle(baseCloseIdle, oauthCloseIdleFunc(rawOAuth))
 	client := newMCPClient(opts, tracker)
 	session, err := client.Connect(sseCtx, transport, &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
@@ -444,6 +466,36 @@ func connectLegacySSE(
 		observer:  sseObserver,
 		closeIdle: closeIdle,
 	}, nil
+}
+
+type idleConnectionCloser interface {
+	CloseIdleConnections()
+}
+
+var _ idleConnectionCloser = (*auth.DaemonOAuthHandler)(nil)
+
+func oauthCloseIdleFunc(h mcpauth.OAuthHandler) func() {
+	if c, ok := h.(idleConnectionCloser); ok && c != nil {
+		return c.CloseIdleConnections
+	}
+	return nil
+}
+
+func chainCloseIdle(fns ...func()) func() {
+	active := make([]func(), 0, len(fns))
+	for _, fn := range fns {
+		if fn != nil {
+			active = append(active, fn)
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	return func() {
+		for _, fn := range active {
+			fn()
+		}
+	}
 }
 
 func buildOAuthHandler(spec UpstreamSpec, opts resolvedOptions) mcpauth.OAuthHandler {

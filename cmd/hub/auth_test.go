@@ -687,6 +687,8 @@ func TestRunLoginAndLogout(t *testing.T) {
 		require.NoError(t, <-visitErrCh)
 		require.Equal(t, exitOK, code, "stderr: %s", loginStderr)
 		assert.Contains(t, outBuf.String(), "authenticated server repo-oauth")
+		assert.Contains(t, loginStderr, "repo-oauth")
+		assert.NotContains(t, loginStderr, "repo:", "login prompt must display logical server name, not internal token store key")
 
 		// Modify repo config -> changed hash rejects login with re-run hint.
 		require.NoError(t, os.WriteFile(repoCfgPath, []byte(repoTOML+"\n# changed\n"), 0o600))
@@ -911,9 +913,22 @@ func TestRunLoginAndLogout(t *testing.T) {
 		assert.Equal(t, exitError, code)
 		assert.Contains(t, errBuf.String(), "broken stdout")
 
-		assert.Error(t, writeLoginConfirmation(failWriter{err: errors.New("boom")}, "s", &auth.LoginResult{
+		require.Error(t, writeLoginConfirmation(failWriter{err: errors.New("boom")}, "s", &auth.LoginResult{
 			Server:   "s",
 			Endpoint: "https://example.com/mcp",
 		}))
+
+		// S8: writeLoginConfirmation redacts query strings/credentials from endpoint URLs.
+		var confirmBuf bytes.Buffer
+		require.NoError(t, writeLoginConfirmation(&confirmBuf, "linear", &auth.LoginResult{
+			Server:     "linear",
+			Endpoint:   "https://user:pass@mcp.example.com/mcp?token=LOGIN_CONFIRM_SECRET#frag",
+			Scopes:     []string{"read"},
+			HasRefresh: true,
+		}))
+		assert.Contains(t, confirmBuf.String(), "https://mcp.example.com/mcp")
+		assert.NotContains(t, confirmBuf.String(), "LOGIN_CONFIRM_SECRET")
+		assert.NotContains(t, confirmBuf.String(), "pass")
+		assert.NotContains(t, confirmBuf.String(), "#frag")
 	})
 }

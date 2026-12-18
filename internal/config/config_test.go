@@ -1233,3 +1233,149 @@ func TestHTTPServerTOMLRoundTrip(t *testing.T) {
 	assert.Equal(t, ScopeShared, loaded.Servers["local-host"].Scope)
 	assert.Equal(t, AuthNone, loaded.Servers["local-host"].Auth)
 }
+
+func TestRedactURL(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		want     string
+		excludes []string
+	}{
+		{
+			name: "empty string returns empty",
+			raw:  "",
+			want: "",
+		},
+		{
+			name: "whitespace only returns empty",
+			raw:  "  \t\n  ",
+			want: "",
+		},
+		{
+			name: "preserves clean https url",
+			raw:  "https://mcp.example.com/v1/mcp",
+			want: "https://mcp.example.com/v1/mcp",
+		},
+		{
+			name: "preserves loopback ipv4 with port and path",
+			raw:  "http://127.0.0.1:8080/mcp",
+			want: "http://127.0.0.1:8080/mcp",
+		},
+		{
+			name: "preserves loopback ipv6 with port and path",
+			raw:  "http://[::1]:9000/sse",
+			want: "http://[::1]:9000/sse",
+		},
+		{
+			name:     "strips query string",
+			raw:      "https://mcp.example.com/v1?token=secret&a=1",
+			want:     "https://mcp.example.com/v1",
+			excludes: []string{"secret", "token=", "a=1"},
+		},
+		{
+			name: "strips bare trailing question mark",
+			raw:  "https://mcp.example.com/v1?",
+			want: "https://mcp.example.com/v1",
+		},
+		{
+			name:     "strips fragment",
+			raw:      "https://mcp.example.com/v1#section",
+			want:     "https://mcp.example.com/v1",
+			excludes: []string{"#", "section"},
+		},
+		{
+			name:     "strips percent-encoded raw fragment",
+			raw:      "https://mcp.example.com/v1#sec%20tion",
+			want:     "https://mcp.example.com/v1",
+			excludes: []string{"#", "sec"},
+		},
+		{
+			name:     "strips trailing empty hash fragment",
+			raw:      "https://mcp.example.com/v1#",
+			want:     "https://mcp.example.com/v1",
+			excludes: []string{"#"},
+		},
+		{
+			name:     "strips userinfo with password while preserving port",
+			raw:      "https://alice:supersecret@mcp.example.com:8443/v1",
+			want:     "https://mcp.example.com:8443/v1",
+			excludes: []string{"alice", "supersecret"},
+		},
+		{
+			name:     "strips username-only userinfo",
+			raw:      "https://alice@mcp.example.com/v1",
+			want:     "https://mcp.example.com/v1",
+			excludes: []string{"alice"},
+		},
+		{
+			name:     "strips userinfo query and fragment together",
+			raw:      "https://user:pass@mcp.example.com:8443/v1/mcp?api_key=tok123#frag",
+			want:     "https://mcp.example.com:8443/v1/mcp",
+			excludes: []string{"user", "pass", "tok123", "frag"},
+		},
+		{
+			name:     "trims leading and trailing whitespace before redacting userinfo",
+			raw:      "  https://user:secret@host/mcp",
+			want:     "https://host/mcp",
+			excludes: []string{"user", "secret"},
+		},
+		{
+			name:     "schemeless credential-bearing url returns sentinel without leaking secrets",
+			raw:      "user:secret@host/mcp",
+			want:     redactedInvalidURL,
+			excludes: []string{"user", "secret", "host"},
+		},
+		{
+			name:     "opaque https credential-bearing url returns sentinel without leaking secrets",
+			raw:      "https:user:secret@host/mcp",
+			want:     redactedInvalidURL,
+			excludes: []string{"user", "secret", "host"},
+		},
+		{
+			name:     "non-http scheme with credentials returns sentinel without leaking secrets",
+			raw:      "ftp://user:secret@host/mcp",
+			want:     redactedInvalidURL,
+			excludes: []string{"user", "secret", "host", "ftp"},
+		},
+		{
+			name:     "hostless https url returns sentinel",
+			raw:      "https:///mcp?tok=secret",
+			want:     redactedInvalidURL,
+			excludes: []string{"secret", "tok"},
+		},
+		{
+			name:     "protocol-relative credential-bearing url returns sentinel",
+			raw:      "//user:secret@host/mcp",
+			want:     redactedInvalidURL,
+			excludes: []string{"user", "secret", "host"},
+		},
+		{
+			name:     "malformed credential-bearing url returns sentinel without leaking secrets",
+			raw:      "https://user:supersecret@[::1:bad?tok=abc",
+			want:     redactedInvalidURL,
+			excludes: []string{"supersecret", "abc", "user"},
+		},
+		{
+			name:     "malformed url with control char returns sentinel without leaking secrets",
+			raw:      "https://user:secret@example.com/mcp\x7f?k=tok999",
+			want:     redactedInvalidURL,
+			excludes: []string{"secret", "tok999"},
+		},
+		{
+			name:     "malformed url with invalid port returns sentinel without leaking secrets",
+			raw:      "https://user:pw@example.com:notaport/mcp?q=leak",
+			want:     redactedInvalidURL,
+			excludes: []string{"pw", "leak"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactURL(tc.raw)
+			assert.Equal(t, tc.want, got)
+			for _, forbidden := range tc.excludes {
+				assert.NotContains(t, got, forbidden)
+			}
+		})
+	}
+}

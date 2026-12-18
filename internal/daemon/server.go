@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,6 +102,11 @@ type effectiveView struct {
 	conflicts        []string
 }
 
+type oauthHandlerKey struct {
+	storeKey string
+	endpoint string
+}
+
 var errRepoUntrusted = errors.New("repo server is no longer trusted")
 
 func (v effectiveView) isRepoServer(name string) bool {
@@ -157,6 +163,10 @@ type Daemon struct {
 	serverErrors     map[string]string
 	serverAuthErrors map[string]bool
 
+	oauthMu        sync.Mutex
+	oauthHandlers  map[oauthHandlerKey]*auth.DaemonOAuthHandler
+	oauthRepoPaths map[string]string // storeKey -> canonical repoPath for repo-scoped OAuth handlers
+
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
 	sessionSeq    atomic.Uint64
@@ -192,7 +202,7 @@ func New(opts Options) (*Daemon, error) {
 	trustStore := config.NewTrustStore(paths.trustPath)
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 
-	return &Daemon{
+	d := &Daemon{
 		runtimeDir: paths.runtimeDir,
 		configPath: paths.configPath,
 		cacheDir:   paths.cacheDir,
@@ -203,7 +213,6 @@ func New(opts Options) (*Daemon, error) {
 		tokenStore: tokenStore,
 		trustStore: trustStore,
 		poolOpts:   poolOpts,
-		pool:       pool.New(poolOpts),
 		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
 			TTL: cfg.Policy.ResultCacheTTLDuration(),
 		}),
@@ -218,10 +227,17 @@ func New(opts Options) (*Daemon, error) {
 		syncInflight:     make(map[string]*inflightSync),
 		serverErrors:     make(map[string]string),
 		serverAuthErrors: make(map[string]bool),
+		oauthHandlers:    make(map[oauthHandlerKey]*auth.DaemonOAuthHandler),
+		oauthRepoPaths:   make(map[string]string),
 		sessionCtx:       sessionCtx,
 		sessionCancel:    sessionCancel,
 		activeConns:      make(map[net.Conn]struct{}),
-	}, nil
+	}
+	if d.poolOpts.OAuthHandlerFactory == nil {
+		d.poolOpts.OAuthHandlerFactory = d.oauthHandlerForSpec
+	}
+	d.pool = pool.New(d.poolOpts)
+	return d, nil
 }
 
 func resolveDaemonPaths(opts Options) (daemonPaths, error) {
@@ -277,22 +293,172 @@ func resolvePoolOptions(base pool.Options, authDir, version string, logger *slog
 		tokenStore = auth.NewFileStore(config.TokensPath(authDir))
 		poolOpts.TokenStore = tokenStore
 	}
-	if poolOpts.OAuthHandlerFactory == nil {
-		httpClient := poolOpts.HTTPClient
-		poolLogger := poolOpts.Logger
-		// Key DaemonOAuthHandler by spec.Name (TokenStoreKey(repoPath, serverName)) so
-		// repo-local OAuth tokens stay isolated per repository in tokens.json.
-		poolOpts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
-			return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-				Server:     spec.Name,
-				Endpoint:   spec.URL,
-				Store:      tokenStore,
-				HTTPClient: httpClient,
-				Logger:     poolLogger,
-			})
+	return poolOpts, tokenStore
+}
+
+func (d *Daemon) oauthHandlerForSpec(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
+	endpoint := strings.TrimSpace(spec.URL)
+	key := oauthHandlerKey{
+		storeKey: spec.Name,
+		endpoint: endpoint,
+	}
+
+	d.oauthMu.Lock()
+	defer d.oauthMu.Unlock()
+
+	if d.oauthHandlers == nil {
+		d.oauthHandlers = make(map[oauthHandlerKey]*auth.DaemonOAuthHandler)
+	}
+	if existing, ok := d.oauthHandlers[key]; ok {
+		return existing
+	}
+
+	// Key DaemonOAuthHandler by spec.Name (TokenStoreKey(repoPath, serverName)) so
+	// repo-local OAuth tokens stay isolated per repository while concurrent sessions
+	// and syncs share one refresh mutex per (storeKey, endpoint).
+	h := auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+		Server:     spec.Name,
+		Endpoint:   endpoint,
+		Store:      d.tokenStore,
+		HTTPClient: d.poolOpts.HTTPClient,
+		Logger:     d.poolOpts.Logger,
+	})
+	d.oauthHandlers[key] = h
+	return h
+}
+
+func (d *Daemon) recordOAuthRepoPath(storeKey, repoPath string) {
+	if storeKey == "" || repoPath == "" {
+		return
+	}
+	d.oauthMu.Lock()
+	if d.oauthRepoPaths == nil {
+		d.oauthRepoPaths = make(map[string]string)
+	}
+	d.oauthRepoPaths[storeKey] = repoPath
+	d.oauthMu.Unlock()
+}
+
+func (d *Daemon) evictOAuthHandlers(storeKey, keepEndpoint string) {
+	keepEndpoint = strings.TrimSpace(keepEndpoint)
+
+	var (
+		evicted   []*auth.DaemonOAuthHandler
+		remaining bool
+	)
+	d.oauthMu.Lock()
+	for key, h := range d.oauthHandlers {
+		if key.storeKey != storeKey {
+			continue
+		}
+		if keepEndpoint != "" && key.endpoint == keepEndpoint {
+			remaining = true
+			continue
+		}
+		delete(d.oauthHandlers, key)
+		if h != nil {
+			evicted = append(evicted, h)
 		}
 	}
-	return poolOpts, tokenStore
+	if !remaining {
+		delete(d.oauthRepoPaths, storeKey)
+	}
+	d.oauthMu.Unlock()
+
+	for _, h := range evicted {
+		h.CloseIdleConnections()
+	}
+}
+
+func (d *Daemon) evictOAuthHandlersByPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	var evicted []*auth.DaemonOAuthHandler
+	d.oauthMu.Lock()
+	for key, h := range d.oauthHandlers {
+		if !strings.HasPrefix(key.storeKey, prefix) {
+			continue
+		}
+		delete(d.oauthHandlers, key)
+		if h != nil {
+			evicted = append(evicted, h)
+		}
+	}
+	for storeKey := range d.oauthRepoPaths {
+		if strings.HasPrefix(storeKey, prefix) {
+			delete(d.oauthRepoPaths, storeKey)
+		}
+	}
+	d.oauthMu.Unlock()
+
+	for _, h := range evicted {
+		h.CloseIdleConnections()
+	}
+}
+
+func (d *Daemon) evictStaleRepoOAuthHandlers(repoPath string, activeRepo map[string]config.ServerConfig) {
+	prefix := repoPoolKeyPrefix(repoPath)
+	if prefix == "" {
+		return
+	}
+	var keys []string
+	d.oauthMu.Lock()
+	for storeKey, rp := range d.oauthRepoPaths {
+		if rp == repoPath && strings.HasPrefix(storeKey, prefix) {
+			keys = append(keys, storeKey)
+		}
+	}
+	d.oauthMu.Unlock()
+
+	for _, storeKey := range keys {
+		srvCfg, ok := activeRepo[logicalServerName(storeKey)]
+		if !ok || srvCfg.Transport != config.TransportHTTP || srvCfg.Auth != config.AuthOAuth {
+			d.evictOAuthHandlers(storeKey, "")
+			continue
+		}
+		d.evictOAuthHandlers(storeKey, strings.TrimSpace(srvCfg.URL))
+	}
+}
+
+func (d *Daemon) evictChangedGlobalOAuthHandlers(oldCfg, newCfg *config.Config) {
+	if oldCfg == nil {
+		return
+	}
+	for name, oldSrv := range oldCfg.Servers {
+		if oldSrv.Transport != config.TransportHTTP || oldSrv.Auth != config.AuthOAuth {
+			continue
+		}
+		newSrv, exists := newCfg.Servers[name]
+		if !exists || newSrv.Transport != config.TransportHTTP || newSrv.Auth != config.AuthOAuth {
+			d.evictOAuthHandlers(name, "")
+			continue
+		}
+		newURL := strings.TrimSpace(newSrv.URL)
+		if newURL != strings.TrimSpace(oldSrv.URL) {
+			d.evictOAuthHandlers(name, newURL)
+		}
+	}
+}
+
+func (d *Daemon) closeAllOAuthHandlers() {
+	var evicted []*auth.DaemonOAuthHandler
+	d.oauthMu.Lock()
+	if len(d.oauthHandlers) > 0 {
+		evicted = make([]*auth.DaemonOAuthHandler, 0, len(d.oauthHandlers))
+		for key, h := range d.oauthHandlers {
+			delete(d.oauthHandlers, key)
+			if h != nil {
+				evicted = append(evicted, h)
+			}
+		}
+	}
+	clear(d.oauthRepoPaths)
+	d.oauthMu.Unlock()
+
+	for _, h := range evicted {
+		h.CloseIdleConnections()
+	}
 }
 
 func loadInitialCatalog(catPath string, logger *slog.Logger) *catalog.Catalog {
@@ -362,6 +528,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 func (d *Daemon) abortStartup() {
 	d.sessionCancel()
 	_ = d.pool.Close(context.Background())
+	d.closeAllOAuthHandlers()
 }
 
 func (d *Daemon) releaseLock(lock *Lock) {
@@ -471,6 +638,7 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 			"error", err,
 		)
 	}
+	d.closeAllOAuthHandlers()
 
 	if err := removeStaleSocket(sockPath); err != nil {
 		d.logger.Warn("failed to remove unix socket on shutdown",
@@ -579,6 +747,7 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 
 	evictions := changedSharedServers(oldCfg, newCfg)
 	d.evictSharedServers(evictions)
+	d.evictChangedGlobalOAuthHandlers(oldCfg, newCfg)
 	repoEvicted := d.reconcileReposOnReload(newCfg)
 	oauthEvicted := d.reconcileOAuthOnReload(newCfg)
 
@@ -709,10 +878,12 @@ func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records 
 			}
 			evicted = append(evicted, rec.poolKey)
 		}
+		d.evictOAuthHandlers(rec.poolKey, "")
 		d.untrackRepoServer(rec.poolKey)
 		d.clearServerError(rec.poolKey)
 	}
 	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, ""))
+	d.evictOAuthHandlersByPrefix(repoPoolKeyPrefix(repoPath))
 	d.deleteRepoCatalog(repoPath)
 	return evicted
 }
@@ -731,49 +902,82 @@ func (d *Daemon) reconcileTrustedRepo(
 
 	var evicted []string
 	for _, rec := range records {
-		newSrv, stillActive := activeRepo[rec.serverName]
-		if !stillActive {
-			if rec.spec.Scope == config.ScopeShared {
-				if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
-					d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
-						"func", "daemon.reconcileTrustedRepo",
-						"repo_path", repo.Path,
-						"server", rec.serverName,
-						"error", err,
-					)
-				}
-				evicted = append(evicted, rec.poolKey)
-			}
-			d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repo.Path, rec.poolKey))
-			d.untrackRepoServer(rec.poolKey)
-			d.clearServerError(rec.poolKey)
-			continue
+		if ev := d.reconcileTrackedRepoRecord(ctx, repo.Path, rec, activeRepo); ev != "" {
+			evicted = append(evicted, ev)
 		}
-
-		newSpec := serverConfigToSpec(rec.poolKey, newSrv)
-		if !rec.spec.Equal(newSpec) {
-			if rec.spec.Scope == config.ScopeShared {
-				if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
-					d.logger.Warn("failed to evict modified shared repo upstream",
-						"func", "daemon.reconcileTrustedRepo",
-						"repo_path", repo.Path,
-						"server", rec.serverName,
-						"error", err,
-					)
-				}
-				evicted = append(evicted, rec.poolKey)
-			}
-			d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repo.Path, rec.poolKey, rec.spec))
-			if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
-				d.clearServerError(rec.poolKey)
-			}
-			continue
-		}
-		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
 	}
 
+	d.evictStaleRepoOAuthHandlers(repo.Path, activeRepo)
 	d.pruneRepoCatalog(repo.Path, activeRepo)
 	return evicted
+}
+
+func (d *Daemon) reconcileTrackedRepoRecord(
+	ctx context.Context,
+	repoPath string,
+	rec trackedRepoServer,
+	activeRepo map[string]config.ServerConfig,
+) string {
+	newSrv, stillActive := activeRepo[rec.serverName]
+	if !stillActive {
+		return d.evictRemovedRepoRecord(ctx, repoPath, rec)
+	}
+	newSpec := serverConfigToSpec(rec.poolKey, newSrv)
+	if rec.spec.Equal(newSpec) {
+		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
+		return ""
+	}
+	return d.evictModifiedRepoRecord(ctx, repoPath, rec, newSrv)
+}
+
+func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+	var evictedKey string
+	if rec.spec.Scope == config.ScopeShared {
+		if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
+			d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
+				"func", "daemon.evictRemovedRepoRecord",
+				"repo_path", repoPath,
+				"server", rec.serverName,
+				"error", err,
+			)
+		}
+		evictedKey = rec.poolKey
+	}
+	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, rec.poolKey))
+	d.evictOAuthHandlers(rec.poolKey, "")
+	d.untrackRepoServer(rec.poolKey)
+	d.clearServerError(rec.poolKey)
+	return evictedKey
+}
+
+func (d *Daemon) evictModifiedRepoRecord(
+	ctx context.Context,
+	repoPath string,
+	rec trackedRepoServer,
+	newSrv config.ServerConfig,
+) string {
+	var evictedKey string
+	if rec.spec.Scope == config.ScopeShared {
+		if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
+			d.logger.Warn("failed to evict modified shared repo upstream",
+				"func", "daemon.evictModifiedRepoRecord",
+				"repo_path", repoPath,
+				"server", rec.serverName,
+				"error", err,
+			)
+		}
+		evictedKey = rec.poolKey
+	}
+	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repoPath, rec.poolKey, rec.spec))
+	keepEndpoint := ""
+	if newSrv.Transport == config.TransportHTTP && newSrv.Auth == config.AuthOAuth {
+		keepEndpoint = strings.TrimSpace(newSrv.URL)
+	}
+	d.evictOAuthHandlers(rec.poolKey, keepEndpoint)
+	if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
+		d.clearServerError(rec.poolKey)
+	}
+	return evictedKey
 }
 
 type oauthTokenState int
@@ -789,12 +993,23 @@ func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
 	evictCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	var (
-		evicted           []string
-		clearGlobalAuth   []string
-		clearRepoAuthByRP = make(map[string][]string)
-	)
+	globalEvicted := d.reconcileGlobalOAuthOnReload(evictCtx, newCfg, runningShared)
+	repoEvicted := d.reconcileRepoOAuthOnReload(evictCtx, runningShared)
+	if len(globalEvicted) == 0 {
+		return repoEvicted
+	}
+	return append(globalEvicted, repoEvicted...)
+}
 
+func (d *Daemon) reconcileGlobalOAuthOnReload(
+	ctx context.Context,
+	newCfg *config.Config,
+	runningShared map[string]struct{},
+) []string {
+	var (
+		evicted         []string
+		clearGlobalAuth []string
+	)
 	for _, name := range newCfg.SortedServerNames() {
 		srvCfg := newCfg.Servers[name]
 		if srvCfg.Transport != config.TransportHTTP || srvCfg.Auth != config.AuthOAuth {
@@ -807,19 +1022,33 @@ func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
 			clearGlobalAuth = append(clearGlobalAuth, name)
 		case oauthTokenStoreError:
 			d.logger.Warn("failed to read OAuth token store during reload; keeping active upstream untouched",
-				"func", "daemon.reconcileOAuthOnReload",
+				"func", "daemon.reconcileGlobalOAuthOnReload",
 				"server", name,
 				"error", storeErr,
 			)
 		case oauthTokenAbsent:
 			if srvCfg.Scope == config.ScopeShared {
-				if ev := d.evictLoggedOutOAuth(evictCtx, name, runningShared); ev != "" {
+				if ev := d.evictLoggedOutOAuth(ctx, name, runningShared); ev != "" {
 					evicted = append(evicted, ev)
 				}
 			}
+			d.evictOAuthHandlers(name, "")
 		}
 	}
+	if len(clearGlobalAuth) > 0 {
+		d.clearCatalogAuthRequired(clearGlobalAuth)
+	}
+	return evicted
+}
 
+func (d *Daemon) reconcileRepoOAuthOnReload(
+	ctx context.Context,
+	runningShared map[string]struct{},
+) []string {
+	var (
+		evicted           []string
+		clearRepoAuthByRP = make(map[string][]string)
+	)
 	for _, rec := range d.snapshotTrackedRepoServers() {
 		if rec.srvCfg.Transport != config.TransportHTTP || rec.srvCfg.Auth != config.AuthOAuth {
 			continue
@@ -831,21 +1060,18 @@ func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
 			clearRepoAuthByRP[rec.repoPath] = append(clearRepoAuthByRP[rec.repoPath], rec.serverName)
 		case oauthTokenStoreError:
 			d.logger.Warn("failed to read OAuth token store during reload; keeping active upstream untouched",
-				"func", "daemon.reconcileOAuthOnReload",
+				"func", "daemon.reconcileRepoOAuthOnReload",
 				"server", rec.serverName,
 				"error", storeErr,
 			)
 		case oauthTokenAbsent:
 			if rec.srvCfg.Scope == config.ScopeShared {
-				if ev := d.evictLoggedOutOAuth(evictCtx, rec.poolKey, runningShared); ev != "" {
+				if ev := d.evictLoggedOutOAuth(ctx, rec.poolKey, runningShared); ev != "" {
 					evicted = append(evicted, ev)
 				}
 			}
+			d.evictOAuthHandlers(rec.poolKey, "")
 		}
-	}
-
-	if len(clearGlobalAuth) > 0 {
-		d.clearCatalogAuthRequired(clearGlobalAuth)
 	}
 	for repoPath, names := range clearRepoAuthByRP {
 		d.clearRepoCatalogAuthRequired(repoPath, names)
@@ -991,7 +1217,7 @@ func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeSyncError(w, ctxErr)
 		return
 	}
-	sanitizeSyncAuthErrors(view, nextCat, report)
+	sanitizeSyncErrors(view, nextCat, report)
 
 	if err := d.applySyncResult(r.Context(), view, serverFilter, nextCat, report); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1036,34 +1262,61 @@ func (d *Daemon) applySyncResult(
 	}
 
 	latestGlobal := d.configSnapshot()
+	mergedGlobal := d.cloneGlobalCatalogForSync(latestGlobal, serverFilter)
+	mergedRepo := d.cloneRepoCatalogForSync(view.repoPath)
+	globalCommitted, repoCommitted := d.mergeSyncedCatalogEntries(
+		view, latestGlobal, mergedGlobal, mergedRepo, syncedCat, report,
+	)
+
+	if serverFilter == "" || len(globalCommitted) > 0 {
+		if err := d.commitGlobalSyncCatalog(mergedGlobal); err != nil {
+			return err
+		}
+	}
+	if len(repoCommitted) > 0 && view.repoPath != "" {
+		d.commitRepoSyncCatalog(view, mergedRepo, repoCommitted)
+	}
+
+	d.applySyncReportErrors(view, globalCommitted)
+	d.applySyncReportErrors(view, repoCommitted)
+	return nil
+}
+
+func (d *Daemon) cloneGlobalCatalogForSync(latestGlobal *config.Config, serverFilter string) *catalog.Catalog {
 	mergedGlobal := d.catalogSnapshot().Clone()
 	if mergedGlobal == nil {
 		mergedGlobal = catalog.NewCatalog()
 	}
-	if serverFilter == "" {
-		for name := range mergedGlobal.Servers {
-			if _, ok := latestGlobal.Servers[name]; !ok {
-				delete(mergedGlobal.Servers, name)
-			}
+	if serverFilter != "" {
+		return mergedGlobal
+	}
+	for name := range mergedGlobal.Servers {
+		if _, ok := latestGlobal.Servers[name]; !ok {
+			delete(mergedGlobal.Servers, name)
 		}
 	}
+	return mergedGlobal
+}
 
-	var (
-		globalCommitted []catalog.ServerSyncReport
-		repoCommitted   []catalog.ServerSyncReport
-		mergedRepo      *catalog.Catalog
-	)
-	if view.repoPath != "" {
-		d.catMu.RLock()
-		if existingRepo := d.repoCats[view.repoPath]; existingRepo != nil {
-			mergedRepo = existingRepo.Clone()
-		}
-		d.catMu.RUnlock()
-		if mergedRepo == nil {
-			mergedRepo = catalog.NewCatalog()
-		}
+func (d *Daemon) cloneRepoCatalogForSync(repoPath string) *catalog.Catalog {
+	if repoPath == "" {
+		return nil
 	}
+	d.catMu.RLock()
+	existingRepo := d.repoCats[repoPath]
+	d.catMu.RUnlock()
+	if existingRepo != nil {
+		return existingRepo.Clone()
+	}
+	return catalog.NewCatalog()
+}
 
+func (d *Daemon) mergeSyncedCatalogEntries(
+	view effectiveView,
+	latestGlobal *config.Config,
+	mergedGlobal, mergedRepo, syncedCat *catalog.Catalog,
+	report *catalog.SyncReport,
+) (globalCommitted, repoCommitted []catalog.ServerSyncReport) {
 	for _, srvRep := range report.Servers {
 		entry, ok := syncedCat.Servers[srvRep.Server]
 		if !ok {
@@ -1080,7 +1333,7 @@ func (d *Daemon) applySyncResult(
 		latestSrv, exists := latestGlobal.Servers[srvRep.Server]
 		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
 			d.logger.Debug("skipping stale sync entry after concurrent config reload",
-				"func", "daemon.applySyncResult",
+				"func", "daemon.mergeSyncedCatalogEntries",
 				"server", srvRep.Server,
 			)
 			continue
@@ -1088,32 +1341,34 @@ func (d *Daemon) applySyncResult(
 		mergedGlobal.Servers[srvRep.Server] = entry
 		globalCommitted = append(globalCommitted, srvRep)
 	}
+	return globalCommitted, repoCommitted
+}
 
-	saveGlobal := serverFilter == "" || len(globalCommitted) > 0
-	if saveGlobal {
-		if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
-			return err
-		}
-		d.catMu.Lock()
-		d.cat = mergedGlobal
-		d.catMu.Unlock()
+func (d *Daemon) commitGlobalSyncCatalog(mergedGlobal *catalog.Catalog) error {
+	if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
+		return err
 	}
-
-	if len(repoCommitted) > 0 && view.repoPath != "" {
-		d.catMu.Lock()
-		d.repoCats[view.repoPath] = mergedRepo
-		d.catMu.Unlock()
-		for _, srvRep := range repoCommitted {
-			if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
-				poolKey := poolServerKey(view, srvRep.Server)
-				d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-			}
-		}
-	}
-
-	d.applySyncReportErrors(view, globalCommitted)
-	d.applySyncReportErrors(view, repoCommitted)
+	d.catMu.Lock()
+	d.cat = mergedGlobal
+	d.catMu.Unlock()
 	return nil
+}
+
+func (d *Daemon) commitRepoSyncCatalog(
+	view effectiveView,
+	mergedRepo *catalog.Catalog,
+	repoCommitted []catalog.ServerSyncReport,
+) {
+	d.catMu.Lock()
+	d.repoCats[view.repoPath] = mergedRepo
+	d.catMu.Unlock()
+
+	for _, srvRep := range repoCommitted {
+		if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
+			poolKey := poolServerKey(view, srvRep.Server)
+			d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+		}
+	}
 }
 
 func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.ServerSyncReport) {
@@ -1365,10 +1620,13 @@ func buildServerStatus(
 	catStatus string,
 	catEntry *catalog.ServerEntry,
 ) ServerStatus {
+	redactedURL := config.RedactURL(srvCfg.URL)
+	acquireErr = redactServerErrorText(acquireErr, srvCfg.URL)
+	poolSt.lastError = redactServerErrorText(poolSt.lastError, srvCfg.URL)
 	st := ServerStatus{
 		Name:        name,
 		Transport:   srvCfg.Transport,
-		URL:         srvCfg.URL,
+		URL:         redactedURL,
 		Auth:        srvCfg.Auth,
 		Scope:       srvCfg.Scope,
 		Source:      source,
@@ -1403,7 +1661,7 @@ func buildServerStatus(
 	if catStatus == catalog.StatusAuthRequired {
 		st.State = StateAuthRequired
 		if catEntry != nil {
-			st.LastError = catEntry.LastError
+			st.LastError = redactServerErrorText(catEntry.LastError, srvCfg.URL)
 		}
 		return st
 	}
@@ -1418,7 +1676,7 @@ func buildUntrustedServerStatus(name string, srvCfg config.ServerConfig, trustSt
 	return ServerStatus{
 		Name:        name,
 		Transport:   srvCfg.Transport,
-		URL:         srvCfg.URL,
+		URL:         config.RedactURL(srvCfg.URL),
 		Auth:        srvCfg.Auth,
 		Scope:       srvCfg.Scope,
 		Source:      sourceRepo,
@@ -1563,30 +1821,38 @@ func (d *Daemon) poolOptsForView(view effectiveView) pool.Options {
 				spec.Name = TokenStoreKey(repoPath, spec.Name)
 			}
 		}
+		if isRepoPoolKey(spec.Name) {
+			d.recordOAuthRepoPath(spec.Name, repoPath)
+		}
 		if baseFactory != nil {
 			return baseFactory(spec)
 		}
-		return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-			Server:     spec.Name,
-			Endpoint:   spec.URL,
-			Store:      d.tokenStore,
-			HTTPClient: opts.HTTPClient,
-			Logger:     opts.Logger,
-		})
+		return d.oauthHandlerForSpec(spec)
 	}
 	return opts
 }
 
-func sanitizeSyncAuthErrors(view effectiveView, syncedCat *catalog.Catalog, report *catalog.SyncReport) {
-	if report == nil || len(view.repoServers) == 0 || view.repoPath == "" {
+func sanitizeSyncErrors(view effectiveView, syncedCat *catalog.Catalog, report *catalog.SyncReport) {
+	if report == nil {
 		return
 	}
 	for i := range report.Servers {
 		srvRep := &report.Servers[i]
-		if srvRep.Status != catalog.SyncStatusAuthRequired || !view.isRepoServer(srvRep.Server) {
+		if srvRep.Error == "" {
 			continue
 		}
-		clean := strings.ReplaceAll(srvRep.Error, TokenStoreKey(view.repoPath, srvRep.Server), srvRep.Server)
+		clean := srvRep.Error
+		if srvRep.Status == catalog.SyncStatusAuthRequired && view.isRepoServer(srvRep.Server) && view.repoPath != "" {
+			clean = strings.ReplaceAll(clean, TokenStoreKey(view.repoPath, srvRep.Server), srvRep.Server)
+		}
+		if view.cfg != nil {
+			if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok && srvCfg.URL != "" {
+				clean = redactServerErrorText(clean, srvCfg.URL)
+			}
+		}
+		if clean == srvRep.Error {
+			continue
+		}
 		srvRep.Error = clean
 		if syncedCat != nil {
 			if entry, ok := syncedCat.Servers[srvRep.Server]; ok {
@@ -1729,7 +1995,7 @@ func (d *Daemon) isRepoServerHashCurrent(repoPath, wantRepoHash, serverName, wan
 	if repoPath == "" {
 		return false
 	}
-	if _, shadowed := d.configSnapshot().Servers[serverName]; shadowed {
+	if d.configSnapshot().ShadowsRepoServer(serverName) {
 		return false
 	}
 	repo, err := config.LoadRepoConfig(repoPath)
@@ -1955,8 +2221,12 @@ func (d *Daemon) runLazyServerSync(
 		return
 	}
 	isAuthErr := report.Status == catalog.SyncStatusAuthRequired
-	if isAuthErr && view.isRepoServer(serverName) && view.repoPath != "" {
-		clean := strings.ReplaceAll(report.Error, TokenStoreKey(view.repoPath, serverName), serverName)
+	if report.Error != "" {
+		clean := report.Error
+		if isAuthErr && view.isRepoServer(serverName) && view.repoPath != "" {
+			clean = strings.ReplaceAll(clean, TokenStoreKey(view.repoPath, serverName), serverName)
+		}
+		clean = redactServerErrorText(clean, srvCfg.URL)
 		report.Error = clean
 		entry.LastError = clean
 	}
@@ -2247,6 +2517,11 @@ func (d *Daemon) collectKnownRepoPaths(trackedByRepo map[string][]trackedRepoSer
 		seen[repoPath] = struct{}{}
 	}
 	d.catMu.RUnlock()
+	d.oauthMu.Lock()
+	for _, repoPath := range d.oauthRepoPaths {
+		seen[repoPath] = struct{}{}
+	}
+	d.oauthMu.Unlock()
 
 	paths := make([]string, 0, len(seen))
 	for repoPath := range seen {
@@ -2379,16 +2654,24 @@ func (d *Daemon) serverErrorsSnapshot() (errs map[string]string, authErrs map[st
 	return errs, authErrs
 }
 
+func repoPoolKeyPrefix(repoPath string) string {
+	trimmedRepo := strings.TrimSpace(repoPath)
+	if trimmedRepo == "" {
+		return ""
+	}
+	return repoKeyPrefix + shortSHA256(trimmedRepo) + ":"
+}
+
 // TokenStoreKey returns the OAuth token store key for a server.
 // Global servers (empty repoPath) use serverName directly; repo-local servers
 // are scoped by canonical repoPath hash to match internal pool keys and prevent
 // cross-repo OAuth token collisions.
 func TokenStoreKey(repoPath, serverName string) string {
-	trimmedRepo := strings.TrimSpace(repoPath)
-	if trimmedRepo == "" {
+	prefix := repoPoolKeyPrefix(repoPath)
+	if prefix == "" {
 		return serverName
 	}
-	return repoKeyPrefix + shortSHA256(trimmedRepo) + ":" + serverName
+	return prefix + serverName
 }
 
 func poolServerKey(view effectiveView, serverName string) string {
@@ -2431,28 +2714,68 @@ func sortedServerMapNames(m map[string]config.ServerConfig) []string {
 }
 
 func formatAuthRequiredMessage(serverName string, srvCfg config.ServerConfig, err error) string {
+	redactedURL := config.RedactURL(srvCfg.URL)
 	var authErr *auth.AuthRequiredError
 	if errors.As(err, &authErr) && authErr != nil {
 		if authErr.Server == serverName && authErr.Hint != "" {
-			return authErr.Error()
+			return redactServerErrorText(redactEmbeddedURLErrors(authErr.Error(), err), srvCfg.URL)
 		}
 		return auth.NewAuthRequiredError(
 			serverName,
-			srvCfg.URL,
+			redactedURL,
 			actionableAuthHint(serverName, srvCfg),
-			authErr.Reason,
+			redactServerErrorText(redactEmbeddedURLErrors(authErr.Reason, err), srvCfg.URL),
 		).Error()
 	}
-	reason := ""
-	if err != nil {
-		reason = err.Error()
-	}
+	reason := redactServerError(err, srvCfg.URL)
 	return auth.NewAuthRequiredError(
 		serverName,
-		srvCfg.URL,
+		redactedURL,
 		actionableAuthHint(serverName, srvCfg),
 		reason,
 	).Error()
+}
+
+func redactServerError(err error, rawURL string) string {
+	if err == nil {
+		return ""
+	}
+	msg := redactEmbeddedURLErrors(err.Error(), err)
+	return redactServerErrorText(msg, rawURL)
+}
+
+func redactEmbeddedURLErrors(msg string, err error) string {
+	for cur := err; cur != nil; {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) || urlErr == nil {
+			break
+		}
+		if urlErr.URL != "" {
+			msg = replaceRawURLWithRedacted(msg, urlErr.URL)
+		}
+		cur = urlErr.Err
+	}
+	return msg
+}
+
+func redactServerErrorText(text, rawURL string) string {
+	if text == "" || rawURL == "" {
+		return text
+	}
+	return replaceRawURLWithRedacted(text, rawURL)
+}
+
+func replaceRawURLWithRedacted(text, rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return text
+	}
+	redacted := config.RedactURL(trimmed)
+	if redacted == trimmed {
+		return text
+	}
+	text = strings.ReplaceAll(text, strconv.Quote(trimmed), strconv.Quote(redacted))
+	return strings.ReplaceAll(text, trimmed, redacted)
 }
 
 func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
@@ -2463,7 +2786,7 @@ func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
 }
 
 func formatSessionResetMessage(serverName string, err error) string {
-	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%v); retry the call to reconnect", serverName, err)
+	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect", serverName, redactServerError(err, ""))
 }
 
 func untrustedServerMessage(serverName string, status config.TrustStatus) string {
