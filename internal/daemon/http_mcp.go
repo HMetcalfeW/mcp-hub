@@ -106,14 +106,16 @@ func resolveEffectiveListenAddr(opts Options, cfg *config.Config) string {
 
 func (d *Daemon) prepareLoopbackHTTP(ctx context.Context) (net.Listener, *http.Server, error) {
 	tokenPath := config.HTTPTokenPath(d.runtimeDir)
+	// Remove any stale token from a prior crashed daemon before attempting bind
+	// (AcquireDaemonLock already guarantees exclusive runtimeDir ownership).
+	if err := removeHTTPToken(tokenPath); err != nil {
+		d.logger.Warn("failed to remove stale http token file",
+			"func", "daemon.prepareLoopbackHTTP",
+			"http_token_path", tokenPath,
+			"error", err,
+		)
+	}
 	if d.listenAddr == "" {
-		if err := removeHTTPToken(tokenPath); err != nil {
-			d.logger.Warn("failed to remove stale http token file",
-				"func", "daemon.prepareLoopbackHTTP",
-				"http_token_path", tokenPath,
-				"error", err,
-			)
-		}
 		return nil, nil, nil
 	}
 
@@ -194,12 +196,14 @@ func (d *Daemon) newStreamableHTTPHandler() *mcp.StreamableHTTPHandler {
 }
 
 func (d *Daemon) newLoopbackHTTPServer() *http.Server {
-	return &http.Server{
+	srv := &http.Server{
 		Handler:           d.newLoopbackHTTPHandler(),
 		BaseContext:       func(net.Listener) context.Context { return d.sessionCtx },
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}
+	attachNewConnShutdownHook(srv)
+	return srv
 }
 
 func (d *Daemon) newLoopbackHTTPHandler() http.Handler {
@@ -233,7 +237,7 @@ func (d *Daemon) handleLoopbackMCP(w http.ResponseWriter, r *http.Request) {
 	slot := &httpSessionSlot{}
 	// Defer finalization so recovered panics inside StreamableHTTPHandler cannot
 	// leak session-scoped upstreams or leave an untracked ServerSession behind.
-	defer d.finalizeHTTPSession(slot)
+	defer d.finalizeHTTPSession(r.Context(), slot)
 	req := r.WithContext(context.WithValue(r.Context(), httpSessionSlotKey{}, slot))
 	handler.ServeHTTP(w, req)
 }
@@ -342,6 +346,13 @@ func isDiscoverProbeRequest(req *http.Request) bool {
 
 func (d *Daemon) streamableServerForRequest(req *http.Request) *mcp.Server {
 	sessionID := "http-" + rand.Text()
+	slot, _ := req.Context().Value(httpSessionSlotKey{}).(*httpSessionSlot)
+	if slot != nil {
+		// Record sessionID before acquiring upstreams so a panic during acquisition
+		// or server construction still releases session-scoped upstreams in defer.
+		slot.sessionID = sessionID
+	}
+
 	mode, params := extractLoopbackMCPParams(req)
 	getSessionID := func() string { return sessionID }
 	isProbe := isDiscoverProbeRequest(req)
@@ -365,6 +376,13 @@ func (d *Daemon) streamableServerForRequest(req *http.Request) *mcp.Server {
 		}
 		view := d.resolveEffectiveView(params.cwd)
 		upstreams := d.acquireSessionUpstreams(req.Context(), sessionID, view, params)
+		if req.Context().Err() != nil {
+			d.releaseSessionUpstreams(sessionID)
+			if slot != nil {
+				slot.sessionID = ""
+			}
+			return nil
+		}
 		var toolCount int
 		mcpServer, toolCount = d.buildPassthroughMCPServer(upstreams, getSessionID)
 		d.logger.Info("starting loopback HTTP passthrough MCP session",
@@ -378,8 +396,14 @@ func (d *Daemon) streamableServerForRequest(req *http.Request) *mcp.Server {
 		return nil
 	}
 
-	if slot, ok := req.Context().Value(httpSessionSlotKey{}).(*httpSessionSlot); ok && slot != nil {
-		slot.sessionID = sessionID
+	if req.Context().Err() != nil {
+		d.releaseSessionUpstreams(sessionID)
+		if slot != nil {
+			slot.sessionID = ""
+		}
+		return nil
+	}
+	if slot != nil {
 		slot.mcpServer = mcpServer
 	}
 	return mcpServer
@@ -398,8 +422,14 @@ func (d *Daemon) buildProbeMCPServer(sessionID string) *mcp.Server {
 	)
 }
 
-func (d *Daemon) finalizeHTTPSession(slot *httpSessionSlot) {
-	if slot == nil || slot.mcpServer == nil {
+func (d *Daemon) finalizeHTTPSession(reqCtx context.Context, slot *httpSessionSlot) {
+	if slot == nil {
+		return
+	}
+	if slot.mcpServer == nil {
+		if slot.sessionID != "" {
+			d.releaseSessionUpstreams(slot.sessionID)
+		}
 		return
 	}
 
@@ -415,7 +445,9 @@ func (d *Daemon) finalizeHTTPSession(slot *httpSessionSlot) {
 		return
 	}
 
-	if !d.registerHTTPSession(slot.sessionID, bound) {
+	// If the client disconnected during POST /mcp initialize before receiving
+	// Mcp-Session-Id, close the session immediately instead of registering an orphan.
+	if (reqCtx != nil && reqCtx.Err() != nil) || !d.registerHTTPSession(slot.sessionID, bound) {
 		_ = bound.Close()
 		d.releaseSessionUpstreams(slot.sessionID)
 		return

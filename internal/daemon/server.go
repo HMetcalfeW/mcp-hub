@@ -617,12 +617,55 @@ func (d *Daemon) newHTTPServer() *http.Server {
 	mux.HandleFunc("/v1/results/", d.handleResults)
 	mux.HandleFunc("/v1/mcp", d.handleMCP)
 
-	return &http.Server{
+	srv := &http.Server{
 		Handler:           mux,
 		BaseContext:       func(net.Listener) context.Context { return d.sessionCtx },
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}
+	attachNewConnShutdownHook(srv)
+	return srv
+}
+
+func attachNewConnShutdownHook(srv *http.Server) {
+	if srv == nil {
+		return
+	}
+	var (
+		mu           sync.Mutex
+		shuttingDown bool
+		newConns     = make(map[net.Conn]struct{})
+	)
+	srv.ConnState = func(c net.Conn, state http.ConnState) {
+		mu.Lock()
+		if state == http.StateNew {
+			if shuttingDown {
+				mu.Unlock()
+				_ = c.Close()
+				return
+			}
+			newConns[c] = struct{}{}
+		} else {
+			delete(newConns, c)
+		}
+		mu.Unlock()
+	}
+	// Go's http.Server.Shutdown skips closing StateNew connections younger than 5s,
+	// stalling shutdown on speculative or pre-opened TCP sockets. Close StateNew
+	// connections immediately on shutdown while leaving StateActive requests untouched.
+	srv.RegisterOnShutdown(func() {
+		mu.Lock()
+		shuttingDown = true
+		conns := make([]net.Conn, 0, len(newConns))
+		for c := range newConns {
+			conns = append(conns, c)
+		}
+		clear(newConns)
+		mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
 }
 
 func (d *Daemon) shutdown(

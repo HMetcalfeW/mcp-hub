@@ -933,7 +933,7 @@ func TestLoopbackHTTPMiddlewareSecurityAndRouting(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = cs.Close() })
 
-		d2.finalizeHTTPSession(&httpSessionSlot{sessionID: "http-shutdown-test", mcpServer: srv})
+		d2.finalizeHTTPSession(context.Background(), &httpSessionSlot{sessionID: "http-shutdown-test", mcpServer: srv})
 		waitDone := make(chan struct{})
 		go func() {
 			defer close(waitDone)
@@ -945,6 +945,151 @@ func TestLoopbackHTTPMiddlewareSecurityAndRouting(t *testing.T) {
 			t.Fatal("finalizeHTTPSession did not close ServerSession when shutting down")
 		}
 	})
+
+	t.Run("early client disconnect during POST /mcp initialize closes session and releases upstreams", func(t *testing.T) {
+		initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"early-disc","version":"1.0"}}}`
+
+		// 1. Request already canceled before StreamableHTTPHandler calls streamableServerForRequest.
+		canceledCtx, cancelReq := context.WithCancel(context.Background())
+		cancelReq()
+		reqCanceled := httptest.NewRequestWithContext(
+			canceledCtx,
+			http.MethodPost,
+			"http://127.0.0.1:8765/mcp?mode=passthrough",
+			strings.NewReader(initBody),
+		)
+		reqCanceled.Host = "127.0.0.1:8765"
+		reqCanceled.Header.Set("Authorization", "Bearer "+tokenStr)
+		reqCanceled.Header.Set("Content-Type", "application/json")
+		reqCanceled.Header.Set("Accept", "application/json, text/event-stream")
+
+		recCanceled := httptest.NewRecorder()
+		handler.ServeHTTP(recCanceled, reqCanceled)
+		d.sessionsMu.Lock()
+		activeAfterCanceled := len(d.activeHTTPSessions)
+		d.sessionsMu.Unlock()
+		assert.Zero(t, activeAfterCanceled, "canceled POST /mcp initialize must not register an orphaned session")
+		assert.Empty(t, d.pool.Status(), "canceled POST /mcp initialize must not leave session-scoped upstreams running")
+
+		// 2. Client disconnects after go-sdk bound ServerSession during initialize (before receiving Mcp-Session-Id).
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		view := d.resolveEffectiveView("")
+		orphanSID := "http-early-disconnect-orphan"
+		upstreams := d.acquireSessionUpstreams(ctx, orphanSID, view, passthroughParams{})
+		require.Len(t, upstreams, 1)
+		ptSrv, _ := d.buildPassthroughMCPServer(upstreams, func() string { return orphanSID })
+
+		ct, st := mcp.NewInMemoryTransports()
+		ss, err := ptSrv.Connect(ctx, st, nil)
+		require.NoError(t, err)
+		cl := mcp.NewClient(&mcp.Implementation{Name: "early-disc-bound", Version: "1.0"}, nil)
+		cs, err := cl.Connect(ctx, ct, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cs.Close() })
+
+		d.finalizeHTTPSession(canceledCtx, &httpSessionSlot{sessionID: orphanSID, mcpServer: ptSrv})
+
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			_ = ss.Wait()
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("finalizeHTTPSession did not close ServerSession when request context was canceled")
+		}
+		d.sessionsMu.Lock()
+		_, tracked := d.activeHTTPSessions[orphanSID]
+		d.sessionsMu.Unlock()
+		assert.False(t, tracked, "early-disconnected session must not be registered in activeHTTPSessions")
+		assert.Empty(t, d.pool.Status(), "early-disconnected session must release session-scoped upstreams")
+
+		// 3. Panic before slot.mcpServer is populated still releases sessionID upstreams via finalizeHTTPSession.
+		panicSID := "http-panic-before-server"
+		upstreams2 := d.acquireSessionUpstreams(ctx, panicSID, view, passthroughParams{})
+		require.Len(t, upstreams2, 1)
+		d.finalizeHTTPSession(ctx, &httpSessionSlot{sessionID: panicSID})
+		assert.Empty(t, d.pool.Status(), "finalizeHTTPSession with nil mcpServer must release slot.sessionID upstreams")
+	})
+
+	t.Run("prepareLoopbackHTTP removes stale http.token even when bind fails", func(t *testing.T) {
+		dir := shortTempDir(t)
+		stalePath := config.HTTPTokenPath(dir)
+		require.NoError(t, os.WriteFile(stalePath, []byte("stale-token\n"), 0o600))
+
+		dBad := newTestDaemonDirect(t, Options{
+			RuntimeDir: dir,
+			ConfigPath: cfgPath,
+			CacheDir:   filepath.Join(dir, "cache"),
+			AuthDir:    filepath.Join(dir, "auth"),
+		})
+		dBad.listenAddr = "0.0.0.0:8765"
+
+		ln, srv, prepErr := dBad.prepareLoopbackHTTP(context.Background())
+		require.Error(t, prepErr)
+		assert.Nil(t, ln)
+		assert.Nil(t, srv)
+		_, statErr := os.Stat(stalePath)
+		assert.True(t, os.IsNotExist(statErr), "stale http.token must be removed before failed TCP bind")
+	})
+}
+
+func TestAttachNewConnShutdownHook(t *testing.T) {
+	t.Parallel()
+
+	srv := &http.Server{ReadHeaderTimeout: readHeaderTimeout}
+	attachNewConnShutdownHook(srv)
+	require.NotNil(t, srv.ConnState)
+
+	// Connection remaining in StateNew must be closed immediately on Shutdown.
+	newSrvSide, newCliSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = newSrvSide.Close()
+		_ = newCliSide.Close()
+	})
+	require.NoError(t, newCliSide.SetReadDeadline(time.Now().Add(time.Second)))
+	srv.ConnState(newSrvSide, http.StateNew)
+
+	// Connection promoted to StateActive must NOT be closed by RegisterOnShutdown.
+	actSrvSide, actCliSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = actSrvSide.Close()
+		_ = actCliSide.Close()
+	})
+	require.NoError(t, actCliSide.SetReadDeadline(time.Now().Add(time.Second)))
+	srv.ConnState(actSrvSide, http.StateNew)
+	srv.ConnState(actSrvSide, http.StateActive)
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+
+	var buf [1]byte
+	_, err := newCliSide.Read(buf[:])
+	require.Error(t, err, "StateNew connection must be closed on Shutdown")
+
+	// StateActive peer should still be open (write/read succeeds).
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := actSrvSide.Write([]byte("ok"))
+		writeDone <- wErr
+	}()
+	got := make([]byte, 2)
+	_, err = io.ReadFull(actCliSide, got)
+	require.NoError(t, err)
+	assert.Equal(t, "ok", string(got))
+	require.NoError(t, <-writeDone)
+
+	// Any StateNew connection arriving after Shutdown started must be closed immediately.
+	lateSrvSide, lateCliSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = lateSrvSide.Close()
+		_ = lateCliSide.Close()
+	})
+	require.NoError(t, lateCliSide.SetReadDeadline(time.Now().Add(time.Second)))
+	srv.ConnState(lateSrvSide, http.StateNew)
+	_, err = lateCliSide.Read(buf[:])
+	require.Error(t, err, "late StateNew connection after Shutdown must be closed immediately")
 }
 
 func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
@@ -1009,9 +1154,14 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		assert.Contains(t, logs, tokenPath)
 		assert.NotContains(t, logs, token)
 
-		// Verify live TCP security rejections.
-		plainClient := &http.Client{Timeout: 3 * time.Second}
-		t.Cleanup(plainClient.CloseIdleConnections)
+		// Verify live TCP security rejections using an isolated Transport so parallel tests
+		// never share http.DefaultTransport idle/speculative connections.
+		plainTr := &http.Transport{}
+		plainClient := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: plainTr,
+		}
+		t.Cleanup(plainTr.CloseIdleConnections)
 
 		baseURL := "http://" + boundAddr
 
@@ -1020,6 +1170,7 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		require.NoError(t, err)
 		respNoAuth, err := plainClient.Do(reqNoAuth)
 		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, respNoAuth.Body)
 		_ = respNoAuth.Body.Close()
 		assert.Equal(t, http.StatusUnauthorized, respNoAuth.StatusCode)
 		assert.Equal(t, httpWWWAuthenticateVal, respNoAuth.Header.Get("WWW-Authenticate"))
@@ -1031,6 +1182,7 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		reqBadHost.Header.Set("Authorization", "Bearer "+token)
 		respBadHost, err := plainClient.Do(reqBadHost)
 		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, respBadHost.Body)
 		_ = respBadHost.Body.Close()
 		assert.Equal(t, http.StatusForbidden, respBadHost.StatusCode)
 
@@ -1041,6 +1193,7 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		reqBadOrigin.Header.Set("Origin", "https://evil.example")
 		respBadOrigin, err := plainClient.Do(reqBadOrigin)
 		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, respBadOrigin.Body)
 		_ = respBadOrigin.Body.Close()
 		assert.Equal(t, http.StatusForbidden, respBadOrigin.StatusCode)
 
@@ -1050,6 +1203,7 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		reqAdmin.Header.Set("Authorization", "Bearer "+token)
 		respAdmin, err := plainClient.Do(reqAdmin)
 		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, respAdmin.Body)
 		_ = respAdmin.Body.Close()
 		assert.Equal(t, http.StatusNotFound, respAdmin.StatusCode)
 
@@ -1066,6 +1220,53 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		assert.True(t, os.IsNotExist(tokStatErr), "http.token must be removed on clean shutdown")
 		_, sockStatErr := os.Stat(sockPath)
 		assert.True(t, os.IsNotExist(sockStatErr), "api.sock must be removed on clean shutdown")
+	})
+
+	t.Run("shutdown closes StateNew pre-opened TCP connection immediately without 5s stall", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := shortTempDir(t)
+		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+
+		sockPath, d, cancelDaemon, errCh := startTestDaemonFull(t, Options{
+			RuntimeDir: runtimeDir,
+			ConfigPath: cfgPath,
+			ListenAddr: "127.0.0.1:0",
+			Version:    "1.5.0",
+		})
+		boundAddr := d.HTTPListenAddr()
+		require.NotEmpty(t, boundAddr)
+		tokenPath := config.HTTPTokenPath(runtimeDir)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Open a raw TCP connection and send 0 bytes so net/http holds it in StateNew.
+		var dialer net.Dialer
+		rawConn, err := dialer.DialContext(ctx, "tcp", boundAddr)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rawConn.Close() })
+
+		// Round-trip a quick UDS health check so the TCP Accept + StateNew transition has settled.
+		_, err = NewClient(sockPath).Health(ctx)
+		require.NoError(t, err)
+
+		cancelDaemon()
+		select {
+		case runErr := <-errCh:
+			require.NoError(t, runErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("daemon shutdown stalled on StateNew pre-opened TCP connection")
+		}
+
+		require.NoError(t, rawConn.SetReadDeadline(time.Now().Add(time.Second)))
+		var b [1]byte
+		_, readErr := rawConn.Read(b[:])
+		require.Error(t, readErr, "StateNew TCP connection must be closed on shutdown")
+
+		_, tokErr := os.Stat(tokenPath)
+		assert.True(t, os.IsNotExist(tokErr), "http.token must be removed on shutdown")
+		_, sockErr := os.Stat(sockPath)
+		assert.True(t, os.IsNotExist(sockErr), "api.sock must be removed on shutdown")
 	})
 
 	t.Run("config daemon.listen binds TCP and ListenAddrOverride disables it", func(t *testing.T) {
@@ -1124,7 +1325,7 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		assert.Len(t, tools.Tools, 4)
 	})
 
-	t.Run("occupied loopback TCP port aborts Run cleanly and removes api.sock", func(t *testing.T) {
+	t.Run("occupied loopback TCP port aborts Run cleanly and removes api.sock and stale http.token", func(t *testing.T) {
 		t.Parallel()
 		var lc net.ListenConfig
 		busyLn, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -1132,6 +1333,8 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		t.Cleanup(func() { _ = busyLn.Close() })
 
 		runtimeDir := shortTempDir(t)
+		staleToken := config.HTTPTokenPath(runtimeDir)
+		require.NoError(t, os.WriteFile(staleToken, []byte("stale-prior-token\n"), 0o600))
 		cfgPath := writeTestConfig(t, runtimeDir, config.Default())
 		d, err := New(Options{
 			RuntimeDir: runtimeDir,
@@ -1147,8 +1350,8 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		require.Error(t, runErr)
 		_, sockErr := os.Stat(config.SocketPath(runtimeDir))
 		assert.True(t, os.IsNotExist(sockErr), "api.sock must be cleaned up when TCP bind fails")
-		_, tokErr := os.Stat(config.HTTPTokenPath(runtimeDir))
-		assert.True(t, os.IsNotExist(tokErr), "http.token must not exist when TCP bind fails")
+		_, tokErr := os.Stat(staleToken)
+		assert.True(t, os.IsNotExist(tokErr), "stale http.token must be removed when TCP bind fails")
 	})
 }
 
