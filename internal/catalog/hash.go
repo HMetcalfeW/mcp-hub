@@ -38,6 +38,21 @@ var readOnlyVerbTokens = map[string]struct{}{
 	"show":     {},
 }
 
+var destructiveVerbTokens = map[string]struct{}{
+	"delete":    {},
+	"destroy":   {},
+	"drop":      {},
+	"remove":    {},
+	"rm":        {},
+	"purge":     {},
+	"wipe":      {},
+	"truncate":  {},
+	"revoke":    {},
+	"terminate": {},
+	"reset":     {},
+	"force":     {},
+}
+
 type staticConfigPayload struct {
 	Transport string   `json:"transport"`
 	Command   string   `json:"command"`
@@ -129,7 +144,8 @@ func DefinitionHash(tool *mcp.Tool) (string, error) {
 }
 
 // ClassifyTool determines a tool's effective safety tier using hash-pinned
-// ReadOnlyOverrides and fail-safe annotation precedence.
+// ReadOnlyOverrides, fail-safe annotation precedence, and destructive-verb
+// escalation for unannotated tools.
 func ClassifyTool(
 	tool *mcp.Tool,
 	strictDestructive bool,
@@ -151,15 +167,15 @@ func ClassifyTool(
 		break
 	}
 
-	tier = classifyByAnnotations(tool.Annotations, strictDestructive)
+	tier = classifyByAnnotations(tool.Name, tool.Annotations, strictDestructive)
 	// A stale pinned override signals potential definition tampering; refuse read fallback.
 	if overrideStale && tier == guard.TierRead {
-		tier = unannotatedDefaultTier(strictDestructive)
+		tier = unannotatedDefaultTier(tool.Name, strictDestructive)
 	}
 	return tier, defHash, false, overrideStale, nil
 }
 
-func classifyByAnnotations(ann *mcp.ToolAnnotations, strictDestructive bool) guard.Tier {
+func classifyByAnnotations(toolName string, ann *mcp.ToolAnnotations, strictDestructive bool) guard.Tier {
 	if ann != nil && ann.DestructiveHint != nil && *ann.DestructiveHint {
 		return guard.TierDestructive
 	}
@@ -169,14 +185,23 @@ func classifyByAnnotations(ann *mcp.ToolAnnotations, strictDestructive bool) gua
 	if ann != nil && ann.DestructiveHint != nil {
 		return guard.TierWrite
 	}
-	return unannotatedDefaultTier(strictDestructive)
+	return unannotatedDefaultTier(toolName, strictDestructive)
 }
 
-func unannotatedDefaultTier(strictDestructive bool) guard.Tier {
-	if strictDestructive {
+func unannotatedDefaultTier(toolName string, strictDestructive bool) guard.Tier {
+	if strictDestructive || hasDestructiveVerb(toolName) {
 		return guard.TierDestructive
 	}
 	return guard.TierWrite
+}
+
+func hasDestructiveVerb(toolName string) bool {
+	for _, token := range Tokenize(toolName) {
+		if _, ok := destructiveVerbTokens[token]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // FormatSignature renders a compact typed tool signature of the form:
@@ -373,7 +398,8 @@ func compactEnumType(vals []any) string {
 }
 
 // IsReadOnlyCandidate reports whether a non-read tool's leading identifier
-// token suggests a read-only operation that could be pinned via read_only_overrides.
+// token suggests a read-only operation without any destructive verb token
+// that could be pinned via read_only_overrides.
 func IsReadOnlyCandidate(toolName string, tool *mcp.Tool, effectiveTier guard.Tier) bool {
 	if effectiveTier == guard.TierRead {
 		return false
@@ -388,8 +414,10 @@ func IsReadOnlyCandidate(toolName string, tool *mcp.Tool, effectiveTier guard.Ti
 	if len(tokens) == 0 {
 		return false
 	}
-	_, ok := readOnlyVerbTokens[tokens[0]]
-	return ok
+	if _, ok := readOnlyVerbTokens[tokens[0]]; !ok {
+		return false
+	}
+	return !hasDestructiveVerb(toolName)
 }
 
 // BuildServerEntry constructs a deterministic ServerEntry with sorted ToolEntries
@@ -447,6 +475,7 @@ func CompareDrift(
 		}
 	}
 
+	strictDestructive := policy.EffectiveStrictDestructive(name)
 	nextNames := make(map[string]struct{}, len(next.Tools))
 	for _, nextEntry := range next.Tools {
 		nextNames[nextEntry.Name] = struct{}{}
@@ -454,7 +483,7 @@ func CompareDrift(
 		if !existed {
 			added++
 		}
-		if d, ok := detectToolDrift(name, oldEntry, existed, nextEntry, policy.StrictDestructive, overrides); ok {
+		if d, ok := detectToolDrift(name, oldEntry, existed, nextEntry, strictDestructive, overrides); ok {
 			drift = append(drift, d)
 		}
 	}

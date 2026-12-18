@@ -4070,3 +4070,343 @@ func TestRepoKeySanitizedInDaemonErrors(t *testing.T) {
 		assert.NotContains(t, syncRep.Servers[0].Error, repoKeyPrefix)
 	})
 }
+
+func TestActionableAuthHint(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		serverName     string
+		srvCfg         config.ServerConfig
+		wantContain    []string
+		wantNotContain []string
+	}{
+		{
+			name:           "AuthNone recommends configuring bearer or oauth instead of hub login",
+			serverName:     "public_api",
+			srvCfg:         config.ServerConfig{Transport: config.TransportHTTP, URL: "https://api.example/mcp", Auth: config.AuthNone},
+			wantContain:    []string{`"bearer"`, `"oauth"`, `"public_api"`, "config.toml"},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:           "empty Auth defaults to configuring bearer or oauth",
+			serverName:     "unset_api",
+			srvCfg:         config.ServerConfig{Transport: config.TransportHTTP, URL: "https://api.example/mcp"},
+			wantContain:    []string{`"bearer"`, `"oauth"`, `"unset_api"`},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:           "AuthBearer with AuthEnv names env var",
+			serverName:     "gh",
+			srvCfg:         config.ServerConfig{Transport: config.TransportHTTP, URL: "https://api.example/mcp", Auth: config.AuthBearer, AuthEnv: "GH_TOKEN"},
+			wantContain:    []string{"set environment variable", "GH_TOKEN"},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:           "AuthBearer without AuthEnv recommends configuring auth_env",
+			serverName:     "gh",
+			srvCfg:         config.ServerConfig{Transport: config.TransportHTTP, URL: "https://api.example/mcp", Auth: config.AuthBearer},
+			wantContain:    []string{"auth_env", `"gh"`, "config.toml"},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:        "AuthOAuth recommends hub login",
+			serverName:  "linear",
+			srvCfg:      config.ServerConfig{Transport: config.TransportHTTP, URL: "https://api.example/mcp", Auth: config.AuthOAuth},
+			wantContain: []string{"hub login linear"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hint := actionableAuthHint(tc.serverName, tc.srvCfg)
+			for _, sub := range tc.wantContain {
+				assert.Contains(t, hint, sub)
+			}
+			for _, sub := range tc.wantNotContain {
+				assert.NotContains(t, hint, sub)
+			}
+		})
+	}
+}
+
+func TestReloadDaemonListenValidationAndNotice(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
+		Version:    "1.0.0",
+		Logger:     logger,
+	})
+
+	ctx := context.Background()
+
+	// Invalid [daemon].listen must be rejected with 400 and preserve existing config.
+	badTOML := "[daemon]\nlisten = \"0.0.0.0:8765\"\n"
+	require.NoError(t, os.WriteFile(cfgPath, []byte(badTOML), 0o600))
+
+	recBad := httptest.NewRecorder()
+	d.handleReload(recBad, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reload", http.NoBody))
+	assert.Equal(t, http.StatusBadRequest, recBad.Code)
+	assert.Empty(t, d.configSnapshot().Daemon.Listen)
+
+	// Valid [daemon].listen change succeeds with 200 and logs structured restart notice.
+	updated := config.Default()
+	updated.Daemon.Listen = "127.0.0.1:8765"
+	require.NoError(t, config.Save(cfgPath, updated))
+
+	recOK := httptest.NewRecorder()
+	d.handleReload(recOK, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reload", http.NoBody))
+	assert.Equal(t, http.StatusOK, recOK.Code)
+	assert.Equal(t, "127.0.0.1:8765", d.configSnapshot().Daemon.Listen)
+
+	logs := logBuf.String()
+	assert.Contains(t, logs, "daemon.listen changed in config.toml; restart daemon to apply listener change")
+	assert.Contains(t, logs, "daemon.handleReload")
+	assert.Contains(t, logs, "127.0.0.1:8765")
+}
+
+func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
+	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
+
+	repoDir := createTestGitRepo(t, "sync-prune-repo")
+	srvKeep := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "keep")
+	srvDrop := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "drop")
+	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_keep": srvKeep,
+		"repo_drop": srvDrop,
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: cfgPath,
+		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
+		TrustPath:  trustPath,
+		Version:    "1.0.0",
+	})
+
+	viewInitial := d.resolveEffectiveView(repoDir)
+	seeded := catalog.NewCatalog()
+	seeded.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC())
+	seeded.Servers["repo_drop"] = catalog.BuildServerEntry("repo_drop", srvDrop, nil, time.Now().UTC())
+	d.catMu.Lock()
+	d.repoCats[viewInitial.repoPath] = seeded
+	d.catMu.Unlock()
+
+	// Remove repo_drop from .mcp-hub.toml and re-trust.
+	writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_keep": srvKeep,
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	viewUpdated := d.resolveEffectiveView(repoDir)
+
+	// Filtered sync (serverFilter != "") must NOT prune other repo entries.
+	filteredCat, filteredPruned := d.cloneRepoCatalogForSync(viewUpdated, d.configSnapshot(), "repo_keep")
+	assert.False(t, filteredPruned)
+	assert.Contains(t, filteredCat.Servers, "repo_drop")
+
+	// Full sync (serverFilter == "") prunes repo_drop while keeping repo_keep.
+	syncedCat := catalog.NewCatalog()
+	syncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC())
+	report := &catalog.SyncReport{
+		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
+	}
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", syncedCat, report))
+
+	d.catMu.RLock()
+	afterCat := d.repoCats[viewUpdated.repoPath].Clone()
+	d.catMu.RUnlock()
+	require.NotNil(t, afterCat)
+	assert.Contains(t, afterCat.Servers, "repo_keep")
+	assert.NotContains(t, afterCat.Servers, "repo_drop")
+
+	// Concurrently added + synced repo server MUST NOT be deleted when an older full
+	// sync captured before the add finishes and applies its result.
+	srvNew := mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "new")
+	writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_keep": srvKeep,
+		"repo_new":  srvNew,
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	d.catMu.Lock()
+	d.repoCats[viewUpdated.repoPath].Servers["repo_new"] = catalog.BuildServerEntry("repo_new", srvNew, nil, time.Now().UTC())
+	d.catMu.Unlock()
+
+	staleSyncedCat := catalog.NewCatalog()
+	staleSyncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC())
+	staleReport := &catalog.SyncReport{
+		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
+	}
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", staleSyncedCat, staleReport))
+
+	d.catMu.RLock()
+	afterConcurrentAdd := d.repoCats[viewUpdated.repoPath].Clone()
+	d.catMu.RUnlock()
+	require.NotNil(t, afterConcurrentAdd)
+	assert.Contains(t, afterConcurrentAdd.Servers, "repo_keep")
+	assert.Contains(t, afterConcurrentAdd.Servers, "repo_new", "stale pre-add full sync must not delete concurrently added repo server")
+
+	// Concurrently removed + re-trusted repo server IS pruned even when the finishing
+	// full sync's stale view still included it.
+	viewWithNew := d.resolveEffectiveView(repoDir)
+	writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"repo_keep": srvKeep,
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	require.NoError(t, d.applySyncResult(context.Background(), viewWithNew, "", staleSyncedCat, staleReport))
+
+	d.catMu.RLock()
+	afterConcurrentRemove := d.repoCats[viewUpdated.repoPath].Clone()
+	d.catMu.RUnlock()
+	require.NotNil(t, afterConcurrentRemove)
+	assert.Contains(t, afterConcurrentRemove.Servers, "repo_keep")
+	assert.NotContains(t, afterConcurrentRemove.Servers, "repo_new", "removed and re-trusted repo server must be pruned against live trust state")
+
+	// Globally shadowed repo server IS pruned when global config shadows it.
+	shadowGlobal := config.Default()
+	shadowGlobal.Servers["repo_keep"] = srvKeep
+	shadowedCat, shadowedPruned := d.cloneRepoCatalogForSync(viewUpdated, shadowGlobal, "")
+	assert.True(t, shadowedPruned)
+	assert.NotContains(t, shadowedCat.Servers, "repo_keep", "repo server shadowed by global config must be pruned")
+
+	// Full sync after repo becomes untrusted (even if called with a stale trusted view)
+	// prunes all entries and deletes the empty repo catalog entry.
+	removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", catalog.NewCatalog(), &catalog.SyncReport{}))
+
+	d.catMu.RLock()
+	_, stillExists := d.repoCats[viewUpdated.repoPath]
+	d.catMu.RUnlock()
+	assert.False(t, stillExists)
+}
+
+func TestFormatAuthRequiredMessage(t *testing.T) {
+	t.Parallel()
+
+	rawSecretURL := "https://alice:secretpw@api.example/mcp?token=leak_me#frag"
+
+	tests := []struct {
+		name           string
+		serverName     string
+		srvCfg         config.ServerConfig
+		err            error
+		wantContain    []string
+		wantNotContain []string
+	}{
+		{
+			name:       "pool AuthRequiredError on global auth=none server uses bearer/oauth hint and never hub login",
+			serverName: "myapi",
+			srvCfg: config.ServerConfig{
+				Transport: config.TransportHTTP,
+				URL:       "https://api.example/mcp",
+				Auth:      config.AuthNone,
+			},
+			err: auth.NewAuthRequiredError(
+				"myapi",
+				"https://api.example/mcp",
+				"run `hub login myapi`",
+				"upstream server returned HTTP 401 Unauthorized",
+			),
+			wantContain:    []string{`"myapi"`, "HTTP 401 Unauthorized", `auth = "bearer" or "oauth"`, "config.toml"},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:       "pool AuthRequiredError on global unset auth server uses bearer/oauth hint and never hub login",
+			serverName: "plainapi",
+			srvCfg: config.ServerConfig{
+				Transport: config.TransportHTTP,
+				URL:       "https://api.example/mcp",
+			},
+			err: auth.NewAuthRequiredError(
+				"plainapi",
+				"https://api.example/mcp",
+				"run `hub login plainapi`",
+				"upstream server returned HTTP 401 Unauthorized",
+			),
+			wantContain:    []string{`"plainapi"`, `auth = "bearer" or "oauth"`, "config.toml"},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:       "pool AuthRequiredError on auth=bearer with auth_env uses env var hint",
+			serverName: "gh",
+			srvCfg: config.ServerConfig{
+				Transport: config.TransportHTTP,
+				URL:       "https://api.example/mcp",
+				Auth:      config.AuthBearer,
+				AuthEnv:   "GH_TOKEN",
+			},
+			err: auth.NewAuthRequiredError(
+				"gh",
+				"https://api.example/mcp",
+				"run `hub login gh`",
+				"upstream server returned HTTP 401 Unauthorized",
+			),
+			wantContain:    []string{`"gh"`, "set environment variable GH_TOKEN"},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:       "pool AuthRequiredError on auth=bearer without auth_env replaces generic pool hint with server-specific hint",
+			serverName: "gh",
+			srvCfg: config.ServerConfig{
+				Transport: config.TransportHTTP,
+				URL:       "https://api.example/mcp",
+				Auth:      config.AuthBearer,
+			},
+			err: auth.NewAuthRequiredError(
+				"gh",
+				"https://api.example/mcp",
+				"configure auth_env for bearer authentication",
+				"upstream server returned HTTP 401 Unauthorized",
+			),
+			wantContain:    []string{`"gh"`, `configure auth_env for bearer server "gh" in config.toml`},
+			wantNotContain: []string{"hub login"},
+		},
+		{
+			name:       "auth=oauth preserves matching server custom hint and redacts embedded URL secrets",
+			serverName: "linear",
+			srvCfg: config.ServerConfig{
+				Transport: config.TransportHTTP,
+				URL:       rawSecretURL,
+				Auth:      config.AuthOAuth,
+			},
+			err: auth.NewAuthRequiredError(
+				"linear",
+				rawSecretURL,
+				"run `hub login linear`",
+				"401 from "+rawSecretURL,
+			),
+			wantContain:    []string{`"linear"`, "https://api.example/mcp", "run `hub login linear`"},
+			wantNotContain: []string{"secretpw", "leak_me"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			msg := formatAuthRequiredMessage(tc.serverName, tc.srvCfg, tc.err)
+			for _, sub := range tc.wantContain {
+				assert.Contains(t, msg, sub)
+			}
+			for _, sub := range tc.wantNotContain {
+				assert.NotContains(t, msg, sub)
+			}
+		})
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const (
@@ -138,10 +139,12 @@ func parseAddArgs(args []string, streams appIO) (addArgs, int, bool) {
 		tags:        []string(tags),
 		envVars:     []string(envVars),
 	}
-	// Reject '=' in --auth-env up front without echoing the secret portion regardless of other flags.
-	if key, _, hasEq := strings.Cut(flags.authEnv, "="); hasEq {
-		writef(streams.stderr, "error: auth_env for %q must be a variable name only (no '=')\n", key)
-		return addArgs{}, exitError, true
+	if flags.authEnv != "" {
+		// Validate --auth-env up front without echoing secrets after '=' regardless of other flags.
+		if err := netutil.ValidateEnvVarName("auth_env", flags.authEnv); err != nil {
+			writef(streams.stderr, "error: %v\n", err)
+			return addArgs{}, exitError, true
+		}
 	}
 
 	srv, code, failed := buildAddServerConfig(flags, afterDash, hasDash, streams)

@@ -19,10 +19,150 @@ const (
 func TestDefault(t *testing.T) {
 	cfg := Default()
 	require.NotNil(t, cfg)
+	assert.Empty(t, cfg.Daemon.Listen)
 	assert.Equal(t, DefaultPolicy(), cfg.Policy)
 	assert.NotNil(t, cfg.Servers)
 	assert.Empty(t, cfg.Servers)
 	assert.NoError(t, cfg.Validate())
+}
+
+func TestValidateDaemon(t *testing.T) {
+	tests := []struct {
+		name        string
+		daemon      DaemonConfig
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name:   "empty listen disables http listener",
+			daemon: DaemonConfig{},
+		},
+		{
+			name:   "whitespace-only listen treated as disabled",
+			daemon: DaemonConfig{Listen: "   \t "},
+		},
+		{
+			name:   "ipv4 loopback with port",
+			daemon: DaemonConfig{Listen: "127.0.0.1:8765"},
+		},
+		{
+			name:   "ipv4 loopback ephemeral port 0",
+			daemon: DaemonConfig{Listen: "127.0.0.1:0"},
+		},
+		{
+			name:   "ipv4 non-default loopback address",
+			daemon: DaemonConfig{Listen: "127.0.1.1:9000"},
+		},
+		{
+			name:   "ipv6 loopback with port",
+			daemon: DaemonConfig{Listen: "[::1]:8765"},
+		},
+		{
+			name:   "ipv6 loopback ephemeral port 0",
+			daemon: DaemonConfig{Listen: "[::1]:0"},
+		},
+		{
+			name:   "localhost with port",
+			daemon: DaemonConfig{Listen: "localhost:8765"},
+		},
+		{
+			name:   "case-insensitive localhost",
+			daemon: DaemonConfig{Listen: "LOCALHOST:8080"},
+		},
+		{
+			name:        "wildcard ipv4 0.0.0.0 rejected",
+			daemon:      DaemonConfig{Listen: "0.0.0.0:8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "empty host :8765 rejected",
+			daemon:      DaemonConfig{Listen: ":8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "wildcard ipv6 [::] rejected",
+			daemon:      DaemonConfig{Listen: "[::]:8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "private lan ip rejected",
+			daemon:      DaemonConfig{Listen: "192.168.1.1:8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "external domain rejected",
+			daemon:      DaemonConfig{Listen: "example.com:8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "loopback lookalike domain rejected",
+			daemon:      DaemonConfig{Listen: "127.0.0.1.nip.io:8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "missing port rejected",
+			daemon:      DaemonConfig{Listen: "127.0.0.1"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "non-numeric port rejected",
+			daemon:      DaemonConfig{Listen: "127.0.0.1:abc"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "out-of-range port rejected",
+			daemon:      DaemonConfig{Listen: "127.0.0.1:65536"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "ipv6 loopback with zone rejected",
+			daemon:      DaemonConfig{Listen: "[::1%lo0]:8765"},
+			wantErr:     true,
+			errContains: "daemon.listen",
+		},
+		{
+			name:        "surrounding whitespace rejected by ValidateDaemon",
+			daemon:      DaemonConfig{Listen: " 127.0.0.1:8765 "},
+			wantErr:     true,
+			errContains: "whitespace",
+		},
+		{
+			name:        "internal whitespace rejected",
+			daemon:      DaemonConfig{Listen: "127.0.0.1 :8765"},
+			wantErr:     true,
+			errContains: "whitespace",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateDaemon(tc.daemon)
+			cfg := Default()
+			cfg.Daemon = tc.daemon
+			cfgErr := cfg.Validate()
+
+			if !tc.wantErr {
+				assert.NoError(t, err)
+				assert.NoError(t, cfgErr)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidConfig)
+			require.ErrorIs(t, cfgErr, ErrInvalidConfig)
+			if tc.errContains != "" {
+				require.ErrorContains(t, err, tc.errContains)
+				assert.ErrorContains(t, cfgErr, tc.errContains)
+			}
+		})
+	}
 }
 
 func TestDefaultPolicy(t *testing.T) {
@@ -285,23 +425,147 @@ func TestPolicyConfigNormalizedAndClone(t *testing.T) {
 		})
 	}
 
-	t.Run("clone isolates maps", func(t *testing.T) {
+	t.Run("clone isolates maps and strict_destructive pointers", func(t *testing.T) {
 		orig := PolicyConfig{
 			DefaultWrite: PolicyAsk,
-			Servers:      map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}},
-			Tools:        map[string]string{"fs__rm": PolicyDeny},
+			Servers: map[string]ServerPolicy{
+				"fs":     {DefaultWrite: PolicyAllow, StrictDestructive: new(true)},
+				"no-ptr": {DefaultWrite: PolicyAsk},
+			},
+			Tools: map[string]string{"fs__rm": PolicyDeny},
 		}
 		cloned := orig.Clone()
 		assert.Equal(t, orig, cloned)
+		require.NotNil(t, cloned.Servers["fs"].StrictDestructive)
+		assert.NotSame(t, orig.Servers["fs"].StrictDestructive, cloned.Servers["fs"].StrictDestructive)
+		assert.Nil(t, cloned.Servers["no-ptr"].StrictDestructive)
+
+		// Mutate the cloned pointer in place before modifying the map.
+		*cloned.Servers["fs"].StrictDestructive = false
+		assert.True(t, *orig.Servers["fs"].StrictDestructive)
 
 		cloned.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyDeny}
 		cloned.Servers["new"] = ServerPolicy{DefaultDestructive: PolicyAsk}
 		cloned.Tools["fs__rm"] = PolicyAllow
 		cloned.Tools["fs__new"] = PolicyAsk
 
-		assert.Equal(t, map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}}, orig.Servers)
+		assert.Equal(t, map[string]ServerPolicy{
+			"fs":     {DefaultWrite: PolicyAllow, StrictDestructive: new(true)},
+			"no-ptr": {DefaultWrite: PolicyAsk},
+		}, orig.Servers)
 		assert.Equal(t, map[string]string{"fs__rm": PolicyDeny}, orig.Tools)
+
+		// Normalized also deep-copies the pointer.
+		norm := orig.Normalized()
+		require.NotNil(t, norm.Servers["fs"].StrictDestructive)
+		assert.NotSame(t, orig.Servers["fs"].StrictDestructive, norm.Servers["fs"].StrictDestructive)
+		*norm.Servers["fs"].StrictDestructive = false
+		assert.True(t, *orig.Servers["fs"].StrictDestructive)
+
+		// Cloning a nil Servers map preserves nil.
+		nilClone := (PolicyConfig{DefaultWrite: PolicyAllow}).Clone()
+		assert.Nil(t, nilClone.Servers)
 	})
+}
+
+func TestPolicyEffectiveStrictDestructive(t *testing.T) {
+	tests := []struct {
+		name       string
+		policy     PolicyConfig
+		serverName string
+		want       bool
+	}{
+		{
+			name:       "global false with nil servers map returns false",
+			policy:     PolicyConfig{StrictDestructive: false},
+			serverName: "fs",
+			want:       false,
+		},
+		{
+			name:       "global true with nil servers map returns true",
+			policy:     PolicyConfig{StrictDestructive: true},
+			serverName: "fs",
+			want:       true,
+		},
+		{
+			name: "global false with nil server override inherits false",
+			policy: PolicyConfig{
+				StrictDestructive: false,
+				Servers:           map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAsk}},
+			},
+			serverName: "fs",
+			want:       false,
+		},
+		{
+			name: "global false with server override true returns true",
+			policy: PolicyConfig{
+				StrictDestructive: false,
+				Servers:           map[string]ServerPolicy{"fs": {StrictDestructive: new(true)}},
+			},
+			serverName: "fs",
+			want:       true,
+		},
+		{
+			name: "global false with server override false returns false",
+			policy: PolicyConfig{
+				StrictDestructive: false,
+				Servers:           map[string]ServerPolicy{"fs": {StrictDestructive: new(false)}},
+			},
+			serverName: "fs",
+			want:       false,
+		},
+		{
+			name: "global true with nil server override inherits true",
+			policy: PolicyConfig{
+				StrictDestructive: true,
+				Servers:           map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}},
+			},
+			serverName: "fs",
+			want:       true,
+		},
+		{
+			name: "global true with server override false returns false",
+			policy: PolicyConfig{
+				StrictDestructive: true,
+				Servers:           map[string]ServerPolicy{"fs": {StrictDestructive: new(false)}},
+			},
+			serverName: "fs",
+			want:       false,
+		},
+		{
+			name: "global true with server override true returns true",
+			policy: PolicyConfig{
+				StrictDestructive: true,
+				Servers:           map[string]ServerPolicy{"fs": {StrictDestructive: new(true)}},
+			},
+			serverName: "fs",
+			want:       true,
+		},
+		{
+			name: "unknown server inherits global false",
+			policy: PolicyConfig{
+				StrictDestructive: false,
+				Servers:           map[string]ServerPolicy{"fs": {StrictDestructive: new(true)}},
+			},
+			serverName: "other",
+			want:       false,
+		},
+		{
+			name: "unknown server inherits global true",
+			policy: PolicyConfig{
+				StrictDestructive: true,
+				Servers:           map[string]ServerPolicy{"fs": {StrictDestructive: new(false)}},
+			},
+			serverName: "other",
+			want:       true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.policy.EffectiveStrictDestructive(tc.serverName))
+		})
+	}
 }
 
 func TestPolicyResultCacheTTLDuration(t *testing.T) {
@@ -1139,8 +1403,9 @@ func TestConfigClone(t *testing.T) {
 
 	t.Run("deep copy isolates mutations", func(t *testing.T) {
 		orig := Default()
+		orig.Daemon = DaemonConfig{Listen: "127.0.0.1:8765"}
 		orig.Policy.Servers = map[string]ServerPolicy{
-			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny},
+			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny, StrictDestructive: new(true)},
 		}
 		orig.Policy.Tools = map[string]string{
 			"fs__delete": PolicyDeny,
@@ -1159,7 +1424,11 @@ func TestConfigClone(t *testing.T) {
 		cloned := orig.Clone()
 		require.NotNil(t, cloned)
 		assert.Equal(t, orig, cloned)
+		require.NotNil(t, cloned.Policy.Servers["fs"].StrictDestructive)
+		assert.NotSame(t, orig.Policy.Servers["fs"].StrictDestructive, cloned.Policy.Servers["fs"].StrictDestructive)
 
+		cloned.Daemon.Listen = "127.0.0.1:9999"
+		*cloned.Policy.Servers["fs"].StrictDestructive = false
 		cloned.Policy.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyAllow}
 		cloned.Policy.Servers["extra"] = ServerPolicy{DefaultDestructive: PolicyAsk}
 		cloned.Policy.Tools["fs__delete"] = PolicyAllow
@@ -1174,7 +1443,10 @@ func TestConfigClone(t *testing.T) {
 		cloned.Servers["fs"] = srv
 		cloned.Servers["extra"] = ServerConfig{Command: "cat"}
 
-		assert.Equal(t, map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny}}, orig.Policy.Servers)
+		assert.Equal(t, DaemonConfig{Listen: "127.0.0.1:8765"}, orig.Daemon)
+		assert.Equal(t, map[string]ServerPolicy{
+			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny, StrictDestructive: new(true)},
+		}, orig.Policy.Servers)
 		assert.Equal(t, map[string]string{"fs__delete": PolicyDeny}, orig.Policy.Tools)
 		assert.Len(t, orig.Servers, 1)
 		assert.Equal(t, []string{"-y", "srv"}, orig.Servers["fs"].Args)

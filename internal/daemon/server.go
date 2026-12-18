@@ -30,6 +30,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -42,14 +43,17 @@ const (
 
 // Options configures a Daemon instance.
 type Options struct {
-	RuntimeDir string
-	ConfigPath string
-	CacheDir   string
-	AuthDir    string // default: config.AuthDir() (respects MCP_HUB_AUTH_DIR)
-	TrustPath  string // default: config.TrustedPath(filepath.Dir(configPath))
-	Version    string
-	Logger     *slog.Logger
-	PoolOpts   pool.Options
+	RuntimeDir         string
+	ConfigPath         string
+	CacheDir           string
+	AuthDir            string // default: config.AuthDir() (respects MCP_HUB_AUTH_DIR)
+	TrustPath          string // default: config.TrustedPath(filepath.Dir(configPath))
+	Version            string
+	ListenAddr         string        // optional loopback TCP listen addr; overrides [daemon].listen when non-empty or ListenAddrOverride is true
+	ListenAddrOverride bool          // when true, ListenAddr overrides [daemon].listen even when empty (disables listener)
+	HTTPSessionTimeout time.Duration // optional idle timeout for Streamable HTTP sessions (0 = disabled)
+	Logger             *slog.Logger
+	PoolOpts           pool.Options
 }
 
 type daemonPaths struct {
@@ -68,19 +72,21 @@ type oauthHandlerKey struct {
 // Daemon serves the local mcp-hub HTTP/1.1 Unix socket API and proxies upgraded
 // /v1/mcp sessions to upstream stdio and HTTP/SSE MCP servers managed by an internal pool.
 type Daemon struct {
-	runtimeDir  string
-	configPath  string
-	cacheDir    string
-	authDir     string
-	trustPath   string
-	version     string
-	logger      *slog.Logger
-	tokenStore  auth.Store
-	trustStore  *config.TrustStore
-	poolOpts    pool.Options
-	pool        *pool.Pool
-	resultCache *guard.ResultCache
-	confirmer   *guard.Confirmer
+	runtimeDir         string
+	configPath         string
+	cacheDir           string
+	authDir            string
+	trustPath          string
+	version            string
+	listenAddr         string
+	httpSessionTimeout time.Duration
+	logger             *slog.Logger
+	tokenStore         auth.Store
+	trustStore         *config.TrustStore
+	poolOpts           pool.Options
+	pool               *pool.Pool
+	resultCache        *guard.ResultCache
+	confirmer          *guard.Confirmer
 
 	startedAt time.Time
 
@@ -115,14 +121,21 @@ type Daemon struct {
 	oauthHandlers  map[oauthHandlerKey]*auth.DaemonOAuthHandler
 	oauthRepoPaths map[string]string // storeKey -> canonical repoPath for repo-scoped OAuth handlers
 
+	httpMu            sync.RWMutex
+	boundHTTPAddr     string
+	httpTokenPath     string
+	httpToken         []byte
+	streamableHandler *mcp.StreamableHTTPHandler
+
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
 	sessionSeq    atomic.Uint64
 
-	sessionsMu   sync.Mutex
-	shuttingDown bool
-	activeConns  map[net.Conn]struct{}
-	sessionWG    sync.WaitGroup
+	sessionsMu         sync.Mutex
+	shuttingDown       bool
+	activeConns        map[net.Conn]struct{}
+	activeHTTPSessions map[string]*mcp.ServerSession
+	sessionWG          sync.WaitGroup
 }
 
 // New validates options, loads the initial configuration and catalog, and constructs a Daemon.
@@ -145,42 +158,52 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("load initial config: %w", err)
 	}
 
+	listenAddr := resolveEffectiveListenAddr(opts, cfg)
+	if listenAddr != "" {
+		if _, _, err := netutil.ValidateLoopbackListenAddr(listenAddr); err != nil {
+			return nil, fmt.Errorf("invalid loopback listen address: %w", err)
+		}
+	}
+
 	cat := loadInitialCatalog(config.CatalogPath(paths.cacheDir), logger)
 	poolOpts, tokenStore := resolvePoolOptions(opts.PoolOpts, paths.authDir, version, logger)
 	trustStore := config.NewTrustStore(paths.trustPath)
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 
 	d := &Daemon{
-		runtimeDir: paths.runtimeDir,
-		configPath: paths.configPath,
-		cacheDir:   paths.cacheDir,
-		authDir:    paths.authDir,
-		trustPath:  paths.trustPath,
-		version:    version,
-		logger:     logger,
-		tokenStore: tokenStore,
-		trustStore: trustStore,
-		poolOpts:   poolOpts,
+		runtimeDir:         paths.runtimeDir,
+		configPath:         paths.configPath,
+		cacheDir:           paths.cacheDir,
+		authDir:            paths.authDir,
+		trustPath:          paths.trustPath,
+		version:            version,
+		listenAddr:         listenAddr,
+		httpSessionTimeout: max(opts.HTTPSessionTimeout, 0),
+		logger:             logger,
+		tokenStore:         tokenStore,
+		trustStore:         trustStore,
+		poolOpts:           poolOpts,
 		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
 			TTL: cfg.Policy.ResultCacheTTLDuration(),
 		}),
-		confirmer:        guard.NewConfirmer(guard.ConfirmerOptions{}),
-		startedAt:        time.Now(),
-		ready:            make(chan struct{}),
-		cfg:              cfg,
-		cat:              cat,
-		repoCats:         make(map[string]*catalog.Catalog),
-		trackedRepo:      make(map[string]trackedRepoServer),
-		repoSessions:     make(map[string]map[string]map[string]repoSessionEntry),
-		syncInflight:     make(map[string]*inflightSync),
-		serverErrors:     make(map[string]string),
-		serverAuthErrors: make(map[string]bool),
-		serverErrorAt:    make(map[string]time.Time),
-		oauthHandlers:    make(map[oauthHandlerKey]*auth.DaemonOAuthHandler),
-		oauthRepoPaths:   make(map[string]string),
-		sessionCtx:       sessionCtx,
-		sessionCancel:    sessionCancel,
-		activeConns:      make(map[net.Conn]struct{}),
+		confirmer:          guard.NewConfirmer(guard.ConfirmerOptions{}),
+		startedAt:          time.Now(),
+		ready:              make(chan struct{}),
+		cfg:                cfg,
+		cat:                cat,
+		repoCats:           make(map[string]*catalog.Catalog),
+		trackedRepo:        make(map[string]trackedRepoServer),
+		repoSessions:       make(map[string]map[string]map[string]repoSessionEntry),
+		syncInflight:       make(map[string]*inflightSync),
+		serverErrors:       make(map[string]string),
+		serverAuthErrors:   make(map[string]bool),
+		serverErrorAt:      make(map[string]time.Time),
+		oauthHandlers:      make(map[oauthHandlerKey]*auth.DaemonOAuthHandler),
+		oauthRepoPaths:     make(map[string]string),
+		sessionCtx:         sessionCtx,
+		sessionCancel:      sessionCancel,
+		activeConns:        make(map[net.Conn]struct{}),
+		activeHTTPSessions: make(map[string]*mcp.ServerSession),
 	}
 	if d.poolOpts.OAuthHandlerFactory == nil {
 		d.poolOpts.OAuthHandlerFactory = d.oauthHandlerForSpec
@@ -435,8 +458,14 @@ func (d *Daemon) markReady() {
 	})
 }
 
-// Run acquires hubd.lock, binds api.sock (0600), serves the HTTP/1.1 API until
-// ctx is canceled, and performs graceful shutdown of active sessions and upstreams.
+type serverExit struct {
+	name string
+	err  error
+}
+
+// Run acquires hubd.lock, binds api.sock (0600) and the optional loopback
+// Streamable HTTP /mcp listener, serves until ctx is canceled, and performs
+// graceful shutdown of active sessions, upstreams, and runtime files.
 func (d *Daemon) Run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		d.abortStartup()
@@ -457,22 +486,63 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
+	tcpLn, tcpServer, err := d.prepareLoopbackHTTP(ctx)
+	if err != nil {
+		_ = ln.Close()
+		_ = removeStaleSocket(sockPath)
+		d.abortStartup()
+		return err
+	}
+
 	d.startedAt = time.Now()
-	httpServer := d.newHTTPServer()
-	serveErrCh := make(chan error, 1)
-	go func() {
-		serveErrCh <- httpServer.Serve(ln)
-	}()
+	udsServer := d.newHTTPServer()
+	serveErrCh, expectedExits := startDaemonServers(udsServer, ln, tcpServer, tcpLn)
 
 	d.markReady()
+	d.logDaemonListening(sockPath)
+
+	return d.waitForShutdown(ctx, udsServer, tcpServer, serveErrCh, expectedExits, sockPath)
+}
+
+func startDaemonServers(
+	udsServer *http.Server,
+	udsLn net.Listener,
+	tcpServer *http.Server,
+	tcpLn net.Listener,
+) (<-chan serverExit, int) {
+	serveErrCh := make(chan serverExit, 2)
+	expectedExits := 1
+	go func() {
+		serveErrCh <- serverExit{name: "unix socket", err: udsServer.Serve(udsLn)}
+	}()
+	if tcpServer != nil && tcpLn != nil {
+		expectedExits = 2
+		go func() {
+			serveErrCh <- serverExit{name: "loopback http", err: tcpServer.Serve(tcpLn)}
+		}()
+	}
+	return serveErrCh, expectedExits
+}
+
+func (d *Daemon) logDaemonListening(sockPath string) {
+	httpAddr, tokenPath := d.httpListenerSnapshot()
+	if httpAddr != "" {
+		d.logger.Info("daemon listening",
+			"func", "daemon.Daemon.Run",
+			"socket", sockPath,
+			"http_listen_addr", httpAddr,
+			"http_token_path", tokenPath,
+			"version", d.version,
+			"pid", os.Getpid(),
+		)
+		return
+	}
 	d.logger.Info("daemon listening",
 		"func", "daemon.Daemon.Run",
 		"socket", sockPath,
 		"version", d.version,
 		"pid", os.Getpid(),
 	)
-
-	return d.waitForShutdown(ctx, httpServer, serveErrCh, sockPath)
 }
 
 func (d *Daemon) abortStartup() {
@@ -480,6 +550,7 @@ func (d *Daemon) abortStartup() {
 	d.markSyncShuttingDown()
 	_ = d.pool.Close(context.Background())
 	d.closeAllOAuthHandlers()
+	d.cleanupHTTPToken()
 }
 
 func (d *Daemon) releaseLock(lock *Lock) {
@@ -493,8 +564,10 @@ func (d *Daemon) releaseLock(lock *Lock) {
 
 func (d *Daemon) waitForShutdown(
 	ctx context.Context,
-	httpServer *http.Server,
-	serveErrCh <-chan error,
+	udsServer *http.Server,
+	tcpServer *http.Server,
+	serveErrCh <-chan serverExit,
+	expectedExits int,
 	sockPath string,
 ) error {
 	select {
@@ -503,13 +576,13 @@ func (d *Daemon) waitForShutdown(
 			"func", "daemon.Daemon.Run",
 			"reason", ctx.Err(),
 		)
-		return d.shutdown(httpServer, serveErrCh, sockPath)
-	case serveErr := <-serveErrCh:
+		return d.shutdown(udsServer, tcpServer, serveErrCh, expectedExits, sockPath)
+	case exit := <-serveErrCh:
 		var runErr error
-		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			runErr = fmt.Errorf("serve unix socket: %w", serveErr)
+		if exit.err != nil && !errors.Is(exit.err, http.ErrServerClosed) {
+			runErr = fmt.Errorf("serve %s: %w", exit.name, exit.err)
 		}
-		if err := d.shutdownResources(sockPath); err != nil && runErr == nil {
+		if err := d.shutdown(udsServer, tcpServer, serveErrCh, expectedExits-1, sockPath); err != nil && runErr == nil {
 			runErr = err
 		}
 		return runErr
@@ -552,36 +625,81 @@ func (d *Daemon) newHTTPServer() *http.Server {
 	}
 }
 
-func (d *Daemon) shutdown(httpServer *http.Server, serveErrCh <-chan error, sockPath string) error {
+func (d *Daemon) shutdown(
+	udsServer *http.Server,
+	tcpServer *http.Server,
+	serveErrCh <-chan serverExit,
+	remainingExits int,
+	sockPath string,
+) error {
 	d.sessionCancel()
 	d.markSyncShuttingDown()
+	d.markSessionsShuttingDown()
 
-	httpCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		d.closeActiveHTTPSessions()
+	}()
+	go func() {
+		defer wg.Done()
+		d.shutdownHTTPServers(udsServer, tcpServer)
+	}()
+	wg.Wait()
 
-	if err := httpServer.Shutdown(httpCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		d.logger.Warn("http server shutdown returned error",
-			"func", "daemon.Daemon.shutdown",
-			"error", err,
-		)
-		_ = httpServer.Close()
-	}
-
-	if err := <-serveErrCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		d.logger.Warn("http server exited with error",
-			"func", "daemon.Daemon.shutdown",
-			"error", err,
-		)
+	for range remainingExits {
+		exit := <-serveErrCh
+		if exit.err != nil && !errors.Is(exit.err, http.ErrServerClosed) {
+			d.logger.Warn("http server exited with error",
+				"func", "daemon.Daemon.shutdown",
+				"server", exit.name,
+				"error", exit.err,
+			)
+		}
 	}
 
 	return d.shutdownResources(sockPath)
+}
+
+func (d *Daemon) shutdownHTTPServers(udsServer, tcpServer *http.Server) {
+	httpCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	stopServer := func(name string, srv *http.Server) {
+		if srv == nil {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := srv.Shutdown(httpCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				d.logger.Warn("http server shutdown returned error",
+					"func", "daemon.Daemon.shutdown",
+					"server", name,
+					"error", err,
+				)
+				_ = srv.Close()
+			}
+		}()
+	}
+
+	stopServer("unix socket", udsServer)
+	stopServer("loopback http", tcpServer)
+	wg.Wait()
 }
 
 func (d *Daemon) shutdownResources(sockPath string) error {
 	d.sessionCancel()
 	d.closeActiveConns()
 	d.markSyncShuttingDown()
-	d.sessionWG.Wait()
+	if !waitGroupWithTimeout(&d.sessionWG, shutdownTimeout) {
+		d.logger.Warn("timed out waiting for active MCP sessions to exit on shutdown",
+			"func", "daemon.Daemon.shutdownResources",
+			"timeout", shutdownTimeout,
+		)
+	}
 	d.syncWG.Wait()
 
 	poolCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -601,6 +719,7 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 			"error", err,
 		)
 	}
+	d.cleanupHTTPToken()
 	return nil
 }
 
@@ -612,11 +731,14 @@ func (d *Daemon) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if uptime < 0 {
 		uptime = 0
 	}
+	httpAddr, tokenPath := d.httpListenerSnapshot()
 	writeJSON(w, http.StatusOK, HealthResponse{
-		Status:        "ok",
-		Version:       d.version,
-		PID:           os.Getpid(),
-		UptimeSeconds: uptime,
+		Status:         "ok",
+		Version:        d.version,
+		PID:            os.Getpid(),
+		UptimeSeconds:  uptime,
+		HTTPListenAddr: httpAddr,
+		HTTPTokenPath:  tokenPath,
 	})
 }
 
@@ -1084,7 +1206,7 @@ func formatAuthRequiredMessage(serverName string, srvCfg config.ServerConfig, er
 	redactedURL := config.RedactURL(srvCfg.URL)
 	var authErr *auth.AuthRequiredError
 	if errors.As(err, &authErr) && authErr != nil {
-		if authErr.Server == serverName && authErr.Hint != "" {
+		if srvCfg.Auth == config.AuthOAuth && authErr.Server == serverName && authErr.Hint != "" {
 			return redactServerErrorText(redactEmbeddedURLErrors(authErr.Error(), err), srvCfg.URL)
 		}
 		return auth.NewAuthRequiredError(
@@ -1146,10 +1268,17 @@ func replaceRawURLWithRedacted(text, rawURL string) string {
 }
 
 func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
-	if srvCfg.Auth == config.AuthBearer && srvCfg.AuthEnv != "" {
-		return "set environment variable " + srvCfg.AuthEnv
+	switch srvCfg.Auth {
+	case config.AuthBearer:
+		if srvCfg.AuthEnv != "" {
+			return "set environment variable " + srvCfg.AuthEnv
+		}
+		return fmt.Sprintf("configure auth_env for bearer server %q in config.toml", serverName)
+	case config.AuthOAuth:
+		return "run `hub login " + serverName + "`"
+	default:
+		return fmt.Sprintf("configure auth = \"bearer\" or \"oauth\" for server %q in config.toml", serverName)
 	}
-	return "run `hub login " + serverName + "`"
 }
 
 func formatSessionResetMessage(serverName string, err error) string {
@@ -1224,6 +1353,55 @@ func (d *Daemon) markSyncShuttingDown() {
 	d.syncMu.Unlock()
 }
 
+func addShutdownCancelMiddleware(shutdownCtx context.Context, mcpServer *mcp.Server) {
+	if mcpServer == nil || shutdownCtx == nil {
+		return
+	}
+	// go-sdk wraps the jsonrpc2 connection root context in notDone{ctx}, so
+	// canceling the daemon's sessionCtx does not reach in-flight MCP handlers
+	// or server-initiated Elicit calls unless we bind each request context here.
+	mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if err := shutdownCtx.Err(); err != nil {
+				return nil, err
+			}
+			callCtx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(shutdownCtx, cancel)
+			defer func() {
+				stop()
+				cancel()
+			}()
+			return next(callCtx, method, req)
+		}
+	})
+}
+
+func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	if timeout <= 0 {
+		wg.Wait()
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (d *Daemon) markSessionsShuttingDown() {
+	d.sessionsMu.Lock()
+	d.shuttingDown = true
+	d.sessionsMu.Unlock()
+}
+
 func (d *Daemon) isShuttingDown() bool {
 	d.sessionsMu.Lock()
 	defer d.sessionsMu.Unlock()
@@ -1255,11 +1433,13 @@ func (d *Daemon) closeActiveConns() {
 	for conn := range d.activeConns {
 		conns = append(conns, conn)
 	}
+	sessions := d.takeActiveHTTPSessionsLocked()
 	d.sessionsMu.Unlock()
 
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
+	closeHTTPSessionsConcurrently(sessions, shutdownTimeout, d.logger)
 }
 
 func requireMethod(w http.ResponseWriter, r *http.Request, allowed string) bool {

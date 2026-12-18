@@ -504,6 +504,28 @@ func TestClassifyTool(t *testing.T) {
 		},
 	}
 
+	unannotatedDrop := &mcp.Tool{Name: "drop_table", Description: "Unannotated drop table"}
+	unannotatedDropHash, err := DefinitionHash(unannotatedDrop)
+	require.NoError(t, err)
+
+	deletePreviewReadOnly := &mcp.Tool{
+		Name:        "delete_preview",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}
+
+	getAndResetReadOnly := &mcp.Tool{
+		Name:        "get_and_reset",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}
+
+	explicitNonDestructiveDelete := &mcp.Tool{
+		Name: "delete_user",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(false),
+		},
+	}
+
 	staleHash := strings.Repeat("0", 64)
 
 	tests := []struct {
@@ -609,6 +631,70 @@ func TestClassifyTool(t *testing.T) {
 			wantMatched: true,
 		},
 		{
+			name:              "explicit destructiveHint false overrides destructive verb even under strictDestructive",
+			tool:              explicitNonDestructiveDelete,
+			strictDestructive: true,
+			wantTier:          guard.TierWrite,
+		},
+		{
+			name:              "explicit destructiveHint false overrides destructive verb when strictDestructive false",
+			tool:              explicitNonDestructiveDelete,
+			strictDestructive: false,
+			wantTier:          guard.TierWrite,
+		},
+		{
+			name:              "readOnlyHint true overrides destructive verb without stale override",
+			tool:              deletePreviewReadOnly,
+			strictDestructive: true,
+			wantTier:          guard.TierRead,
+		},
+		{
+			name:              "matching override overrides unannotated destructive verb",
+			tool:              unannotatedDrop,
+			strictDestructive: true,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "drop_table", DefinitionHash: unannotatedDropHash},
+			},
+			wantTier:    guard.TierRead,
+			wantMatched: true,
+		},
+		{
+			name:              "stale override on readOnlyHint tool with destructive verb escalates to destructive",
+			tool:              getAndResetReadOnly,
+			strictDestructive: false,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "get_and_reset", DefinitionHash: staleHash},
+			},
+			wantTier:  guard.TierDestructive,
+			wantStale: true,
+		},
+		{
+			name:              "stale override on delete_preview with readOnlyHint escalates to destructive",
+			tool:              deletePreviewReadOnly,
+			strictDestructive: false,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "delete_preview", DefinitionHash: staleHash},
+			},
+			wantTier:  guard.TierDestructive,
+			wantStale: true,
+		},
+		{
+			name:              "stale override on unannotated destructive verb escalates to destructive",
+			tool:              unannotatedDrop,
+			strictDestructive: false,
+			overrides: []config.ReadOnlyOverride{
+				{Tool: "drop_table", DefinitionHash: staleHash},
+			},
+			wantTier:  guard.TierDestructive,
+			wantStale: true,
+		},
+		{
+			name:              "empty non-nil annotations with destructive verb still escalates",
+			tool:              &mcp.Tool{Name: "purge_cache", Annotations: &mcp.ToolAnnotations{}},
+			strictDestructive: false,
+			wantTier:          guard.TierDestructive,
+		},
+		{
 			name:    "nil tool returns error",
 			tool:    nil,
 			wantErr: true,
@@ -627,6 +713,56 @@ func TestClassifyTool(t *testing.T) {
 			assert.Equal(t, tc.wantTier, tier)
 			assert.Equal(t, tc.wantMatched, matched)
 			assert.Equal(t, tc.wantStale, stale)
+		})
+	}
+}
+
+func TestClassifyToolDestructiveVerbs(t *testing.T) {
+	tests := []struct {
+		name     string
+		toolName string
+		wantTier guard.Tier
+	}{
+		// Positive: all 12 destructive verb tokens across snake_case, camelCase, kebab-case, and non-leading positions.
+		{name: "delete snake_case", toolName: "delete_user", wantTier: guard.TierDestructive},
+		{name: "delete camelCase", toolName: "deleteUser", wantTier: guard.TierDestructive},
+		{name: "delete non-leading camelCase", toolName: "bulkDeleteItems", wantTier: guard.TierDestructive},
+		{name: "destroy camelCase", toolName: "destroyEnv", wantTier: guard.TierDestructive},
+		{name: "drop camelCase", toolName: "dropTable", wantTier: guard.TierDestructive},
+		{name: "remove kebab-case", toolName: "remove-member", wantTier: guard.TierDestructive},
+		{name: "rm snake_case", toolName: "rm_file", wantTier: guard.TierDestructive},
+		{name: "purge camelCase", toolName: "purgeCache", wantTier: guard.TierDestructive},
+		{name: "wipe camelCase", toolName: "wipeDisk", wantTier: guard.TierDestructive},
+		{name: "truncate snake_case", toolName: "truncate_log", wantTier: guard.TierDestructive},
+		{name: "revoke acronym camelCase", toolName: "revokeAPIKey", wantTier: guard.TierDestructive},
+		{name: "terminate camelCase", toolName: "terminateInstance", wantTier: guard.TierDestructive},
+		{name: "reset non-leading camelCase", toolName: "gitResetHard", wantTier: guard.TierDestructive},
+		{name: "force snake_case", toolName: "force_push", wantTier: guard.TierDestructive},
+		{name: "mixed read and destructive verb", toolName: "get_and_delete", wantTier: guard.TierDestructive},
+
+		// Negative: non-matching substrings and non-destructive verbs stay write when strictDestructive is false.
+		{name: "format does not match rm", toolName: "format_text", wantTier: guard.TierWrite},
+		{name: "confirm does not match rm", toolName: "confirm_order", wantTier: guard.TierWrite},
+		{name: "perform does not match rm", toolName: "perform_check", wantTier: guard.TierWrite},
+		{name: "firmware does not match rm", toolName: "firmware", wantTier: guard.TierWrite},
+		{name: "dropdown does not match drop", toolName: "dropdown_options", wantTier: guard.TierWrite},
+		{name: "dropped_off does not match drop", toolName: "dropped_off", wantTier: guard.TierWrite},
+		{name: "enforce does not match force", toolName: "enforce", wantTier: guard.TierWrite},
+		{name: "preset does not match reset", toolName: "preset", wantTier: guard.TierWrite},
+		{name: "deleted does not match delete", toolName: "list_deleted_items", wantTier: guard.TierWrite},
+		{name: "create_issue non-destructive", toolName: "create_issue", wantTier: guard.TierWrite},
+		{name: "get_repo non-destructive", toolName: "get_repo", wantTier: guard.TierWrite},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := &mcp.Tool{Name: tc.toolName, Description: "unannotated test tool"}
+			tier, hash, matched, stale, err := ClassifyTool(tool, false, nil)
+			require.NoError(t, err)
+			assert.Len(t, hash, 64)
+			assert.Equal(t, tc.wantTier, tier)
+			assert.False(t, matched)
+			assert.False(t, stale)
 		})
 	}
 }
@@ -748,6 +884,12 @@ func TestIsReadOnlyCandidate(t *testing.T) {
 		{"mutating verb create", "create_issue", unannotated, guard.TierWrite, false},
 		{"mutating verb delete", "delete_user", unannotated, guard.TierWrite, false},
 		{"word getter does not match get token", "getter", unannotated, guard.TierWrite, false},
+		{"get_and_delete rejected due to destructive verb", "get_and_delete", unannotated, guard.TierDestructive, false},
+		{"list_and_purge rejected due to destructive verb", "list_and_purge", unannotated, guard.TierDestructive, false},
+		{"read_and_wipe rejected due to destructive verb", "read_and_wipe", unannotated, guard.TierWrite, false},
+		{"camelCase fetchAndReset rejected due to destructive verb", "fetchAndReset", unannotated, guard.TierDestructive, false},
+		{"fallback to tool.Name with destructive verb rejected", "", &mcp.Tool{Name: "get_and_delete"}, guard.TierDestructive, false},
+		{"substring deleted is not destructive verb", "list_deleted_items", unannotated, guard.TierWrite, true},
 		{"empty tokens", "---", nil, guard.TierWrite, false},
 	}
 
@@ -836,5 +978,70 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 		assert.Equal(t, 0, added)
 		assert.Equal(t, 0, removed)
 		assert.Empty(t, drift)
+	})
+
+	t.Run("respects per-server strict_destructive overrides in drift tier classification", func(t *testing.T) {
+		toolGetV2 := &mcp.Tool{Name: "get_user", Description: "Fetch user v2"}
+		toolResetV1 := &mcp.Tool{Name: "reset_user", Description: "Reset user v1"}
+		toolResetV2 := &mcp.Tool{Name: "reset_user", Description: "Reset user v2"}
+
+		prevEntry := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV1, toolResetV1}, ts)
+		nextEntry := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolResetV2}, ts.Add(time.Minute))
+
+		cases := []struct {
+			name          string
+			serverName    string
+			policy        config.PolicyConfig
+			wantGetTier   guard.Tier
+			wantResetTier guard.Tier
+		}{
+			{
+				name:       "per-server true overrides global false",
+				serverName: "users",
+				policy: config.PolicyConfig{
+					StrictDestructive: false,
+					Servers: map[string]config.ServerPolicy{
+						"users": {StrictDestructive: new(true)},
+					},
+				},
+				wantGetTier:   guard.TierDestructive,
+				wantResetTier: guard.TierDestructive,
+			},
+			{
+				name:       "other server inherits global false",
+				serverName: "other",
+				policy: config.PolicyConfig{
+					StrictDestructive: false,
+					Servers: map[string]config.ServerPolicy{
+						"users": {StrictDestructive: new(true)},
+					},
+				},
+				wantGetTier:   guard.TierWrite,
+				wantResetTier: guard.TierDestructive,
+			},
+			{
+				name:       "per-server false overrides global true for non-destructive verb while destructive verb stays destructive",
+				serverName: "users",
+				policy: config.PolicyConfig{
+					StrictDestructive: true,
+					Servers: map[string]config.ServerPolicy{
+						"users": {StrictDestructive: new(false)},
+					},
+				},
+				wantGetTier:   guard.TierWrite,
+				wantResetTier: guard.TierDestructive,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, drift := CompareDrift(tc.serverName, &prevEntry, nextEntry, tc.policy, nil)
+				require.Len(t, drift, 2)
+				assert.Equal(t, "get_user", drift[0].Tool)
+				assert.Equal(t, tc.wantGetTier, drift[0].NewTier)
+				assert.Equal(t, "reset_user", drift[1].Tool)
+				assert.Equal(t, tc.wantResetTier, drift[1].NewTier)
+			})
+		}
 	})
 }

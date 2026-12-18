@@ -1,33 +1,34 @@
 # mcp-hub
 
-`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, and end-to-end progress and cancellation forwarding. Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
+`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon with an optional loopback-only Streamable HTTP `/mcp` listener. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, and end-to-end progress and cancellation forwarding. Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
 
 ## Architecture
 
 ```text
-MCP Client (Claude Code / Cursor / Codex)
-     │  stdin / stdout (MCP JSON-RPC: 2025-11-25 or 2026-07-28)
-     │  forwards _meta.progressToken + notifications/cancelled
-     ▼
-hub stdio [--mode passthrough|meta] [--profile <name>]
-     │  1. Ensures local daemon is running via flock on hubd.lock (propagating MCP_HUB_AUTH_DIR)
-     │  2. Upgrades HTTP/1.1 GET /v1/mcp (Upgrade: mcp-jsonrpc, X-Hub-Mode, X-Hub-Profile, X-Hub-Cwd)
-     ▼
-$RUNTIME_DIR/api.sock (0600 inside 0700 directory)
-     │
-     ▼
-hub daemon
-     ├── GET  /v1/health          Daemon version, PID, and uptime
+MCP Client (Claude Code / Cursor / Codex)        HTTP MCP Client (opt-in loopback only)
+     │  stdin / stdout (MCP JSON-RPC)                 │  http://127.0.0.1:<port>/mcp?mode=meta|passthrough
+     │  forwards progress + cancellation              │  Authorization: Bearer <$RUNTIME_DIR/http.token>
+     ▼                                                │  Host/Origin loopback defense (403), Bearer (401)
+hub stdio [--mode passthrough|meta] [--profile ...]   ▼
+     │  1. Ensures daemon via flock on hubd.lock   Loopback TCP (--listen / [daemon].listen; /mcp only)
+     │  2. Upgrades HTTP/1.1 GET /v1/mcp              │
+     ▼                                                │
+$RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
+     │                                                │
+     └───────────────────────┬────────────────────────┘
+                             ▼
+                        hub daemon
+     ├── GET  /v1/health          Daemon version, PID, uptime, and optional http_listen_addr/http_token_path
      ├── GET  /v1/servers         Global + per-cwd repo servers and status (?profile=&cwd=)
      ├── POST /v1/reload          Atomic config.toml + catalog.json reload, OAuth & repo-trust reconciliation
-     ├── POST /v1/sync            Cold-sync upstream schemas into catalog.json (or per-repo overlay)
+     ├── POST /v1/sync            Cold-sync upstream schemas into catalog.json (and per-repo overlay)
      ├── POST /v1/tools/discover  Lazy cold sync + identifier-aware tool search
      ├── POST /v1/tools/call      Policy + selective coercion + output guardrails
      ├── GET  /v1/results/{id}    Slice cached oversized output (?select=&offset=&max_bytes=)
-     └── GET  /v1/mcp             Per-client MCP server:
-            ├── passthrough       Direct <server>__<tool> proxy (default)
-            └── meta              4 static tools (discover_tools, call_read,
-                                  call_write, call_destructive) with frozen manifest
+     └── /v1/mcp (UDS) & /mcp (opt-in loopback TCP):
+            ├── passthrough       Direct <server>__<tool> proxy (default on hub stdio)
+            └── meta              4 static tools (discover_tools, call_read, call_write,
+                                  call_destructive) with frozen manifest (default on HTTP /mcp)
             │
             ▼
       Upstream Pool, Auth & Guardrails
@@ -45,7 +46,7 @@ hub daemon
 | Purpose | Override Env Var | Default Location |
 |---|---|---|
 | Config file & repo trust store (`config.toml`, `trusted.json`) | `MCP_HUB_CONFIG` (`trusted.json` sits beside `config.toml`) | `$XDG_CONFIG_HOME/mcp-hub/` or `~/.config/mcp-hub/` |
-| Runtime dir (`api.sock`, `hubd.lock`, `hubd.log`) | `MCP_HUB_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `$TMPDIR/mcp-hub-<uid>` |
+| Runtime dir (`api.sock`, `hubd.lock`, `hubd.log`, optional `http.token` `0600`) | `MCP_HUB_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `$TMPDIR/mcp-hub-<uid>` |
 | Cache dir (`catalog.json`, `0600` in `0700` dir) | `MCP_HUB_CACHE_DIR` | `$XDG_CACHE_HOME/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `~/.cache/mcp-hub` |
 | Auth dir (`tokens.json`, `0600` in `0700` dir) | `MCP_HUB_AUTH_DIR` | `$XDG_DATA_HOME/mcp-hub`, `~/Library/Application Support/mcp-hub` (macOS), or `~/.local/share/mcp-hub` |
 
@@ -132,15 +133,17 @@ hub stdio --mode passthrough
 hub stdio --mode meta
 hub stdio --mode meta --profile ops
 
-# Run the daemon in the foreground (useful for debugging or service managers)
+# Run the daemon in the foreground (optionally enabling loopback Streamable HTTP /mcp)
 hub daemon --log-level info
+hub daemon --listen 127.0.0.1:8787
+hub daemon --listen "" # explicitly disable [daemon].listen from config.toml
 
 # Print binary version
 hub version
 hub version --json
 ```
 
-`hub sync` reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, highlights unauthenticated servers under `AUTH REQUIRED` (`run: hub login <server>` or Bearer env guidance), and prints copy-pasteable TOML snippets for candidate read-only tools. If any synced server fails or requires authentication, healthy servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
+`hub sync` reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, highlights unauthenticated servers under `AUTH REQUIRED` (`run: hub login <server>` or Bearer env guidance), and prints copy-pasteable TOML snippets for candidate read-only tools. When invoked without a server name inside a trusted repository, bare `hub sync` syncs both global and trusted repo-local servers (delegating to `POST /v1/sync` to populate the running daemon's in-memory per-repo overlay when online, or running offline while keeping global `catalog.json` strictly isolated to global servers); untrusted repo servers are never executed. If any synced server fails or requires authentication, healthy global servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
 
 `hub discover`, `hub schema`, and `hub call` talk to the local Unix-socket daemon (auto-starting it when needed) and support `--profile` and `--json`. `hub call` overlays repeatable `--arg key=value` flags (JSON-parsed with quoted-string fallback) on top of `--args` or `--args-file` (`-` for stdin), writes overflow/truncation hints to `stderr` so `stdout` stays pipe-clean, and exits `1` on HTTP errors (`401`/`403`) or upstream `is_error: true`.
 
@@ -154,13 +157,26 @@ hub version --json
 - **Bearer auth (`auth = "bearer"`):** `auth_env` specifies the environment variable name only (values containing `=` are rejected without echoing the secret). `auth_env` is permitted on `scope = "shared"` HTTP servers. Missing variables or HTTP `401` responses report `auth_required` (`[auth_required]` in meta-mode manifest and HTTP `401` on `/v1/tools/call`).
 - **OAuth 2.1 (`auth = "oauth"`):** `hub login <server>` runs an interactive Authorization Code + PKCE S256 flow using RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration (or optional `--client-id` / `--client-secret-env`), and an ephemeral `127.0.0.1:0` loopback callback server. Tokens are stored atomically in `$MCP_HUB_AUTH_DIR/tokens.json` (`0600` in a `0700` directory, `flock`-synchronized) and never printed to stdout/stderr. The background daemon automatically refreshes expired tokens (persisting rotated refresh tokens) and surfaces `auth_required` with a `hub login <server>` hint when no token exists or refresh is revoked (`invalid_grant`). `hub logout <server>` deletes stored credentials and reloads the daemon to evict active shared connections.
 
+## Loopback Streamable HTTP Listener (`/mcp`)
+
+By default, `hub daemon` binds **only** the `0600` Unix domain socket `$RUNTIME_DIR/api.sock`. For MCP clients that speak Streamable HTTP instead of `stdio`, you can opt in to a loopback-only TCP listener serving `/mcp`:
+
+- **Activation:** Start the daemon with `hub daemon --listen 127.0.0.1:8787` (also accepts `[::1]:8787`, `localhost:8787`, or ephemeral `:0`) or set `[daemon] listen = "127.0.0.1:8787"` in `config.toml`. The `--listen` flag overrides `config.toml`, and `--listen ""` disables a configured listener. Changes to `[daemon].listen` are validated on `POST /v1/reload` and take effect on daemon restart.
+- **Bearer token lifecycle & discovery:** On each start with HTTP enabled, the daemon generates a fresh 256-bit cryptographically random hex token and writes it atomically (`0600` inside the `0700` runtime directory) to `$RUNTIME_DIR/http.token`. The secret token is never logged or returned by any HTTP API, and `$RUNTIME_DIR/http.token` is removed on graceful shutdown (and stale token files are cleaned up when HTTP is disabled). `GET /v1/health` over `api.sock` exposes non-secret `http_listen_addr` and `http_token_path` fields when the listener is active.
+- **Security model:**
+  - **Loopback-only binding:** Non-loopback bind addresses (`0.0.0.0`, `[::]`, LAN IPs, bare `:8787`, hostnames other than `localhost`) are rejected before and after `bind` (verifying `net.TCPAddr.IP.IsLoopback()`).
+  - **DNS-rebinding & CSRF defense:** Requests with a non-loopback `Host` header or a non-loopback/malformed `Origin` header (including `null` or duplicate `Origin` headers) are rejected with `403 Forbidden`.
+  - **Constant-time Bearer authentication:** Every request must present `Authorization: Bearer <token>` matching `$RUNTIME_DIR/http.token`; invalid or missing credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="mcp-hub"`.
+  - **Strict `/mcp`-only surface:** Only `/mcp` is served over TCP. All management and SDK routes (`/v1/health`, `/v1/servers`, `/v1/reload`, `/v1/sync`, `/v1/tools/*`, `/v1/results/*`) return `404 Not Found` on TCP and remain exclusive to `api.sock`.
+- **Modes & session parameters:** `/mcp` defaults to `meta` mode (4 static tools, zero eager upstream spawns). Pass `?mode=meta|passthrough`, `?profile=<name>`, and `?cwd=<path>` in the endpoint URL (or `X-Hub-Mode`, `X-Hub-Profile`, `X-Hub-Cwd` headers; query parameters take precedence). `DELETE /mcp` and daemon shutdown cleanly reap session-scoped upstream processes.
+
 ## Repo-Local `.mcp-hub.toml` & Trust Model
 
 Repositories can check in a `.mcp-hub.toml` file declaring project-scoped MCP servers.
 
 - **Discovery boundary:** Inside a Git repository (`.git` directory or worktree file), `hub` walks upward from `cwd` to the `.git` root (inclusive) for the nearest `.mcp-hub.toml`. Outside a Git repository, `hub` checks `cwd` alone so stray files in parent directories are never picked up.
 - **Explicit SHA-256 hash pinning:** Untrusted or modified `.mcp-hub.toml` files are never executed. Their servers appear as `untrusted` (`[untrusted]` in the meta-mode manifest and HTTP `403` on `/v1/tools/call` and `/v1/sync`). Run `hub trust [path]` to inspect the exact server commands, URLs, auth settings, scopes, and env var references and pin the file's canonical path and SHA-256 digest in `trusted.json`. Any byte change immediately reverts the file to `untrusted` until re-audited with `hub trust`.
-- **Privilege escalation prevention:** Repo-local `.mcp-hub.toml` files strictly forbid `[policy]` tables and `read_only_overrides` (`hub trust` rejects them and the daemon ignores them). Global `config.toml` server names always win name collisions; repo servers never shadow global servers.
+- **Privilege escalation prevention:** Repo-local `.mcp-hub.toml` files strictly forbid `[daemon]`, `[policy]` tables, and `read_only_overrides` (`hub trust` rejects them and the daemon ignores them). Global `config.toml` server names always win name collisions; repo servers never shadow global servers.
 - **Cross-repo isolation:** Trusted repo servers are scoped per `cwd` inside the shared daemon with isolated pool keys and in-memory per-repo catalogs (never persisted to global `catalog.json`). `hub untrust [path]` removes the trust pin (including for already-deleted files) and reloads the daemon to evict running shared repo upstreams.
 
 ## Progress & Cancellation Forwarding
@@ -183,8 +199,8 @@ Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable 
 
 ### Safety, Coercion & Output Guardrails
 
-- **Strict tier separation & fail-safe classification:** Explicit `destructiveHint: true` always takes precedence over `readOnlyHint: true`. Cross-tier calls (e.g., calling a `write` tool via `call_read`) are rejected with the required caller name before contacting upstream.
-- **Hash-pinned `read_only_overrides`:** Unannotated tools default to `write` (or `destructive` with `strict_destructive = true`). You can pin audited tools as read-only using the exact 64-hex SHA-256 `definition_hash` emitted by `hub sync`. If an upstream mutates a tool definition (rug pull), both `hub sync` and call-time verification invalidate the override and fail safe.
+- **Strict tier separation & fail-safe destructive-verb escalation:** Explicit `destructiveHint: true` always takes precedence over `readOnlyHint: true`. Cross-tier calls (e.g., calling a `write` tool via `call_read`) are rejected with the required caller name before contacting upstream. For unannotated tools (`annotations` omitted or neither `readOnlyHint` nor `destructiveHint` set), any tool whose tokenized name contains a destructive verb (`delete`, `destroy`, `drop`, `remove`, `rm`, `purge`, `wipe`, `truncate`, `revoke`, `terminate`, `reset`, or `force`) automatically escalates to `destructive` even when `strict_destructive = false`, and is never suggested as a `read_only_overrides` candidate. Explicit annotations (`destructiveHint: false`, `readOnlyHint: true`) and matching SHA-256 `read_only_overrides` take precedence.
+- **Per-server `strict_destructive` & hash-pinned `read_only_overrides`:** Unannotated tools without destructive verbs default to `write` (or `destructive` when global `[policy].strict_destructive = true` or per-server `[policy.servers.<name>].strict_destructive = true`, with per-server settings overriding the global default). You can pin audited tools as read-only using the exact 64-hex SHA-256 `definition_hash` emitted by `hub sync`. If an upstream mutates a tool definition (rug pull), both `hub sync` and call-time verification invalidate the override and fail safe.
 - **Policy & unified MCP Elicitation:** Actions (`allow`, `ask`, `deny`) resolve in precedence order `[policy.tools]` > `[policy.servers.<name>]` > `[policy]` global defaults (`default_write = "allow"`, `default_destructive = "deny"`). For `"ask"`, `hub` issues an HMAC-signed, single-use, argument-bound confirmation prompt via MCP Elicitation across both `2025-11-25` and `2026-07-28` clients, and fails closed if the client lacks form-elicitation support (or on direct HTTP `POST /v1/tools/call`).
 - **Selective argument coercion:** Top-level parameters typed strictly as `object` or `array` (and not `string` or unions containing `string`) automatically unwrap stringified JSON payloads from LLMs without ever corrupting genuine string arguments.
 - **Multimodal-preserving output guardrails & `result_id` slicing:** Non-text MCP blocks (`image`, `audio`, resource links, embedded resources) pass through untouched. Oversized text/JSON outputs exceeding `max_output_bytes` are cached in an in-memory TTL LRU cache and replaced with a preview, a compact JSON `Shape:` skeleton, and a `result_id` hint for follow-up `call_read(result_id=..., select="<jq>")` or `call_read(result_id=..., offset=..., max_bytes=...)` inspection. `IsError: true` responses are head+tail capped to `max_error_bytes`.
@@ -192,6 +208,10 @@ Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable 
 ## Configuration (`~/.config/mcp-hub/config.toml`)
 
 ```toml
+# Optional loopback-only Streamable HTTP /mcp listener (omitted/empty = disabled)
+[daemon]
+listen = "127.0.0.1:8787"
+
 [policy]
 default_write = "allow"
 default_destructive = "deny"
@@ -203,6 +223,7 @@ result_cache_ttl = "10m"
 [policy.servers.k8s]
 default_write = "ask"
 default_destructive = "ask"
+strict_destructive = true
 
 [policy.tools]
 "k8s__delete_namespace" = "deny"
@@ -276,6 +297,24 @@ Point your MCP client (e.g., Claude Code, Cursor, or Codex) at `hub stdio --mode
 ```
 
 Pass `--profile <name>` in `args` to expose profile-specific servers for a particular workspace or workflow.
+
+Or, when the loopback Streamable HTTP listener is enabled (`hub daemon --listen 127.0.0.1:8787` or `[daemon] listen = "127.0.0.1:8787"`), point an HTTP-capable MCP client at `/mcp` with the bearer token from `$RUNTIME_DIR/http.token`:
+
+```json
+{
+  "mcpServers": {
+    "hub": {
+      "type": "http",
+      "url": "http://127.0.0.1:8787/mcp?mode=meta",
+      "headers": {
+        "Authorization": "Bearer <contents-of-$RUNTIME_DIR/http.token>"
+      }
+    }
+  }
+}
+```
+
+Append `&mode=passthrough`, `&profile=<name>`, or `&cwd=<path>` (or pass `X-Hub-Mode`, `X-Hub-Profile`, `X-Hub-Cwd` headers) to customize session mode, profile filtering, or repo-local `.mcp-hub.toml` resolution.
 
 ## TypeScript & Python SDKs
 

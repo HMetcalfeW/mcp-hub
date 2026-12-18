@@ -17,6 +17,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 // loginOpenBrowser overrides browser launching in unit tests; nil uses the OS default.
@@ -124,20 +125,18 @@ func resolveLoginClientSecret(clientID, rawSecretEnv string, streams appIO) (str
 	if rawSecretEnv == "" {
 		return "", exitOK, false
 	}
-	if key, _, hasEq := strings.Cut(rawSecretEnv, "="); hasEq {
-		// Omit the value after '=' so accidental plaintext secrets never reach stderr.
-		writef(streams.stderr, "error: --client-secret-env for %q must be a variable name only (no '=')\n", key)
+	if err := netutil.ValidateEnvVarName("--client-secret-env", rawSecretEnv); err != nil {
+		writef(streams.stderr, "error: %v\n", err)
 		return "", exitError, true
 	}
-	secretEnv := strings.TrimSpace(rawSecretEnv)
 	if clientID == "" {
 		writeString(streams.stderr, "error: --client-secret-env requires --client-id\n\n")
 		printLoginUsage(streams.stderr)
 		return "", exitUsage, true
 	}
-	val, ok := os.LookupEnv(secretEnv)
+	val, ok := os.LookupEnv(rawSecretEnv)
 	if !ok || strings.TrimSpace(val) == "" {
-		writef(streams.stderr, "error: environment variable %q is not set or empty\n", secretEnv)
+		writef(streams.stderr, "error: environment variable %q is not set or empty\n", rawSecretEnv)
 		return "", exitError, true
 	}
 	return val, exitOK, false

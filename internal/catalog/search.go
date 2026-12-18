@@ -375,7 +375,7 @@ func expandToolIDs(
 		}
 		seen[canonical] = struct{}{}
 
-		tier, defHash, _, _, err := ClassifyTool(te.Tool, policy.StrictDestructive, srvCfg.ReadOnlyOverrides)
+		tier, defHash, _, _, err := ClassifyTool(te.Tool, policy.EffectiveStrictDestructive(srvName), srvCfg.ReadOnlyOverrides)
 		if err != nil {
 			notFound = append(notFound, rawID)
 			continue
@@ -455,12 +455,13 @@ func buildSearchCorpus(
 		if status != StatusIndexed || entry == nil {
 			continue
 		}
+		strictDestructive := policy.EffectiveStrictDestructive(srvName)
 		serverTagTokens := tokenizeServerAndTags(srvName, srvCfg.Tags)
 		for _, te := range entry.Tools {
 			if te.Tool == nil {
 				continue
 			}
-			tier, _, _, _, err := ClassifyTool(te.Tool, policy.StrictDestructive, srvCfg.ReadOnlyOverrides)
+			tier, _, _, _, err := ClassifyTool(te.Tool, strictDestructive, srvCfg.ReadOnlyOverrides)
 			if err != nil {
 				continue
 			}

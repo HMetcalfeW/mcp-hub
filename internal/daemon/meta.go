@@ -66,15 +66,11 @@ type toolCallError struct {
 	msg    string
 }
 
-func (d *Daemon) runMetaSession(
-	sessionCtx context.Context,
-	conn net.Conn,
-	br *bufio.Reader,
+func (d *Daemon) buildMetaMCPServer(
+	sessionID string,
 	params passthroughParams,
-) {
-	sessionID := d.nextSessionID("meta")
-	defer d.releaseSessionUpstreams(sessionID)
-
+	getSessionID func() string,
+) *mcp.Server {
 	view := d.resolveEffectiveView(params.cwd)
 	cat := d.catalogForView(view)
 	manifest := catalog.FormatManifestWithUntrusted(cat, view.cfg, view.untrustedServers, params.profile)
@@ -84,6 +80,7 @@ func (d *Daemon) runMetaSession(
 		&mcp.ServerOptions{
 			Instructions: manifest,
 			Logger:       d.logger,
+			GetSessionID: getSessionID,
 			// Non-nil Tools with ListChanged: false hard-suppresses tools/list_changed
 			// notifications so client LLM prompt prefixes stay cache-stable.
 			Capabilities: &mcp.ServerCapabilities{
@@ -92,7 +89,21 @@ func (d *Daemon) runMetaSession(
 		},
 	)
 
+	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 	d.registerMetaTools(mcpServer, sessionID, params, manifest)
+	return mcpServer
+}
+
+func (d *Daemon) runMetaSession(
+	sessionCtx context.Context,
+	conn net.Conn,
+	br *bufio.Reader,
+	params passthroughParams,
+) {
+	sessionID := d.nextSessionID("meta")
+	defer d.releaseSessionUpstreams(sessionID)
+
+	mcpServer := d.buildMetaMCPServer(sessionID, params, nil)
 
 	d.logger.Info("starting meta MCP session",
 		"func", "daemon.runMetaSession",
@@ -626,8 +637,16 @@ func authRequiredMessageFromEntry(serverName string, srvCfg config.ServerConfig,
 	redactedURL := config.RedactURL(srvCfg.URL)
 	reason = redactServerErrorText(reason, srvCfg.URL)
 	hint := actionableAuthHint(serverName, srvCfg)
-	if reason != "" && strings.Contains(reason, hint) {
-		return reason
+	if reason != "" {
+		if strings.Contains(reason, hint) {
+			return reason
+		}
+		if strings.Contains(reason, auth.ErrAuthRequired.Error()) {
+			if strings.Contains(reason, "; ") {
+				return reason
+			}
+			return reason + "; " + hint
+		}
 	}
 	return auth.NewAuthRequiredError(serverName, redactedURL, hint, reason).Error()
 }
@@ -671,7 +690,7 @@ func (d *Daemon) classifyAndPrepareCall(
 ) (actualTier guard.Tier, cachedHash string, dec guard.Decision, coercedArgs json.RawMessage, callErr *toolCallError) {
 	actualTier, cachedHash, _, overrideStale, err := catalog.ClassifyTool(
 		rt.entry.Tool,
-		cfg.Policy.StrictDestructive,
+		cfg.Policy.EffectiveStrictDestructive(rt.srvName),
 		rt.srvCfg.ReadOnlyOverrides,
 	)
 	if err != nil {
@@ -781,7 +800,7 @@ func (d *Daemon) handleLiveToolDrift(
 	)
 	d.updateServerCatalogTools(view, rt.srvName, rt.srvCfg, liveTools)
 
-	liveTier, _, _, liveStale, err := catalog.ClassifyTool(liveTool, view.cfg.Policy.StrictDestructive, rt.srvCfg.ReadOnlyOverrides)
+	liveTier, _, _, liveStale, err := catalog.ClassifyTool(liveTool, view.cfg.Policy.EffectiveStrictDestructive(rt.srvName), rt.srvCfg.ReadOnlyOverrides)
 	if err != nil {
 		return nil, "", nil, &toolCallError{
 			status: http.StatusInternalServerError,
@@ -920,7 +939,7 @@ func (d *Daemon) handleInvalidParamsRefresh(
 		))
 	}
 
-	tier, _, _, _, err := catalog.ClassifyTool(liveTool, policy.StrictDestructive, srvCfg.ReadOnlyOverrides)
+	tier, _, _, _, err := catalog.ClassifyTool(liveTool, policy.EffectiveStrictDestructive(srvName), srvCfg.ReadOnlyOverrides)
 	if err != nil {
 		tier = guard.TierWrite
 	}
@@ -993,6 +1012,26 @@ func (d *Daemon) acquireUpstream(
 	return u, nil
 }
 
+type activeRepoSpec struct {
+	repo        *config.RepoConfig
+	repoTrusted bool
+	srvCfg      config.ServerConfig
+	active      bool
+	spec        pool.UpstreamSpec
+}
+
+func (d *Daemon) loadActiveTrustedRepoSpec(repoPath, srvName, poolKey string) activeRepoSpec {
+	repo, trusted := d.loadTrustedRepo(repoPath)
+	srvCfg, active := d.activeTrustedRepoServer(repo, srvName)
+	return activeRepoSpec{
+		repo:        repo,
+		repoTrusted: trusted,
+		srvCfg:      srvCfg,
+		active:      active,
+		spec:        serverConfigToSpec(poolKey, srvCfg),
+	}
+}
+
 func (d *Daemon) discardUntrustedUpstream(
 	view effectiveView,
 	srvName string,
@@ -1001,14 +1040,29 @@ func (d *Daemon) discardUntrustedUpstream(
 	spec pool.UpstreamSpec,
 	u *pool.Upstream,
 ) {
-	trustedRepo, repoStillTrusted := d.loadTrustedRepo(view.repoPath)
-	activeSrv, stillActive := d.activeTrustedRepoServer(trustedRepo, srvName)
-	if stillActive && spec.Equal(serverConfigToSpec(poolKey, activeSrv)) {
+	cur := d.loadActiveTrustedRepoSpec(view.repoPath, srvName, poolKey)
+	if cur.active && spec.Equal(cur.spec) {
 		// Server srvName is still actively trusted under the same upstream spec
-		// (for example after re-trusting an unrelated .mcp-hub.toml edit). Keep
-		// live shared/session upstreams, tracking, and catalog entries intact.
-		d.updateTrackedRepoServer(poolKey, activeSrv, serverConfigToSpec(poolKey, activeSrv))
-		return
+		// (for example after a transient untrust->re-trust or unrelated edit).
+		if spec.Normalized().Scope == config.ScopeShared {
+			// Register tracking even if discard ran before trackRepoServer so a
+			// subsequent `hub untrust` + reload still evicts the live shared upstream.
+			d.trackRepoServer(poolKey, view.repoPath, srvName, cur.srvCfg, cur.spec)
+			// Re-verify after tracking so a concurrent `hub untrust` + reload that raced
+			// ahead of tracking cannot leave an untrusted shared upstream live.
+			cur = d.loadActiveTrustedRepoSpec(view.repoPath, srvName, poolKey)
+			if cur.active && spec.Equal(cur.spec) {
+				return
+			}
+		} else {
+			// ScopeSession callers receive errRepoUntrusted and will never use or untrack u;
+			// close u cleanly while preserving other sessions' live upstreams and tracking.
+			if u != nil {
+				_ = u.Close()
+			}
+			d.updateTrackedRepoServer(poolKey, cur.srvCfg, cur.spec)
+			return
+		}
 	}
 
 	teardownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -1018,7 +1072,7 @@ func (d *Daemon) discardUntrustedUpstream(
 		_ = d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec)
 	} else {
 		var detached []repoSessionEntry
-		if repoStillTrusted {
+		if cur.repoTrusted {
 			detached = d.detachRepoSessionUpstreamsIfSpec(view.repoPath, poolKey, spec)
 		} else {
 			detached = d.detachRepoSessionUpstreams(view.repoPath, poolKey)
@@ -1032,7 +1086,7 @@ func (d *Daemon) discardUntrustedUpstream(
 	}
 
 	untracked := d.untrackRepoServerIfSpec(poolKey, spec)
-	if !repoStillTrusted {
+	if !cur.repoTrusted {
 		d.evictOAuthHandlers(poolKey, "")
 		d.clearServerError(poolKey)
 		d.deleteRepoCatalog(view.repoPath)
@@ -1040,10 +1094,10 @@ func (d *Daemon) discardUntrustedUpstream(
 	}
 	if untracked {
 		d.clearServerError(poolKey)
-		d.restoreRepoTrackingIfLive(trustedRepo, srvName, poolKey)
+		d.restoreRepoTrackingIfLive(cur.repo, srvName, poolKey)
 	}
 	staleHash := catalog.StaticConfigHash(srvCfg)
-	if !stillActive || catalog.StaticConfigHash(activeSrv) != staleHash {
+	if !cur.active || catalog.StaticConfigHash(cur.srvCfg) != staleHash {
 		d.deleteRepoCatalogServerIfHash(view.repoPath, srvName, staleHash)
 	}
 }

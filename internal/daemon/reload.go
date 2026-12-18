@@ -52,6 +52,13 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 	oldCfg := d.cfg
 	d.cfg = newCfg
 	d.cfgMu.Unlock()
+	if oldCfg != nil && strings.TrimSpace(newCfg.Daemon.Listen) != strings.TrimSpace(oldCfg.Daemon.Listen) {
+		d.logger.Info("daemon.listen changed in config.toml; restart daemon to apply listener change",
+			"func", "daemon.handleReload",
+			"old_listen", strings.TrimSpace(oldCfg.Daemon.Listen),
+			"new_listen", strings.TrimSpace(newCfg.Daemon.Listen),
+		)
+	}
 	d.pruneServerErrors(oldCfg, newCfg)
 	d.resultCache.SetTTL(newCfg.Policy.ResultCacheTTLDuration())
 	d.reloadCatalogFromDisk(newCfg)

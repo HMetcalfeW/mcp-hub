@@ -116,7 +116,7 @@ func (o *httpStatusObserver) authHint() string {
 	case AuthOAuth:
 		return "run `hub login " + o.server + "`"
 	default:
-		return "configure authentication or run `hub login " + o.server + "`"
+		return fmt.Sprintf("configure auth = \"bearer\" or \"oauth\" for server %q in config.toml", o.server)
 	}
 }
 

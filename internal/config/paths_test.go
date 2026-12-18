@@ -173,6 +173,7 @@ func TestRuntimeChildPaths(t *testing.T) {
 	assert.Equal(t, filepath.Join(dir, "api.sock"), SocketPath(dir))
 	assert.Equal(t, filepath.Join(dir, "hubd.lock"), LockPath(dir))
 	assert.Equal(t, filepath.Join(dir, "hubd.log"), LogPath(dir))
+	assert.Equal(t, filepath.Join(dir, "http.token"), HTTPTokenPath(dir))
 }
 
 func TestCacheDir(t *testing.T) {

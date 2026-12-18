@@ -297,6 +297,7 @@ func TestMockOAuthLifecycle(t *testing.T) {
 	srv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
 	c, noRedir := srv.Server.Client(), noRedirectClient(srv)
 	assert.Nil(t, srv.LastAuthParams())
+	assert.Nil(t, srv.LastRefreshParams())
 	for path, want := range map[string]string{
 		"/.well-known/oauth-protected-resource/mcp": `"resource":"` + srv.Endpoint() + `"`,
 		"/.well-known/oauth-protected-resource":     `"resource":"` + srv.Server.URL + `"`,
@@ -346,44 +347,99 @@ func TestMockOAuthLifecycle(t *testing.T) {
 	mcpCode, _, _ := doReq(t, c, http.MethodPost, srv.Endpoint(), "{}", "application/json", "Bearer seeded-tok")
 	assert.NotEqual(t, http.StatusUnauthorized, mcpCode)
 
-	refCode, _, _ := doReq(t, c, http.MethodPost, srv.Server.URL+"/token", "grant_type=refresh_token&refresh_token="+refresh1, formCT, "")
+	for _, tc := range []struct {
+		name string
+		form url.Values
+	}{
+		{
+			name: "missing resource",
+			form: url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh1}},
+		},
+		{
+			name: "mismatched resource",
+			form: url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh1}, "resource": {"https://other.example/mcp"}},
+		},
+	} {
+		t.Run("refresh/"+tc.name, func(t *testing.T) {
+			st, _, data := doReq(t, c, http.MethodPost, srv.Server.URL+"/token", tc.form.Encode(), formCT, "")
+			assert.Equal(t, http.StatusBadRequest, st)
+			assert.Contains(t, string(data), `"invalid_target"`)
+			assert.Zero(t, srv.RefreshCalls.Load())
+			assert.Equal(t, tc.form.Get("resource"), srv.LastRefreshParams().Get("resource"))
+			gotAcc, gotRef := srv.Tokens()
+			assert.Equal(t, "seeded-tok", gotAcc)
+			assert.Equal(t, refresh1, gotRef)
+		})
+	}
+
+	refForm := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh1},
+		"resource":      {srv.Endpoint()},
+	}
+	refCode, _, _ := doReq(t, c, http.MethodPost, srv.Server.URL+"/token", refForm.Encode(), formCT, "")
 	require.Equal(t, http.StatusOK, refCode)
 	access2, refresh2 := srv.Tokens()
 	assert.NotEqual(t, "seeded-tok", access2)
 	assert.NotEqual(t, refresh1, refresh2)
 	assert.Equal(t, int32(1), srv.RefreshCalls.Load())
+	refParams := srv.LastRefreshParams()
+	assert.Equal(t, srv.Endpoint(), refParams.Get("resource"))
+	assert.Equal(t, refresh1, refParams.Get("refresh_token"))
+	refParams.Set("resource", "mutated")
+	assert.Equal(t, srv.Endpoint(), srv.LastRefreshParams().Get("resource"))
+
 	for _, tc := range []struct {
-		body   string
-		revoke bool
+		name    string
+		body    string
+		revoke  bool
+		wantSub string
 	}{
-		{exBody, false},
-		{"grant_type=refresh_token&refresh_token=wrong", false},
-		{"grant_type=refresh_token&refresh_token=" + refresh2, true},
-		{"grant_type=client_credentials", false},
-		{"%zz", false},
+		{"replayed code", exBody, false, `"invalid_grant"`},
+		{"unknown refresh token", "grant_type=refresh_token&refresh_token=wrong", false, `"invalid_grant"`},
+		{"revoked refresh token", url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh2}, "resource": {srv.Endpoint()}}.Encode(), true, `"invalid_grant"`},
+		{"unsupported grant", "grant_type=client_credentials", false, `"unsupported_grant_type"`},
+		{"malformed form", "%zz", false, ""},
 	} {
-		srv.RevokeRefresh.Store(tc.revoke)
-		st, _, _ := doReq(t, c, http.MethodPost, srv.Server.URL+"/token", tc.body, formCT, "")
-		assert.Equal(t, http.StatusBadRequest, st)
+		t.Run("token_error/"+tc.name, func(t *testing.T) {
+			srv.RevokeRefresh.Store(tc.revoke)
+			st, _, data := doReq(t, c, http.MethodPost, srv.Server.URL+"/token", tc.body, formCT, "")
+			assert.Equal(t, http.StatusBadRequest, st)
+			assert.Contains(t, string(data), tc.wantSub)
+		})
 	}
+
+	t.Run("refresh/unbound resource via SetTokens", func(t *testing.T) {
+		t.Parallel()
+		unbound := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: "oauth"})
+		unbound.SetTokens("seeded-access", "seeded-refresh")
+		body := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"seeded-refresh"}}.Encode()
+		st, _, _ := doReq(t, unbound.Server.Client(), http.MethodPost, unbound.Server.URL+"/token", body, formCT, "")
+		require.Equal(t, http.StatusOK, st)
+		assert.Equal(t, int32(1), unbound.RefreshCalls.Load())
+		assert.Equal(t, "seeded-refresh", unbound.LastRefreshParams().Get("refresh_token"))
+		assert.Empty(t, unbound.LastRefreshParams().Get("resource"))
+	})
 }
 
 func TestMockOAuthFaultsAndErrors(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, wantLoc, notLoc string
-		cfg                   testutil.MockOAuthMCPConfig
-		wantCode              int
+		name, query, wantLoc, notLoc string
+		cfg                          testutil.MockOAuthMCPConfig
+		wantCode                     int
 	}{
-		{"HangAuthorize", "", "", testutil.MockOAuthMCPConfig{HangAuthorize: true}, http.StatusOK},
-		{"CallbackError", "error=access_denied&error_description=user+declined", "", testutil.MockOAuthMCPConfig{CallbackError: "access_denied", CallbackErrorDesc: "user declined"}, http.StatusFound},
-		{"TamperState", "state=tampered-state", "", testutil.MockOAuthMCPConfig{TamperState: true}, http.StatusFound},
-		{"OmitCode", "state=orig", "code=", testutil.MockOAuthMCPConfig{OmitCode: true}, http.StatusFound},
+		{"HangAuthorize", "redirect_uri=http://127.0.0.1/cb&state=orig", "", "", testutil.MockOAuthMCPConfig{HangAuthorize: true}, http.StatusOK},
+		{"CallbackError", "redirect_uri=http://127.0.0.1/cb&state=orig", "error=access_denied&error_description=user+declined&state=orig", "", testutil.MockOAuthMCPConfig{CallbackError: "access_denied", CallbackErrorDesc: "user declined"}, http.StatusFound},
+		{"CallbackError/TamperState", "redirect_uri=http://127.0.0.1/cb&state=orig", "error=access_denied&error_description=user+declined&state=tampered-state", "", testutil.MockOAuthMCPConfig{CallbackError: "access_denied", CallbackErrorDesc: "user declined", TamperState: true}, http.StatusFound},
+		{"CallbackError/NoState", "redirect_uri=http://127.0.0.1/cb", "error=access_denied", "state=", testutil.MockOAuthMCPConfig{CallbackError: "access_denied"}, http.StatusFound},
+		{"TamperState", "redirect_uri=http://127.0.0.1/cb&state=orig", "state=tampered-state", "", testutil.MockOAuthMCPConfig{TamperState: true}, http.StatusFound},
+		{"OmitCode", "redirect_uri=http://127.0.0.1/cb&state=orig", "state=orig", "code=", testutil.MockOAuthMCPConfig{OmitCode: true}, http.StatusFound},
 	} {
 		t.Run("authorize/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			srv := testutil.NewMockOAuthMCPServer(t, tc.cfg)
-			code, hdr, _ := doReq(t, noRedirectClient(srv), http.MethodGet, srv.Server.URL+"/authorize?redirect_uri=http://127.0.0.1/cb&state=orig", "", "", "")
+			code, hdr, _ := doReq(t, noRedirectClient(srv), http.MethodGet, srv.Server.URL+"/authorize?"+tc.query, "", "", "")
 			assert.Equal(t, tc.wantCode, code)
 			assert.Contains(t, hdr.Get("Location"), tc.wantLoc)
 			if tc.notLoc != "" {

@@ -145,6 +145,34 @@ func newMockCatalogMCPServer(mode string) (*mcp.Server, bool) {
 			InputSchema: &jsonschema.Schema{Type: "object"},
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, noopHandler)
+	case "unannotated_verbs":
+		server.AddTool(&mcp.Tool{
+			Name:        "get_item",
+			Description: "Unannotated read-like tool",
+			InputSchema: &jsonschema.Schema{Type: "object"},
+		}, noopHandler)
+		server.AddTool(&mcp.Tool{
+			Name:        "delete_item",
+			Description: "Unannotated destructive-verb tool",
+			InputSchema: &jsonschema.Schema{Type: "object"},
+		}, noopHandler)
+		server.AddTool(&mcp.Tool{
+			Name:        "get_and_purge",
+			Description: "Unannotated mixed read and destructive-verb tool",
+			InputSchema: &jsonschema.Schema{Type: "object"},
+		}, noopHandler)
+		server.AddTool(&mcp.Tool{
+			Name:        "safe_delete_preview",
+			Description: "Explicitly non-destructive tool with delete in name",
+			InputSchema: &jsonschema.Schema{Type: "object"},
+			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false)},
+		}, noopHandler)
+		server.AddTool(&mcp.Tool{
+			Name:        "read_status",
+			Description: "Annotated read-only tool",
+			InputSchema: &jsonschema.Schema{Type: "object"},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, noopHandler)
 	default:
 		return nil, false
 	}
@@ -304,6 +332,71 @@ func TestSyncServer(t *testing.T) {
 		entry3, report3 := SyncServer(cancelCtx, "canceled", srvCfg, config.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, "error", report3.Status)
 		assert.NotEmpty(t, entry3.LastError)
+	})
+
+	t.Run("respects per-server strict_destructive and destructive-verb escalation", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			serverName string
+			policy     config.PolicyConfig
+			wantTiers  TierCounts
+		}{
+			{
+				name:       "global false escalates only destructive-verb unannotated tools",
+				serverName: "svc",
+				policy:     config.DefaultPolicy(),
+				wantTiers:  TierCounts{Read: 1, Write: 2, Destructive: 2},
+			},
+			{
+				name:       "per-server true overrides global false",
+				serverName: "svc",
+				policy: config.PolicyConfig{
+					StrictDestructive: false,
+					Servers: map[string]config.ServerPolicy{
+						"svc": {StrictDestructive: new(true)},
+					},
+				},
+				wantTiers: TierCounts{Read: 1, Write: 1, Destructive: 3},
+			},
+			{
+				name:       "per-server false overrides global true while preserving destructive-verb escalation",
+				serverName: "svc",
+				policy: config.PolicyConfig{
+					StrictDestructive: true,
+					Servers: map[string]config.ServerPolicy{
+						"svc": {StrictDestructive: new(false)},
+					},
+				},
+				wantTiers: TierCounts{Read: 1, Write: 2, Destructive: 2},
+			},
+			{
+				name:       "unlisted server inherits global true",
+				serverName: "other",
+				policy: config.PolicyConfig{
+					StrictDestructive: true,
+					Servers: map[string]config.ServerPolicy{
+						"svc": {StrictDestructive: new(false)},
+					},
+				},
+				wantTiers: TierCounts{Read: 1, Write: 1, Destructive: 3},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pidFile := filepath.Join(t.TempDir(), "verbs.pid")
+				srvCfg := mockServerConfig(t, config.ScopeShared, "unannotated_verbs", pidFile)
+
+				_, report := SyncServer(ctx, tc.serverName, srvCfg, tc.policy, nil, t.TempDir(), fastPoolOpts())
+				require.Equal(t, SyncStatusOK, report.Status)
+				assert.Equal(t, 5, report.ToolCount)
+				assert.Equal(t, tc.wantTiers, report.Tiers)
+				// Only get_item is a read-only candidate; get_and_purge must never be suggested.
+				require.Len(t, report.CandidateOverrides, 1)
+				assert.Equal(t, CanonicalToolID(tc.serverName, "get_item"), report.CandidateOverrides[0].ToolID)
+				assertPIDExited(t, pidFile)
+			})
+		}
 	})
 }
 

@@ -241,17 +241,7 @@ func validateLoginOptions(opts LoginOptions) (server, clientID string, err error
 }
 
 func cloneLoginHTTPClient(base *http.Client) *http.Client {
-	if base == nil {
-		return &http.Client{Timeout: defaultLoginHTTPTimeout}
-	}
-	cp := *base
-	if t, ok := base.Transport.(*http.Transport); ok && t != nil {
-		cp.Transport = t.Clone()
-	}
-	if cp.Timeout <= 0 {
-		cp.Timeout = defaultLoginHTTPTimeout
-	}
-	return &cp
+	return cloneIsolatedHTTPClient(base, defaultLoginHTTPTimeout, false)
 }
 
 type loginState struct {
@@ -423,7 +413,9 @@ func probeSSELogin(
 
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		if err := acHandler.Authorize(ctx, req, resp); err != nil {
+		err := acHandler.Authorize(ctx, req, resp)
+		netutil.DrainAndClose(resp.Body, 0)
+		if err != nil {
 			return nil, redactErrorURLs(err, opts.endpoint)
 		}
 	case http.StatusForbidden:
@@ -431,7 +423,9 @@ func probeSSELogin(
 			netutil.DrainAndClose(resp.Body, 0)
 			return nil, fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, opts.displayServer)
 		}
-		if err := acHandler.Authorize(ctx, req, resp); err != nil {
+		err := acHandler.Authorize(ctx, req, resp)
+		netutil.DrainAndClose(resp.Body, 0)
+		if err != nil {
 			return nil, redactErrorURLs(err, opts.endpoint)
 		}
 	case http.StatusOK:

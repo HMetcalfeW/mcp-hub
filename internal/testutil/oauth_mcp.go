@@ -80,7 +80,9 @@ type MockOAuthMCPServer struct {
 	mu                 sync.Mutex
 	activeAccessToken  string
 	activeRefreshToken string
+	activeResource     string
 	lastAuthParams     url.Values
+	lastRefreshParams  url.Values
 	issuedCodes        map[string]issuedAuthCode
 }
 
@@ -140,6 +142,14 @@ func (m *MockOAuthMCPServer) LastAuthParams() url.Values {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return cloneURLValues(m.lastAuthParams)
+}
+
+// LastRefreshParams returns a cloned copy of the form parameters from the last
+// grant_type=refresh_token /token call.
+func (m *MockOAuthMCPServer) LastRefreshParams() url.Values {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return cloneURLValues(m.lastRefreshParams)
 }
 
 // SimulateBrowser returns an auth.LoginOptions.OpenBrowser callback that visits
@@ -551,11 +561,19 @@ func (m *MockOAuthMCPServer) handleAuthorize(w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	state := q.Get("state")
+	if m.cfg.TamperState {
+		state = "tampered-state"
+	}
 	outQ := u.Query()
 	if m.cfg.CallbackError != "" {
 		outQ.Set("error", m.cfg.CallbackError)
 		if m.cfg.CallbackErrorDesc != "" {
 			outQ.Set("error_description", m.cfg.CallbackErrorDesc)
+		}
+		if state != "" {
+			// Echo state on error redirects per RFC 6749 §4.1.2.1.
+			outQ.Set("state", state)
 		}
 		u.RawQuery = outQ.Encode()
 		//nolint:gosec // G710: mock OAuth authorization endpoint redirects to caller-supplied redirect_uri
@@ -563,10 +581,6 @@ func (m *MockOAuthMCPServer) handleAuthorize(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	state := q.Get("state")
-	if m.cfg.TamperState {
-		state = "tampered-state"
-	}
 	outQ.Set("state", state)
 	outQ.Set("iss", m.Server.URL)
 
@@ -640,7 +654,11 @@ func (m *MockOAuthMCPServer) handleAuthCodeExchange(w http.ResponseWriter, r *ht
 	seq := strconv.FormatInt(int64(m.tokenSeq.Add(1)), 10)
 	accessTok := "access-secret-tok-" + seq
 	refreshTok := "refresh-secret-tok-" + seq
-	m.SetTokens(accessTok, refreshTok)
+	m.mu.Lock()
+	m.activeAccessToken = accessTok
+	m.activeRefreshToken = refreshTok
+	m.activeResource = issued.resource
+	m.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -653,14 +671,22 @@ func (m *MockOAuthMCPServer) handleAuthCodeExchange(w http.ResponseWriter, r *ht
 }
 
 func (m *MockOAuthMCPServer) handleRefreshExchange(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	m.lastRefreshParams = cloneURLValues(r.Form)
+	wantRefresh := m.activeRefreshToken
+	wantResource := m.activeResource
+	m.mu.Unlock()
+
 	if m.RevokeRefresh.Load() {
 		writeOAuthError(w, "invalid_grant", "refresh token revoked")
 		return
 	}
-
-	_, wantRefresh := m.Tokens()
 	if wantRefresh == "" || r.Form.Get("refresh_token") != wantRefresh {
 		writeOAuthError(w, "invalid_grant", "unknown refresh token")
+		return
+	}
+	if wantResource != "" && r.Form.Get("resource") != wantResource {
+		writeOAuthError(w, "invalid_target", "resource mismatch")
 		return
 	}
 
