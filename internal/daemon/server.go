@@ -86,6 +86,7 @@ type Daemon struct {
 	poolOpts           pool.Options
 	pool               *pool.Pool
 	subHub             *subscriptionHub
+	bridges            *sessionBridgeManager
 	bridgePageSize     int
 	resultCache        *guard.ResultCache
 	confirmer          *guard.Confirmer
@@ -211,6 +212,7 @@ func New(opts Options) (*Daemon, error) {
 		d.poolOpts.OAuthHandlerFactory = d.oauthHandlerForSpec
 	}
 	d.subHub = newSubscriptionHub(d)
+	d.bridges = newSessionBridgeManager(d)
 	livePoolOpts := d.poolOpts
 	livePoolOpts.Events = d.upstreamEventCallbacks(d.poolOpts.Events)
 	// Keep d.poolOpts.Events nil so cold sync never opens background subscriptions/listen streams.
@@ -555,8 +557,10 @@ func (d *Daemon) logDaemonListening(sockPath string) {
 func (d *Daemon) abortStartup() {
 	d.sessionCancel()
 	d.markSyncShuttingDown()
+	bridges := d.bridges.beginCloseAll()
 	d.subHub.close()
 	_ = d.pool.Close(context.Background())
+	waitClosedBridges(bridges)
 	d.closeAllOAuthHandlers()
 	d.cleanupHTTPToken()
 }
@@ -752,6 +756,7 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 		)
 	}
 	d.syncWG.Wait()
+	bridges := d.bridges.beginCloseAll()
 	d.subHub.close()
 
 	poolCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -762,6 +767,7 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 			"error", err,
 		)
 	}
+	waitClosedBridges(bridges)
 	d.closeAllOAuthHandlers()
 
 	if err := removeStaleSocket(sockPath); err != nil {

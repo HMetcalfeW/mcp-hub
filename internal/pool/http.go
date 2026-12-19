@@ -234,6 +234,7 @@ type idleConnectionCloser interface {
 var _ idleConnectionCloser = (*auth.DaemonOAuthHandler)(nil)
 
 type httpConnectResult struct {
+	client    *mcp.Client
 	session   *mcp.ClientSession
 	observer  *httpStatusObserver
 	closeIdle func()
@@ -242,8 +243,10 @@ type httpConnectResult struct {
 func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts resolvedOptions) (*Upstream, error) {
 	tracker := newProgressTracker(spec.Name, opts.logger)
 	events := newEventDispatcher(spec.Name, sessionID, opts.events, opts.logger)
-	res, err := connectHTTPSession(ctx, spec, opts, tracker, events)
+	bridgeDisp := newBridgeDispatcher(spec.Name, opts.bridge, opts.logger)
+	res, err := connectHTTPSession(ctx, spec, opts, tracker, events, bridgeDisp)
 	if err != nil {
+		bridgeDisp.close()
 		events.close()
 		return nil, err
 	}
@@ -252,6 +255,7 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 	snap, stage, err := introspectUpstream(ctx, res.session, spec.Name, opts.listToolsTimeout, opts.logger)
 	if err != nil {
 		_ = res.session.Close()
+		bridgeDisp.close()
 		events.close()
 		if res.closeIdle != nil {
 			res.closeIdle()
@@ -267,6 +271,7 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 
 	u := &Upstream{
 		spec:              spec,
+		client:            res.client,
 		session:           res.session,
 		pgid:              0,
 		terminateDuration: opts.terminateDuration,
@@ -276,6 +281,7 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 		httpCloseIdle:     res.closeIdle,
 		progress:          tracker,
 		events:            events,
+		bridgeDispatch:    bridgeDisp,
 		capabilities:      snap.capabilities,
 		sem:               make(chan struct{}, spec.MaxInflight),
 		tools:             snap.tools,
@@ -294,6 +300,7 @@ func connectHTTPSession(
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
+	bridgeDisp *bridgeDispatcher,
 ) (*httpConnectResult, error) {
 	connectCtx, cancelConnect := context.WithTimeout(ctx, opts.connectTimeout)
 	defer cancelConnect()
@@ -307,7 +314,7 @@ func connectHTTPSession(
 		}
 	}()
 
-	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, rawOAuth)
+	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth)
 	if err == nil {
 		res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
 		succeeded = true
@@ -322,7 +329,7 @@ func connectHTTPSession(
 		"server", spec.Name,
 		"error", err,
 	)
-	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, events, rawOAuth)
+	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -352,6 +359,7 @@ func connectStreamableHTTP(
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
+	bridgeDisp *bridgeDispatcher,
 	rawOAuth mcpauth.OAuthHandler,
 ) (*httpConnectResult, *httpStatusObserver, error) {
 	probeCtx, cancelProbe := context.WithCancel(connectCtx)
@@ -392,7 +400,7 @@ func connectStreamableHTTP(
 		MaxRetries:   streamableMaxRetries,
 	}
 
-	client := newMCPClient(opts, tracker, events)
+	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	session, err := client.Connect(probeCtx, transport, nil)
 	if err != nil {
 		if baseCloseIdle != nil {
@@ -401,6 +409,7 @@ func connectStreamableHTTP(
 		return nil, observer, err
 	}
 	return &httpConnectResult{
+		client:    client,
 		session:   session,
 		observer:  observer,
 		closeIdle: baseCloseIdle,
@@ -413,6 +422,7 @@ func connectLegacySSE(
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
+	bridgeDisp *bridgeDispatcher,
 	rawOAuth mcpauth.OAuthHandler,
 ) (*httpConnectResult, error) {
 	sseCtx, cancelSSE := context.WithCancel(connectCtx)
@@ -450,7 +460,7 @@ func connectLegacySSE(
 		HTTPClient: newStreamingHTTPClient(opts.httpClient, obsRT),
 	}
 
-	client := newMCPClient(opts, tracker, events)
+	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	session, err := client.Connect(sseCtx, transport, &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
 	})
@@ -464,6 +474,7 @@ func connectLegacySSE(
 		return nil, fmt.Errorf("connect HTTP upstream %s (SSE fallback): %w", spec.Name, err)
 	}
 	return &httpConnectResult{
+		client:    client,
 		session:   session,
 		observer:  sseObserver,
 		closeIdle: baseCloseIdle,

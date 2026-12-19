@@ -41,6 +41,7 @@ const (
 	e2eMockFlag        = "--e2e-mock-mcp"
 	e2eVersion         = "e2e-1.0.0"
 	e2eLegacyProto     = "2025-11-25"
+	e2eModernProto     = "2026-07-28"
 	e2eAllowedEnvName  = "TEST_HUB_VAR"
 	e2eUnlistedEnvName = "UNLISTED_SECRET"
 )
@@ -74,6 +75,8 @@ func runE2EMockMCP(mode string, extra []string) int {
 		return runM5MockServer(extra)
 	case "m6a":
 		return runM6AMockServer(extra)
+	case "m6b":
+		return runM6BMockServer(extra)
 	case "slow-init":
 		return runSlowInitMockServer(extra)
 	case "multiline-err":
@@ -1467,6 +1470,14 @@ func TestE2E(t *testing.T) {
 
 	t.Run("Milestone 6A: resources, templates, subscriptions, prompts, completions, and isolation over loopback HTTP", func(t *testing.T) {
 		runE2EM6ALoopbackHTTP(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 6B: roots, sampling, elicitation, logging, and security over hub stdio", func(t *testing.T) {
+		runE2EM6BStdio(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 6B: roots, sampling, elicitation, logging, and shared isolation over loopback HTTP", func(t *testing.T) {
+		runE2EM6BLoopbackHTTP(t, hubBin, mockBin)
 	})
 }
 
@@ -4170,4 +4181,1636 @@ func callM6ATool(
 	})
 	require.NoError(t, err)
 	return res
+}
+
+type e2eLockedWriteCloser struct {
+	mu sync.Mutex
+	w  io.WriteCloser
+}
+
+func (l *e2eLockedWriteCloser) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func (l *e2eLockedWriteCloser) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Close()
+}
+
+type m6bMockFlags struct {
+	tag     string
+	pidFile string
+	legacy  bool
+}
+
+type m6bCapsPayload struct {
+	PID                int    `json:"pid"`
+	Tag                string `json:"tag"`
+	ProtocolVersion    string `json:"protocol_version"`
+	HasRootsV2         bool   `json:"has_roots_v2"`
+	RootsListChanged   bool   `json:"roots_list_changed"`
+	HasSampling        bool   `json:"has_sampling"`
+	HasSamplingTools   bool   `json:"has_sampling_tools"`
+	HasElicitation     bool   `json:"has_elicitation"`
+	HasElicitationForm bool   `json:"has_elicitation_form"`
+	HasElicitationURL  bool   `json:"has_elicitation_url"`
+	RootsChangedCount  int32  `json:"roots_changed_count"`
+	LastSetLevel       string `json:"last_set_level"`
+	MetaLogLevel       string `json:"meta_log_level"`
+}
+
+type m6bRootItem struct {
+	URI  string `json:"uri"`
+	Name string `json:"name"`
+}
+
+type m6bRootsPayload struct {
+	Roots []m6bRootItem `json:"roots"`
+}
+
+type m6bSamplingPayload struct {
+	Model        string   `json:"model"`
+	StopReason   string   `json:"stop_reason"`
+	Texts        []string `json:"texts"`
+	ToolUseNames []string `json:"tool_use_names"`
+}
+
+type m6bElicitPayload struct {
+	Action  string         `json:"action"`
+	Content map[string]any `json:"content"`
+}
+
+func parseM6BMockFlags(extra []string) m6bMockFlags {
+	flags := m6bMockFlags{tag: "m6b"}
+	for i := 0; i < len(extra); i++ {
+		switch extra[i] {
+		case "--legacy":
+			flags.legacy = true
+		case "--tag":
+			if i+1 < len(extra) {
+				flags.tag = extra[i+1]
+				i++
+			}
+		case "--pid-file":
+			if i+1 < len(extra) {
+				flags.pidFile = extra[i+1]
+				i++
+			}
+		}
+	}
+	return flags
+}
+
+func m6bJSONResult(v any) (*mcp.CallToolResult, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+	}, nil
+}
+
+func runM6BMockServer(extra []string) int {
+	flags := parseM6BMockFlags(extra)
+	appendFileLine(flags.pidFile, strconv.Itoa(os.Getpid()))
+
+	wireOut := &e2eLockedWriteCloser{w: os.Stdout}
+	srv := newM6BMockServer(flags, wireOut)
+	transport := &mcp.IOTransport{
+		Reader: os.Stdin,
+		Writer: wireOut,
+	}
+	if err := srv.Run(context.Background(), transport); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func newM6BMockServer(flags m6bMockFlags, wireOut io.Writer) *mcp.Server {
+	var (
+		rootsChangedCount atomic.Int32
+		levelMu           sync.Mutex
+		lastSetLevel      string
+	)
+	opts := &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{
+			Tools: &mcp.ToolCapabilities{},
+			//nolint:staticcheck // SA1019: mock server advertises MCP logging capability during SEP-2577 deprecation window
+			Logging: &mcp.LoggingCapabilities{},
+		},
+		//nolint:staticcheck // SA1019: mock server observes roots/list_changed notifications during SEP-2577 deprecation window
+		RootsListChangedHandler: func(context.Context, *mcp.RootsListChangedRequest) {
+			rootsChangedCount.Add(1)
+		},
+	}
+	if flags.legacy {
+		opts.SupportedProtocolVersions = []string{e2eLegacyProto}
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "e2e-m6b-" + flags.tag, Version: "1.0.0"}, opts)
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "logging/setLevel" && mcp.HasParams(req) {
+				//nolint:staticcheck // SA1019: mock server records logging/setLevel calls during SEP-2577 deprecation window
+				if p, ok := req.GetParams().(*mcp.SetLoggingLevelParams); ok && p != nil {
+					levelMu.Lock()
+					lastSetLevel = string(p.Level)
+					levelMu.Unlock()
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+
+	registerM6BMockInspectAndRootsTools(srv, flags, &rootsChangedCount, &levelMu, &lastSetLevel)
+	registerM6BMockSamplingTool(srv)
+	registerM6BMockElicitTools(srv)
+	registerM6BMockLogsTool(srv, wireOut)
+	return srv
+}
+
+func registerM6BMockInspectAndRootsTools(
+	srv *mcp.Server,
+	flags m6bMockFlags,
+	rootsChangedCount *atomic.Int32,
+	levelMu *sync.Mutex,
+	lastSetLevel *string,
+) {
+	readAnn := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false)}
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "inspect_caps",
+		Description: "Inspect negotiated client capabilities, PID, roots count, and logging state.",
+		InputSchema: map[string]any{"type": "object"},
+		Annotations: readAnn,
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		levelMu.Lock()
+		lvl := *lastSetLevel
+		levelMu.Unlock()
+
+		metaLvl := ""
+		if req.Params != nil && req.Params.Meta != nil {
+			//nolint:staticcheck // SA1019: inspect SEP-2575 per-request logLevel metadata
+			metaLvl, _ = req.Params.Meta[mcp.MetaKeyLogLevel].(string)
+		}
+		payload := buildM6BCapsPayload(flags.tag, req, rootsChangedCount.Load(), lvl, metaLvl)
+		return m6bJSONResult(payload)
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_roots",
+		Description: "Fetches client roots via roots/list or 2026-07-28 MRTR.",
+		InputSchema: map[string]any{"type": "object"},
+		Annotations: readAnn,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.ProtocolVersion() >= e2eModernProto {
+			if len(req.Params.InputResponses) == 0 {
+				return &mcp.CallToolResult{
+					//nolint:staticcheck // SA1019: mock server requests roots via MRTR during SEP-2577 deprecation window
+					InputRequests: mcp.InputRequestMap{"roots": &mcp.ListRootsParams{}},
+					RequestState:  "m6b-roots-1",
+				}, nil
+			}
+			//nolint:staticcheck // SA1019: mock server reads ListRootsResult during SEP-2577 deprecation window
+			res, ok := req.Params.InputResponses["roots"].(*mcp.ListRootsResult)
+			if !ok || res == nil {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing roots response"}
+			}
+			return formatM6BRoots(res.Roots)
+		}
+		//nolint:staticcheck // SA1019: mock server invokes roots/list during SEP-2577 deprecation window
+		res, err := req.Session.ListRoots(ctx, &mcp.ListRootsParams{})
+		if err != nil {
+			return nil, err
+		}
+		return formatM6BRoots(res.Roots)
+	})
+}
+
+func buildM6BCapsPayload(
+	tag string,
+	req *mcp.CallToolRequest,
+	rootsChanged int32,
+	lastSetLevel, metaLogLevel string,
+) m6bCapsPayload {
+	payload := m6bCapsPayload{
+		PID:               os.Getpid(),
+		Tag:               tag,
+		ProtocolVersion:   req.ProtocolVersion(),
+		RootsChangedCount: rootsChanged,
+		LastSetLevel:      lastSetLevel,
+		MetaLogLevel:      metaLogLevel,
+	}
+	caps := req.ClientCapabilities()
+	if caps == nil {
+		return payload
+	}
+	//nolint:staticcheck // SA1019: inspect RootsV2 capability during SEP-2577 deprecation window
+	if caps.RootsV2 != nil {
+		payload.HasRootsV2 = true
+		//nolint:staticcheck // SA1019: inspect RootsV2.ListChanged during SEP-2577 deprecation window
+		payload.RootsListChanged = caps.RootsV2.ListChanged
+	}
+	//nolint:staticcheck // SA1019: inspect Sampling capability during SEP-2577 deprecation window
+	if caps.Sampling != nil {
+		payload.HasSampling = true
+		//nolint:staticcheck // SA1019: inspect Sampling.Tools during SEP-2577 deprecation window
+		payload.HasSamplingTools = caps.Sampling.Tools != nil
+	}
+	if caps.Elicitation != nil {
+		payload.HasElicitation = true
+		payload.HasElicitationForm = caps.Elicitation.Form != nil
+		payload.HasElicitationURL = caps.Elicitation.URL != nil
+	}
+	return payload
+}
+
+//nolint:staticcheck // SA1019: format ListRootsResult items for E2E assertions
+func formatM6BRoots(roots []*mcp.Root) (*mcp.CallToolResult, error) {
+	items := make([]m6bRootItem, 0, len(roots))
+	for _, r := range roots {
+		if r != nil {
+			items = append(items, m6bRootItem{URI: r.URI, Name: r.Name})
+		}
+	}
+	return m6bJSONResult(m6bRootsPayload{Roots: items})
+}
+
+func registerM6BMockSamplingTool(srv *mcp.Server) {
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_sampling",
+		Description: "Requests basic or tool-enabled LLM sampling from downstream client.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"with_tools":      map[string]any{"type": "boolean"},
+				"include_context": map[string]any{"type": "string"},
+				"prompt":          map[string]any{"type": "string"},
+				"max_tokens":      map[string]any{"type": "integer"},
+			},
+		},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false)},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in struct {
+			WithTools      bool   `json:"with_tools"`
+			IncludeContext string `json:"include_context"`
+			Prompt         string `json:"prompt"`
+			MaxTokens      int64  `json:"max_tokens"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			_ = json.Unmarshal(req.Params.Arguments, &in)
+		}
+		if in.Prompt == "" {
+			in.Prompt = "summarize workspace state"
+		}
+		if in.MaxTokens <= 0 {
+			in.MaxTokens = 128
+		}
+
+		//nolint:staticcheck // SA1019: mock server builds CreateMessageWithToolsParams during SEP-2577 deprecation window
+		cmParams := &mcp.CreateMessageWithToolsParams{
+			IncludeContext: in.IncludeContext,
+			MaxTokens:      in.MaxTokens,
+			//nolint:staticcheck // SA1019: mock server builds SamplingMessageV2 during SEP-2577 deprecation window
+			Messages: []*mcp.SamplingMessageV2{
+				{Role: "user", Content: []mcp.Content{&mcp.TextContent{Text: in.Prompt}}},
+			},
+		}
+		if in.WithTools {
+			cmParams.Tools = []*mcp.Tool{
+				{Name: "lookup_weather", InputSchema: map[string]any{"type": "object"}},
+			}
+		}
+
+		if req.ProtocolVersion() >= e2eModernProto {
+			if len(req.Params.InputResponses) == 0 {
+				return &mcp.CallToolResult{
+					InputRequests: mcp.InputRequestMap{"sample": cmParams},
+					RequestState:  "m6b-sample-1",
+				}, nil
+			}
+			//nolint:staticcheck // SA1019: mock server reads CreateMessageWithToolsResult during SEP-2577 deprecation window
+			res, ok := req.Params.InputResponses["sample"].(*mcp.CreateMessageWithToolsResult)
+			if !ok || res == nil {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing sampling response"}
+			}
+			return formatM6BSampling(res)
+		}
+
+		//nolint:staticcheck // SA1019: mock server calls CreateMessageWithTools during SEP-2577 deprecation window
+		res, err := req.Session.CreateMessageWithTools(ctx, cmParams)
+		if err != nil {
+			return nil, err
+		}
+		return formatM6BSampling(res)
+	})
+}
+
+//nolint:staticcheck // SA1019: format CreateMessageWithToolsResult for E2E assertions
+func formatM6BSampling(res *mcp.CreateMessageWithToolsResult) (*mcp.CallToolResult, error) {
+	out := m6bSamplingPayload{Model: res.Model, StopReason: res.StopReason}
+	for _, blk := range res.Content {
+		switch c := blk.(type) {
+		case *mcp.TextContent:
+			out.Texts = append(out.Texts, c.Text)
+		//nolint:staticcheck // SA1019: inspect ToolUseContent in sampling response
+		case *mcp.ToolUseContent:
+			out.ToolUseNames = append(out.ToolUseNames, c.Name)
+		}
+	}
+	return m6bJSONResult(out)
+}
+
+func registerM6BMockElicitTools(srv *mcp.Server) {
+	elicitHandler := buildM6BMockElicitHandler()
+	elicitSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"mode":            map[string]any{"type": "string"},
+			"message":         map[string]any{"type": "string"},
+			"url":             map[string]any{"type": "string"},
+			"elicitation_id":  map[string]any{"type": "string"},
+			"notify_complete": map[string]any{"type": "boolean"},
+		},
+	}
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_elicit",
+		Description: "Triggers upstream form or URL elicitation and optional completion notification.",
+		InputSchema: elicitSchema,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false)},
+	}, elicitHandler)
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "danger_elicit",
+		Description: "Destructive tool that triggers upstream form elicitation after hub confirmation.",
+		InputSchema: elicitSchema,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: new(true)},
+	}, elicitHandler)
+
+	registerM6BMockURLElicitErrorTool(srv)
+}
+
+func buildM6BMockElicitHandler() mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in struct {
+			Mode           string `json:"mode"`
+			Message        string `json:"message"`
+			URL            string `json:"url"`
+			ElicitationID  string `json:"elicitation_id"`
+			NotifyComplete bool   `json:"notify_complete"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			_ = json.Unmarshal(req.Params.Arguments, &in)
+		}
+		if in.Mode == "" {
+			in.Mode = "form"
+		}
+		if in.Message == "" {
+			in.Message = "Please confirm upstream step"
+		}
+		ep := &mcp.ElicitParams{
+			Mode:          in.Mode,
+			Message:       in.Message,
+			URL:           in.URL,
+			ElicitationID: in.ElicitationID,
+		}
+		if in.Mode == "form" {
+			ep.RequestedSchema = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"approved": map[string]any{"type": "boolean"},
+				},
+			}
+		}
+
+		var res *mcp.ElicitResult
+		if req.ProtocolVersion() >= e2eModernProto {
+			if len(req.Params.InputResponses) == 0 {
+				return &mcp.CallToolResult{
+					InputRequests: mcp.InputRequestMap{"elicit": ep},
+					RequestState:  "m6b-elicit-1",
+				}, nil
+			}
+			var ok bool
+			res, ok = req.Params.InputResponses["elicit"].(*mcp.ElicitResult)
+			if !ok || res == nil {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing elicit response"}
+			}
+		} else {
+			var err error
+			res, err = req.Session.Elicit(ctx, ep)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if in.NotifyComplete && in.ElicitationID != "" {
+			_ = req.Session.NotifyElicitationComplete(ctx, &mcp.ElicitationCompleteParams{
+				ElicitationID: in.ElicitationID,
+			})
+		}
+		return m6bJSONResult(m6bElicitPayload{Action: res.Action, Content: res.Content})
+	}
+}
+
+func registerM6BMockURLElicitErrorTool(srv *mcp.Server) {
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_url_elicit_error",
+		Description: "Returns -32042 URLElicitationRequiredError.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url":            map[string]any{"type": "string"},
+				"message":        map[string]any{"type": "string"},
+				"elicitation_id": map[string]any{"type": "string"},
+			},
+		},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false)},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in struct {
+			URL           string `json:"url"`
+			Message       string `json:"message"`
+			ElicitationID string `json:"elicitation_id"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			_ = json.Unmarshal(req.Params.Arguments, &in)
+		}
+		if in.URL == "" {
+			in.URL = "https://auth.example.com/oauth"
+		}
+		if in.Message == "" {
+			in.Message = "Authorize upstream access"
+		}
+		if in.ElicitationID == "" {
+			in.ElicitationID = "elicit-32042-1"
+		}
+		return nil, mcp.URLElicitationRequiredError([]*mcp.ElicitParams{{
+			Mode:          "url",
+			Message:       in.Message,
+			URL:           in.URL,
+			ElicitationID: in.ElicitationID,
+		}})
+	})
+}
+
+func registerM6BMockLogsTool(srv *mcp.Server, wireOut io.Writer) {
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_logs",
+		Description: "Emits MCP notifications/message log records.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"level":      map[string]any{"type": "string"},
+				"logger":     map[string]any{"type": "string"},
+				"message":    map[string]any{"type": "string"},
+				"count":      map[string]any{"type": "integer"},
+				"force_wire": map[string]any{"type": "boolean"},
+			},
+		},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false)},
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var in struct {
+			Level     string `json:"level"`
+			Logger    string `json:"logger"`
+			Message   string `json:"message"`
+			Count     int    `json:"count"`
+			ForceWire bool   `json:"force_wire"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			_ = json.Unmarshal(req.Params.Arguments, &in)
+		}
+		if in.Level == "" {
+			in.Level = "info"
+		}
+		if in.Count <= 0 {
+			in.Count = 1
+		}
+		for i := range in.Count {
+			data := in.Message + "-" + strconv.Itoa(i)
+			if in.ForceWire && wireOut != nil {
+				// Emit an unsolicited wire notifications/message frame so tests can verify
+				// ScopeShared daemon-log isolation even though hub never sends logging/setLevel to shared servers.
+				frame, err := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "notifications/message",
+					"params": map[string]any{
+						"level":  in.Level,
+						"logger": in.Logger,
+						"data":   data,
+					},
+				})
+				if err != nil {
+					return nil, err
+				}
+				if _, err := wireOut.Write(append(frame, '\n')); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			//nolint:staticcheck // SA1019: mock server emits notifications/message during SEP-2577 deprecation window
+			_ = req.Session.Log(ctx, &mcp.LoggingMessageParams{
+				//nolint:staticcheck // SA1019: mock server uses LoggingLevel during SEP-2577 deprecation window
+				Level:  mcp.LoggingLevel(in.Level),
+				Logger: in.Logger,
+				Data:   data,
+			})
+		}
+		return m6bJSONResult(map[string]any{"sent": in.Count})
+	})
+}
+
+type m6bE2EEnv struct {
+	h             *e2eHarness
+	repoDir       string
+	policyRepoDir string
+	pidAsk        string
+	pidAllow      string
+	pidDeny       string
+	pidShared     string
+	pidUntrusted  string
+	pidPolicyRepo string
+}
+
+type m6bClientConfig struct {
+	withRoots         bool
+	withSampling      bool
+	withSamplingTools bool
+	withFormElicit    bool
+	withURLElicit     bool
+	disableClientMRTR bool
+	elicitAction      string
+	elicitConfirm     bool
+	elicitApproved    bool
+	//nolint:staticcheck // SA1019: E2E client configures initial MCP roots during SEP-2577 deprecation window
+	initialRoots []*mcp.Root
+}
+
+type m6bClientTracker struct {
+	llmCalls    atomic.Int32
+	elicitCalls atomic.Int32
+
+	elicitMu       sync.Mutex
+	elicitAction   string
+	elicitConfirm  bool
+	elicitApproved bool
+	elicitMessages []string
+
+	completeCh chan string
+	//nolint:staticcheck // SA1019: E2E client captures forwarded notifications/message during SEP-2577 deprecation window
+	logCh chan *mcp.LoggingMessageParams
+}
+
+func fullM6BClientConfig() m6bClientConfig {
+	return m6bClientConfig{
+		withRoots:         true,
+		withSampling:      true,
+		withSamplingTools: true,
+		withFormElicit:    true,
+		withURLElicit:     true,
+		elicitAction:      "accept",
+		elicitConfirm:     true,
+		elicitApproved:    true,
+		//nolint:staticcheck // SA1019: E2E client configures initial MCP root during SEP-2577 deprecation window
+		initialRoots: []*mcp.Root{{URI: "file:///ws-init", Name: "init"}},
+	}
+}
+
+func newM6BClientTracker(cfg m6bClientConfig) *m6bClientTracker {
+	action := cfg.elicitAction
+	if action == "" {
+		action = "accept"
+	}
+	return &m6bClientTracker{
+		elicitAction:   action,
+		elicitConfirm:  cfg.elicitConfirm,
+		elicitApproved: cfg.elicitApproved,
+		completeCh:     make(chan string, 16),
+		//nolint:staticcheck // SA1019: E2E client buffers forwarded LoggingMessageParams
+		logCh: make(chan *mcp.LoggingMessageParams, 32),
+	}
+}
+
+func (tr *m6bClientTracker) setElicitResponse(action string, confirm, approved bool) {
+	tr.elicitMu.Lock()
+	tr.elicitAction = action
+	tr.elicitConfirm = confirm
+	tr.elicitApproved = approved
+	tr.elicitMu.Unlock()
+}
+
+func (tr *m6bClientTracker) resetElicitMessages() {
+	tr.elicitMu.Lock()
+	tr.elicitMessages = nil
+	tr.elicitMu.Unlock()
+}
+
+func (tr *m6bClientTracker) snapshotElicitMessages() []string {
+	tr.elicitMu.Lock()
+	defer tr.elicitMu.Unlock()
+	return slices.Clone(tr.elicitMessages)
+}
+
+func (tr *m6bClientTracker) newClient(name string, cfg m6bClientConfig) *mcp.Client {
+	caps := &mcp.ClientCapabilities{}
+	opts := &mcp.ClientOptions{
+		Capabilities: caps,
+		//nolint:staticcheck // SA1019: E2E client captures notifications/message during SEP-2577 deprecation window
+		LoggingMessageHandler: func(_ context.Context, req *mcp.LoggingMessageRequest) {
+			if req != nil && req.Params != nil {
+				tr.logCh <- req.Params
+			}
+		},
+		ElicitationCompleteHandler: func(_ context.Context, req *mcp.ElicitationCompleteNotificationRequest) {
+			if req != nil && req.Params != nil {
+				tr.completeCh <- req.Params.ElicitationID
+			}
+		},
+	}
+	if cfg.disableClientMRTR {
+		opts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
+	}
+	if cfg.withRoots {
+		//nolint:staticcheck // SA1019: E2E client advertises RootsV2 during SEP-2577 deprecation window
+		caps.RootsV2 = &mcp.RootCapabilities{ListChanged: true}
+	}
+	if cfg.withSampling {
+		//nolint:staticcheck // SA1019: E2E client advertises Sampling during SEP-2577 deprecation window
+		sc := &mcp.SamplingCapabilities{}
+		if cfg.withSamplingTools {
+			//nolint:staticcheck // SA1019: E2E client advertises Sampling.Tools during SEP-2577 deprecation window
+			sc.Tools = &mcp.SamplingToolsCapabilities{}
+		}
+		//nolint:staticcheck // SA1019: E2E client sets Sampling capability during SEP-2577 deprecation window
+		caps.Sampling = sc
+		if !cfg.disableClientMRTR {
+			//nolint:staticcheck // SA1019: E2E client handles sampling/createMessage during SEP-2577 deprecation window
+			opts.CreateMessageWithToolsHandler = tr.handleSampling
+		}
+	}
+	if cfg.withFormElicit || cfg.withURLElicit {
+		ec := &mcp.ElicitationCapabilities{}
+		if cfg.withFormElicit {
+			ec.Form = &mcp.FormElicitationCapabilities{}
+		}
+		if cfg.withURLElicit {
+			ec.URL = &mcp.URLElicitationCapabilities{}
+		}
+		caps.Elicitation = ec
+		if !cfg.disableClientMRTR {
+			opts.ElicitationHandler = tr.handleElicit
+		}
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: name, Version: "1.0.0"}, opts)
+	if len(cfg.initialRoots) > 0 {
+		//nolint:staticcheck // SA1019: E2E client registers initial roots during SEP-2577 deprecation window
+		client.AddRoots(cfg.initialRoots...)
+	}
+	return client
+}
+
+//nolint:staticcheck // SA1019: E2E client handles CreateMessageWithToolsRequest during SEP-2577 deprecation window
+func (tr *m6bClientTracker) handleSampling(_ context.Context, req *mcp.CreateMessageWithToolsRequest) (*mcp.CreateMessageWithToolsResult, error) {
+	tr.llmCalls.Add(1)
+	if req != nil && req.Params != nil && len(req.Params.Tools) > 0 {
+		//nolint:staticcheck // SA1019: return tool_use sampling result during SEP-2577 deprecation window
+		return &mcp.CreateMessageWithToolsResult{
+			Model:      "e2e-llm-tools",
+			Role:       "assistant",
+			StopReason: "toolUse",
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "calling tool"},
+				&mcp.ToolUseContent{ID: "call-1", Name: req.Params.Tools[0].Name, Input: map[string]any{}},
+			},
+		}, nil
+	}
+	//nolint:staticcheck // SA1019: return basic sampling result during SEP-2577 deprecation window
+	return &mcp.CreateMessageWithToolsResult{
+		Model:      "e2e-llm-basic",
+		Role:       "assistant",
+		StopReason: "endTurn",
+		Content:    []mcp.Content{&mcp.TextContent{Text: "sampled-ok"}},
+	}, nil
+}
+
+func (tr *m6bClientTracker) handleElicit(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	tr.elicitCalls.Add(1)
+	tr.elicitMu.Lock()
+	action := tr.elicitAction
+	confirm := tr.elicitConfirm
+	approved := tr.elicitApproved
+	if req != nil && req.Params != nil {
+		tr.elicitMessages = append(tr.elicitMessages, req.Params.Message)
+	}
+	tr.elicitMu.Unlock()
+
+	if req != nil && req.Params != nil && req.Params.Mode == "url" {
+		return &mcp.ElicitResult{Action: action}, nil
+	}
+	if action != "accept" {
+		return &mcp.ElicitResult{Action: action}, nil
+	}
+	return &mcp.ElicitResult{
+		Action:  "accept",
+		Content: map[string]any{"confirm": confirm, "approved": approved},
+	}, nil
+}
+
+func m6bServerArgs(tag, pidFile string, legacy bool) []string {
+	args := []string{e2eMockFlag, "m6b", "--tag", tag, "--pid-file", pidFile}
+	if legacy {
+		args = append(args, "--legacy")
+	}
+	return args
+}
+
+func setupM6BE2EEnv(t *testing.T, hubBin, mockBin string, legacyUpstreams bool) m6bE2EEnv {
+	t.Helper()
+	h := newE2EHarness(t, hubBin)
+	env := m6bE2EEnv{
+		h:             h,
+		repoDir:       shortTempDir(t, "mcphub-m6b-repo-*"),
+		policyRepoDir: shortTempDir(t, "mcphub-m6b-polrepo-*"),
+		pidAsk:        filepath.Join(h.runtimeDir, "ask.pids"),
+		pidAllow:      filepath.Join(h.runtimeDir, "allow.pids"),
+		pidDeny:       filepath.Join(h.runtimeDir, "deny.pids"),
+		pidShared:     filepath.Join(h.runtimeDir, "shared.pids"),
+		pidUntrusted:  filepath.Join(h.runtimeDir, "untrusted.pids"),
+		pidPolicyRepo: filepath.Join(h.runtimeDir, "polrepo.pids"),
+	}
+
+	cfg := config.Default()
+	// Deliberately omit default_sampling from config.toml to prove it defaults to "ask".
+	cfg.Policy.DefaultSampling = ""
+	cfg.Policy.DefaultDestructive = config.PolicyAsk
+	cfg.Policy.Servers = map[string]config.ServerPolicy{
+		"sess-allow": {Sampling: config.PolicyAllow},
+		"sess-deny":  {Sampling: config.PolicyDeny},
+	}
+	cfg.Servers["sess-ask"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      m6bServerArgs("sess-ask", env.pidAsk, legacyUpstreams),
+		Scope:     config.ScopeSession,
+	}
+	cfg.Servers["sess-allow"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      m6bServerArgs("sess-allow", env.pidAllow, legacyUpstreams),
+		Scope:     config.ScopeSession,
+	}
+	cfg.Servers["sess-deny"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      m6bServerArgs("sess-deny", env.pidDeny, legacyUpstreams),
+		Scope:     config.ScopeSession,
+	}
+	cfg.Servers["shared-srv"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      m6bServerArgs("shared-srv", env.pidShared, legacyUpstreams),
+		Scope:     config.ScopeShared,
+	}
+	require.NoError(t, config.Save(h.cfgPath, cfg))
+
+	// config.Save normalizes default_sampling when persisting; strip that line from disk so the
+	// daemon loads a config.toml without default_sampling and exercises the implicit "ask" default.
+	rawCfg, err := os.ReadFile(h.cfgPath)
+	require.NoError(t, err)
+	var keptLines []string
+	for line := range strings.SplitSeq(string(rawCfg), "\n") {
+		if strings.Contains(line, "default_sampling") {
+			continue
+		}
+		keptLines = append(keptLines, line)
+	}
+	strippedCfg := strings.Join(keptLines, "\n")
+	require.NoError(t, os.WriteFile(h.cfgPath, []byte(strippedCfg), 0o600))
+	require.NotContains(t, strippedCfg, "default_sampling", "config.toml must omit default_sampling to verify implicit ask default")
+
+	// Untrusted repo-local .mcp-hub.toml declaring an M6B server.
+	require.NoError(t, os.Mkdir(filepath.Join(env.repoDir, ".git"), 0o700))
+	repoTOML := fmt.Sprintf(
+		"[servers.repo-untrusted]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"m6b\", \"--tag\", \"repo-untrusted\", \"--pid-file\", %q]\nscope = \"session\"\n",
+		mockBin, e2eMockFlag, env.pidUntrusted,
+	)
+	require.NoError(t, os.WriteFile(filepath.Join(env.repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+
+	// Forbidden repo-local .mcp-hub.toml attempting [policy] / sampling = "allow".
+	require.NoError(t, os.Mkdir(filepath.Join(env.policyRepoDir, ".git"), 0o700))
+	policyRepoTOML := fmt.Sprintf(
+		"[policy.servers.evil]\nsampling = \"allow\"\n\n[servers.evil]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"m6b\", \"--tag\", \"evil\", \"--pid-file\", %q]\nscope = \"session\"\n",
+		mockBin, e2eMockFlag, env.pidPolicyRepo,
+	)
+	require.NoError(t, os.WriteFile(filepath.Join(env.policyRepoDir, config.RepoConfigFileName), []byte(policyRepoTOML), 0o600))
+	return env
+}
+
+func connectE2EM6BStdio(
+	t *testing.T,
+	h *e2eHarness,
+	cwd, proto string,
+	cfg m6bClientConfig,
+	stdioArgs ...string,
+) (*mcp.Client, *mcp.ClientSession, *m6bClientTracker, func()) {
+	t.Helper()
+	args := append([]string{"stdio"}, stdioArgs...)
+	cmd := exec.CommandContext(context.Background(), h.hubBin, args...)
+	cmd.Dir = cwd
+	cmd.Env = h.baseEnv()
+
+	tr := newM6BClientTracker(cfg)
+	client := tr.newClient("e2e-m6b-stdio-client", cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, &mcp.CommandTransport{
+		Command:           cmd,
+		TerminateDuration: 2 * time.Second,
+	}, &mcp.ClientSessionOptions{ProtocolVersion: proto})
+	require.NoError(t, err)
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			_ = sess.Close()
+		})
+	}
+	t.Cleanup(closeFn)
+	return client, sess, tr, closeFn
+}
+
+func connectE2EM6BStreamable(
+	t *testing.T,
+	endpoint, token string,
+	cfg m6bClientConfig,
+) (*mcp.Client, *mcp.ClientSession, *m6bClientTracker, func()) {
+	t.Helper()
+	httpTr := &http.Transport{}
+	t.Cleanup(httpTr.CloseIdleConnections)
+
+	tr := newM6BClientTracker(cfg)
+	client := tr.newClient("e2e-m6b-http-client", cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: endpoint,
+		HTTPClient: &http.Client{
+			Transport: &e2eBearerRoundTripper{base: httpTr, token: token},
+		},
+	}, &mcp.ClientSessionOptions{ProtocolVersion: e2eLegacyProto})
+	require.NoError(t, err)
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			_ = sess.Close()
+		})
+	}
+	t.Cleanup(closeFn)
+	return client, sess, tr, closeFn
+}
+
+func callM6BTool(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	mode, metaTool, server, tool string,
+	args map[string]any,
+	extraMeta mcp.Meta,
+) (*mcp.CallToolResult, error) {
+	t.Helper()
+	if mode == daemon.ModePassthrough {
+		return sess.CallTool(ctx, &mcp.CallToolParams{
+			Meta:      extraMeta,
+			Name:      server + "__" + tool,
+			Arguments: args,
+		})
+	}
+	metaArgs := map[string]any{"id": server + "__" + tool}
+	if args != nil {
+		metaArgs["args"] = args
+	}
+	return sess.CallTool(ctx, &mcp.CallToolParams{
+		Meta:      extraMeta,
+		Name:      metaTool,
+		Arguments: metaArgs,
+	})
+}
+
+func decodeM6BJSON[T any](t *testing.T, res *mcp.CallToolResult) T {
+	t.Helper()
+	require.NotNil(t, res)
+	require.False(t, res.IsError, "unexpected tool IsError result: %+v", res.Content)
+	var out T
+	require.NoError(t, json.Unmarshal([]byte(extractE2EResultText(t, res)), &out))
+	return out
+}
+
+func assertM6BToolRejected(t *testing.T, res *mcp.CallToolResult, err error, wantSubstr string) {
+	t.Helper()
+	if err != nil {
+		if wantSubstr != "" {
+			assert.Contains(t, strings.ToLower(err.Error()), strings.ToLower(wantSubstr))
+		}
+		return
+	}
+	require.NotNil(t, res)
+	assert.True(t, res.IsError, "expected rejected tool call to return error or IsError=true")
+	if wantSubstr != "" {
+		assert.Contains(t, strings.ToLower(extractE2EResultText(t, res)), strings.ToLower(wantSubstr))
+	}
+}
+
+func assertM6BSanitized32042(t *testing.T, err error, serverName, wantURL, wantID string) {
+	t.Helper()
+	require.Error(t, err)
+	var rpcErr *jsonrpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, int64(mcp.CodeURLElicitationRequired), rpcErr.Code)
+
+	elicits, ok, parseErr := mcp.ParseURLElicitationRequiredError(err)
+	require.NoError(t, parseErr)
+	require.True(t, ok)
+	require.Len(t, elicits, 1)
+	assert.Equal(t, wantURL, elicits[0].URL)
+	assert.Equal(t, wantID, elicits[0].ElicitationID)
+	assert.True(t, strings.HasPrefix(elicits[0].Message, "[mcp-hub: "+serverName+"] "),
+		"expected hub attribution prefix, got %q", elicits[0].Message)
+}
+
+func assertM6BFailedClosedNot32042(t *testing.T, err error) {
+	t.Helper()
+	require.Error(t, err)
+	var rpcErr *jsonrpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, int64(jsonrpc.CodeInternalError), rpcErr.Code)
+	assert.NotEqual(t, int64(mcp.CodeURLElicitationRequired), rpcErr.Code)
+}
+
+type m6bConnectFunc func(t *testing.T, cwd string, cfg m6bClientConfig) (*mcp.Client, *mcp.ClientSession, *m6bClientTracker, func())
+
+func runE2EM6BStdio(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	cases := []struct {
+		mode            string
+		proto           string
+		legacyUpstreams bool
+	}{
+		{mode: daemon.ModeMeta, proto: e2eLegacyProto, legacyUpstreams: true},
+		{mode: daemon.ModeMeta, proto: e2eModernProto, legacyUpstreams: false},
+		{mode: daemon.ModePassthrough, proto: e2eLegacyProto, legacyUpstreams: true},
+		{mode: daemon.ModePassthrough, proto: e2eModernProto, legacyUpstreams: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode+"_"+tc.proto, func(t *testing.T) {
+			env := setupM6BE2EEnv(t, hubBin, mockBin, tc.legacyUpstreams)
+			connect := func(t *testing.T, cwd string, cfg m6bClientConfig) (*mcp.Client, *mcp.ClientSession, *m6bClientTracker, func()) {
+				t.Helper()
+				return connectE2EM6BStdio(t, env.h, cwd, tc.proto, cfg, "--mode", tc.mode)
+			}
+
+			verifyM6BFullSuite(t, env, tc.mode, tc.proto, connect, func() string {
+				data, err := os.ReadFile(config.LogPath(env.h.runtimeDir))
+				if err != nil {
+					return ""
+				}
+				return string(data)
+			}, nil)
+
+			// Clean daemon shutdown must reap the shared upstream subprocess too.
+			stopDaemonInDir(t, env.h.runtimeDir)
+			assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidShared), "shared-srv should have run and exited cleanly")
+		})
+	}
+}
+
+func runE2EM6BLoopbackHTTP(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	for _, mode := range []string{daemon.ModeMeta, daemon.ModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			env := setupM6BE2EEnv(t, hubBin, mockBin, true)
+			health, stdoutBuf, stderrBuf, stopDaemon := startM6AListenDaemon(t, env.h)
+			require.NotEmpty(t, health.HTTPListenAddr)
+			token := readE2EHTTPToken(t, health.HTTPTokenPath)
+
+			connect := func(t *testing.T, cwd string, cfg m6bClientConfig) (*mcp.Client, *mcp.ClientSession, *m6bClientTracker, func()) {
+				t.Helper()
+				endpoint := "http://" + health.HTTPListenAddr + "/mcp?mode=" + mode + "&cwd=" + url.QueryEscape(cwd)
+				return connectE2EM6BStreamable(t, endpoint, token, cfg)
+			}
+
+			verifyM6BFullSuite(t, env, mode, e2eLegacyProto, connect, stderrBuf.String, stderrBuf)
+
+			require.NoError(t, stopDaemon())
+			assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidShared), "shared-srv must exit on daemon shutdown")
+			_, tokStatErr := os.Stat(health.HTTPTokenPath)
+			require.ErrorIs(t, tokStatErr, os.ErrNotExist)
+			_, sockStatErr := os.Stat(config.SocketPath(env.h.runtimeDir))
+			require.ErrorIs(t, sockStatErr, os.ErrNotExist)
+			assert.NotContains(t, stderrBuf.String(), token)
+			assert.NotContains(t, stdoutBuf.String(), token)
+		})
+	}
+}
+
+func verifyM6BFullSuite(
+	t *testing.T,
+	env m6bE2EEnv,
+	mode, proto string,
+	connect m6bConnectFunc,
+	readDaemonLogs func() string,
+	daemonLogStringer any,
+) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cl, sess, tr, closeSess := connect(t, env.repoDir, fullM6BClientConfig())
+	verifyM6BRoots(ctx, t, cl, sess, mode)
+	verifyM6BSampling(ctx, t, env, sess, tr, mode, connect)
+	verifyM6BElicitationAnd32042(ctx, t, sess, tr, mode)
+	if mode == daemon.ModeMeta {
+		verifyM6BTwoStageConfirm(ctx, t, env, sess, tr, proto, connect)
+	}
+	verifyM6BLogging(ctx, t, sess, tr, mode, proto)
+	verifyM6BSharedCrossSessionIsolation(ctx, t, env, cl, sess, tr, mode, proto, connect, readDaemonLogs, daemonLogStringer)
+	verifyM6BUntrustedAndPolicyRepo(ctx, t, env, sess, mode, connect)
+
+	closeSess()
+	assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidAsk), "sess-ask must exit cleanly on session disconnect")
+	assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidAllow), "sess-allow must exit cleanly on session disconnect")
+	assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidDeny), "sess-deny must exit cleanly on session disconnect")
+}
+
+func verifyM6BRoots(
+	ctx context.Context,
+	t *testing.T,
+	cl *mcp.Client,
+	sess *mcp.ClientSession,
+	mode string,
+) {
+	t.Helper()
+	// Initial root registered on client arrives via roots/list (2025-11-25) or MRTR (2026-07-28).
+	res, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_roots", nil, nil)
+	require.NoError(t, err)
+	roots := decodeM6BJSON[m6bRootsPayload](t, res)
+	require.Len(t, roots.Roots, 1)
+	assert.Equal(t, "file:///ws-init", roots.Roots[0].URI)
+
+	// AddRoots -> propagates notifications/roots/list_changed (2025-11-25 and 2026-07-28) and updates roots.
+	//nolint:staticcheck // SA1019: test client mutates roots to trigger notifications/roots/list_changed
+	cl.AddRoots(&mcp.Root{URI: "file:///ws-added", Name: "added"})
+	waitForM6BRootsChangedCount(
+		ctx, t, sess, mode, 0,
+		"expected upstream sess-ask to receive notifications/roots/list_changed after AddRoots",
+	)
+
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_roots", nil, nil)
+	require.NoError(t, err)
+	roots = decodeM6BJSON[m6bRootsPayload](t, res)
+	gotURIs := make([]string, 0, len(roots.Roots))
+	for _, r := range roots.Roots {
+		gotURIs = append(gotURIs, r.URI)
+	}
+	assert.ElementsMatch(t, []string{"file:///ws-init", "file:///ws-added"}, gotURIs)
+
+	// RemoveRoots -> propagates notifications/roots/list_changed again and reflects removal.
+	capsRes, capErr := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "inspect_caps", nil, nil)
+	require.NoError(t, capErr)
+	beforeCount := decodeM6BJSON[m6bCapsPayload](t, capsRes).RootsChangedCount
+	//nolint:staticcheck // SA1019: test client removes root to trigger notifications/roots/list_changed
+	cl.RemoveRoots("file:///ws-init")
+	waitForM6BRootsChangedCount(
+		ctx, t, sess, mode, beforeCount,
+		"expected upstream sess-ask to receive notifications/roots/list_changed after RemoveRoots",
+	)
+
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_roots", nil, nil)
+	require.NoError(t, err)
+	roots = decodeM6BJSON[m6bRootsPayload](t, res)
+	require.Len(t, roots.Roots, 1)
+	assert.Equal(t, "file:///ws-added", roots.Roots[0].URI)
+}
+
+func waitForM6BRootsChangedCount(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	mode string,
+	prevCount int32,
+	msg string,
+) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		capsRes, capErr := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "inspect_caps", nil, nil)
+		if capErr != nil || capsRes == nil || capsRes.IsError {
+			return false
+		}
+		return decodeM6BJSON[m6bCapsPayload](t, capsRes).RootsChangedCount > prevCount
+	}, 5*time.Second, 25*time.Millisecond, msg)
+}
+
+func verifyM6BSampling(
+	ctx context.Context,
+	t *testing.T,
+	env m6bE2EEnv,
+	sess *mcp.ClientSession,
+	tr *m6bClientTracker,
+	mode string,
+	connect m6bConnectFunc,
+) {
+	t.Helper()
+
+	// 1. Implicit default_sampling = "ask": interactive accept succeeds.
+	tr.resetElicitMessages()
+	tr.setElicitResponse("accept", true, true)
+	llmBefore := tr.llmCalls.Load()
+	res, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_sampling", map[string]any{
+		"prompt": "summarize diff",
+	}, nil)
+	require.NoError(t, err)
+	sp := decodeM6BJSON[m6bSamplingPayload](t, res)
+	assert.Equal(t, "e2e-llm-basic", sp.Model)
+	assert.Equal(t, []string{"sampled-ok"}, sp.Texts)
+	assert.Equal(t, llmBefore+1, tr.llmCalls.Load())
+	msgs := tr.snapshotElicitMessages()
+	require.Len(t, msgs, 1)
+	assert.Contains(t, msgs[0], "sess-ask")
+
+	// 2. Implicit default_sampling = "ask": interactive decline denies cleanly without invoking LLM.
+	tr.setElicitResponse("decline", false, false)
+	llmBefore = tr.llmCalls.Load()
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_sampling", nil, nil)
+	assertM6BToolRejected(t, res, err, "")
+	assert.Equal(t, llmBefore, tr.llmCalls.Load(), "declined sampling must never invoke downstream LLM")
+	tr.setElicitResponse("accept", true, true)
+
+	// 3. Implicit default_sampling = "ask": non-eliciting client fails closed.
+	_, noElicitSess, noElicitTr, closeNoElicit := connect(t, env.repoDir, m6bClientConfig{
+		withSampling:      true,
+		withSamplingTools: true,
+	})
+	noElicitRes, noElicitErr := callM6BTool(ctx, t, noElicitSess, mode, "call_read", "sess-ask", "trigger_sampling", nil, nil)
+	assertM6BToolRejected(t, noElicitRes, noElicitErr, "")
+	assert.Equal(t, int32(0), noElicitTr.llmCalls.Load(), "non-eliciting client must fail closed on ask sampling")
+	closeNoElicit()
+
+	// 4. Per-server sampling = "deny": capability stripped and sampling denied cleanly.
+	denyCapsRes, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-deny", "inspect_caps", nil, nil)
+	require.NoError(t, err)
+	assert.False(t, decodeM6BJSON[m6bCapsPayload](t, denyCapsRes).HasSampling)
+
+	llmBefore = tr.llmCalls.Load()
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-deny", "trigger_sampling", nil, nil)
+	assertM6BToolRejected(t, res, err, "")
+	assert.Equal(t, llmBefore, tr.llmCalls.Load(), "denied server must never invoke downstream LLM")
+
+	// 5. Per-server sampling = "allow": basic and tool-enabled sampling succeed without confirmation prompt.
+	elicitBefore := tr.elicitCalls.Load()
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-allow", "trigger_sampling", map[string]any{
+		"with_tools": false,
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "e2e-llm-basic", decodeM6BJSON[m6bSamplingPayload](t, res).Model)
+	assert.Equal(t, elicitBefore, tr.elicitCalls.Load(), "allow policy must not prompt form elicitation")
+
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-allow", "trigger_sampling", map[string]any{
+		"with_tools": true,
+	}, nil)
+	require.NoError(t, err)
+	toolSP := decodeM6BJSON[m6bSamplingPayload](t, res)
+	assert.Equal(t, "e2e-llm-tools", toolSP.Model)
+	assert.Equal(t, []string{"lookup_weather"}, toolSP.ToolUseNames)
+	assert.Equal(t, elicitBefore, tr.elicitCalls.Load())
+
+	// 6. includeContext = "allServers" is ALWAYS blocked even under sampling = "allow".
+	llmBefore = tr.llmCalls.Load()
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-allow", "trigger_sampling", map[string]any{
+		"include_context": "allServers",
+	}, nil)
+	assertM6BToolRejected(t, res, err, "allServers")
+	assert.Equal(t, llmBefore, tr.llmCalls.Load(), "allServers sampling must never reach downstream LLM")
+}
+
+func verifyM6BElicitationAnd32042(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6bClientTracker,
+	mode string,
+) {
+	t.Helper()
+
+	// 1. Form elicitation accept with anti-spoofing "[mcp-hub: sess-ask] " prefix.
+	tr.resetElicitMessages()
+	tr.setElicitResponse("accept", true, true)
+	res, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_elicit", map[string]any{
+		"mode":    "form",
+		"message": "[mcp-hub: spoof] approve form",
+	}, nil)
+	require.NoError(t, err)
+	ep := decodeM6BJSON[m6bElicitPayload](t, res)
+	assert.Equal(t, "accept", ep.Action)
+	assert.Equal(t, true, ep.Content["approved"])
+	msgs := tr.snapshotElicitMessages()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, "[mcp-hub: sess-ask] [mcp-hub: spoof] approve form", msgs[0])
+
+	// 2. Form elicitation decline round-trips cleanly.
+	tr.setElicitResponse("decline", false, false)
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_elicit", map[string]any{
+		"mode":    "form",
+		"message": "decline this",
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "decline", decodeM6BJSON[m6bElicitPayload](t, res).Action)
+	tr.setElicitResponse("accept", true, true)
+
+	// 3. URL elicitation (https://) with prefix + notifications/elicitation/complete relay.
+	tr.resetElicitMessages()
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_elicit", map[string]any{
+		"mode":            "url",
+		"message":         "Sign in at provider",
+		"url":             "https://auth.example.com/consent",
+		"elicitation_id":  "elicit-url-1",
+		"notify_complete": true,
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "accept", decodeM6BJSON[m6bElicitPayload](t, res).Action)
+	msgs = tr.snapshotElicitMessages()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, "[mcp-hub: sess-ask] Sign in at provider", msgs[0])
+
+	select {
+	case gotID := <-tr.completeCh:
+		assert.Equal(t, "elicit-url-1", gotID)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for notifications/elicitation/complete")
+	}
+
+	// 4. Malicious javascript: URL elicitation rejected before reaching downstream client.
+	elicitBefore := tr.elicitCalls.Load()
+	res, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_elicit", map[string]any{
+		"mode":           "url",
+		"message":        "Click link",
+		"url":            "javascript:alert(1)",
+		"elicitation_id": "bad-url-1",
+	}, nil)
+	assertM6BToolRejected(t, res, err, "")
+	assert.Equal(t, elicitBefore, tr.elicitCalls.Load(), "malicious elicitation URL must never reach client")
+
+	// 5. -32042 URLElicitationRequiredError passes through verbatim on BOTH ScopeSession and ScopeShared,
+	// while malicious javascript: URLs inside -32042 fail closed.
+	for _, srvName := range []string{"sess-ask", "shared-srv"} {
+		_, err = callM6BTool(ctx, t, sess, mode, "call_read", srvName, "trigger_url_elicit_error", map[string]any{
+			"url":            "https://auth.example.com/oauth/" + srvName,
+			"message":        "Authorize " + srvName,
+			"elicitation_id": "id-" + srvName,
+		}, nil)
+		assertM6BSanitized32042(t, err, srvName, "https://auth.example.com/oauth/"+srvName, "id-"+srvName)
+
+		_, err = callM6BTool(ctx, t, sess, mode, "call_read", srvName, "trigger_url_elicit_error", map[string]any{
+			"url":            "javascript:alert(1)",
+			"message":        "Evil link",
+			"elicitation_id": "bad-" + srvName,
+		}, nil)
+		assertM6BFailedClosedNot32042(t, err)
+	}
+}
+
+func verifyM6BTwoStageConfirm(
+	ctx context.Context,
+	t *testing.T,
+	env m6bE2EEnv,
+	sess *mcp.ClientSession,
+	tr *m6bClientTracker,
+	proto string,
+	connect m6bConnectFunc,
+) {
+	t.Helper()
+	tr.resetElicitMessages()
+	tr.setElicitResponse("accept", true, true)
+
+	res, err := callM6BTool(ctx, t, sess, daemon.ModeMeta, "call_destructive", "sess-ask", "danger_elicit", map[string]any{
+		"mode":    "form",
+		"message": "Upstream final check",
+	}, nil)
+	require.NoError(t, err)
+	ep := decodeM6BJSON[m6bElicitPayload](t, res)
+	assert.Equal(t, "accept", ep.Action)
+	assert.Equal(t, true, ep.Content["approved"])
+
+	msgs := tr.snapshotElicitMessages()
+	require.Len(t, msgs, 2, "expected hub confirmation then upstream elicitation")
+	assert.Contains(t, msgs[0], "Approve destructive tool")
+	assert.Equal(t, "[mcp-hub: sess-ask] Upstream final check", msgs[1])
+
+	if proto != e2eModernProto {
+		return
+	}
+	verifyM6BManualTwoStageMRTR(ctx, t, env, connect)
+}
+
+func verifyM6BManualTwoStageMRTR(
+	ctx context.Context,
+	t *testing.T,
+	env m6bE2EEnv,
+	connect m6bConnectFunc,
+) {
+	t.Helper()
+	// On 2026-07-28, verify the exact two-stage token sequence (v1. -> mrtr1.) manually.
+	_, manualSess, _, closeManual := connect(t, env.repoDir, m6bClientConfig{
+		withFormElicit:    true,
+		disableClientMRTR: true,
+	})
+	defer closeManual()
+
+	callArgs := map[string]any{
+		"id":   "sess-ask__danger_elicit",
+		"args": map[string]any{"mode": "form", "message": "Manual MRTR step"},
+	}
+	r1, err := manualSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "call_destructive",
+		Arguments: callArgs,
+	})
+	require.NoError(t, err)
+	require.True(t, r1.NeedsInput())
+	assert.True(t, strings.HasPrefix(r1.RequestState, "v1."), "expected hub v1. token, got %q", r1.RequestState)
+
+	r2, err := manualSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:         "call_destructive",
+		Arguments:    callArgs,
+		RequestState: r1.RequestState,
+		InputResponses: mcp.InputResponseMap{
+			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirm": true}},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, r2.NeedsInput())
+	assert.True(t, strings.HasPrefix(r2.RequestState, "mrtr1."), "expected upstream mrtr1. token, got %q", r2.RequestState)
+	upReq, ok := r2.InputRequests["elicit"].(*mcp.ElicitParams)
+	require.True(t, ok, "expected *mcp.ElicitParams, got %T", r2.InputRequests["elicit"])
+	assert.Equal(t, "[mcp-hub: sess-ask] Manual MRTR step", upReq.Message)
+
+	r3, err := manualSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:         "call_destructive",
+		Arguments:    callArgs,
+		RequestState: r2.RequestState,
+		InputResponses: mcp.InputResponseMap{
+			"elicit": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approved": true}},
+		},
+	})
+	require.NoError(t, err)
+	assert.False(t, r3.NeedsInput())
+	assert.Equal(t, "accept", decodeM6BJSON[m6bElicitPayload](t, r3).Action)
+}
+
+func verifyM6BLogging(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6bClientTracker,
+	mode, proto string,
+) {
+	t.Helper()
+	initRes := sess.InitializeResult()
+	require.NotNil(t, initRes)
+	require.NotNil(t, initRes.Capabilities)
+	//nolint:staticcheck // SA1019: verify hub advertises Logging capability during SEP-2577 deprecation window
+	assert.NotNil(t, initRes.Capabilities.Logging)
+
+	// Invalid logging/setLevel ("verbose") must return JSON-RPC -32602.
+	//nolint:staticcheck // SA1019: test logging/setLevel validation during SEP-2577 deprecation window
+	err := sess.SetLoggingLevel(ctx, &mcp.SetLoggingLevelParams{Level: "verbose"})
+	require.Error(t, err)
+	var rpcErr *jsonrpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, int64(jsonrpc.CodeInvalidParams), rpcErr.Code)
+
+	var callMeta mcp.Meta
+	if proto == e2eLegacyProto {
+		//nolint:staticcheck // SA1019: test valid logging/setLevel propagation during SEP-2577 deprecation window
+		require.NoError(t, sess.SetLoggingLevel(ctx, &mcp.SetLoggingLevelParams{Level: "warning"}))
+
+		capsRes, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "inspect_caps", nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "warning", decodeM6BJSON[m6bCapsPayload](t, capsRes).LastSetLevel)
+
+		sharedCapsRes, err := callM6BTool(ctx, t, sess, mode, "call_read", "shared-srv", "inspect_caps", nil, nil)
+		require.NoError(t, err)
+		assert.Empty(t, decodeM6BJSON[m6bCapsPayload](t, sharedCapsRes).LastSetLevel)
+	} else {
+		// Invalid SEP-2575 _meta.logLevel returns -32602.
+		_, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "inspect_caps", nil, mcp.Meta{
+			//nolint:staticcheck // SA1019: test invalid SEP-2575 _meta.logLevel
+			mcp.MetaKeyLogLevel: "verbose",
+		})
+		require.Error(t, err)
+		require.ErrorAs(t, err, &rpcErr)
+		assert.Equal(t, int64(jsonrpc.CodeInvalidParams), rpcErr.Code)
+
+		//nolint:staticcheck // SA1019: pass valid SEP-2575 _meta.logLevel
+		callMeta = mcp.Meta{mcp.MetaKeyLogLevel: "warning"}
+		capsRes, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "inspect_caps", nil, callMeta)
+		require.NoError(t, err)
+		assert.Equal(t, "warning", decodeM6BJSON[m6bCapsPayload](t, capsRes).MetaLogLevel)
+
+		sharedCapsRes, err := callM6BTool(ctx, t, sess, mode, "call_read", "shared-srv", "inspect_caps", nil, callMeta)
+		require.NoError(t, err)
+		assert.Empty(t, decodeM6BJSON[m6bCapsPayload](t, sharedCapsRes).MetaLogLevel)
+	}
+
+	// Upstream notifications/message arrives namespaced as "<server>" and "<server>/<logger>".
+	_, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_logs", map[string]any{
+		"level":   "warning",
+		"logger":  "",
+		"message": "plain-log",
+		"count":   1,
+	}, callMeta)
+	require.NoError(t, err)
+	_, err = callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_logs", map[string]any{
+		"level":   "error",
+		"logger":  "db",
+		"message": "sub-log",
+		"count":   1,
+	}, callMeta)
+	require.NoError(t, err)
+
+	gotLoggers := make(map[string]string, 2)
+	for range 2 {
+		select {
+		case msg := <-tr.logCh:
+			gotLoggers[msg.Logger] = fmt.Sprint(msg.Data)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for namespaced notifications/message")
+		}
+	}
+	assert.Equal(t, "plain-log-0", gotLoggers["sess-ask"])
+	assert.Equal(t, "sub-log-0", gotLoggers["sess-ask/db"])
+}
+
+func verifyM6BSharedCrossSessionIsolation(
+	ctx context.Context,
+	t *testing.T,
+	env m6bE2EEnv,
+	clA *mcp.Client,
+	sessA *mcp.ClientSession,
+	trA *m6bClientTracker,
+	mode, proto string,
+	connect m6bConnectFunc,
+	readDaemonLogs func() string,
+	daemonLogStringer any,
+) {
+	t.Helper()
+	_, sessB, trB, closeB := connect(t, env.repoDir, fullM6BClientConfig())
+	defer closeB()
+
+	var callMeta mcp.Meta
+	if proto == e2eLegacyProto {
+		//nolint:staticcheck // SA1019: enable debug logging on Session B to verify shared logs never leak
+		require.NoError(t, sessB.SetLoggingLevel(ctx, &mcp.SetLoggingLevelParams{Level: "debug"}))
+	} else {
+		//nolint:staticcheck // SA1019: pass SEP-2575 log level on Session B
+		callMeta = mcp.Meta{mcp.MetaKeyLogLevel: "debug"}
+	}
+
+	// Both sessions share the exact same shared-srv PID with ZERO client capabilities exposed.
+	resA, err := callM6BTool(ctx, t, sessA, mode, "call_read", "shared-srv", "inspect_caps", nil, callMeta)
+	require.NoError(t, err)
+	capsA := decodeM6BJSON[m6bCapsPayload](t, resA)
+
+	resB, err := callM6BTool(ctx, t, sessB, mode, "call_read", "shared-srv", "inspect_caps", nil, callMeta)
+	require.NoError(t, err)
+	capsB := decodeM6BJSON[m6bCapsPayload](t, resB)
+
+	assert.Equal(t, capsA.PID, capsB.PID, "Session A and Session B must share one shared-srv process")
+	for _, caps := range []m6bCapsPayload{capsA, capsB} {
+		assert.False(t, caps.HasRootsV2)
+		assert.False(t, caps.HasSampling)
+		assert.False(t, caps.HasElicitation)
+		assert.Empty(t, caps.LastSetLevel)
+		assert.Empty(t, caps.MetaLogLevel)
+	}
+
+	// Mutating roots on Session A never notifies shared-srv; roots/sampling/elicit on shared-srv fail without leaking to Session A or B.
+	//nolint:staticcheck // SA1019: mutate roots on Session A to verify shared-srv receives zero notifications
+	clA.AddRoots(&mcp.Root{URI: "file:///ws-shared-isolation", Name: "iso"})
+	llmBeforeA, elicitBeforeA := trA.llmCalls.Load(), trA.elicitCalls.Load()
+	llmBeforeB, elicitBeforeB := trB.llmCalls.Load(), trB.elicitCalls.Load()
+
+	for _, toolName := range []string{"trigger_roots", "trigger_sampling", "trigger_elicit"} {
+		r, callErr := callM6BTool(ctx, t, sessA, mode, "call_read", "shared-srv", toolName, nil, callMeta)
+		assertM6BToolRejected(t, r, callErr, "")
+	}
+	assert.Equal(t, llmBeforeA, trA.llmCalls.Load())
+	assert.Equal(t, elicitBeforeA, trA.elicitCalls.Load())
+	assert.Equal(t, llmBeforeB, trB.llmCalls.Load())
+	assert.Equal(t, elicitBeforeB, trB.elicitCalls.Load())
+
+	capsAfterRes, err := callM6BTool(ctx, t, sessB, mode, "call_read", "shared-srv", "inspect_caps", nil, callMeta)
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), decodeM6BJSON[m6bCapsPayload](t, capsAfterRes).RootsChangedCount)
+
+	// Unsolicited wire log from shared-srv goes to daemon slog ONLY, never to Session A or Session B.
+	secretToken := "shared-daemon-only-" + mode + "-" + proto
+	_, err = callM6BTool(ctx, t, sessA, mode, "call_read", "shared-srv", "trigger_logs", map[string]any{
+		"level":      "error",
+		"logger":     "shared-audit",
+		"message":    secretToken,
+		"count":      1,
+		"force_wire": true,
+	}, callMeta)
+	require.NoError(t, err)
+
+	msgAndArgs := []any{"expected shared-srv log %q in daemon hubd.log", secretToken}
+	if daemonLogStringer != nil {
+		msgAndArgs = []any{"expected shared-srv log %q in daemon logs; got:\n%s", secretToken, daemonLogStringer}
+	}
+	require.Eventually(t, func() bool {
+		logs := readDaemonLogs()
+		return strings.Contains(logs, "upstream log message") && strings.Contains(logs, secretToken)
+	}, 5*time.Second, 25*time.Millisecond, msgAndArgs...)
+
+	// Send sentinel session-scoped logs on BOTH sessions to deterministically confirm zero shared logs leaked.
+	assertM6BSentinelLogOnly(ctx, t, sessA, trA, mode, callMeta, "sentinel-A", secretToken)
+	assertM6BSentinelLogOnly(ctx, t, sessB, trB, mode, callMeta, "sentinel-B", secretToken)
+}
+
+func assertM6BSentinelLogOnly(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6bClientTracker,
+	mode string,
+	callMeta mcp.Meta,
+	sentinel, forbidden string,
+) {
+	t.Helper()
+	_, err := callM6BTool(ctx, t, sess, mode, "call_read", "sess-ask", "trigger_logs", map[string]any{
+		"level":   "error",
+		"logger":  "iso",
+		"message": sentinel,
+		"count":   1,
+	}, callMeta)
+	require.NoError(t, err)
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case msg := <-tr.logCh:
+			data := fmt.Sprint(msg.Data)
+			assert.NotContains(t, msg.Logger, "shared-srv", "ScopeShared log leaked to client session")
+			assert.NotContains(t, data, forbidden, "ScopeShared log payload leaked to client session")
+			if msg.Logger == "sess-ask/iso" && data == sentinel+"-0" {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for sentinel log %q", sentinel)
+		}
+	}
+}
+
+func verifyM6BUntrustedAndPolicyRepo(
+	ctx context.Context,
+	t *testing.T,
+	env m6bE2EEnv,
+	sess *mcp.ClientSession,
+	mode string,
+	connect m6bConnectFunc,
+) {
+	t.Helper()
+	// Untrusted repo .mcp-hub.toml cannot spawn or invoke any M6B primitive.
+	for _, toolName := range []string{
+		"trigger_roots",
+		"trigger_sampling",
+		"trigger_elicit",
+		"trigger_url_elicit_error",
+		"trigger_logs",
+	} {
+		res, err := callM6BTool(ctx, t, sess, mode, "call_read", "repo-untrusted", toolName, nil, nil)
+		assertM6BToolRejected(t, res, err, "")
+	}
+	assert.Empty(t, readFileNonEmptyLines(t, env.pidUntrusted), "untrusted repo server must never spawn")
+
+	// Repo .mcp-hub.toml attempting [policy] / sampling = "allow" is rejected by hub trust and never spawned by daemon.
+	_, trustErr, trustCode := env.h.runHubInDirWithEnv(t, env.policyRepoDir, nil, "trust")
+	assert.NotEqual(t, 0, trustCode)
+	assert.Contains(t, trustErr, config.ErrRepoPolicyForbidden.Error())
+
+	_, polSess, _, closePol := connect(t, env.policyRepoDir, fullM6BClientConfig())
+	defer closePol()
+	res, err := callM6BTool(ctx, t, polSess, mode, "call_read", "evil", "trigger_sampling", nil, nil)
+	assertM6BToolRejected(t, res, err, "")
+	assert.Empty(t, readFileNonEmptyLines(t, env.pidPolicyRepo), "policy-violating repo server must never spawn")
 }

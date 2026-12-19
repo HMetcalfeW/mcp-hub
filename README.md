@@ -1,13 +1,13 @@
 # mcp-hub
 
-`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon with an optional loopback-only Streamable HTTP `/mcp` listener. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, native MCP Resources, Resource Templates, Resource Subscriptions, Prompts, and Completions bridging, and end-to-end progress and cancellation forwarding. Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
+`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon with an optional loopback-only Streamable HTTP `/mcp` listener. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, and full `v0.1.0` MCP protocol bridging (Tools, Resources, Resource Templates, Subscriptions, Prompts, Completions, Roots, policy-governed Sampling, upstream Elicitation, Logging, Progress, and Cancellation). Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
 
 ## Architecture
 
 ```text
 MCP Client (Claude Code / Cursor / Codex)        HTTP MCP Client (opt-in loopback only)
      │  stdin / stdout (MCP JSON-RPC)                 │  http://127.0.0.1:<port>/mcp?mode=meta|passthrough
-     │  forwards progress + cancellation              │  Authorization: Bearer <$RUNTIME_DIR/http.token>
+     │  full MCP 2025-11-25 & 2026-07-28 bridge       │  Authorization: Bearer <$RUNTIME_DIR/http.token>
      ▼                                                │  Host/Origin loopback defense (403), Bearer (401)
 hub stdio [--mode passthrough|meta] [--profile ...]   ▼
      │  1. Ensures daemon via flock on hubd.lock   Loopback TCP (--listen / [daemon].listen; /mcp only)
@@ -29,8 +29,8 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
             ├── passthrough       Direct <server>__<tool> proxy (default on hub stdio)
             ├── meta              4 static tools (discover_tools, call_read, call_write,
             │                     call_destructive) with frozen manifest (default on HTTP /mcp)
-            └── protocol bridge   Resources, Resource Templates, Subscriptions (2025-11-25 &
-                                  2026-07-28), Prompts (<server>__<prompt>), and Completions
+            └── protocol bridge   Resources, Templates, Subscriptions, Prompts (<server>__<prompt>),
+                                  Completions, Roots, Sampling, Elicitation (-32042/MRTR) & Logging
             │
             ▼
       Upstream Pool, Auth & Guardrails
@@ -40,7 +40,7 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
             │                     post-session 404 reset without duplicate retry
             ├── repo trust        Per-cwd .mcp-hub.toml hash-pinned in trusted.json; isolated pool/catalog
             ├── catalog.json      Cold-synced tools, resources, templates, prompts, capabilities & drift hashes
-            └── guard             Policy, HMAC-bound MRTR elicitation, coercion & gojq ResultCache
+            └── guard             Tool & sampling policy, HMAC-bound MRTR elicitation, coercion & ResultCache
 ```
 
 ### Runtime, Config, Cache & Auth Paths
@@ -181,9 +181,25 @@ Repositories can check in a `.mcp-hub.toml` file declaring project-scoped MCP se
 - **Privilege escalation prevention:** Repo-local `.mcp-hub.toml` files strictly forbid `[daemon]`, `[policy]` tables, and `read_only_overrides` (`hub trust` rejects them and the daemon ignores them). Global `config.toml` server names always win name collisions; repo servers never shadow global servers.
 - **Cross-repo isolation:** Trusted repo servers are scoped per `cwd` inside the shared daemon with isolated pool keys and in-memory per-repo catalogs (never persisted to global `catalog.json`). `hub untrust [path]` removes the trust pin (including for already-deleted files) and reloads the daemon to evict running shared repo upstreams.
 
-## MCP Protocol Capabilities (Resources, Prompts & Completions)
+## MCP Protocol Coverage (`v0.1.0`)
 
-Both `passthrough` and `meta` modes bridge MCP content primitives natively over `hub stdio` (UDS `/v1/mcp`, `2025-11-25` and `2026-07-28`) and loopback Streamable HTTP (`/mcp`) without adding extra tool schemas or breaking meta mode's cache-stable 4-tool prefix (`tools.listChanged = false`):
+Both `passthrough` and `meta` modes bridge the full MCP protocol surface natively over `hub stdio` (UDS `/v1/mcp`, negotiating `2025-11-25` and `2026-07-28`) and the opt-in loopback Streamable HTTP listener (`/mcp`, stateful HTTP negotiating `2025-11-25`), without adding extra tool schemas or breaking meta mode's cache-stable 4-tool prefix (`tools.listChanged = false`):
+
+| Primitive | Protocol Methods & Notifications | Modes (`meta` / `passthrough`) | Transports (UDS / HTTP `/mcp`) | Protocol Versions (`2025-11-25` / `2026-07-28`) | Notes & Scope |
+|---|---|---|---|---|---|
+| **Tools** | `tools/list`, `tools/call`, `notifications/tools/list_changed`, `ResourceLink` & `EmbeddedResource` URI rewriting | Both (`meta`: 4 static tools, `listChanged=false`; `passthrough`: `<server>__<tool>`) | Both | Both | Both `session` & `shared`; `StructuredContent` preserved untouched |
+| **Resources** | `resources/list`, `resources/read`, `notifications/resources/list_changed` | Both (`meta`: cold-synced `catalog.json` + lazy sync) | Both | Both | Lossless `mcp-hub://server/<server>/<rawURI>`; both `session` & `shared` |
+| **Resource Templates** | `resources/templates/list` (RFC 6570) | Both (`meta`: cold-synced `catalog.json` + lazy sync) | Both | Both | `mcp-hub://server/<server>/<rawURITemplate>`; both `session` & `shared` |
+| **Subscriptions** | `resources/subscribe`, `resources/unsubscribe`, `notifications/resources/updated`, `subscriptions/listen`, `notifications/subscriptions/acknowledged` | Both | Both | Both (`resources/subscribe` on `2025-11-25`, `subscriptions/listen` on `2026-07-28`) | Ref-counted coalescing, disconnect cleanup & reload/untrust revocation |
+| **Prompts** | `prompts/list`, `prompts/get`, `notifications/prompts/list_changed` | Both (`meta`: cold-synced `catalog.json` + lazy sync) | Both | Both | Canonical `<server>__<prompt>` namespacing; rewrites embedded/linked URIs |
+| **Completions** | `completion/complete` (`ref/prompt`, `ref/resource`) | Both | Both | Both | Profile & trust enforced; empty `values` fallback if unsupported upstream |
+| **Roots** | `roots/list`, `notifications/roots/list_changed` | Both | Both | Both (RPC + `list_changed` on `2025-11-25`, MRTR on `2026-07-28`) | `scope = "session"` only (strictly disabled on `scope = "shared"`) |
+| **Sampling** | `sampling/createMessage` (basic + `Tools` / `tool_use` / `tool_result`) | Both | Both | Both (RPC on `2025-11-25`, MRTR on `2026-07-28`) | `scope = "session"` only; policy-governed (`default_sampling = "ask"`), `allServers` blocked |
+| **Elicitation** | `elicitation/create` (`form` & `url`), `notifications/elicitation/complete`, `-32042` `URLElicitationRequiredError`, two-stage confirm + MRTR | Both | Both | Both (push on `2025-11-25`, `v1.` + `mrtr1.` MRTR on `2026-07-28`) | `form`/`url`/`complete` on `session`; `-32042` on **both** `session` & `shared`; `http(s)`-only URLs & `[mcp-hub: <server>] ` prefix |
+| **Logging** | `logging/setLevel`, `notifications/message`, SEP-2575 `_meta["io.modelcontextprotocol/logLevel"]` | Both | Both | Both (`setLevel` on `2025-11-25`, `_meta.logLevel` on `2026-07-28`) | Strict RFC-5424 validation (`-32602`); `<server>` / `<server>/<logger>` on `session`, daemon `slog` only on `shared` |
+| **Progress & Cancellation** | `notifications/progress`, `_meta.progressToken`, `notifications/cancelled` | Both | Both | Both | End-to-end across `tools/call`, `resources/read`, `prompts/get`, `completion/complete` & bidirectional calls |
+
+### Content Primitives (Resources, Templates, Subscriptions, Prompts & Completions)
 
 - **Resource & template URI namespacing (`mcp-hub://server/<server>/<rawURI>`):** `resources/list`, `resources/read`, and `resources/templates/list` prefix every upstream URI or RFC 6570 URI template (`mcp-hub://server/<server>/<rawURITemplate>`) with the lossless `mcp-hub://server/<server>/` namespace. Multiple servers exposing identical URIs (such as `file:///README.md`) stay isolated, RFC 6570 expressions (`{id}`, `{+path}`, `{?q,page}`, `{#frag}`) remain verbatim so clients can expand templates and pass the expanded URI straight to `resources/read`, and `<server>` is strictly validated without path normalization to block traversal or spoofed URIs. List endpoints support deterministic sorted aggregation with opaque base64 cursor pagination (`-32602` on invalid cursor).
 - **`ResourceLink` & `EmbeddedResource` URI rewriting:** Tool results (`meta`, `passthrough`, and `POST /v1/tools/call`) and prompt responses (`prompts/get`) automatically rewrite upstream `ResourceLink.URI` and `EmbeddedResource.Resource.URI` values to `mcp-hub://server/<server>/<rawURI>` (while leaving `StructuredContent` unmodified). Clients can follow rewritten `ResourceLink` URIs directly via `resources/read`, including dynamic or unlisted URIs.
@@ -191,18 +207,44 @@ Both `passthrough` and `meta` modes bridge MCP content primitives natively over 
 - **Prompts (`<server>__<prompt>`):** `prompts/list` aggregates namespaced `<server>__<prompt>` definitions with cursor pagination, and `prompts/get` forwards arguments to the owning upstream while rewriting any embedded or linked resource URIs in the returned messages.
 - **Completions (`completion/complete`):** Routes `ref/prompt` (`<server>__<prompt>`) and `ref/resource` (`mcp-hub://server/<server>/<rawURITemplate>`) completion requests to the target upstream, returning an empty `values` list when the server does not advertise `completions`.
 - **Cold catalog & zero idle processes (`meta` mode):** In `meta` mode, `resources/list`, `resources/templates/list`, and `prompts/list` serve cached metadata from `catalog.json` (lazily cold-syncing unindexed or legacy entries once and immediately shutting down the temporary connection), leaving zero idle upstream processes until a live read, prompt get, completion, or subscription runs.
-- **Trust & profile isolation:** Every `resources/*`, `prompts/*`, `completion/complete`, and subscription request re-evaluates `--profile` filtering and `.mcp-hub.toml` SHA-256 trust; untrusted repo servers and cross-profile servers are excluded from lists and rejected without spawning.
+
+### Bidirectional & Operational Primitives (Roots, Sampling, Elicitation & Logging)
+
+- **Roots (`roots/list`, `notifications/roots/list_changed`):** Bridges downstream workspace roots 1:1 to `scope = "session"` upstreams across both `2025-11-25` RPCs and `2026-07-28` MRTR. Downstream `AddRoots`/`RemoveRoots` updates propagate `notifications/roots/list_changed` to active session upstreams.
+- **Sampling policy & security defaults (`sampling/createMessage`):** Supports both basic sampling and tool-enabled sampling (`Tools`, `tool_use`, `tool_result`) on `scope = "session"` upstreams, governed by `[policy.servers.<name>].sampling` > `[policy].default_sampling` > `"ask"`:
+  - **`"ask"` (default):** Prompts interactive clients via MCP form elicitation (with server name, `max_tokens`, tool count, model hints, and bounded prompt preview) before spending LLM tokens. Declined prompts and non-eliciting clients fail closed without invoking the downstream LLM.
+  - **`"allow"` / `"deny"`:** `"allow"` forwards sampling requests directly; `"deny"` strips the `sampling` capability advertised to that upstream and rejects any sampling attempt.
+  - **Hard security invariant:** `includeContext: "allServers"` is **always blocked**, even when `sampling = "allow"`, to prevent cross-server prompt exfiltration. Repo-local `.mcp-hub.toml` files cannot define `[policy]` or set `sampling = "allow"`.
+- **Upstream elicitation & anti-spoofing (`form`, `url`, `-32042`, `complete`):**
+  - Bridges upstream `elicitation/create` (`form` and `url` modes) and `notifications/elicitation/complete` across `2025-11-25` push RPCs and `2026-07-28` HMAC-signed, single-use, session-bound `mrtr1.` continuations (bounded per session and canceled cleanly on disconnect).
+  - Every upstream elicitation message (both `elicitation/create` and `-32042`) is unconditionally prefixed with `[mcp-hub: <server>] ` so an upstream cannot spoof a hub confirmation prompt or impersonate another server.
+  - Every URL in `mode = "url"` requests and `-32042` `URLElicitationRequiredError` payloads is strictly validated to allow only `http://` or `https://` URLs with a non-empty host (rejecting `javascript:`, `file:`, `data:`, empty, or malformed URLs; bad `-32042` payloads fail closed as `-32603`).
+  - **Two-stage confirmation (`meta` mode):** When an upstream tool triggers both hub policy confirmation (`"ask"`) and upstream elicitation, hub policy confirmation (`v1.` on `2026-07-28`) runs first, followed by upstream elicitation (`mrtr1.` on `2026-07-28` or push on `2025-11-25`).
+- **Logging (`logging/setLevel`, `notifications/message`, SEP-2575 `_meta.logLevel`):** Validates all 8 RFC-5424 levels (`debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, `emergency`) and rejects invalid values with JSON-RPC `-32602` on both `logging/setLevel` and `_meta["io.modelcontextprotocol/logLevel"]`. Propagates log levels to existing and newly acquired `scope = "session"` upstreams and forwards `notifications/message` via a bounded non-blocking queue with `<server>` or `<server>/<logger>` logger namespacing.
+- **Trust & profile isolation:** Every `resources/*`, `prompts/*`, `completion/complete`, subscription, roots, sampling, elicitation, and logging flow re-evaluates `--profile` filtering and `.mcp-hub.toml` SHA-256 trust; untrusted repo servers and out-of-profile servers never spawn.
+
+### Server Scope Guarantees (`session` vs `shared`)
+
+| Behavior | `scope = "session"` | `scope = "shared"` |
+|---|---|---|
+| **Process / connection sharing** | Dedicated per client session (`cwd` & allowlisted `env` isolated; reaped on disconnect) | Single shared instance reused across client sessions (no `env` forwarding on `stdio`) |
+| **Tools, Resources, Templates, Subscriptions, Prompts, Completions** | Full support | Full support (subscriptions ref-counted & fan-out filtered per session) |
+| **Roots (`roots/list`, `roots/list_changed`)** | Bridged 1:1 to owning client session | Strictly disabled (never advertised; prevents cross-session workspace leakage) |
+| **Sampling (`sampling/createMessage`)** | Policy-governed (`allow`/`ask`/`deny`) 1:1 bridge | Strictly disabled (never advertised; prevents cross-session LLM billing/prompt leaks) |
+| **Upstream Elicitation (`elicitation/create`, `complete`)** | Bridged 1:1 (`form`, `url`, `complete`) with `[mcp-hub: <server>] ` prefix | Strictly disabled (never advertised; prevents cross-session prompt injection) |
+| **`-32042` `URLElicitationRequiredError`** | Passed through verbatim (`http(s)`-validated, `[mcp-hub: <server>] ` prefixed) | Passed through verbatim (`http(s)`-validated, `[mcp-hub: <server>] ` prefixed) — direct response error is 100% caller-attributed |
+| **Logging (`logging/setLevel`, `_meta.logLevel`, `notifications/message`)** | Propagated to upstream; notifications forwarded to owning session as `<server>` / `<server>/<logger>` | `setLevel`/`_meta.logLevel` never sent; any upstream `notifications/message` events are sanitized and written to daemon `slog` (`hubd.log` / `stderr`) only — never forwarded to client sessions |
 
 ## Progress & Cancellation Forwarding
 
 Both `passthrough` and `meta` modes forward long-running request lifecycle signals end to end across `stdio` and `http` upstreams:
 
 - **Progress notifications:** Downstream `_meta.progressToken` values (both string and numeric) on `tools/call`, `resources/read`, and `prompts/get` are mapped through unique upstream progress tokens and relayed back via `notifications/progress` without blocking the JSON-RPC read loop.
-- **Cancellation:** Downstream `notifications/cancelled` cancels the in-flight upstream context and transmits `notifications/cancelled` to the upstream MCP server for `tools/call`, `resources/read`, `prompts/get`, and `completion/complete`.
+- **Cancellation:** Downstream `notifications/cancelled` cancels the in-flight upstream context and transmits `notifications/cancelled` to the upstream MCP server for `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, and bidirectional calls.
 
 ## Meta-Mode (`hub stdio --mode meta`)
 
-Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` (while bridging MCP Resources, Resource Templates, Subscriptions, Prompts, and Completions natively at zero extra tool-schema token cost) and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed], linear[auth_required], project[untrusted]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
+Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` (while bridging all `v0.1.0` MCP protocol capabilities natively at zero extra tool-schema token cost) and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed], linear[auth_required], project[untrusted]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
 
 | Meta-Tool | Purpose |
 |---|---|
@@ -215,7 +257,7 @@ Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable 
 
 - **Strict tier separation & fail-safe destructive-verb escalation:** Explicit `destructiveHint: true` always takes precedence over `readOnlyHint: true`. Cross-tier calls (e.g., calling a `write` tool via `call_read`) are rejected with the required caller name before contacting upstream. For unannotated tools (`annotations` omitted or neither `readOnlyHint` nor `destructiveHint` set), any tool whose tokenized name contains a destructive verb (`delete`, `destroy`, `drop`, `remove`, `rm`, `purge`, `wipe`, `truncate`, `revoke`, `terminate`, `reset`, or `force`) automatically escalates to `destructive` even when `strict_destructive = false`, and is never suggested as a `read_only_overrides` candidate. Explicit annotations (`destructiveHint: false`, `readOnlyHint: true`) and matching SHA-256 `read_only_overrides` take precedence.
 - **Per-server `strict_destructive` & hash-pinned `read_only_overrides`:** Unannotated tools without destructive verbs default to `write` (or `destructive` when global `[policy].strict_destructive = true` or per-server `[policy.servers.<name>].strict_destructive = true`, with per-server settings overriding the global default). You can pin audited tools as read-only using the exact 64-hex SHA-256 `definition_hash` emitted by `hub sync`. If an upstream mutates a tool definition (rug pull), both `hub sync` and call-time verification invalidate the override and fail safe.
-- **Policy & unified MCP Elicitation:** Actions (`allow`, `ask`, `deny`) resolve in precedence order `[policy.tools]` > `[policy.servers.<name>]` > `[policy]` global defaults (`default_write = "allow"`, `default_destructive = "deny"`). For `"ask"`, `hub` issues an HMAC-signed, single-use, argument-bound confirmation prompt via MCP Elicitation across both `2025-11-25` and `2026-07-28` clients, and fails closed if the client lacks form-elicitation support (or on direct HTTP `POST /v1/tools/call`).
+- **Policy & unified MCP Elicitation:** Tool actions (`allow`, `ask`, `deny`) resolve in precedence order `[policy.tools]` > `[policy.servers.<name>]` > `[policy]` global defaults (`default_write = "allow"`, `default_destructive = "deny"`). Sampling actions resolve as `[policy.servers.<name>].sampling` > `[policy].default_sampling` > `"ask"`. For `"ask"`, `hub` issues an HMAC-signed, single-use, argument-bound confirmation prompt via MCP Elicitation across both `2025-11-25` and `2026-07-28` clients (composing cleanly with upstream `mrtr1.` elicitations), and fails closed if the client lacks form-elicitation support (or on direct HTTP `POST /v1/tools/call`).
 - **Selective argument coercion:** Top-level parameters typed strictly as `object` or `array` (and not `string` or unions containing `string`) automatically unwrap stringified JSON payloads from LLMs without ever corrupting genuine string arguments.
 - **Multimodal-preserving output guardrails & `result_id` slicing:** Non-text MCP blocks (`image`, `audio`, resource links, embedded resources) pass through untouched. Oversized text/JSON outputs exceeding `max_output_bytes` are cached in an in-memory TTL LRU cache and replaced with a preview, a compact JSON `Shape:` skeleton, and a `result_id` hint for follow-up `call_read(result_id=..., select="<jq>")` or `call_read(result_id=..., offset=..., max_bytes=...)` inspection. `IsError: true` responses are head+tail capped to `max_error_bytes`.
 
@@ -229,14 +271,19 @@ listen = "127.0.0.1:8787"
 [policy]
 default_write = "allow"
 default_destructive = "deny"
+default_sampling = "ask"   # "allow" | "ask" (default) | "deny"
 strict_destructive = false
 max_output_bytes = 16384
 max_error_bytes = 32768
 result_cache_ttl = "10m"
 
+[policy.servers.fs]
+sampling = "allow"         # allow LLM sampling for trusted session server (allServers still blocked)
+
 [policy.servers.k8s]
 default_write = "ask"
 default_destructive = "ask"
+sampling = "deny"          # explicitly forbid sampling on k8s
 strict_destructive = true
 
 [policy.tools]

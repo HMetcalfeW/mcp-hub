@@ -54,6 +54,8 @@ func bridgeServerCapabilities(toolsCaps *mcp.ToolCapabilities) *mcp.ServerCapabi
 		Resources:   &mcp.ResourceCapabilities{Subscribe: true, ListChanged: true},
 		Prompts:     &mcp.PromptCapabilities{ListChanged: true},
 		Completions: &mcp.CompletionCapabilities{},
+		//nolint:staticcheck // SA1019: bridging MCP logging during SEP-2577 deprecation window for full protocol parity
+		Logging: &mcp.LoggingCapabilities{},
 	}
 }
 
@@ -68,6 +70,10 @@ func (d *Daemon) bridgeServerOptions(
 		Logger:       d.logger,
 		GetSessionID: getSessionID,
 		Capabilities: bridgeServerCapabilities(toolsCaps),
+		//nolint:staticcheck // SA1019: bridging MCP roots during SEP-2577 deprecation window for full protocol parity
+		RootsListChangedHandler: func(ctx context.Context, req *mcp.RootsListChangedRequest) {
+			d.handleBridgeRootsListChanged(ctx, sess, req)
+		},
 		CompletionHandler: func(ctx context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
 			return d.handleBridgeComplete(ctx, sess, req)
 		},
@@ -80,7 +86,8 @@ func (d *Daemon) bridgeServerOptions(
 	}
 }
 
-// attachProtocolBridge installs the receiving middleware for resources/* and prompts/*.
+// attachProtocolBridge installs the receiving middleware for resources/*, prompts/*,
+// logging/setLevel validation, SEP-2575 _meta.logLevel validation, and session-bridge observation.
 // Callers MUST invoke this BEFORE addShutdownCancelMiddleware because go-sdk wraps
 // receiving middleware right-to-left (later-added runs outermost).
 func (d *Daemon) attachProtocolBridge(mcpServer *mcp.Server, sess *mcpSessionHandle) {
@@ -89,27 +96,89 @@ func (d *Daemon) attachProtocolBridge(mcpServer *mcp.Server, sess *mcpSessionHan
 	}
 	mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			switch method {
-			case mcpMethodListResources:
-				r, _ := req.(*mcp.ListResourcesRequest)
-				return d.handleBridgeListResources(ctx, sess, r)
-			case mcpMethodListResourceTemplates:
-				r, _ := req.(*mcp.ListResourceTemplatesRequest)
-				return d.handleBridgeListResourceTemplates(ctx, sess, r)
-			case mcpMethodReadResource:
-				r, _ := req.(*mcp.ReadResourceRequest)
-				return d.handleBridgeReadResource(ctx, sess, r)
-			case mcpMethodListPrompts:
-				r, _ := req.(*mcp.ListPromptsRequest)
-				return d.handleBridgeListPrompts(ctx, sess, r)
-			case mcpMethodGetPrompt:
-				r, _ := req.(*mcp.GetPromptRequest)
-				return d.handleBridgeGetPrompt(ctx, sess, r)
-			default:
-				return next(ctx, method, req)
-			}
+			return d.dispatchProtocolBridge(ctx, sess, method, req, next)
 		}
 	})
+}
+
+func (d *Daemon) dispatchProtocolBridge(
+	ctx context.Context,
+	sess *mcpSessionHandle,
+	method string,
+	req mcp.Request,
+	next mcp.MethodHandler,
+) (mcp.Result, error) {
+	bridge := d.bridges.get(sess.sessionID)
+	if method == mcpMethodInitialize {
+		res, err := next(ctx, method, req)
+		if err == nil {
+			bridge.observeInitialize(req, res)
+		}
+		return res, err
+	}
+	bridge.observeRequest(req)
+
+	if _, err := extractAndValidateMetaLogLevel(req); err != nil {
+		return nil, err
+	}
+
+	switch method {
+	case mcpMethodDiscover:
+		res, err := next(ctx, method, req)
+		if err == nil {
+			bridge.observeRequest(req)
+		}
+		return res, err
+	case mcpMethodSetLevel:
+		return d.handleBridgeSetLevelMiddleware(ctx, sess, req, next)
+	case mcpMethodListResources:
+		r, _ := req.(*mcp.ListResourcesRequest)
+		return d.handleBridgeListResources(ctx, sess, r)
+	case mcpMethodListResourceTemplates:
+		r, _ := req.(*mcp.ListResourceTemplatesRequest)
+		return d.handleBridgeListResourceTemplates(ctx, sess, r)
+	case mcpMethodReadResource:
+		r, _ := req.(*mcp.ReadResourceRequest)
+		return d.handleBridgeReadResource(ctx, sess, r)
+	case mcpMethodListPrompts:
+		r, _ := req.(*mcp.ListPromptsRequest)
+		return d.handleBridgeListPrompts(ctx, sess, r)
+	case mcpMethodGetPrompt:
+		r, _ := req.(*mcp.GetPromptRequest)
+		return d.handleBridgeGetPrompt(ctx, sess, r)
+	default:
+		return next(ctx, method, req)
+	}
+}
+
+func (d *Daemon) handleBridgeSetLevelMiddleware(
+	ctx context.Context,
+	sess *mcpSessionHandle,
+	req mcp.Request,
+	next mcp.MethodHandler,
+) (mcp.Result, error) {
+	//nolint:staticcheck // SA1019: bridging MCP logging/setLevel during SEP-2577 deprecation window
+	var params *mcp.SetLoggingLevelParams
+	if !isNilSchemaValue(req) && mcp.HasParams(req) {
+		//nolint:staticcheck // SA1019: bridging MCP logging/setLevel during SEP-2577 deprecation window
+		params, _ = req.GetParams().(*mcp.SetLoggingLevelParams)
+	}
+	if params == nil || !isValidMCPLogLevel(params.Level) {
+		level := ""
+		if params != nil {
+			level = string(params.Level)
+		}
+		return nil, invalidParamsError(fmt.Sprintf(
+			"invalid logging level %q (must be one of: debug, info, notice, warning, error, critical, alert, emergency)",
+			level,
+		))
+	}
+	res, err := next(ctx, mcpMethodSetLevel, req)
+	if err != nil {
+		return nil, err
+	}
+	d.handleBridgeSetLoggingLevel(ctx, sess, params.Level)
+	return res, nil
 }
 
 func (d *Daemon) effectiveBridgePageSize() int {
@@ -419,22 +488,44 @@ func (d *Daemon) handleBridgeReadResource(
 		return nil, invalidParamsError("resource URI is required")
 	}
 	hubURI := req.Params.URI
+	reqState := req.Params.RequestState
+	abortToken := func() {
+		if bridge := d.bridges.get(sess.sessionID); bridge != nil && isMRTRToken(reqState) {
+			bridge.mrtr.abortByToken(reqState)
+		}
+	}
+
 	srvName, rawURI, err := catalog.DecodeResourceURI(hubURI)
 	if err != nil {
+		abortToken()
 		return nil, invalidParamsError(err.Error())
 	}
 
 	target, err := d.authorizeAndAcquireBridgeServer(ctx, sess, srvName)
 	if err != nil {
+		abortToken()
 		return nil, err
 	}
 
 	sink := progressSinkForParams(req.Session, req.Params, d.logger)
-	res, err := target.upstream.ReadResource(ctx, rawURI, sink)
+	metaLogLevel, _ := extractAndValidateMetaLogLevel(req)
+	meta := mrtrCallMeta{
+		method:     mcpMethodReadResource,
+		poolKey:    target.poolKey,
+		serverName: target.srvName,
+		targetKey:  hubURI,
+	}
+	res, needsInput, err := d.execBridgeResourceRead(
+		ctx, sess.sessionID, target.upstream, meta, rawURI,
+		reqState, req.Params.InputResponses, sink, metaLogLevel, req.ClientCapabilities(),
+	)
 	if err != nil {
 		return nil, d.handleBridgeUpstreamError(ctx, sess, target, err)
 	}
 	d.clearServerError(target.poolKey)
+	if needsInput {
+		return res, nil
+	}
 
 	rewritten := catalog.RewriteReadResourceResultURIs(target.srvName, hubURI, res)
 	if rewritten == nil {
@@ -456,22 +547,45 @@ func (d *Daemon) handleBridgeGetPrompt(
 	if req == nil || req.Params == nil || req.Params.Name == "" {
 		return nil, invalidParamsError("prompt name is required")
 	}
+	reqState := req.Params.RequestState
+	abortToken := func() {
+		if bridge := d.bridges.get(sess.sessionID); bridge != nil && isMRTRToken(reqState) {
+			bridge.mrtr.abortByToken(reqState)
+		}
+	}
+
 	srvName, promptName, err := catalog.ResolvePromptID(req.Params.Name)
 	if err != nil {
+		abortToken()
 		return nil, invalidParamsError(err.Error())
 	}
 
 	target, err := d.authorizeAndAcquireBridgeServer(ctx, sess, srvName)
 	if err != nil {
+		abortToken()
 		return nil, err
 	}
 
 	sink := progressSinkForParams(req.Session, req.Params, d.logger)
-	res, err := target.upstream.GetPrompt(ctx, promptName, req.Params.Arguments, sink)
+	metaLogLevel, _ := extractAndValidateMetaLogLevel(req)
+	meta := mrtrCallMeta{
+		method:     mcpMethodGetPrompt,
+		poolKey:    target.poolKey,
+		serverName: target.srvName,
+		targetKey:  req.Params.Name,
+		argsHash:   canonicalStringMapHash(req.Params.Arguments),
+	}
+	res, needsInput, err := d.execBridgeGetPrompt(
+		ctx, sess.sessionID, target.upstream, meta, promptName, req.Params.Arguments,
+		reqState, req.Params.InputResponses, sink, metaLogLevel, req.ClientCapabilities(),
+	)
 	if err != nil {
 		return nil, d.handleBridgeUpstreamError(ctx, sess, target, err)
 	}
 	d.clearServerError(target.poolKey)
+	if needsInput {
+		return res, nil
+	}
 
 	if res == nil {
 		return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{}}, nil
@@ -724,6 +838,9 @@ func (d *Daemon) handleBridgeUpstreamError(
 
 func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.ServerConfig) error {
 	err = sanitizeRepoKeyError(err, poolKey, srvName)
+	if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(srvName, err); isURLElicit {
+		return sanitized
+	}
 	switch {
 	case errors.Is(err, auth.ErrAuthRequired):
 		return &jsonrpc.Error{

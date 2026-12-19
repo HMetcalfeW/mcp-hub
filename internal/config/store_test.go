@@ -321,12 +321,13 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	cfg.Policy = PolicyConfig{
 		DefaultWrite:       PolicyAsk,
 		DefaultDestructive: PolicyDeny,
+		DefaultSampling:    PolicyDeny,
 		StrictDestructive:  true,
 		MaxOutputBytes:     8192,
 		MaxErrorBytes:      16384,
 		ResultCacheTTL:     "15m",
 		Servers: map[string]ServerPolicy{
-			"fs": {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAsk},
+			"fs": {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAsk, Sampling: PolicyAllow},
 		},
 		Tools: map[string]string{
 			"fs__delete": PolicyDeny,

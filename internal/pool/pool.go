@@ -48,6 +48,7 @@ type resolvedOptions struct {
 	oauthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
 	events              *UpstreamEventCallbacks
 	subTracker          *resourceSubTracker
+	bridge              *SessionBridge
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -133,26 +134,73 @@ type Pool struct {
 	poolCancel context.CancelFunc
 	startWG    sync.WaitGroup
 
-	mu            sync.Mutex
-	closed        bool
-	shared        map[string]*Upstream
-	starting      map[string]*pendingStart
-	sessions      map[string]map[string]*Upstream
-	sessionStarts map[string]map[*pendingSessionStart]struct{}
+	mu             sync.Mutex
+	closed         bool
+	shared         map[string]*Upstream
+	starting       map[string]*pendingStart
+	sessions       map[string]map[string]*Upstream
+	sessionStarts  map[string]map[*pendingSessionStart]struct{}
+	sessionBridges map[string]*SessionBridge
 }
 
 // New constructs a Pool with the provided options and defaults.
 func New(opts Options) *Pool {
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	return &Pool{
-		opts:          resolveOptions(opts),
-		poolCtx:       poolCtx,
-		poolCancel:    poolCancel,
-		shared:        make(map[string]*Upstream),
-		starting:      make(map[string]*pendingStart),
-		sessions:      make(map[string]map[string]*Upstream),
-		sessionStarts: make(map[string]map[*pendingSessionStart]struct{}),
+		opts:           resolveOptions(opts),
+		poolCtx:        poolCtx,
+		poolCancel:     poolCancel,
+		shared:         make(map[string]*Upstream),
+		starting:       make(map[string]*pendingStart),
+		sessions:       make(map[string]map[string]*Upstream),
+		sessionStarts:  make(map[string]map[*pendingSessionStart]struct{}),
+		sessionBridges: make(map[string]*SessionBridge),
 	}
+}
+
+// SetSessionBridge registers or clears the bidirectional SessionBridge used for
+// newly acquired ScopeSession upstreams belonging to sessionID. Passing nil deletes
+// any existing bridge for sessionID. ScopeShared upstreams never receive a bridge.
+func (p *Pool) SetSessionBridge(sessionID string, bridge *SessionBridge) {
+	if sessionID == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	if bridge == nil {
+		delete(p.sessionBridges, sessionID)
+		return
+	}
+	cp := *bridge
+	p.sessionBridges[sessionID] = &cp
+}
+
+// SessionUpstreams returns a snapshot of the currently tracked live ScopeSession
+// upstreams associated with sessionID, sorted deterministically by server name.
+func (p *Pool) SessionUpstreams(sessionID string) []*Upstream {
+	if sessionID == "" {
+		return nil
+	}
+	p.mu.Lock()
+	sessMap := p.sessions[sessionID]
+	var out []*Upstream
+	if len(sessMap) > 0 {
+		out = make([]*Upstream, 0, len(sessMap))
+		for _, u := range sessMap {
+			if u != nil && u.Healthy() {
+				out = append(out, u)
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	slices.SortFunc(out, func(a, b *Upstream) int {
+		return cmp.Compare(a.Name(), b.Name())
+	})
+	return out
 }
 
 // Acquire returns a healthy upstream for spec, spawning one if needed.
@@ -261,7 +309,10 @@ func (p *Pool) runSharedStart(
 		_ = stale.Close()
 	}
 
-	u, err := connectUpstreamWithSession(startCtx, spec, "", "", p.opts)
+	opts := p.opts
+	// Shared upstreams must never attach a per-session SessionBridge.
+	opts.bridge = nil
+	u, err := connectUpstreamWithSession(startCtx, spec, "", "", opts)
 	p.finishSharedStart(spec.Name, pending, u, err)
 }
 
@@ -312,7 +363,7 @@ func (p *Pool) finishSharedStart(
 }
 
 func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec UpstreamSpec) (*Upstream, error) {
-	existing, stale, startCtx, ps, err := p.beginSessionStartLocked(ctx, sessionID, spec)
+	existing, stale, startCtx, ps, bridge, err := p.beginSessionStartLocked(ctx, sessionID, spec)
 	if stale != nil && (err != nil || existing != nil) {
 		_ = stale.Close()
 	}
@@ -326,7 +377,9 @@ func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec U
 		_ = stale.Close()
 	}
 
-	u, err := connectUpstreamWithSession(startCtx, spec, sessionID, cwd, p.opts)
+	opts := p.opts
+	opts.bridge = bridge
+	u, err := connectUpstreamWithSession(startCtx, spec, sessionID, cwd, opts)
 	if err != nil {
 		return nil, p.finishFailedSessionStart(sessionID, ps, err)
 	}
@@ -337,24 +390,24 @@ func (p *Pool) beginSessionStartLocked(
 	ctx context.Context,
 	sessionID string,
 	spec UpstreamSpec,
-) (existing, stale *Upstream, startCtx context.Context, ps *pendingSessionStart, err error) {
+) (existing, stale *Upstream, startCtx context.Context, ps *pendingSessionStart, bridge *SessionBridge, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return nil, nil, nil, nil, ErrPoolClosed
+		return nil, nil, nil, nil, nil, ErrPoolClosed
 	}
 	if sessMap := p.sessions[sessionID]; sessMap != nil {
 		if cur := sessMap[spec.Name]; cur != nil {
 			if cur.Healthy() && cur.SpecEqual(spec) {
-				return cur, nil, nil, nil, nil
+				return cur, nil, nil, nil, nil, nil
 			}
 			delete(sessMap, spec.Name)
 			stale = cur
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, stale, nil, nil, ctxErr
+		return nil, stale, nil, nil, nil, ctxErr
 	}
 
 	startCtx, cancel := p.withPoolCancel(ctx)
@@ -367,7 +420,7 @@ func (p *Pool) beginSessionStartLocked(
 	}
 	p.sessionStarts[sessionID][ps] = struct{}{}
 	p.startWG.Add(1)
-	return nil, stale, startCtx, ps, nil
+	return nil, stale, startCtx, ps, p.sessionBridges[sessionID], nil
 }
 
 func (p *Pool) finishFailedSessionStart(sessionID string, ps *pendingSessionStart, connectErr error) error {
@@ -509,6 +562,7 @@ func (p *Pool) ReleaseSession(ctx context.Context, sessionID string) error {
 }
 
 func (p *Pool) detachSessionLocked(sessionID string) ([]*Upstream, []<-chan struct{}) {
+	delete(p.sessionBridges, sessionID)
 	var upstreams []*Upstream
 	if sessMap, ok := p.sessions[sessionID]; ok {
 		delete(p.sessions, sessionID)
@@ -655,6 +709,7 @@ func (p *Pool) Close(ctx context.Context) error {
 	upstreams := p.collectAllLocked()
 	clear(p.shared)
 	clear(p.sessions)
+	clear(p.sessionBridges)
 	p.poolCancel()
 	p.mu.Unlock()
 

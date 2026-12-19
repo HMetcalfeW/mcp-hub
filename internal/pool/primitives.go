@@ -515,15 +515,30 @@ func (u *Upstream) ReadResource(
 	uri string,
 	sink ProgressSink,
 ) (*mcp.ReadResourceResult, error) {
+	return u.ReadResourceWithOptions(ctx, uri, CallOptions{Progress: sink})
+}
+
+// ReadResourceWithOptions reads the resource identified by uri with bounded concurrency,
+// zero automatic retries, and optional progress, MRTR continuation, and SEP-2575 log-level metadata.
+func (u *Upstream) ReadResourceWithOptions(
+	ctx context.Context,
+	uri string,
+	opts CallOptions,
+) (*mcp.ReadResourceResult, error) {
 	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
-	params := &mcp.ReadResourceParams{URI: uri}
-	if sink != nil && u.progress != nil {
-		tok, cleanup := u.progress.register(ctx, sink)
+	params := &mcp.ReadResourceParams{
+		URI:            uri,
+		InputResponses: maps.Clone(opts.InputResponses),
+		RequestState:   opts.RequestState,
+	}
+	applyCallLogLevel(&params.Meta, opts)
+	if opts.Progress != nil && u.progress != nil {
+		tok, cleanup := u.progress.register(ctx, opts.Progress)
 		params.SetProgressToken(tok)
 		defer cleanup()
 	}
@@ -544,6 +559,17 @@ func (u *Upstream) GetPrompt(
 	args map[string]string,
 	sink ProgressSink,
 ) (*mcp.GetPromptResult, error) {
+	return u.GetPromptWithOptions(ctx, name, args, CallOptions{Progress: sink})
+}
+
+// GetPromptWithOptions retrieves prompt name with optional args using bounded concurrency,
+// zero automatic retries, and optional progress, MRTR continuation, and SEP-2575 log-level metadata.
+func (u *Upstream) GetPromptWithOptions(
+	ctx context.Context,
+	name string,
+	args map[string]string,
+	opts CallOptions,
+) (*mcp.GetPromptResult, error) {
 	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
@@ -551,11 +577,14 @@ func (u *Upstream) GetPrompt(
 	defer release()
 
 	params := &mcp.GetPromptParams{
-		Name:      name,
-		Arguments: maps.Clone(args),
+		Name:           name,
+		Arguments:      maps.Clone(args),
+		InputResponses: maps.Clone(opts.InputResponses),
+		RequestState:   opts.RequestState,
 	}
-	if sink != nil && u.progress != nil {
-		tok, cleanup := u.progress.register(ctx, sink)
+	applyCallLogLevel(&params.Meta, opts)
+	if opts.Progress != nil && u.progress != nil {
+		tok, cleanup := u.progress.register(ctx, opts.Progress)
 		params.SetProgressToken(tok)
 		defer cleanup()
 	}
@@ -878,11 +907,7 @@ func removePendingWaiter(entry *trackedResourceSub, target chan error) bool {
 }
 
 func (u *Upstream) usesSEP2575() bool {
-	if u.session == nil {
-		return false
-	}
-	initRes := u.session.InitializeResult()
-	return initRes != nil && initRes.ProtocolVersion >= sep2575ProtocolVersion
+	return u.ProtocolVersion() >= sep2575ProtocolVersion
 }
 
 // Subscribe registers for upstream resource update notifications for uri without blocking on u.sem.
