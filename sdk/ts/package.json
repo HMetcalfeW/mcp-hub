@@ -2,6 +2,7 @@
   "name": "@mcp-hub/client",
   "version": "0.1.0",
   "description": "Zero-dependency local Unix domain socket client for mcp-hub",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
