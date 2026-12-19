@@ -1,15 +1,12 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -30,7 +27,6 @@ const (
 	httpBearerTokenBytes  = 32
 	httpMCPProbeVersion   = "2026-07-28"
 	httpMCPDiscoverMethod = "server/discover"
-	maxProbeBodyPeekBytes = 64 << 10 // 64 KiB
 	//nolint:gosec // G101: static RFC 6750 WWW-Authenticate challenge header, not a credential
 	httpWWWAuthenticateVal = `Bearer realm="mcp-hub"`
 )
@@ -301,47 +297,8 @@ func queryOrHeader(r *http.Request, queryKey, headerKey string) string {
 	return strings.TrimSpace(r.Header.Get(headerKey))
 }
 
-type restoredRequestBody struct {
-	io.Reader
-	io.Closer
-}
-
 func isDiscoverProbeRequest(req *http.Request) bool {
-	if req == nil ||
-		req.Method != http.MethodPost ||
-		req.Header.Get("Mcp-Session-Id") != "" ||
-		req.Header.Get("MCP-Protocol-Version") < httpMCPProbeVersion {
-		return false
-	}
-	if method := strings.TrimSpace(req.Header.Get("MCP-Method")); method != "" {
-		return method == httpMCPDiscoverMethod
-	}
-	if req.Body == nil {
-		return false
-	}
-	origBody := req.Body
-	peeked, err := io.ReadAll(io.LimitReader(origBody, maxProbeBodyPeekBytes+1))
-	if err == nil && len(peeked) <= maxProbeBodyPeekBytes {
-		req.Body = restoredRequestBody{
-			Reader: bytes.NewReader(peeked),
-			Closer: origBody,
-		}
-	} else {
-		req.Body = restoredRequestBody{
-			Reader: io.MultiReader(bytes.NewReader(peeked), origBody),
-			Closer: origBody,
-		}
-	}
-	if err != nil || len(peeked) == 0 || len(peeked) > maxProbeBodyPeekBytes {
-		return false
-	}
-	var envelope struct {
-		Method string `json:"method"`
-	}
-	if err := json.Unmarshal(peeked, &envelope); err != nil {
-		return false
-	}
-	return envelope.Method == httpMCPDiscoverMethod
+	return peekInitialHTTPMCPRequest(req).isDiscoverProbe
 }
 
 func (d *Daemon) streamableServerForRequest(req *http.Request) *mcp.Server {
@@ -355,7 +312,17 @@ func (d *Daemon) streamableServerForRequest(req *http.Request) *mcp.Server {
 
 	mode, params := extractLoopbackMCPParams(req)
 	getSessionID := func() string { return sessionID }
-	isProbe := isDiscoverProbeRequest(req)
+	peek := peekInitialHTTPMCPRequest(req)
+	isProbe := peek.isDiscoverProbe
+
+	if !isProbe && (mode == ModeMeta || mode == ModePassthrough) {
+		bridge := d.bridges.ensure(sessionID)
+		if peek.hasInit {
+			bridge.seedInitialCapabilities(peek.caps, peek.protocolVersion)
+		} else if mode == ModePassthrough {
+			bridge.enablePassthroughFallback()
+		}
+	}
 
 	var mcpServer *mcp.Server
 	switch mode {

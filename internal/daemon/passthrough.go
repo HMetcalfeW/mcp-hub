@@ -94,6 +94,7 @@ func (d *Daemon) buildPassthroughMCPServerForSession(
 		d.bridgeServerOptions(sess, "", &mcp.ToolCapabilities{}, getSessionID),
 	)
 	sess.mcpServer = mcpServer
+	d.bridges.ensure(sessionID)
 	d.subHub.registerSessionHandle(sess)
 
 	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
@@ -118,10 +119,28 @@ func (d *Daemon) runPassthroughSession(
 	sessionID := d.nextSessionID("sess")
 	defer d.releaseSessionUpstreams(sessionID)
 
+	peek, replayBR, peekClosed := peekInitialUDSFrame(sessionCtx, conn, br)
+	if peekClosed || sessionCtx.Err() != nil {
+		_ = conn.Close()
+		d.logger.Info("client disconnected before passthrough MCP session started",
+			"func", "daemon.runPassthroughSession",
+			"session_id", sessionID,
+			"profile", params.profile,
+		)
+		return
+	}
+
+	bridge := d.bridges.ensure(sessionID)
+	if peek.hasInit {
+		bridge.seedInitialCapabilities(peek.caps, peek.protocolVersion)
+	} else {
+		bridge.enablePassthroughFallback()
+	}
+
 	view := d.resolveEffectiveView(params.cwd)
 
 	acquireCtx, cancelAcquire := context.WithCancel(sessionCtx)
-	watcher := startEarlyDisconnectWatcher(conn, br, cancelAcquire)
+	watcher := startEarlyDisconnectWatcher(conn, replayBR, cancelAcquire)
 	defer func() {
 		cancelAcquire()
 		watcher.Stop()
@@ -162,6 +181,7 @@ func (d *Daemon) runPassthroughSession(
 }
 
 func (d *Daemon) releaseSessionUpstreams(sessionID string) {
+	bridge := d.bridges.detach(sessionID)
 	d.subHub.unregisterSession(sessionID)
 	d.untrackRepoSession(sessionID)
 
@@ -176,6 +196,9 @@ func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 			"session_id", sessionID,
 			"error", err,
 		)
+	}
+	if bridge != nil {
+		bridge.waitClosed()
 	}
 }
 
@@ -337,55 +360,111 @@ func (d *Daemon) registerUpstreamTools(
 		toolID := proxied.Name
 		hasOutputSchema := proxied.OutputSchema != nil
 		handler := func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			var rawArgs json.RawMessage
-			if req != nil && req.Params != nil {
-				rawArgs = req.Params.Arguments
-			}
-			curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolvePassthroughUpstream(callCtx, handle)
-			if ctxErr != nil {
-				return nil, ctxErr
-			}
-			if errMsg != "" {
-				return toolErrorResult(errMsg), nil
-			}
-
-			sink := progressSinkForRequest(req, d.logger)
-			res, err := upstream.CallToolWithProgress(callCtx, origName, rawArgs, sink)
-			if err != nil {
-				err = sanitizeRepoKeyError(err, poolServerKey(curView, handle.serverName), handle.serverName)
-				if errors.Is(err, auth.ErrAuthRequired) {
-					msg := formatAuthRequiredMessage(handle.serverName, curSrvCfg, err)
-					d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)
-					return toolErrorResult(msg), nil
-				}
-				if errors.Is(err, pool.ErrSessionReset) {
-					handle.clearIfSame(upstream)
-					return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
-				}
-				if errors.Is(err, pool.ErrUpstreamClosed) {
-					handle.clearIfSame(upstream)
-				}
-				return nil, err
-			}
-			d.clearServerError(poolServerKey(curView, handle.serverName))
-			res = rewriteToolResultResourceURIs(handle.serverName, res)
-			if res == nil || !res.IsError {
-				return res, nil
-			}
-			// Cap oversized upstream tool errors without mutating schema-backed StructuredContent.
-			guarded, _ := guard.GuardResult(res, guard.OutputOptions{
-				Mode:            ModePassthrough,
-				ToolID:          toolID,
-				MaxErrorBytes:   maxErrorBytes(),
-				HasOutputSchema: hasOutputSchema,
-			})
-			return guarded, nil
+			return d.execPassthroughToolCall(callCtx, req, handle, origName, toolID, hasOutputSchema, maxErrorBytes)
 		}
 		if safeAddTool(mcpServer, proxied, handler, d.logger) {
 			registered++
 		}
 	}
 	return registered
+}
+
+func (d *Daemon) execPassthroughToolCall(
+	callCtx context.Context,
+	req *mcp.CallToolRequest,
+	handle *passthroughServerHandle,
+	origName, toolID string,
+	hasOutputSchema bool,
+	maxErrorBytes func() int,
+) (*mcp.CallToolResult, error) {
+	var rawArgs json.RawMessage
+	if req != nil && req.Params != nil {
+		rawArgs = req.Params.Arguments
+	}
+	reqState, inResp := extractCallToolMRTRParams(req)
+	abortMRTR := func() {
+		if bridge := d.bridges.get(handle.sessionID); bridge != nil && isMRTRToken(reqState) {
+			bridge.mrtr.abortByToken(reqState)
+		}
+	}
+
+	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolvePassthroughUpstream(callCtx, handle)
+	if ctxErr != nil {
+		abortMRTR()
+		return nil, ctxErr
+	}
+	if errMsg != "" {
+		abortMRTR()
+		return toolErrorResult(errMsg), nil
+	}
+
+	poolKey := poolServerKey(curView, handle.serverName)
+	meta := mrtrCallMeta{
+		method:     mcpMethodCallTool,
+		poolKey:    poolKey,
+		serverName: handle.serverName,
+		targetKey:  toolID,
+		argsHash:   canonicalJSONHash(rawArgs),
+	}
+	sink := progressSinkForRequest(req, d.logger)
+	metaLogLevel, _ := extractAndValidateMetaLogLevel(req)
+	var clientCaps *mcp.ClientCapabilities
+	if req != nil {
+		clientCaps = req.ClientCapabilities()
+	}
+
+	res, needsInput, err := d.execToolCallWithMRTR(
+		callCtx, handle.sessionID, upstream, meta, origName, rawArgs,
+		reqState, inResp, sink, metaLogLevel, clientCaps,
+	)
+	if err != nil {
+		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
+	}
+	d.clearServerError(poolKey)
+	if needsInput {
+		return res, nil
+	}
+	res = rewriteToolResultResourceURIs(handle.serverName, res)
+	if res == nil || !res.IsError {
+		return res, nil
+	}
+	// Cap oversized upstream tool errors without mutating schema-backed StructuredContent.
+	guarded, _ := guard.GuardResult(res, guard.OutputOptions{
+		Mode:            ModePassthrough,
+		ToolID:          toolID,
+		MaxErrorBytes:   maxErrorBytes(),
+		HasOutputSchema: hasOutputSchema,
+	})
+	return guarded, nil
+}
+
+func (d *Daemon) handlePassthroughToolError(
+	curView effectiveView,
+	curSrvCfg config.ServerConfig,
+	handle *passthroughServerHandle,
+	upstream *pool.Upstream,
+	err error,
+) (*mcp.CallToolResult, error) {
+	if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
+		return nil, mrtrRPC
+	}
+	err = sanitizeRepoKeyError(err, poolServerKey(curView, handle.serverName), handle.serverName)
+	if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(handle.serverName, err); isURLElicit {
+		return nil, sanitized
+	}
+	if errors.Is(err, auth.ErrAuthRequired) {
+		msg := formatAuthRequiredMessage(handle.serverName, curSrvCfg, err)
+		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)
+		return toolErrorResult(msg), nil
+	}
+	if errors.Is(err, pool.ErrSessionReset) {
+		handle.clearIfSame(upstream)
+		return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
+	}
+	if errors.Is(err, pool.ErrUpstreamClosed) {
+		handle.clearIfSame(upstream)
+	}
+	return nil, err
 }
 
 func normalizeProgressToken(raw any) (any, bool) {

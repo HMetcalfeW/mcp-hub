@@ -83,6 +83,7 @@ func (d *Daemon) buildMetaMCPServer(
 		d.bridgeServerOptions(sess, manifest, &mcp.ToolCapabilities{ListChanged: false}, getSessionID),
 	)
 	sess.mcpServer = mcpServer
+	d.bridges.ensure(sessionID)
 	d.subHub.registerSessionHandle(sess)
 
 	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
@@ -353,31 +354,47 @@ func (d *Daemon) execMetaToolCall(
 	calledTier guard.Tier,
 	in metaCallInput,
 ) (*mcp.CallToolResult, error) {
+	reqState, inResp := extractCallToolMRTRParams(req)
+	abortMRTR := func() {
+		if bridge := d.bridges.get(sessionID); bridge != nil && isMRTRToken(reqState) {
+			bridge.mrtr.abortByToken(reqState)
+		}
+	}
+
 	rawArgs, callErr := validateCallInput(in.ID, in.Args, in.MaxBytes)
 	if callErr != nil {
+		abortMRTR()
 		return toolErrorResult(callErr.msg), nil
 	}
 
 	view := d.resolveEffectiveView(params.cwd)
 	rt, callErr := d.resolveCatalogTool(callCtx, view, sessionID, params.profile, params.cwd, strings.TrimSpace(in.ID))
 	if callErr != nil {
+		abortMRTR()
 		return toolErrorResult(callErr.msg), nil
 	}
 
 	actualTier, cachedHash, dec, coercedArgs, callErr := d.classifyAndPrepareCall(view.cfg, rt, rawArgs, calledTier, true)
 	if callErr != nil {
+		abortMRTR()
 		return toolErrorResult(callErr.msg), nil
 	}
 
-	confirmedViaAsk := false
-	if dec.Action == guard.ActionAsk {
-		outcome := d.confirmer.CheckOrPrompt(req, calledTier, rt.canonicalID, coercedArgs)
-		switch outcome.Status {
-		case guard.ConfirmNeedsInput, guard.ConfirmDenied:
-			return outcome.Result, nil
-		case guard.ConfirmApproved:
-			confirmedViaAsk = true
-		}
+	mrtrMeta := mrtrCallMeta{
+		method:     mcpMethodCallTool,
+		poolKey:    poolServerKey(view, rt.srvName),
+		serverName: rt.srvName,
+		targetKey:  rt.canonicalID,
+		argsHash:   canonicalJSONHash(coercedArgs),
+	}
+	confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
+		req, sessionID, calledTier, dec, rt, coercedArgs, mrtrMeta, reqState, inResp,
+	)
+	if protoErr != nil {
+		return nil, protoErr
+	}
+	if confirmRes != nil {
+		return confirmRes, nil
 	}
 
 	u, _, finalArgs, callErr := d.acquireAndCheckRugPull(
@@ -385,11 +402,27 @@ func (d *Daemon) execMetaToolCall(
 		actualTier, cachedHash, rawArgs, coercedArgs, calledTier, true, confirmedViaAsk,
 	)
 	if callErr != nil {
+		abortMRTR()
 		return toolErrorResult(callErr.msg), nil
+	}
+	mrtrMeta.argsHash = canonicalJSONHash(finalArgs)
+
+	mrtrState, mrtrResp := "", mcp.InputResponseMap(nil)
+	if isMRTRToken(reqState) {
+		mrtrState = reqState
+		mrtrResp = inResp
 	}
 
 	sink := progressSinkForRequest(req, d.logger)
-	guarded, _, invokeErr, ctxErr := d.invokeUpstreamAndGuard(callCtx, view, u, rt, finalArgs, in.MaxBytes, sink)
+	metaLogLevel, _ := extractAndValidateMetaLogLevel(req)
+	var clientCaps *mcp.ClientCapabilities
+	if req != nil {
+		clientCaps = req.ClientCapabilities()
+	}
+	guarded, _, invokeErr, ctxErr := d.invokeUpstreamAndGuardWithMRTR(
+		callCtx, sessionID, view, u, rt, mrtrMeta, confirmedViaAsk, finalArgs, in.MaxBytes,
+		sink, mrtrState, mrtrResp, metaLogLevel, clientCaps,
+	)
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -397,6 +430,71 @@ func (d *Daemon) execMetaToolCall(
 		return toolErrorResult(invokeErr.msg), nil
 	}
 	return guarded, nil
+}
+
+func extractCallToolMRTRParams(req *mcp.CallToolRequest) (string, mcp.InputResponseMap) {
+	if req == nil || req.Params == nil {
+		return "", nil
+	}
+	return req.Params.RequestState, req.Params.InputResponses
+}
+
+func (d *Daemon) checkMetaToolConfirmation(
+	req *mcp.CallToolRequest,
+	sessionID string,
+	calledTier guard.Tier,
+	dec guard.Decision,
+	rt *resolvedCatalogTool,
+	coercedArgs json.RawMessage,
+	mrtrMeta mrtrCallMeta,
+	reqState string,
+	inResp mcp.InputResponseMap,
+) (confirmedViaAsk bool, earlyRes *mcp.CallToolResult, protoErr error) {
+	if dec.Action == guard.ActionAsk {
+		if isMRTRToken(reqState) {
+			bridge := d.bridges.get(sessionID)
+			if bridge == nil || bridge.mrtr == nil {
+				return false, nil, invalidParamsError("invalid MRTR continuation: session bridge unavailable")
+			}
+			confirmed, err := bridge.mrtr.verifyTokenForConfirmBypass(reqState, mrtrMeta)
+			if err != nil {
+				return false, nil, invalidParamsError("invalid MRTR continuation: " + err.Error())
+			}
+			if !confirmed {
+				// Policy tightened (e.g. allow -> ask) after this MRTR call began without
+				// hub confirmation: abort the pending continuation and fail closed.
+				bridge.mrtr.abortByToken(reqState)
+				return false, toolErrorResult(fmt.Sprintf(
+					"tool %q (%s) requires user confirmation under current policy; unconfirmed continuation aborted — retry to confirm",
+					rt.canonicalID, calledTier,
+				)), nil
+			}
+			return true, nil, nil
+		}
+		outcome := d.confirmer.CheckOrPrompt(req, calledTier, rt.canonicalID, coercedArgs)
+		switch outcome.Status {
+		case guard.ConfirmNeedsInput, guard.ConfirmDenied:
+			return false, outcome.Result, nil
+		case guard.ConfirmApproved:
+			return true, nil, nil
+		}
+		return false, nil, nil
+	}
+	if reqState != "" || len(inResp) > 0 {
+		if !isMRTRToken(reqState) {
+			return false, nil, invalidParamsError("invalid MRTR continuation state")
+		}
+		bridge := d.bridges.get(sessionID)
+		if bridge == nil || bridge.mrtr == nil {
+			return false, nil, invalidParamsError("invalid MRTR continuation: session bridge unavailable")
+		}
+		confirmed, err := bridge.mrtr.verifyTokenForConfirmBypass(reqState, mrtrMeta)
+		if err != nil {
+			return false, nil, invalidParamsError("invalid MRTR continuation: " + err.Error())
+		}
+		return confirmed, nil, nil
+	}
+	return false, nil, nil
 }
 
 func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*ToolCallResponse, int, string) {
@@ -854,9 +952,44 @@ func (d *Daemon) invokeUpstreamAndGuard(
 	reqMaxBytes int,
 	sink pool.ProgressSink,
 ) (guarded *mcp.CallToolResult, resultID string, callErr *toolCallError, ctxErr error) {
-	res, err := u.CallToolWithProgress(ctx, rt.toolName, coercedArgs, sink)
+	meta := mrtrCallMeta{
+		method:     mcpMethodCallTool,
+		poolKey:    poolServerKey(view, rt.srvName),
+		serverName: rt.srvName,
+		targetKey:  rt.canonicalID,
+		argsHash:   canonicalJSONHash(coercedArgs),
+	}
+	return d.invokeUpstreamAndGuardWithMRTR(ctx, "", view, u, rt, meta, false, coercedArgs, reqMaxBytes, sink, "", nil, "", nil)
+}
+
+func (d *Daemon) invokeUpstreamAndGuardWithMRTR(
+	ctx context.Context,
+	sessionID string,
+	view effectiveView,
+	u *pool.Upstream,
+	rt *resolvedCatalogTool,
+	meta mrtrCallMeta,
+	hubConfirmed bool,
+	coercedArgs json.RawMessage,
+	reqMaxBytes int,
+	sink pool.ProgressSink,
+	reqState string,
+	inResp mcp.InputResponseMap,
+	//nolint:staticcheck // SA1019: bridging SEP-2575 per-request log level
+	metaLogLevel mcp.LoggingLevel,
+	clientCaps *mcp.ClientCapabilities,
+) (guarded *mcp.CallToolResult, resultID string, callErr *toolCallError, ctxErr error) {
+	res, needsInput, err := d.execToolCallWithMRTRConfirmed(
+		ctx, sessionID, u, meta, hubConfirmed, rt.toolName, coercedArgs, reqState, inResp, sink, metaLogLevel, clientCaps,
+	)
 	if err != nil {
+		if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
+			return nil, "", nil, mrtrRPC
+		}
 		err = sanitizeRepoKeyError(err, poolServerKey(view, rt.srvName), rt.srvName)
+		if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(rt.srvName, err); isURLElicit {
+			return nil, "", nil, sanitized
+		}
 		var rpcErr *jsonrpc.Error
 		if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
 			refreshed := d.handleInvalidParamsRefresh(ctx, view, u, rt.srvName, rt.srvCfg, view.cfg.Policy, rt.toolName, rt.canonicalID, rpcErr)
@@ -891,6 +1024,9 @@ func (d *Daemon) invokeUpstreamAndGuard(
 	}
 
 	d.clearServerError(poolServerKey(view, rt.srvName))
+	if needsInput {
+		return res, "", nil, nil
+	}
 	res = rewriteToolResultResourceURIs(rt.srvName, res)
 
 	guarded, resultID = guard.GuardResult(res, guard.OutputOptions{
@@ -974,7 +1110,13 @@ func (d *Daemon) acquireUpstream(
 		d.recordOAuthRepoPath(poolKey, view.repoPath)
 	}
 
+	bridge := d.bridges.get(sessionID)
+	releaseAcquireCall := func() {}
+	if bridge != nil && spec.Normalized().Scope == pool.ScopeSession {
+		releaseAcquireCall = bridge.enterServerCall(ctx, poolKey)
+	}
 	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
+	releaseAcquireCall()
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolKey, srvName)
 		if ctx.Err() == nil {
@@ -1012,6 +1154,7 @@ func (d *Daemon) acquireUpstream(
 	ownerSessionID := ""
 	if u.Scope() == pool.ScopeSession {
 		ownerSessionID = sessionID
+		d.applySessionLogLevelToUpstream(ctx, sessionID, u)
 	}
 	repoPath := ""
 	if isRepo {

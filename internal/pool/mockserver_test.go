@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -129,6 +130,8 @@ func runMockServer(mode string, extra []string) int {
 		return runProgressMockServer()
 	case "full":
 		return runFullMockServer(extra)
+	case "bridge":
+		return runBridgeMockServer(extra)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mock mode: %s\n", mode)
 		return 2
@@ -1074,4 +1077,590 @@ func waitSlowOperation(ctx context.Context, state *fullMockState, cfg fullMockCo
 	case <-timer.C:
 		return nil
 	}
+}
+
+type bridgeMockConfig struct {
+	legacy bool
+}
+
+type bridgeMockState struct {
+	listenCount       atomic.Int32
+	rootsChangedCount atomic.Int32
+	lastSetLevel      atomic.Value
+}
+
+type bridgeCapsPayload struct {
+	ProtocolVersion    string `json:"protocol_version"`
+	HasRootsV2         bool   `json:"has_roots_v2"`
+	RootsListChanged   bool   `json:"roots_list_changed"`
+	HasSampling        bool   `json:"has_sampling"`
+	HasSamplingTools   bool   `json:"has_sampling_tools"`
+	HasSamplingContext bool   `json:"has_sampling_context"`
+	HasElicitation     bool   `json:"has_elicitation"`
+	HasElicitationForm bool   `json:"has_elicitation_form"`
+	HasElicitationURL  bool   `json:"has_elicitation_url"`
+	ListenCount        int32  `json:"listen_count"`
+	RootsChangedCount  int32  `json:"roots_changed_count"`
+	LastSetLevel       string `json:"last_set_level"`
+	MetaLogLevel       string `json:"meta_log_level"`
+}
+
+type bridgeRootsPayload struct {
+	//nolint:staticcheck // SA1019: test mock exercises MCP roots during SEP-2577 deprecation window
+	Roots        []*mcp.Root `json:"roots"`
+	RequestState string      `json:"request_state,omitempty"`
+}
+
+type bridgeSamplingPayload struct {
+	Model        string   `json:"model"`
+	Role         string   `json:"role"`
+	StopReason   string   `json:"stop_reason"`
+	Texts        []string `json:"texts"`
+	ToolUseNames []string `json:"tool_use_names,omitempty"`
+	RequestState string   `json:"request_state,omitempty"`
+}
+
+type bridgeElicitPayload struct {
+	Action       string         `json:"action"`
+	Content      map[string]any `json:"content,omitempty"`
+	RequestState string         `json:"request_state,omitempty"`
+}
+
+type bridgeLogsPayload struct {
+	Sent         int    `json:"sent"`
+	MetaLogLevel string `json:"meta_log_level,omitempty"`
+}
+
+func runBridgeMockServer(extra []string) int {
+	flags := parseMockFlags(extra)
+	srv, _ := newBridgeMCPServer(bridgeMockConfig{
+		legacy: flags["--legacy"] == "true",
+	})
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func newBridgeMCPServer(cfg bridgeMockConfig) (*mcp.Server, *bridgeMockState) {
+	state := &bridgeMockState{}
+	opts := &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{
+			//nolint:staticcheck // SA1019: test mock advertises MCP logging during SEP-2577 deprecation window
+			Logging:   &mcp.LoggingCapabilities{},
+			Tools:     &mcp.ToolCapabilities{ListChanged: true},
+			Resources: &mcp.ResourceCapabilities{},
+			Prompts:   &mcp.PromptCapabilities{},
+		},
+		//nolint:staticcheck // SA1019: test mock handles notifications/roots/list_changed during SEP-2577 deprecation window
+		RootsListChangedHandler: func(_ context.Context, _ *mcp.RootsListChangedRequest) {
+			state.rootsChangedCount.Add(1)
+		},
+	}
+	if cfg.legacy {
+		opts.SupportedProtocolVersions = []string{LegacyProtocolVersion}
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "mock-bridge", Version: "1.0.0"}, opts)
+	srv.AddReceivingMiddleware(buildBridgeMockMiddleware(state))
+	addBridgeMockTools(srv, state)
+	addBridgeMockResources(srv)
+	addBridgeMockPrompts(srv)
+	return srv, state
+}
+
+func buildBridgeMockMiddleware(state *bridgeMockState) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch method {
+			case methodSubscriptionsListen:
+				state.listenCount.Add(1)
+			case "logging/setLevel":
+				if mcp.HasParams(req) {
+					//nolint:staticcheck // SA1019: test mock inspects logging/setLevel params during SEP-2577 deprecation window
+					if p, ok := req.GetParams().(*mcp.SetLoggingLevelParams); ok && p != nil {
+						state.lastSetLevel.Store(string(p.Level))
+					}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
+}
+
+func addBridgeMockTools(srv *mcp.Server, state *bridgeMockState) {
+	objSchema := map[string]any{"type": "object"}
+
+	srv.AddTool(&mcp.Tool{Name: "inspect_caps", Description: "inspect client capabilities and state", InputSchema: objSchema},
+		buildBridgeInspectCapsHandler(state))
+	srv.AddTool(&mcp.Tool{Name: "trigger_list_roots", Description: "trigger roots/list", InputSchema: objSchema},
+		buildBridgeListRootsHandler())
+	srv.AddTool(&mcp.Tool{Name: "trigger_sampling", Description: "trigger sampling/createMessage", InputSchema: objSchema},
+		buildBridgeSamplingHandler())
+	srv.AddTool(&mcp.Tool{Name: "trigger_elicit", Description: "trigger elicitation/create", InputSchema: objSchema},
+		buildBridgeElicitHandler())
+	srv.AddTool(&mcp.Tool{Name: "trigger_notify_elicit_complete", Description: "emit notifications/elicitation/complete", InputSchema: objSchema},
+		buildBridgeNotifyElicitCompleteHandler())
+	srv.AddTool(&mcp.Tool{Name: "trigger_url_elicit_error", Description: "return -32042 URLElicitationRequiredError", InputSchema: objSchema},
+		buildBridgeURLElicitErrorHandler())
+	srv.AddTool(&mcp.Tool{Name: "trigger_logs", Description: "emit notifications/message log entries", InputSchema: objSchema},
+		buildBridgeLogsHandler())
+	srv.AddTool(&mcp.Tool{Name: "echo_ping", Description: "fast health ping tool", InputSchema: objSchema},
+		func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: "pong"}},
+			}, nil
+		})
+}
+
+func buildBridgeInspectCapsHandler(state *bridgeMockState) mcp.ToolHandler {
+	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		payload := bridgeCapsPayload{
+			ProtocolVersion:   req.ProtocolVersion(),
+			ListenCount:       state.listenCount.Load(),
+			RootsChangedCount: state.rootsChangedCount.Load(),
+			MetaLogLevel:      extractMetaLogLevel(req.Params.GetMeta()),
+		}
+		if v, ok := state.lastSetLevel.Load().(string); ok {
+			payload.LastSetLevel = v
+		}
+		if caps := req.ClientCapabilities(); caps != nil {
+			//nolint:staticcheck // SA1019: test mock inspects RootsV2 capability during SEP-2577 deprecation window
+			if caps.RootsV2 != nil {
+				payload.HasRootsV2 = true
+				//nolint:staticcheck // SA1019: test mock inspects RootsV2.ListChanged during SEP-2577 deprecation window
+				payload.RootsListChanged = caps.RootsV2.ListChanged
+			}
+			//nolint:staticcheck // SA1019: test mock inspects Sampling capability during SEP-2577 deprecation window
+			if caps.Sampling != nil {
+				payload.HasSampling = true
+				//nolint:staticcheck // SA1019: test mock inspects Sampling.Tools during SEP-2577 deprecation window
+				payload.HasSamplingTools = caps.Sampling.Tools != nil
+				//nolint:staticcheck // SA1019: test mock inspects Sampling.Context during SEP-2577 deprecation window
+				payload.HasSamplingContext = caps.Sampling.Context != nil
+			}
+			if caps.Elicitation != nil {
+				payload.HasElicitation = true
+				payload.HasElicitationForm = caps.Elicitation.Form != nil
+				payload.HasElicitationURL = caps.Elicitation.URL != nil
+			}
+		}
+		return marshalJSONToolResult(payload)
+	}
+}
+
+func buildBridgeListRootsHandler() mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if req.ProtocolVersion() >= sep2575ProtocolVersion {
+			if req.Params.InputResponses == nil {
+				return &mcp.CallToolResult{
+					//nolint:staticcheck // SA1019: test mock emits MRTR ListRootsParams during SEP-2577 deprecation window
+					InputRequests: mcp.InputRequestMap{"roots": &mcp.ListRootsParams{}},
+					RequestState:  "state-roots",
+				}, nil
+			}
+			//nolint:staticcheck // SA1019: test mock reads MRTR ListRootsResult during SEP-2577 deprecation window
+			rr, ok := req.Params.InputResponses["roots"].(*mcp.ListRootsResult)
+			if !ok || rr == nil {
+				return nil, errors.New("missing roots input response")
+			}
+			return marshalJSONToolResult(bridgeRootsPayload{
+				Roots:        rr.Roots,
+				RequestState: req.Params.RequestState,
+			})
+		}
+
+		//nolint:staticcheck // SA1019: test mock calls ServerSession.ListRoots during SEP-2577 deprecation window
+		res, err := req.Session.ListRoots(ctx, &mcp.ListRootsParams{})
+		if err != nil {
+			return nil, err
+		}
+		return marshalJSONToolResult(bridgeRootsPayload{Roots: res.Roots})
+	}
+}
+
+func buildBridgeSamplingHandler() mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			WithTools bool   `json:"with_tools"`
+			Prompt    string `json:"prompt"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.Prompt == "" {
+			args.Prompt = "hello"
+		}
+
+		if req.ProtocolVersion() >= sep2575ProtocolVersion {
+			return handleBridgeSamplingMRTR(req, args.WithTools, args.Prompt)
+		}
+		return handleBridgeSamplingLegacy(ctx, req.Session, args.WithTools, args.Prompt)
+	}
+}
+
+func handleBridgeSamplingMRTR(req *mcp.CallToolRequest, withTools bool, prompt string) (*mcp.CallToolResult, error) {
+	if req.Params.InputResponses == nil {
+		var ir mcp.InputRequest
+		if withTools {
+			ir = newMockSamplingWithToolsParams(prompt)
+		} else {
+			//nolint:staticcheck // SA1019: test mock creates basic CreateMessageParams during SEP-2577 deprecation window
+			ir = &mcp.CreateMessageParams{
+				MaxTokens: 128,
+				//nolint:staticcheck // SA1019: test mock creates SamplingMessage during SEP-2577 deprecation window
+				Messages: []*mcp.SamplingMessage{{Role: "user", Content: &mcp.TextContent{Text: prompt}}},
+			}
+		}
+		return &mcp.CallToolResult{
+			InputRequests: mcp.InputRequestMap{"sample": ir},
+			RequestState:  "state-sample",
+		}, nil
+	}
+	//nolint:staticcheck // SA1019: test mock reads CreateMessageWithToolsResult during SEP-2577 deprecation window
+	sr, ok := req.Params.InputResponses["sample"].(*mcp.CreateMessageWithToolsResult)
+	if !ok || sr == nil {
+		return nil, errors.New("missing sample input response")
+	}
+	payload := samplingResultToPayload(sr)
+	payload.RequestState = req.Params.RequestState
+	return marshalJSONToolResult(payload)
+}
+
+func handleBridgeSamplingLegacy(
+	ctx context.Context,
+	ss *mcp.ServerSession,
+	withTools bool,
+	prompt string,
+) (*mcp.CallToolResult, error) {
+	if withTools {
+		//nolint:staticcheck // SA1019: test mock calls CreateMessageWithTools during SEP-2577 deprecation window
+		res, err := ss.CreateMessageWithTools(ctx, newMockSamplingWithToolsParams(prompt))
+		if err != nil {
+			return nil, err
+		}
+		return marshalJSONToolResult(samplingResultToPayload(res))
+	}
+	//nolint:staticcheck // SA1019: test mock calls CreateMessage during SEP-2577 deprecation window
+	res, err := ss.CreateMessage(ctx, &mcp.CreateMessageParams{
+		MaxTokens: 64,
+		//nolint:staticcheck // SA1019: test mock creates SamplingMessage during SEP-2577 deprecation window
+		Messages: []*mcp.SamplingMessage{{Role: "user", Content: &mcp.TextContent{Text: prompt}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var texts []string
+	if tc, ok := res.Content.(*mcp.TextContent); ok {
+		texts = append(texts, tc.Text)
+	}
+	return marshalJSONToolResult(bridgeSamplingPayload{
+		Model:      res.Model,
+		Role:       string(res.Role),
+		StopReason: res.StopReason,
+		Texts:      texts,
+	})
+}
+
+//nolint:staticcheck // SA1019: test mock builds CreateMessageWithToolsParams during SEP-2577 deprecation window
+func newMockSamplingWithToolsParams(prompt string) *mcp.CreateMessageWithToolsParams {
+	//nolint:staticcheck // SA1019: test mock builds CreateMessageWithToolsParams during SEP-2577 deprecation window
+	return &mcp.CreateMessageWithToolsParams{
+		MaxTokens: 256,
+		//nolint:staticcheck // SA1019: test mock builds SamplingMessageV2 during SEP-2577 deprecation window
+		Messages: []*mcp.SamplingMessageV2{{
+			Role:    "user",
+			Content: []mcp.Content{&mcp.TextContent{Text: prompt}},
+		}},
+		Tools: []*mcp.Tool{{
+			Name:        "lookup_weather",
+			Description: "look up weather",
+			InputSchema: map[string]any{"type": "object"},
+		}},
+		//nolint:staticcheck // SA1019: test mock builds ToolChoice during SEP-2577 deprecation window
+		ToolChoice: &mcp.ToolChoice{Mode: "auto"},
+	}
+}
+
+//nolint:staticcheck // SA1019: test mock reads CreateMessageWithToolsResult during SEP-2577 deprecation window
+func samplingResultToPayload(res *mcp.CreateMessageWithToolsResult) bridgeSamplingPayload {
+	payload := bridgeSamplingPayload{
+		Model:      res.Model,
+		Role:       string(res.Role),
+		StopReason: res.StopReason,
+	}
+	for _, c := range res.Content {
+		switch blk := c.(type) {
+		case *mcp.TextContent:
+			payload.Texts = append(payload.Texts, blk.Text)
+		case *mcp.ToolUseContent:
+			payload.ToolUseNames = append(payload.ToolUseNames, blk.Name)
+		}
+	}
+	return payload
+}
+
+func buildBridgeElicitHandler() mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			Mode           string `json:"mode"`
+			Message        string `json:"message"`
+			URL            string `json:"url"`
+			ElicitationID  string `json:"elicitation_id"`
+			NotifyComplete bool   `json:"notify_complete"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.Mode == "" {
+			args.Mode = "form"
+		}
+		if args.Message == "" {
+			args.Message = "Please confirm"
+		}
+		ep := &mcp.ElicitParams{
+			Mode:          args.Mode,
+			Message:       args.Message,
+			URL:           args.URL,
+			ElicitationID: args.ElicitationID,
+		}
+		if args.Mode == "form" {
+			ep.RequestedSchema = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"approved": map[string]any{"type": "boolean"},
+				},
+			}
+		}
+
+		if req.ProtocolVersion() >= sep2575ProtocolVersion {
+			if req.Params.InputResponses == nil {
+				return &mcp.CallToolResult{
+					InputRequests: mcp.InputRequestMap{"elicit": ep},
+					RequestState:  "state-elicit",
+				}, nil
+			}
+			er, ok := req.Params.InputResponses["elicit"].(*mcp.ElicitResult)
+			if !ok || er == nil {
+				return nil, errors.New("missing elicit input response")
+			}
+			if args.NotifyComplete && args.ElicitationID != "" {
+				_ = req.Session.NotifyElicitationComplete(ctx, &mcp.ElicitationCompleteParams{
+					ElicitationID: args.ElicitationID,
+				})
+			}
+			return marshalJSONToolResult(bridgeElicitPayload{
+				Action:       er.Action,
+				Content:      er.Content,
+				RequestState: req.Params.RequestState,
+			})
+		}
+
+		res, err := req.Session.Elicit(ctx, ep)
+		if err != nil {
+			return nil, err
+		}
+		if args.NotifyComplete && args.ElicitationID != "" {
+			_ = req.Session.NotifyElicitationComplete(ctx, &mcp.ElicitationCompleteParams{
+				ElicitationID: args.ElicitationID,
+			})
+		}
+		return marshalJSONToolResult(bridgeElicitPayload{
+			Action:  res.Action,
+			Content: res.Content,
+		})
+	}
+}
+
+func buildBridgeNotifyElicitCompleteHandler() mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			ElicitationID string `json:"elicitation_id"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.ElicitationID == "" {
+			args.ElicitationID = "elicit-1"
+		}
+		if err := req.Session.NotifyElicitationComplete(ctx, &mcp.ElicitationCompleteParams{
+			ElicitationID: args.ElicitationID,
+		}); err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "notified:" + args.ElicitationID}},
+		}, nil
+	}
+}
+
+func buildBridgeURLElicitErrorHandler() mcp.ToolHandler {
+	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			URL           string `json:"url"`
+			ElicitationID string `json:"elicitation_id"`
+			Message       string `json:"message"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.URL == "" {
+			args.URL = "https://auth.example.com/connect"
+		}
+		if args.ElicitationID == "" {
+			args.ElicitationID = "url-elicit-42"
+		}
+		if args.Message == "" {
+			args.Message = "Authorize via browser"
+		}
+		return nil, mcp.URLElicitationRequiredError([]*mcp.ElicitParams{{
+			Mode:          "url",
+			URL:           args.URL,
+			ElicitationID: args.ElicitationID,
+			Message:       args.Message,
+		}})
+	}
+}
+
+func buildBridgeLogsHandler() mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			Count   int    `json:"count"`
+			Level   string `json:"level"`
+			Logger  string `json:"logger"`
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.Count <= 0 {
+			args.Count = 1
+		}
+		if args.Level == "" {
+			args.Level = "info"
+		}
+		if args.Logger == "" {
+			args.Logger = "worker"
+		}
+		if args.Message == "" {
+			args.Message = "log-entry"
+		}
+
+		for i := range args.Count {
+			//nolint:staticcheck // SA1019: test mock emits notifications/message during SEP-2577 deprecation window
+			if err := req.Session.Log(ctx, &mcp.LoggingMessageParams{
+				//nolint:staticcheck // SA1019: test mock sets LoggingLevel during SEP-2577 deprecation window
+				Level:  mcp.LoggingLevel(args.Level),
+				Logger: args.Logger,
+				Data:   args.Message + "-" + strconv.Itoa(i),
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return marshalJSONToolResult(bridgeLogsPayload{
+			Sent:         args.Count,
+			MetaLogLevel: extractMetaLogLevel(req.Params.GetMeta()),
+		})
+	}
+}
+
+func addBridgeMockResources(srv *mcp.Server) {
+	srv.AddResource(&mcp.Resource{URI: "file:///mrtr-res", Name: "mrtr-res", MIMEType: "text/plain"},
+		func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			if req.ProtocolVersion() >= sep2575ProtocolVersion && req.Params.InputResponses == nil {
+				return &mcp.ReadResourceResult{
+					InputRequests: mcp.InputRequestMap{
+						"confirm": &mcp.ElicitParams{Mode: "form", Message: "read resource?"},
+					},
+					RequestState: "res-state-1",
+				}, nil
+			}
+			action := "none"
+			if er, ok := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); ok && er != nil {
+				action = er.Action
+			}
+			metaLvl := extractMetaLogLevel(req.Params.GetMeta())
+			if metaLvl != "" {
+				//nolint:staticcheck // SA1019: test mock emits notifications/message during SEP-2577 deprecation window
+				_ = req.Session.Log(ctx, &mcp.LoggingMessageParams{
+					Level:  "warning",
+					Logger: "res",
+					Data:   "read-log:" + req.Params.URI,
+				})
+			}
+			return &mcp.ReadResourceResult{
+				Contents: []*mcp.ResourceContents{{
+					URI:      req.Params.URI,
+					MIMEType: "text/plain",
+					Text:     "state=" + req.Params.RequestState + ";action=" + action + ";log=" + metaLvl,
+				}},
+			}, nil
+		})
+
+	srv.AddResource(&mcp.Resource{URI: "file:///elicit-err-res", Name: "elicit-err-res", MIMEType: "text/plain"},
+		func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return nil, mcp.URLElicitationRequiredError([]*mcp.ElicitParams{{
+				Mode:          "url",
+				URL:           "https://auth.example.com/resource",
+				ElicitationID: "res-elicit-1",
+				Message:       "Sign in to read resource",
+			}})
+		})
+}
+
+func addBridgeMockPrompts(srv *mcp.Server) {
+	srv.AddPrompt(&mcp.Prompt{Name: "mrtr_prompt", Description: "prompt supporting MRTR and logLevel"},
+		func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			if req.ProtocolVersion() >= sep2575ProtocolVersion && req.Params.InputResponses == nil {
+				return &mcp.GetPromptResult{
+					InputRequests: mcp.InputRequestMap{
+						"confirm": &mcp.ElicitParams{Mode: "form", Message: "get prompt?"},
+					},
+					RequestState: "prompt-state-1",
+				}, nil
+			}
+			action := "none"
+			if er, ok := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); ok && er != nil {
+				action = er.Action
+			}
+			metaLvl := extractMetaLogLevel(req.Params.GetMeta())
+			if metaLvl != "" {
+				//nolint:staticcheck // SA1019: test mock emits notifications/message during SEP-2577 deprecation window
+				_ = req.Session.Log(ctx, &mcp.LoggingMessageParams{
+					Level:  "error",
+					Logger: "prompt",
+					Data:   "prompt-log:" + req.Params.Name,
+				})
+			}
+			return &mcp.GetPromptResult{
+				Description: "MRTR prompt",
+				Messages: []*mcp.PromptMessage{{
+					Role:    "user",
+					Content: &mcp.TextContent{Text: "state=" + req.Params.RequestState + ";action=" + action + ";log=" + metaLvl},
+				}},
+			}, nil
+		})
+
+	srv.AddPrompt(&mcp.Prompt{Name: "elicit_err_prompt", Description: "prompt returning -32042"},
+		func(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return nil, mcp.URLElicitationRequiredError([]*mcp.ElicitParams{{
+				Mode:          "url",
+				URL:           "https://auth.example.com/prompt",
+				ElicitationID: "prompt-elicit-1",
+				Message:       "Sign in to get prompt",
+			}})
+		})
+}
+
+func extractMetaLogLevel(meta mcp.Meta) string {
+	if meta == nil {
+		return ""
+	}
+	//nolint:staticcheck // SA1019: test mock reads SEP-2575 _meta logLevel during SEP-2577 deprecation window
+	raw, ok := meta[mcp.MetaKeyLogLevel]
+	if !ok {
+		return ""
+	}
+	s, _ := raw.(string)
+	return s
+}
+
+func marshalJSONToolResult(v any) (*mcp.CallToolResult, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+	}, nil
 }

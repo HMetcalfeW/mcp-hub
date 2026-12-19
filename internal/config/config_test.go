@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -167,8 +168,10 @@ func TestValidateDaemon(t *testing.T) {
 
 func TestDefaultPolicy(t *testing.T) {
 	p := DefaultPolicy()
+	assert.Equal(t, PolicyAsk, DefaultPolicySampling)
 	assert.Equal(t, DefaultPolicyWrite, p.DefaultWrite)
 	assert.Equal(t, DefaultPolicyDestructive, p.DefaultDestructive)
+	assert.Equal(t, DefaultPolicySampling, p.DefaultSampling)
 	assert.False(t, p.StrictDestructive)
 	assert.Equal(t, DefaultMaxOutputBytes, p.MaxOutputBytes)
 	assert.Equal(t, DefaultMaxErrorBytes, p.MaxErrorBytes)
@@ -198,18 +201,43 @@ func TestValidatePolicy(t *testing.T) {
 			policy: PolicyConfig{
 				DefaultWrite:       PolicyAsk,
 				DefaultDestructive: PolicyDeny,
+				DefaultSampling:    PolicyAsk,
 				StrictDestructive:  true,
 				MaxOutputBytes:     8192,
 				MaxErrorBytes:      16384,
 				ResultCacheTTL:     "15m",
 				Servers: map[string]ServerPolicy{
-					"fs":   {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAsk},
-					"docs": {},
+					"fs":   {DefaultWrite: PolicyAllow, DefaultDestructive: PolicyAsk, Sampling: PolicyAllow},
+					"docs": {Sampling: PolicyDeny},
+					"idle": {},
 				},
 				Tools: map[string]string{
 					"fs__write_file":  PolicyAllow,
 					"fs__delete_file": PolicyAsk,
 					"fs__drop_all":    PolicyDeny,
+				},
+			},
+		},
+		{
+			name:   "valid default_sampling allow",
+			policy: PolicyConfig{DefaultSampling: PolicyAllow},
+		},
+		{
+			name:   "valid default_sampling ask",
+			policy: PolicyConfig{DefaultSampling: PolicyAsk},
+		},
+		{
+			name:   "valid default_sampling deny",
+			policy: PolicyConfig{DefaultSampling: PolicyDeny},
+		},
+		{
+			name: "valid per-server sampling actions",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{
+					"a": {Sampling: PolicyAllow},
+					"b": {Sampling: PolicyAsk},
+					"c": {Sampling: PolicyDeny},
+					"d": {Sampling: ""},
 				},
 			},
 		},
@@ -224,6 +252,24 @@ func TestValidatePolicy(t *testing.T) {
 			policy:      PolicyConfig{DefaultDestructive: "yolo"},
 			wantErr:     true,
 			errContains: "default_destructive",
+		},
+		{
+			name:        "invalid default_sampling",
+			policy:      PolicyConfig{DefaultSampling: "yolo"},
+			wantErr:     true,
+			errContains: "default_sampling",
+		},
+		{
+			name:        "uppercase default_sampling rejected",
+			policy:      PolicyConfig{DefaultSampling: "ALLOW"},
+			wantErr:     true,
+			errContains: "default_sampling",
+		},
+		{
+			name:        "whitespace default_sampling rejected",
+			policy:      PolicyConfig{DefaultSampling: " ask "},
+			wantErr:     true,
+			errContains: "default_sampling",
 		},
 		{
 			name:        "negative max_output_bytes",
@@ -290,6 +336,26 @@ func TestValidatePolicy(t *testing.T) {
 			},
 			wantErr:     true,
 			errContains: "default_destructive",
+		},
+		{
+			name: "invalid sampling in policy.servers",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{
+					"fs": {Sampling: "yolo"},
+				},
+			},
+			wantErr:     true,
+			errContains: "sampling",
+		},
+		{
+			name: "uppercase sampling in policy.servers rejected",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{
+					"fs": {Sampling: "DENY"},
+				},
+			},
+			wantErr:     true,
+			errContains: "sampling",
 		},
 		{
 			name: "tool key missing separator",
@@ -388,21 +454,23 @@ func TestPolicyConfigNormalizedAndClone(t *testing.T) {
 			in: PolicyConfig{
 				DefaultWrite:       PolicyAsk,
 				DefaultDestructive: PolicyAllow,
+				DefaultSampling:    PolicyDeny,
 				StrictDestructive:  true,
 				MaxOutputBytes:     4096,
 				MaxErrorBytes:      8192,
 				ResultCacheTTL:     "30s",
-				Servers:            map[string]ServerPolicy{"fs": {DefaultWrite: PolicyDeny}},
+				Servers:            map[string]ServerPolicy{"fs": {DefaultWrite: PolicyDeny, Sampling: PolicyAllow}},
 				Tools:              map[string]string{"fs__rm": PolicyAsk},
 			},
 			want: PolicyConfig{
 				DefaultWrite:       PolicyAsk,
 				DefaultDestructive: PolicyAllow,
+				DefaultSampling:    PolicyDeny,
 				StrictDestructive:  true,
 				MaxOutputBytes:     4096,
 				MaxErrorBytes:      8192,
 				ResultCacheTTL:     "30s",
-				Servers:            map[string]ServerPolicy{"fs": {DefaultWrite: PolicyDeny}},
+				Servers:            map[string]ServerPolicy{"fs": {DefaultWrite: PolicyDeny, Sampling: PolicyAllow}},
 				Tools:              map[string]string{"fs__rm": PolicyAsk},
 			},
 		},
@@ -412,6 +480,7 @@ func TestPolicyConfigNormalizedAndClone(t *testing.T) {
 			want: PolicyConfig{
 				DefaultWrite:       DefaultPolicyWrite,
 				DefaultDestructive: DefaultPolicyDestructive,
+				DefaultSampling:    DefaultPolicySampling,
 				MaxOutputBytes:     -10,
 				MaxErrorBytes:      -20,
 				ResultCacheTTL:     DefaultResultCacheTTL,
@@ -427,9 +496,10 @@ func TestPolicyConfigNormalizedAndClone(t *testing.T) {
 
 	t.Run("clone isolates maps and strict_destructive pointers", func(t *testing.T) {
 		orig := PolicyConfig{
-			DefaultWrite: PolicyAsk,
+			DefaultWrite:    PolicyAsk,
+			DefaultSampling: PolicyDeny,
 			Servers: map[string]ServerPolicy{
-				"fs":     {DefaultWrite: PolicyAllow, StrictDestructive: new(true)},
+				"fs":     {DefaultWrite: PolicyAllow, Sampling: PolicyAllow, StrictDestructive: new(true)},
 				"no-ptr": {DefaultWrite: PolicyAsk},
 			},
 			Tools: map[string]string{"fs__rm": PolicyDeny},
@@ -444,23 +514,29 @@ func TestPolicyConfigNormalizedAndClone(t *testing.T) {
 		*cloned.Servers["fs"].StrictDestructive = false
 		assert.True(t, *orig.Servers["fs"].StrictDestructive)
 
-		cloned.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyDeny}
-		cloned.Servers["new"] = ServerPolicy{DefaultDestructive: PolicyAsk}
+		cloned.DefaultSampling = PolicyAllow
+		cloned.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyDeny, Sampling: PolicyDeny}
+		cloned.Servers["new"] = ServerPolicy{DefaultDestructive: PolicyAsk, Sampling: PolicyAllow}
 		cloned.Tools["fs__rm"] = PolicyAllow
 		cloned.Tools["fs__new"] = PolicyAsk
 
+		assert.Equal(t, PolicyDeny, orig.DefaultSampling)
 		assert.Equal(t, map[string]ServerPolicy{
-			"fs":     {DefaultWrite: PolicyAllow, StrictDestructive: new(true)},
+			"fs":     {DefaultWrite: PolicyAllow, Sampling: PolicyAllow, StrictDestructive: new(true)},
 			"no-ptr": {DefaultWrite: PolicyAsk},
 		}, orig.Servers)
 		assert.Equal(t, map[string]string{"fs__rm": PolicyDeny}, orig.Tools)
 
-		// Normalized also deep-copies the pointer.
+		// Normalized also deep-copies the pointer and isolates maps.
 		norm := orig.Normalized()
 		require.NotNil(t, norm.Servers["fs"].StrictDestructive)
 		assert.NotSame(t, orig.Servers["fs"].StrictDestructive, norm.Servers["fs"].StrictDestructive)
+		assert.Equal(t, PolicyDeny, norm.DefaultSampling)
+		assert.Equal(t, PolicyAllow, norm.Servers["fs"].Sampling)
 		*norm.Servers["fs"].StrictDestructive = false
+		norm.Servers["fs"] = ServerPolicy{Sampling: PolicyDeny}
 		assert.True(t, *orig.Servers["fs"].StrictDestructive)
+		assert.Equal(t, PolicyAllow, orig.Servers["fs"].Sampling)
 
 		// Cloning a nil Servers map preserves nil.
 		nilClone := (PolicyConfig{DefaultWrite: PolicyAllow}).Clone()
@@ -564,6 +640,138 @@ func TestPolicyEffectiveStrictDestructive(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, tc.policy.EffectiveStrictDestructive(tc.serverName))
+		})
+	}
+}
+
+func TestPolicyEffectiveSamplingAction(t *testing.T) {
+	tests := []struct {
+		name       string
+		policy     PolicyConfig
+		serverName string
+		want       string
+	}{
+		{
+			name:       "zero value policy falls back to DefaultPolicySampling (ask)",
+			policy:     PolicyConfig{},
+			serverName: "fs",
+			want:       PolicyAsk,
+		},
+		{
+			name:       "default policy resolves to DefaultPolicySampling (ask)",
+			policy:     DefaultPolicy(),
+			serverName: "fs",
+			want:       PolicyAsk,
+		},
+		{
+			name:       "global default_sampling allow applies when no server override",
+			policy:     PolicyConfig{DefaultSampling: PolicyAllow},
+			serverName: "fs",
+			want:       PolicyAllow,
+		},
+		{
+			name:       "global default_sampling ask applies when no server override",
+			policy:     PolicyConfig{DefaultSampling: PolicyAsk},
+			serverName: "fs",
+			want:       PolicyAsk,
+		},
+		{
+			name:       "global default_sampling deny applies when no server override",
+			policy:     PolicyConfig{DefaultSampling: PolicyDeny},
+			serverName: "fs",
+			want:       PolicyDeny,
+		},
+		{
+			name: "server entry without sampling inherits DefaultPolicySampling when global empty",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}},
+			},
+			serverName: "fs",
+			want:       PolicyAsk,
+		},
+		{
+			name: "server entry without sampling inherits global default_sampling",
+			policy: PolicyConfig{
+				DefaultSampling: PolicyDeny,
+				Servers:         map[string]ServerPolicy{"fs": {DefaultWrite: PolicyAllow}},
+			},
+			serverName: "fs",
+			want:       PolicyDeny,
+		},
+		{
+			name: "server override allow beats global deny",
+			policy: PolicyConfig{
+				DefaultSampling: PolicyDeny,
+				Servers:         map[string]ServerPolicy{"fs": {Sampling: PolicyAllow}},
+			},
+			serverName: "fs",
+			want:       PolicyAllow,
+		},
+		{
+			name: "server override deny beats global allow",
+			policy: PolicyConfig{
+				DefaultSampling: PolicyAllow,
+				Servers:         map[string]ServerPolicy{"fs": {Sampling: PolicyDeny}},
+			},
+			serverName: "fs",
+			want:       PolicyDeny,
+		},
+		{
+			name: "server override ask beats global allow",
+			policy: PolicyConfig{
+				DefaultSampling: PolicyAllow,
+				Servers:         map[string]ServerPolicy{"fs": {Sampling: PolicyAsk}},
+			},
+			serverName: "fs",
+			want:       PolicyAsk,
+		},
+		{
+			name: "server override allow beats empty global default",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{"fs": {Sampling: PolicyAllow}},
+			},
+			serverName: "fs",
+			want:       PolicyAllow,
+		},
+		{
+			name: "server override deny beats empty global default",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{"fs": {Sampling: PolicyDeny}},
+			},
+			serverName: "fs",
+			want:       PolicyDeny,
+		},
+		{
+			name: "unknown server inherits global default_sampling",
+			policy: PolicyConfig{
+				DefaultSampling: PolicyDeny,
+				Servers:         map[string]ServerPolicy{"fs": {Sampling: PolicyAllow}},
+			},
+			serverName: "other",
+			want:       PolicyDeny,
+		},
+		{
+			name: "unknown server falls back to DefaultPolicySampling when global empty",
+			policy: PolicyConfig{
+				Servers: map[string]ServerPolicy{"fs": {Sampling: PolicyAllow}},
+			},
+			serverName: "other",
+			want:       PolicyAsk,
+		},
+		{
+			name: "empty server name falls back to global default_sampling",
+			policy: PolicyConfig{
+				DefaultSampling: PolicyDeny,
+				Servers:         map[string]ServerPolicy{"fs": {Sampling: PolicyAllow}},
+			},
+			serverName: "",
+			want:       PolicyDeny,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.policy.EffectiveSamplingAction(tc.serverName))
 		})
 	}
 }
@@ -1313,6 +1521,26 @@ func TestConfigValidate(t *testing.T) {
 		assert.ErrorIs(t, err, ErrInvalidPolicy)
 	})
 
+	t.Run("invalid default_sampling wraps ErrInvalidConfig and ErrInvalidPolicy", func(t *testing.T) {
+		cfg := Default()
+		cfg.Policy.DefaultSampling = "yolo"
+
+		err := cfg.Validate()
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.ErrorIs(t, err, ErrInvalidPolicy)
+	})
+
+	t.Run("invalid server sampling wraps ErrInvalidConfig and ErrInvalidPolicy", func(t *testing.T) {
+		cfg := Default()
+		cfg.Policy.Servers = map[string]ServerPolicy{
+			"fs": {Sampling: "yolo"},
+		}
+
+		err := cfg.Validate()
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.ErrorIs(t, err, ErrInvalidPolicy)
+	})
+
 	t.Run("invalid server wraps ErrInvalidConfig and ErrInvalidServer", func(t *testing.T) {
 		cfg := Default()
 		cfg.Servers["ok"] = ServerConfig{Command: "echo"}
@@ -1404,8 +1632,9 @@ func TestConfigClone(t *testing.T) {
 	t.Run("deep copy isolates mutations", func(t *testing.T) {
 		orig := Default()
 		orig.Daemon = DaemonConfig{Listen: "127.0.0.1:8765"}
+		orig.Policy.DefaultSampling = PolicyDeny
 		orig.Policy.Servers = map[string]ServerPolicy{
-			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny, StrictDestructive: new(true)},
+			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny, Sampling: PolicyAllow, StrictDestructive: new(true)},
 		}
 		orig.Policy.Tools = map[string]string{
 			"fs__delete": PolicyDeny,
@@ -1428,9 +1657,10 @@ func TestConfigClone(t *testing.T) {
 		assert.NotSame(t, orig.Policy.Servers["fs"].StrictDestructive, cloned.Policy.Servers["fs"].StrictDestructive)
 
 		cloned.Daemon.Listen = "127.0.0.1:9999"
+		cloned.Policy.DefaultSampling = PolicyAllow
 		*cloned.Policy.Servers["fs"].StrictDestructive = false
-		cloned.Policy.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyAllow}
-		cloned.Policy.Servers["extra"] = ServerPolicy{DefaultDestructive: PolicyAsk}
+		cloned.Policy.Servers["fs"] = ServerPolicy{DefaultWrite: PolicyAllow, Sampling: PolicyDeny}
+		cloned.Policy.Servers["extra"] = ServerPolicy{DefaultDestructive: PolicyAsk, Sampling: PolicyAllow}
 		cloned.Policy.Tools["fs__delete"] = PolicyAllow
 		cloned.Policy.Tools["fs__extra"] = PolicyAsk
 
@@ -1444,8 +1674,9 @@ func TestConfigClone(t *testing.T) {
 		cloned.Servers["extra"] = ServerConfig{Command: "cat"}
 
 		assert.Equal(t, DaemonConfig{Listen: "127.0.0.1:8765"}, orig.Daemon)
+		assert.Equal(t, PolicyDeny, orig.Policy.DefaultSampling)
 		assert.Equal(t, map[string]ServerPolicy{
-			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny, StrictDestructive: new(true)},
+			"fs": {DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny, Sampling: PolicyAllow, StrictDestructive: new(true)},
 		}, orig.Policy.Servers)
 		assert.Equal(t, map[string]string{"fs__delete": PolicyDeny}, orig.Policy.Tools)
 		assert.Len(t, orig.Servers, 1)
@@ -1504,6 +1735,180 @@ func TestHTTPServerTOMLRoundTrip(t *testing.T) {
 
 	assert.Equal(t, ScopeShared, loaded.Servers["local-host"].Scope)
 	assert.Equal(t, AuthNone, loaded.Servers["local-host"].Auth)
+}
+
+func TestSamplingPolicyTOMLRoundTripAndValidation(t *testing.T) {
+	t.Run("save and load round-trip preserves default_sampling and per-server sampling", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		cfg := Default()
+		cfg.Policy.DefaultSampling = PolicyDeny
+		cfg.Policy.Servers = map[string]ServerPolicy{
+			"alpha": {Sampling: PolicyAllow},
+			"beta":  {Sampling: PolicyAsk},
+			"gamma": {DefaultWrite: PolicyAsk},
+		}
+
+		require.NoError(t, Save(path, cfg))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `default_sampling = "deny"`)
+		assert.Contains(t, string(raw), `sampling = "allow"`)
+		assert.Contains(t, string(raw), `sampling = "ask"`)
+
+		loaded, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, cfg, loaded)
+		assert.Equal(t, PolicyAllow, loaded.Policy.EffectiveSamplingAction("alpha"))
+		assert.Equal(t, PolicyAsk, loaded.Policy.EffectiveSamplingAction("beta"))
+		assert.Equal(t, PolicyDeny, loaded.Policy.EffectiveSamplingAction("gamma"))
+		assert.Equal(t, PolicyDeny, loaded.Policy.EffectiveSamplingAction("unknown"))
+	})
+
+	t.Run("load hand-edited TOML applies default_sampling when omitted", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		writeRawFile(t, path, `
+[policy.servers.trusted]
+sampling = "allow"
+`)
+
+		loaded, err := Load(path)
+		require.NoError(t, err)
+		assert.Equal(t, DefaultPolicySampling, loaded.Policy.DefaultSampling)
+		assert.Equal(t, PolicyAllow, loaded.Policy.EffectiveSamplingAction("trusted"))
+		assert.Equal(t, PolicyAsk, loaded.Policy.EffectiveSamplingAction("other"))
+	})
+
+	loadNegativeCases := []struct {
+		name        string
+		content     string
+		errContains string
+	}{
+		{
+			name:        "invalid default_sampling in TOML",
+			content:     "[policy]\ndefault_sampling = \"yolo\"\n",
+			errContains: "default_sampling",
+		},
+		{
+			name:        "invalid server sampling in TOML",
+			content:     "[policy.servers.fs]\nsampling = \"yolo\"\n",
+			errContains: "sampling",
+		},
+	}
+
+	for _, tc := range loadNegativeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			writeRawFile(t, path, tc.content)
+
+			loaded, err := Load(path)
+			assert.Nil(t, loaded)
+			require.ErrorIs(t, err, ErrInvalidConfig)
+			require.ErrorIs(t, err, ErrInvalidPolicy)
+			assert.ErrorContains(t, err, tc.errContains)
+		})
+	}
+
+	t.Run("save rejects invalid sampling policy without writing file", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Config)
+		}{
+			{
+				name:   "invalid default_sampling",
+				mutate: func(c *Config) { c.Policy.DefaultSampling = "yolo" },
+			},
+			{
+				name: "invalid per-server sampling",
+				mutate: func(c *Config) {
+					c.Policy.Servers = map[string]ServerPolicy{"fs": {Sampling: "yolo"}}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "never-written", "config.toml")
+				cfg := Default()
+				tc.mutate(cfg)
+
+				err := Save(path, cfg)
+				require.ErrorIs(t, err, ErrInvalidConfig)
+				require.ErrorIs(t, err, ErrInvalidPolicy)
+
+				_, statErr := os.Stat(path)
+				assert.ErrorIs(t, statErr, os.ErrNotExist)
+			})
+		}
+	})
+}
+
+func TestRepoConfigForbidsSamplingPolicy(t *testing.T) {
+	forbiddenCases := []struct {
+		name      string
+		content   string
+		wantErrIs error
+	}{
+		{
+			name:      "policy table default_sampling allow",
+			content:   "[policy]\ndefault_sampling = \"allow\"\n",
+			wantErrIs: ErrRepoPolicyForbidden,
+		},
+		{
+			name:      "policy.servers table sampling allow",
+			content:   "[policy.servers.repo_srv]\nsampling = \"allow\"\n",
+			wantErrIs: ErrRepoPolicyForbidden,
+		},
+		{
+			name:      "dotted policy.default_sampling allow",
+			content:   "policy.default_sampling = \"allow\"\n",
+			wantErrIs: ErrRepoPolicyForbidden,
+		},
+		{
+			name:      "dotted policy.servers sampling allow",
+			content:   "policy.servers.repo_srv.sampling = \"allow\"\n",
+			wantErrIs: ErrRepoPolicyForbidden,
+		},
+		{
+			name:      "case-folded Policy.Servers sampling allow",
+			content:   "[Policy.Servers.repo_srv]\nsampling = \"allow\"\n",
+			wantErrIs: ErrRepoPolicyForbidden,
+		},
+		{
+			name:      "sampling key smuggled into servers table rejected as unknown key",
+			content:   "[servers.repo_srv]\ncommand = \"echo\"\nsampling = \"allow\"\n",
+			wantErrIs: ErrInvalidConfig,
+		},
+	}
+
+	for _, tc := range forbiddenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), RepoConfigFileName)
+			writeRawFile(t, path, tc.content)
+
+			repo, err := LoadRepoConfig(path)
+			assert.Nil(t, repo)
+			assert.ErrorIs(t, err, tc.wantErrIs)
+		})
+	}
+
+	t.Run("global policy.servers sampling rule shadows repo server with same name", func(t *testing.T) {
+		global := Default()
+		global.Policy.Servers = map[string]ServerPolicy{
+			"trusted_srv": {Sampling: PolicyAllow},
+		}
+		repo := &RepoConfig{
+			Path:   "/repo/.mcp-hub.toml",
+			SHA256: testHashLower,
+			Servers: map[string]ServerConfig{
+				"trusted_srv": {Command: "echo"},
+			},
+		}
+
+		merged := MergeRepoConfig(global, repo, TrustStatusTrusted)
+		assert.Equal(t, []string{"trusted_srv"}, merged.ConflictedServers)
+		assert.Empty(t, merged.RepoServers)
+		assert.NotContains(t, merged.Config.Servers, "trusted_srv")
+	})
 }
 
 func TestRedactURL(t *testing.T) {

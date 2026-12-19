@@ -63,6 +63,8 @@ const (
 	DefaultPolicyWrite = PolicyAllow
 	// DefaultPolicyDestructive is the default policy action for destructive-tier tools.
 	DefaultPolicyDestructive = PolicyDeny
+	// DefaultPolicySampling is the default policy action for upstream sampling/createMessage requests.
+	DefaultPolicySampling = PolicyAsk
 	// DefaultMaxOutputBytes is the default maximum byte budget for normal meta-mode outputs.
 	DefaultMaxOutputBytes = 16384
 	// DefaultMaxErrorBytes is the default maximum byte budget for error responses.
@@ -109,18 +111,20 @@ type Config struct {
 	Servers map[string]ServerConfig `toml:"servers"`
 }
 
-// ServerPolicy defines per-server default actions for write and destructive tools,
-// and an optional strict_destructive override.
+// ServerPolicy defines per-server default actions for write, destructive, and
+// sampling requests, and an optional strict_destructive override.
 type ServerPolicy struct {
 	DefaultWrite       string `toml:"default_write,omitempty"`
 	DefaultDestructive string `toml:"default_destructive,omitempty"`
+	Sampling           string `toml:"sampling,omitempty"`
 	StrictDestructive  *bool  `toml:"strict_destructive,omitempty"`
 }
 
-// PolicyConfig defines tool execution policy and output budget settings.
+// PolicyConfig defines tool execution policy, sampling policy, and output budget settings.
 type PolicyConfig struct {
 	DefaultWrite       string                  `toml:"default_write,omitempty"`
 	DefaultDestructive string                  `toml:"default_destructive,omitempty"`
+	DefaultSampling    string                  `toml:"default_sampling,omitempty"`
 	StrictDestructive  bool                    `toml:"strict_destructive,omitempty"`
 	MaxOutputBytes     int                     `toml:"max_output_bytes,omitempty"`
 	MaxErrorBytes      int                     `toml:"max_error_bytes,omitempty"`
@@ -157,6 +161,7 @@ func DefaultPolicy() PolicyConfig {
 	return PolicyConfig{
 		DefaultWrite:       DefaultPolicyWrite,
 		DefaultDestructive: DefaultPolicyDestructive,
+		DefaultSampling:    DefaultPolicySampling,
 		MaxOutputBytes:     DefaultMaxOutputBytes,
 		MaxErrorBytes:      DefaultMaxErrorBytes,
 		ResultCacheTTL:     DefaultResultCacheTTL,
@@ -193,6 +198,10 @@ func ValidatePolicy(p PolicyConfig) error {
 		return fmt.Errorf("%w: invalid default_destructive %q (must be %q, %q, or %q)",
 			ErrInvalidPolicy, p.DefaultDestructive, PolicyAllow, PolicyAsk, PolicyDeny)
 	}
+	if p.DefaultSampling != "" && !isValidPolicyAction(p.DefaultSampling) {
+		return fmt.Errorf("%w: invalid default_sampling %q (must be %q, %q, or %q)",
+			ErrInvalidPolicy, p.DefaultSampling, PolicyAllow, PolicyAsk, PolicyDeny)
+	}
 	if p.MaxOutputBytes < 0 {
 		return fmt.Errorf("%w: max_output_bytes must be >= 0, got %d", ErrInvalidPolicy, p.MaxOutputBytes)
 	}
@@ -227,6 +236,10 @@ func validatePolicyServers(servers map[string]ServerPolicy) error {
 		if sp.DefaultDestructive != "" && !isValidPolicyAction(sp.DefaultDestructive) {
 			return fmt.Errorf("%w: server %q invalid default_destructive %q (must be %q, %q, or %q)",
 				ErrInvalidPolicy, name, sp.DefaultDestructive, PolicyAllow, PolicyAsk, PolicyDeny)
+		}
+		if sp.Sampling != "" && !isValidPolicyAction(sp.Sampling) {
+			return fmt.Errorf("%w: server %q invalid sampling %q (must be %q, %q, or %q)",
+				ErrInvalidPolicy, name, sp.Sampling, PolicyAllow, PolicyAsk, PolicyDeny)
 		}
 	}
 	return nil
@@ -292,6 +305,19 @@ func (p PolicyConfig) EffectiveStrictDestructive(serverName string) bool {
 	return p.StrictDestructive
 }
 
+// EffectiveSamplingAction resolves the effective sampling policy action for
+// serverName, preferring [policy.servers.<name>].sampling, then
+// [policy].default_sampling, and falling back to DefaultPolicySampling.
+func (p PolicyConfig) EffectiveSamplingAction(serverName string) string {
+	if sp, ok := p.Servers[serverName]; ok && sp.Sampling != "" {
+		return sp.Sampling
+	}
+	if p.DefaultSampling != "" {
+		return p.DefaultSampling
+	}
+	return DefaultPolicySampling
+}
+
 // Normalized returns a deep-copied PolicyConfig with defaults populated for
 // omitted actions, byte budgets, and result cache TTL. Negative byte budgets
 // are preserved so validation still rejects them.
@@ -302,6 +328,9 @@ func (p PolicyConfig) Normalized() PolicyConfig {
 	}
 	if out.DefaultDestructive == "" {
 		out.DefaultDestructive = DefaultPolicyDestructive
+	}
+	if out.DefaultSampling == "" {
+		out.DefaultSampling = DefaultPolicySampling
 	}
 	if out.MaxOutputBytes == 0 {
 		out.MaxOutputBytes = DefaultMaxOutputBytes

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 // gating and tracking (inflight) in-flight MCP requests (CallTool, ReadResource, GetPrompt, and Complete).
 type Upstream struct {
 	spec              UpstreamSpec
+	client            *mcp.Client
 	session           *mcp.ClientSession
 	pgid              int
 	terminateDuration time.Duration
@@ -34,8 +36,14 @@ type Upstream struct {
 	httpCloseIdle     func()
 	progress          *progressTracker
 	events            *eventDispatcher
+	bridgeDispatch    *bridgeDispatcher
 	subs              *resourceSubTracker
 	capabilities      *mcp.ServerCapabilities
+
+	clientMRTRDisabled bool
+	usesDynamicRoots   bool
+	roots              *rootsState
+	inlineRoots        rootsState
 
 	sem      chan struct{}
 	inflight atomic.Int64
@@ -103,6 +111,11 @@ func connectUpstreamWithSession(
 	}
 	u.subs = subTracker
 	subTracker.attachUpstream(u)
+	if u.bridgeDispatch != nil {
+		u.clientMRTRDisabled = u.bridgeDispatch.clientMRTRDisabled
+		u.usesDynamicRoots = u.bridgeDispatch.dynamicRoots
+		u.roots = u.bridgeDispatch.roots
+	}
 	return u, nil
 }
 
@@ -114,8 +127,10 @@ func connectStdio(
 ) (*Upstream, error) {
 	tracker := newProgressTracker(spec.Name, opts.logger)
 	events := newEventDispatcher(spec.Name, sessionID, opts.events, opts.logger)
-	session, pgid, stderrCol, err := connectWithFallback(ctx, spec, cwd, opts, tracker, events)
+	bridgeDisp := newBridgeDispatcher(spec.Name, opts.bridge, opts.logger)
+	client, session, pgid, stderrCol, err := connectWithFallback(ctx, spec, cwd, opts, tracker, events, bridgeDisp)
 	if err != nil {
+		bridgeDisp.close()
 		events.close()
 		return nil, err
 	}
@@ -125,6 +140,7 @@ func connectStdio(
 		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger, func() {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 		})
+		bridgeDisp.close()
 		events.close()
 		stderrCol.Flush()
 		return nil, wrapWithStderr(stage+" for upstream "+spec.Name, err, stderrCol)
@@ -132,6 +148,7 @@ func connectStdio(
 
 	u := &Upstream{
 		spec:              spec,
+		client:            client,
 		session:           session,
 		pgid:              pgid,
 		terminateDuration: opts.terminateDuration,
@@ -140,6 +157,7 @@ func connectStdio(
 		stderr:            stderrCol,
 		progress:          tracker,
 		events:            events,
+		bridgeDispatch:    bridgeDisp,
 		capabilities:      snap.capabilities,
 		sem:               make(chan struct{}, spec.MaxInflight),
 		tools:             snap.tools,
@@ -159,22 +177,23 @@ func connectWithFallback(
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
-) (*mcp.ClientSession, int, *stderrCollector, error) {
+	bridgeDisp *bridgeDispatcher,
+) (*mcp.Client, *mcp.ClientSession, int, *stderrCollector, error) {
 	connectCtx, cancel := context.WithTimeout(ctx, opts.connectTimeout)
 	defer cancel()
 
-	session, pgid, stderrCol, started, err := connectOnce(connectCtx, spec, cwd, opts, tracker, events, nil)
+	client, session, pgid, stderrCol, started, err := connectOnce(connectCtx, spec, cwd, opts, tracker, events, bridgeDisp, nil)
 	if err == nil {
-		return session, pgid, stderrCol, nil
+		return client, session, pgid, stderrCol, nil
 	}
 	if !started {
 		stderrCol.Flush()
-		return nil, 0, nil, wrapWithStderr("start upstream "+spec.Name, err, stderrCol)
+		return nil, nil, 0, nil, wrapWithStderr("start upstream "+spec.Name, err, stderrCol)
 	}
 	killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 	stderrCol.Flush()
 	if connectCtx.Err() != nil {
-		return nil, 0, nil, wrapWithStderr("connect upstream "+spec.Name, err, stderrCol)
+		return nil, nil, 0, nil, wrapWithStderr("connect upstream "+spec.Name, err, stderrCol)
 	}
 
 	opts.logger.Warn("upstream handshake failed; retrying with legacy protocol version",
@@ -184,15 +203,15 @@ func connectWithFallback(
 		"error", err,
 	)
 	legacyOpts := &mcp.ClientSessionOptions{ProtocolVersion: LegacyProtocolVersion}
-	session, pgid, stderrCol, started, err = connectOnce(connectCtx, spec, cwd, opts, tracker, events, legacyOpts)
+	client, session, pgid, stderrCol, started, err = connectOnce(connectCtx, spec, cwd, opts, tracker, events, bridgeDisp, legacyOpts)
 	if err != nil {
 		if started {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 		}
 		stderrCol.Flush()
-		return nil, 0, nil, wrapWithStderr("connect upstream "+spec.Name+" (legacy fallback)", err, stderrCol)
+		return nil, nil, 0, nil, wrapWithStderr("connect upstream "+spec.Name+" (legacy fallback)", err, stderrCol)
 	}
-	return session, pgid, stderrCol, nil
+	return client, session, pgid, stderrCol, nil
 }
 
 func connectOnce(
@@ -202,8 +221,9 @@ func connectOnce(
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
+	bridgeDisp *bridgeDispatcher,
 	sessionOpts *mcp.ClientSessionOptions,
-) (session *mcp.ClientSession, pgid int, stderrCol *stderrCollector, started bool, err error) {
+) (client *mcp.Client, session *mcp.ClientSession, pgid int, stderrCol *stderrCollector, started bool, err error) {
 	var extra io.Writer
 	if opts.stderrWriter != nil {
 		extra = opts.stderrWriter(spec.Name)
@@ -211,7 +231,7 @@ func connectOnce(
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
-	client := newMCPClient(opts, tracker, events)
+	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	transport := &mcp.CommandTransport{
 		Command:           cmd,
 		TerminateDuration: opts.terminateDuration,
@@ -223,12 +243,18 @@ func connectOnce(
 		pgid = cmd.Process.Pid
 	}
 	if err != nil {
-		return nil, pgid, stderrCol, started, err
+		return nil, nil, pgid, stderrCol, started, err
 	}
-	return session, pgid, stderrCol, started, nil
+	return client, session, pgid, stderrCol, started, nil
 }
 
-func newMCPClient(opts resolvedOptions, tracker *progressTracker, events *eventDispatcher) *mcp.Client {
+func newMCPClient(
+	serverName string,
+	opts resolvedOptions,
+	tracker *progressTracker,
+	events *eventDispatcher,
+	bridgeDisp *bridgeDispatcher,
+) *mcp.Client {
 	clientOpts := &mcp.ClientOptions{
 		Logger: opts.logger,
 		// Explicitly pass empty capabilities so go-sdk does not advertise roots by default.
@@ -238,9 +264,21 @@ func newMCPClient(opts resolvedOptions, tracker *progressTracker, events *eventD
 		clientOpts.ProgressNotificationHandler = tracker.handleNotification
 	}
 	events.configureClientOptions(clientOpts)
+	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
+	}
+	if installRoots {
+		rs := &rootsState{}
+		if bridgeDisp != nil {
+			bridgeDisp.dynamicRoots = true
+			bridgeDisp.roots = rs
+		}
+		client.AddReceivingMiddleware(rootsListMiddleware(serverName, opts.bridge.ListRoots, rs))
+	} else if bridgeDisp != nil {
+		bridgeDisp.dynamicRoots = false
+		bridgeDisp.roots = nil
 	}
 	return client
 }
@@ -302,15 +340,13 @@ func (u *Upstream) monitor() {
 	u.closeDone()
 
 	if !u.closed.Load() {
-		if u.lastError() == "" {
-			switch {
-			case err != nil:
-				u.setLastError(err.Error())
-			case u.spec.Transport == TransportHTTP:
-				u.setLastError("upstream HTTP session closed")
-			default:
-				u.setLastError("upstream process exited")
-			}
+		switch {
+		case err != nil:
+			u.setLastErrorIfEmpty(err.Error())
+		case u.spec.Transport == TransportHTTP:
+			u.setLastErrorIfEmpty("upstream HTTP session closed")
+		default:
+			u.setLastErrorIfEmpty("upstream process exited")
 		}
 		u.logger.Warn("upstream exited unexpectedly",
 			"func", "pool.Upstream.monitor",
@@ -328,6 +364,7 @@ func (u *Upstream) monitor() {
 	if !u.closed.Load() {
 		u.killProcessGroupOnce()
 		u.closeHTTPIdleOnce()
+		u.bridgeDispatch.close()
 		u.events.close()
 		if u.stderr != nil {
 			u.stderr.Flush()
@@ -362,6 +399,14 @@ func (u *Upstream) closeDone() {
 func (u *Upstream) setLastError(msg string) {
 	u.lastErrMu.Lock()
 	u.lastErr = msg
+	u.lastErrMu.Unlock()
+}
+
+func (u *Upstream) setLastErrorIfEmpty(msg string) {
+	u.lastErrMu.Lock()
+	if u.lastErr == "" {
+		u.lastErr = msg
+	}
 	u.lastErrMu.Unlock()
 }
 
@@ -412,7 +457,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 
 // CallTool invokes toolName once with bounded concurrency and zero automatic retries.
 func (u *Upstream) CallTool(ctx context.Context, toolName string, rawArgs json.RawMessage) (*mcp.CallToolResult, error) {
-	return u.CallToolWithProgress(ctx, toolName, rawArgs, nil)
+	return u.CallToolWithOptions(ctx, toolName, rawArgs, CallOptions{})
 }
 
 // CallToolWithProgress invokes toolName once with bounded concurrency and zero automatic retries.
@@ -424,6 +469,17 @@ func (u *Upstream) CallToolWithProgress(
 	rawArgs json.RawMessage,
 	sink ProgressSink,
 ) (*mcp.CallToolResult, error) {
+	return u.CallToolWithOptions(ctx, toolName, rawArgs, CallOptions{Progress: sink})
+}
+
+// CallToolWithOptions invokes toolName once with bounded concurrency, zero automatic retries,
+// and optional per-call progress, MRTR continuation, and SEP-2575 log-level metadata.
+func (u *Upstream) CallToolWithOptions(
+	ctx context.Context,
+	toolName string,
+	rawArgs json.RawMessage,
+	opts CallOptions,
+) (*mcp.CallToolResult, error) {
 	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
@@ -431,11 +487,14 @@ func (u *Upstream) CallToolWithProgress(
 	defer release()
 
 	params := &mcp.CallToolParams{
-		Name:      toolName,
-		Arguments: normalizeToolArgs(rawArgs),
+		Name:           toolName,
+		Arguments:      normalizeToolArgs(rawArgs),
+		InputResponses: maps.Clone(opts.InputResponses),
+		RequestState:   opts.RequestState,
 	}
-	if sink != nil && u.progress != nil {
-		tok, cleanup := u.progress.register(ctx, sink)
+	applyCallLogLevel(&params.Meta, opts)
+	if opts.Progress != nil && u.progress != nil {
+		tok, cleanup := u.progress.register(ctx, opts.Progress)
 		params.SetProgressToken(tok)
 		defer cleanup()
 	}
@@ -513,6 +572,7 @@ func (u *Upstream) Close() error {
 		if u.monDone != nil {
 			<-u.monDone
 		}
+		u.bridgeDispatch.close()
 		u.events.close()
 		u.closeHTTPIdleOnce()
 		if u.stderr != nil {

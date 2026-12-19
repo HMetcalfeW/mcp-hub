@@ -181,12 +181,21 @@ func TestF7EarlyDisconnectCancelsSlowUpstreamStartup(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Wait until the slow upstream process has actually spawned, then close the client socket early.
-	waitForFile(t, pidFile)
-	pidRaw, err := os.ReadFile(pidFile)
-	require.NoError(t, err)
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-	require.NoError(t, err)
+	// Wait until the slow upstream process has actually spawned and written its PID,
+	// then close the client socket early.
+	var pid int
+	require.Eventually(t, func() bool {
+		pidRaw, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			return false
+		}
+		parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+		if parseErr != nil || parsed <= 0 {
+			return false
+		}
+		pid = parsed
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "timed out waiting for valid PID in %s", pidFile)
 
 	closeAt := time.Now()
 	time.Sleep(50 * time.Millisecond)
