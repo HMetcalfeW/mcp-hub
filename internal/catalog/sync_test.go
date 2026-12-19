@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -41,9 +42,13 @@ func TestMain(m *testing.M) {
 
 func runMockCatalogServer(mode string, extra []string) int {
 	var pidFile string
+	var listenMarker string
 	for i := 0; i+1 < len(extra); i++ {
-		if extra[i] == "--pid-file" {
+		switch extra[i] {
+		case "--pid-file":
 			pidFile = extra[i+1]
+		case "--listen-marker":
+			listenMarker = extra[i+1]
 		}
 	}
 	if pidFile != "" {
@@ -67,6 +72,16 @@ func runMockCatalogServer(mode string, extra []string) int {
 		_, _ = fmt.Fprintf(os.Stderr, "unknown mock mode %q\n", mode)
 		return 2
 	}
+	if listenMarker != "" {
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "subscriptions/listen" {
+					_ = os.WriteFile(listenMarker, []byte("seen"), 0o600)
+				}
+				return next(ctx, method, req)
+			}
+		})
+	}
 
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		return 1
@@ -75,7 +90,23 @@ func runMockCatalogServer(mode string, extra []string) int {
 }
 
 func newMockCatalogMCPServer(mode string) (*mcp.Server, bool) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "mock-catalog-" + mode, Version: "1.0.0"}, nil)
+	var opts *mcp.ServerOptions
+	switch mode {
+	case "full":
+		opts = &mcp.ServerOptions{
+			SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+			UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+			CompletionHandler: func(context.Context, *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+				return &mcp.CompleteResult{}, nil
+			},
+		}
+	case "empty_caps":
+		opts = &mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{},
+		}
+	}
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "mock-catalog-" + mode, Version: "1.0.0"}, opts)
 	noopHandler := func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: "ok"}},
@@ -173,11 +204,91 @@ func newMockCatalogMCPServer(mode string) (*mcp.Server, bool) {
 			InputSchema: &jsonschema.Schema{Type: "object"},
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, noopHandler)
+	case "full":
+		addFullCatalogMockPrimitives(server, noopHandler)
+	case "empty_caps":
+		// Intentionally advertises no tools, resources, prompts, completions, or logging.
 	default:
 		return nil, false
 	}
 
 	return server, true
+}
+
+func addFullCatalogMockPrimitives(server *mcp.Server, noopHandler mcp.ToolHandler) {
+	server.AddTool(&mcp.Tool{
+		Name:        "get_doc",
+		Description: "Fetch documentation entry",
+		InputSchema: &jsonschema.Schema{
+			Type:       "object",
+			Properties: map[string]*jsonschema.Schema{"uri": {Type: "string"}},
+			Required:   []string{"uri"},
+		},
+	}, noopHandler)
+	server.AddTool(&mcp.Tool{
+		Name:        "read_index",
+		Description: "Read documentation index",
+		InputSchema: &jsonschema.Schema{Type: "object"},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, noopHandler)
+
+	readRes := func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: "content"}},
+		}, nil
+	}
+	server.AddResource(&mcp.Resource{
+		URI:         "file:///docs/z.md",
+		Name:        "z_doc",
+		Title:       "Z Doc",
+		Description: "Last document",
+		MIMEType:    "text/markdown",
+	}, readRes)
+	server.AddResource(&mcp.Resource{
+		URI:         "file:///docs/a.md",
+		Name:        "a_doc",
+		Title:       "A Doc",
+		Description: "First document",
+		MIMEType:    "text/markdown",
+	}, readRes)
+
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "file:///docs/{+path}",
+		Name:        "doc_by_path",
+		Description: "Read doc by relative path",
+		MIMEType:    "text/markdown",
+	}, readRes)
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "file:///api/{version}/{id}",
+		Name:        "api_item",
+		Description: "Read API item",
+		MIMEType:    "application/json",
+	}, readRes)
+
+	getPrompt := func(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{
+			Messages: []*mcp.PromptMessage{
+				{Role: "user", Content: &mcp.TextContent{Text: "prompt"}},
+			},
+		}, nil
+	}
+	server.AddPrompt(&mcp.Prompt{
+		Name:        "summarize_doc",
+		Title:       "Summarize Document",
+		Description: "Summarize a document URI",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "uri", Description: "Document URI", Required: true},
+			{Name: "style", Description: "Summary style", Required: false},
+		},
+	}, getPrompt)
+	server.AddPrompt(&mcp.Prompt{
+		Name:        "analyze_repo",
+		Title:       "Analyze Repository",
+		Description: "Analyze repository structure",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "repo", Description: "Repository name", Required: true},
+		},
+	}, getPrompt)
 }
 
 func newStreamableTestServer(t *testing.T, mode, expectedToken string) *httptest.Server {
@@ -808,6 +919,42 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 		assert.False(t, entryBad.AuthRequired)
 		assert.NotEmpty(t, entryBad.LastError)
 	})
+
+	t.Run("cold syncs full streamable HTTP server capturing resources templates prompts and capabilities", func(t *testing.T) {
+		ts := newStreamableTestServer(t, "full", "")
+		srvCfg := config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       ts.URL,
+			Scope:     config.ScopeShared,
+		}
+		opts := fastPoolOpts()
+		opts.HTTPClient = ts.Client()
+
+		entry, report := SyncServer(ctx, "docs-http", srvCfg, config.DefaultPolicy(), nil, "", opts)
+		require.Equal(t, SyncStatusOK, report.Status)
+		assert.Equal(t, 2, report.ToolCount)
+		assert.Equal(t, 2, report.ResourceCount)
+		assert.Equal(t, 2, report.ResourceTemplateCount)
+		assert.Equal(t, 2, report.PromptCount)
+		assert.True(t, entry.CapabilitiesKnown)
+		assert.Equal(t, ServerCapabilitiesSummary{
+			Tools:              true,
+			Resources:          true,
+			ResourcesSubscribe: true,
+			Prompts:            true,
+			Completions:        true,
+			Logging:            true,
+		}, entry.Capabilities)
+		require.Len(t, entry.Resources, 2)
+		assert.Equal(t, "file:///docs/a.md", entry.Resources[0].URI)
+		assert.Equal(t, "file:///docs/z.md", entry.Resources[1].URI)
+		require.Len(t, entry.ResourceTemplates, 2)
+		assert.Equal(t, "file:///api/{version}/{id}", entry.ResourceTemplates[0].URITemplate)
+		assert.Equal(t, "file:///docs/{+path}", entry.ResourceTemplates[1].URITemplate)
+		require.Len(t, entry.Prompts, 2)
+		assert.Equal(t, "analyze_repo", entry.Prompts[0].Name)
+		assert.Equal(t, "summarize_doc", entry.Prompts[1].Name)
+	})
 }
 
 func TestSyncAllMixedHTTPAuthAndBroken(t *testing.T) {
@@ -1064,4 +1211,473 @@ func TestScrubSyncError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSummarizeCapabilities(t *testing.T) {
+	fullCaps := &mcp.ServerCapabilities{
+		Tools:       &mcp.ToolCapabilities{ListChanged: true},
+		Resources:   &mcp.ResourceCapabilities{Subscribe: true, ListChanged: true},
+		Prompts:     &mcp.PromptCapabilities{ListChanged: true},
+		Completions: &mcp.CompletionCapabilities{},
+	}
+	//nolint:staticcheck // SA1019: test coverage for summarizing upstream Logging capability
+	fullCaps.Logging = &mcp.LoggingCapabilities{}
+
+	tests := []struct {
+		name string
+		caps *mcp.ServerCapabilities
+		want ServerCapabilitiesSummary
+	}{
+		{
+			name: "nil capabilities returns zero summary",
+			caps: nil,
+			want: ServerCapabilitiesSummary{},
+		},
+		{
+			name: "empty capabilities returns all false",
+			caps: &mcp.ServerCapabilities{},
+			want: ServerCapabilitiesSummary{},
+		},
+		{
+			name: "tools only",
+			caps: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{},
+			},
+			want: ServerCapabilitiesSummary{Tools: true},
+		},
+		{
+			name: "resources without subscribe sets Resources true and ResourcesSubscribe false",
+			caps: &mcp.ServerCapabilities{
+				Resources: &mcp.ResourceCapabilities{Subscribe: false, ListChanged: true},
+			},
+			want: ServerCapabilitiesSummary{Resources: true, ResourcesSubscribe: false},
+		},
+		{
+			name: "all capabilities enabled",
+			caps: fullCaps,
+			want: ServerCapabilitiesSummary{
+				Tools:              true,
+				Resources:          true,
+				ResourcesSubscribe: true,
+				Prompts:            true,
+				Completions:        true,
+				Logging:            true,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, SummarizeCapabilities(tc.caps))
+		})
+	}
+}
+
+func TestBuildServerEntryFromSnapshot(t *testing.T) {
+	srv := config.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
+
+	t.Run("builds sorted deep-cloned entry with CapabilitiesKnown true", func(t *testing.T) {
+		syncedAt := time.Date(2026, 7, 1, 10, 0, 0, 0, time.FixedZone("EDT", -4*3600))
+		resAnn := &mcp.Annotations{Audience: []mcp.Role{"user"}, LastModified: "2026-07-01T00:00:00Z"}
+		resAnn.SetPriority(0)
+		tmplAnn := &mcp.Annotations{Audience: []mcp.Role{"assistant"}, Priority: 0.5}
+
+		snap := ServerSnapshot{
+			Capabilities: ServerCapabilitiesSummary{
+				Tools:              true,
+				Resources:          true,
+				ResourcesSubscribe: true,
+				Prompts:            true,
+				Completions:        true,
+				Logging:            true,
+			},
+			Tools: []*mcp.Tool{
+				{Name: "z_tool", Description: "Second"},
+				nil,
+				{Name: "bad_tool", InputSchema: make(chan int)},
+				{Name: "a_tool", Description: "First"},
+			},
+			Resources: []*mcp.Resource{
+				nil,
+				{
+					URI:         "file:///z.md",
+					Name:        "z",
+					Meta:        mcp.Meta{"k": "v"},
+					Annotations: resAnn,
+					Icons:       []mcp.Icon{{Source: "https://example.com/r.png", Sizes: []string{"16x16"}}},
+				},
+				{URI: "file:///a.md", Name: "b_name"},
+				{URI: "file:///a.md", Name: "a_name"},
+			},
+			ResourceTemplates: []*mcp.ResourceTemplate{
+				nil,
+				{
+					URITemplate: "file:///docs/{+path}",
+					Name:        "docs",
+					Meta:        mcp.Meta{"tk": "tv"},
+					Annotations: tmplAnn,
+					Icons:       []mcp.Icon{{Source: "https://example.com/t.png", Sizes: []string{"32x32"}}},
+				},
+				{URITemplate: "file:///a/{id}", Name: "z_tmpl"},
+				{URITemplate: "file:///a/{id}", Name: "a_tmpl"},
+			},
+			Prompts: []*mcp.Prompt{
+				nil,
+				{
+					Name:        "z_prompt",
+					Description: "Second prompt",
+					Arguments:   []*mcp.PromptArgument{{Name: "uri", Required: true}},
+					Meta:        mcp.Meta{"pk": "pv"},
+					Icons:       []mcp.Icon{{Source: "https://example.com/p.png", Sizes: []string{"48x48"}}},
+				},
+				{Name: "a_prompt", Description: "First prompt"},
+			},
+		}
+
+		entry := BuildServerEntryFromSnapshot("docs", srv, snap, syncedAt)
+		assert.Equal(t, "docs", entry.Name)
+		assert.Equal(t, StaticConfigHash(srv), entry.StaticConfigHash)
+		assert.Equal(t, time.UTC, entry.SyncedAt.Location())
+		assert.True(t, entry.CapabilitiesKnown)
+		assert.Equal(t, snap.Capabilities, entry.Capabilities)
+
+		require.Len(t, entry.Tools, 2)
+		assert.Equal(t, "a_tool", entry.Tools[0].Name)
+		assert.Equal(t, "z_tool", entry.Tools[1].Name)
+
+		require.Len(t, entry.Resources, 3)
+		assert.Equal(t, "file:///a.md", entry.Resources[0].URI)
+		assert.Equal(t, "a_name", entry.Resources[0].Name)
+		assert.Equal(t, "file:///a.md", entry.Resources[1].URI)
+		assert.Equal(t, "b_name", entry.Resources[1].Name)
+		assert.Equal(t, "file:///z.md", entry.Resources[2].URI)
+
+		require.Len(t, entry.ResourceTemplates, 3)
+		assert.Equal(t, "file:///a/{id}", entry.ResourceTemplates[0].URITemplate)
+		assert.Equal(t, "a_tmpl", entry.ResourceTemplates[0].Name)
+		assert.Equal(t, "file:///a/{id}", entry.ResourceTemplates[1].URITemplate)
+		assert.Equal(t, "z_tmpl", entry.ResourceTemplates[1].Name)
+		assert.Equal(t, "file:///docs/{+path}", entry.ResourceTemplates[2].URITemplate)
+
+		require.Len(t, entry.Prompts, 2)
+		assert.Equal(t, "a_prompt", entry.Prompts[0].Name)
+		assert.Equal(t, "z_prompt", entry.Prompts[1].Name)
+
+		// Mutate caller's snapshot to confirm deep cloning isolates entry.
+		snap.Tools[0].Description = "mutated"
+		snap.Resources[1].URI = "file:///mutated.md"
+		snap.Resources[1].Meta["k"] = "mutated"
+		snap.Resources[1].Annotations.Audience[0] = "assistant"
+		snap.Resources[1].Icons[0].Sizes[0] = "99x99"
+		snap.ResourceTemplates[1].URITemplate = "file:///mutated/{id}"
+		snap.ResourceTemplates[1].Meta["tk"] = "mutated"
+		snap.Prompts[1].Name = "mutated"
+		snap.Prompts[1].Arguments[0].Name = "mutated_arg"
+		snap.Prompts[1].Meta["pk"] = "mutated"
+
+		assert.Equal(t, "Second", entry.Tools[1].Tool.Description)
+		assert.Equal(t, "file:///z.md", entry.Resources[2].URI)
+		assert.Equal(t, "v", entry.Resources[2].Meta["k"])
+		assert.Equal(t, mcp.Role("user"), entry.Resources[2].Annotations.Audience[0])
+		assert.Equal(t, "16x16", entry.Resources[2].Icons[0].Sizes[0])
+		assert.Equal(t, "file:///docs/{+path}", entry.ResourceTemplates[2].URITemplate)
+		assert.Equal(t, "tv", entry.ResourceTemplates[2].Meta["tk"])
+		assert.Equal(t, "z_prompt", entry.Prompts[1].Name)
+		assert.Equal(t, "uri", entry.Prompts[1].Arguments[0].Name)
+		assert.Equal(t, "pv", entry.Prompts[1].Meta["pk"])
+	})
+
+	t.Run("empty and nil-only slices normalize cleanly and keep CapabilitiesKnown true", func(t *testing.T) {
+		entry := BuildServerEntryFromSnapshot("bare", srv, ServerSnapshot{
+			Resources:         []*mcp.Resource{nil},
+			ResourceTemplates: []*mcp.ResourceTemplate{nil},
+			Prompts:           []*mcp.Prompt{nil},
+		}, time.Time{})
+		assert.True(t, entry.CapabilitiesKnown)
+		assert.Equal(t, ServerCapabilitiesSummary{}, entry.Capabilities)
+		assert.True(t, entry.SyncedAt.IsZero())
+		assert.Empty(t, entry.Tools)
+		assert.Nil(t, entry.Resources)
+		assert.Nil(t, entry.ResourceTemplates)
+		assert.Nil(t, entry.Prompts)
+
+		// Backward-compatible BuildServerEntry keeps CapabilitiesKnown false.
+		legacy := BuildServerEntry("bare", srv, nil, time.Time{})
+		assert.False(t, legacy.CapabilitiesKnown)
+		assert.True(t, legacy.SyncedAt.IsZero())
+	})
+}
+
+func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("captures resources templates prompts capabilities persists to catalog.json and exits processes", func(t *testing.T) {
+		for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+			t.Run("scope_"+scope, func(t *testing.T) {
+				dir := t.TempDir()
+				pidFile := filepath.Join(dir, "full.pid")
+				srvCfg := mockServerConfig(t, scope, "full", pidFile)
+
+				entry, report := SyncServer(ctx, "docs", srvCfg, config.DefaultPolicy(), nil, dir, fastPoolOpts())
+				require.Equal(t, SyncStatusOK, report.Status)
+				assert.Empty(t, report.Error)
+				assert.Equal(t, 2, report.ToolCount)
+				assert.Equal(t, 2, report.ResourceCount)
+				assert.Equal(t, 2, report.ResourceTemplateCount)
+				assert.Equal(t, 2, report.PromptCount)
+				assert.Equal(t, TierCounts{Read: 1, Write: 1, Destructive: 0}, report.Tiers)
+				require.Len(t, report.CandidateOverrides, 1)
+				assert.Equal(t, "docs__get_doc", report.CandidateOverrides[0].ToolID)
+
+				assert.True(t, entry.CapabilitiesKnown)
+				assert.Equal(t, ServerCapabilitiesSummary{
+					Tools:              true,
+					Resources:          true,
+					ResourcesSubscribe: true,
+					Prompts:            true,
+					Completions:        true,
+					Logging:            true,
+				}, entry.Capabilities)
+
+				require.Len(t, entry.Resources, 2)
+				assert.Equal(t, "file:///docs/a.md", entry.Resources[0].URI)
+				assert.Equal(t, "file:///docs/z.md", entry.Resources[1].URI)
+				require.Len(t, entry.ResourceTemplates, 2)
+				assert.Equal(t, "file:///api/{version}/{id}", entry.ResourceTemplates[0].URITemplate)
+				assert.Equal(t, "file:///docs/{+path}", entry.ResourceTemplates[1].URITemplate)
+				require.Len(t, entry.Prompts, 2)
+				assert.Equal(t, "analyze_repo", entry.Prompts[0].Name)
+				assert.Equal(t, "summarize_doc", entry.Prompts[1].Name)
+				require.Len(t, entry.Prompts[1].Arguments, 2)
+				assert.Equal(t, "uri", entry.Prompts[1].Arguments[0].Name)
+				assert.True(t, entry.Prompts[1].Arguments[0].Required)
+
+				catPath := filepath.Join(dir, "catalog.json")
+				cat := NewCatalog()
+				cat.Servers["docs"] = entry
+				require.NoError(t, Save(catPath, cat))
+
+				loaded, err := Load(catPath)
+				require.NoError(t, err)
+				got := loaded.Servers["docs"]
+				assert.True(t, got.CapabilitiesKnown)
+				assert.Equal(t, entry.Capabilities, got.Capabilities)
+				assert.Len(t, got.Resources, 2)
+				assert.Len(t, got.ResourceTemplates, 2)
+				assert.Len(t, got.Prompts, 2)
+				assert.Equal(t, "file:///docs/a.md", got.Resources[0].URI)
+				assert.Equal(t, "file:///docs/{+path}", got.ResourceTemplates[1].URITemplate)
+				assert.Equal(t, "summarize_doc", got.Prompts[1].Name)
+
+				assertPIDExited(t, pidFile)
+			})
+		}
+	})
+
+	t.Run("forces poolOpts.Events nil so zero background subscriptions/listen streams open", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "events.pid")
+		listenMarker := filepath.Join(dir, "listen-seen")
+		srvCfg := config.ServerConfig{
+			Transport: config.TransportStdio,
+			Command:   os.Args[0],
+			Args:      []string{mockCatalogFlag, "full", "--pid-file", pidFile, "--listen-marker", listenMarker},
+			Scope:     config.ScopeShared,
+		}
+
+		var callbackFired atomic.Bool
+		opts := fastPoolOpts()
+		opts.Events = &pool.UpstreamEventCallbacks{
+			OnResourceUpdated:     func(string, string, string) { callbackFired.Store(true) },
+			OnResourceListChanged: func(string, string) { callbackFired.Store(true) },
+			OnPromptListChanged:   func(string, string) { callbackFired.Store(true) },
+			OnToolListChanged:     func(string, string) { callbackFired.Store(true) },
+		}
+
+		entry, report := SyncServer(ctx, "docs", srvCfg, config.DefaultPolicy(), nil, dir, opts)
+		require.Equal(t, SyncStatusOK, report.Status)
+		assert.Equal(t, 2, report.ResourceCount)
+		assert.Equal(t, 2, report.ResourceTemplateCount)
+		assert.Equal(t, 2, report.PromptCount)
+		assert.True(t, entry.CapabilitiesKnown)
+		assert.False(t, callbackFired.Load())
+
+		_, statErr := os.Stat(listenMarker)
+		require.ErrorIs(t, statErr, os.ErrNotExist, "cold sync must never open background subscriptions/listen streams")
+		assertPIDExited(t, pidFile)
+	})
+
+	t.Run("server without resources or prompts sets CapabilitiesKnown true with empty lists", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			mode      string
+			wantTools int
+			wantCaps  ServerCapabilitiesSummary
+		}{
+			{
+				name:      "tools only server",
+				mode:      "v1",
+				wantTools: 4,
+				wantCaps:  ServerCapabilitiesSummary{Tools: true, Logging: true},
+			},
+			{
+				name:      "bare server with zero capabilities",
+				mode:      "empty_caps",
+				wantTools: 0,
+				wantCaps:  ServerCapabilitiesSummary{},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				pidFile := filepath.Join(dir, tc.mode+".pid")
+				srvCfg := mockServerConfig(t, config.ScopeShared, tc.mode, pidFile)
+
+				entry, report := SyncServer(ctx, tc.mode, srvCfg, config.DefaultPolicy(), nil, dir, fastPoolOpts())
+				require.Equal(t, SyncStatusOK, report.Status)
+				assert.Equal(t, tc.wantTools, report.ToolCount)
+				assert.Equal(t, 0, report.ResourceCount)
+				assert.Equal(t, 0, report.ResourceTemplateCount)
+				assert.Equal(t, 0, report.PromptCount)
+				assert.True(t, entry.CapabilitiesKnown)
+				assert.Equal(t, tc.wantCaps, entry.Capabilities)
+				assert.Nil(t, entry.Resources)
+				assert.Nil(t, entry.ResourceTemplates)
+				assert.Nil(t, entry.Prompts)
+				assertPIDExited(t, pidFile)
+			})
+		}
+	})
+
+	t.Run("SyncAll persists mixed full empty and failing servers cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFull := filepath.Join(dir, "full.pid")
+		pidEmpty := filepath.Join(dir, "empty.pid")
+		pidFail := filepath.Join(dir, "fail.pid")
+
+		cfg := config.Default()
+		cfg.Servers["docs"] = mockServerConfig(t, config.ScopeShared, "full", pidFull)
+		cfg.Servers["empty"] = mockServerConfig(t, config.ScopeShared, "empty_caps", pidEmpty)
+		cfg.Servers["broken"] = mockServerConfig(t, config.ScopeShared, "fail", pidFail)
+
+		nextCat, report, err := SyncAll(ctx, cfg, nil, "", dir, fastPoolOpts())
+		require.NoError(t, err)
+		assert.Equal(t, 1, report.Failed)
+		require.Len(t, report.Servers, 3)
+
+		byName := make(map[string]ServerSyncReport, len(report.Servers))
+		for _, sr := range report.Servers {
+			byName[sr.Server] = sr
+		}
+		assert.Equal(t, SyncStatusOK, byName["docs"].Status)
+		assert.Equal(t, 2, byName["docs"].ResourceCount)
+		assert.Equal(t, 2, byName["docs"].ResourceTemplateCount)
+		assert.Equal(t, 2, byName["docs"].PromptCount)
+
+		assert.Equal(t, SyncStatusOK, byName["empty"].Status)
+		assert.Equal(t, 0, byName["empty"].ResourceCount)
+		assert.Equal(t, 0, byName["empty"].ResourceTemplateCount)
+		assert.Equal(t, 0, byName["empty"].PromptCount)
+
+		assert.Equal(t, SyncStatusError, byName["broken"].Status)
+		assert.Equal(t, 0, byName["broken"].ResourceCount)
+		assert.Equal(t, 0, byName["broken"].ResourceTemplateCount)
+		assert.Equal(t, 0, byName["broken"].PromptCount)
+
+		assert.True(t, nextCat.Servers["docs"].CapabilitiesKnown)
+		assert.Len(t, nextCat.Servers["docs"].Resources, 2)
+		assert.Len(t, nextCat.Servers["docs"].ResourceTemplates, 2)
+		assert.Len(t, nextCat.Servers["docs"].Prompts, 2)
+		assert.True(t, nextCat.Servers["empty"].CapabilitiesKnown)
+		assert.Empty(t, nextCat.Servers["empty"].Resources)
+		assert.False(t, nextCat.Servers["broken"].CapabilitiesKnown)
+		assert.Empty(t, nextCat.Servers["broken"].Resources)
+		assert.Empty(t, nextCat.Servers["broken"].ResourceTemplates)
+		assert.Empty(t, nextCat.Servers["broken"].Prompts)
+
+		for _, pf := range []string{pidFull, pidEmpty, pidFail} {
+			assertPIDExited(t, pf)
+		}
+	})
+
+	t.Run("negative auth-required and failed sync record zero primitives and preserve error redaction", func(t *testing.T) {
+		dir := t.TempDir()
+		tests := []struct {
+			name        string
+			serverName  string
+			srvCfg      config.ServerConfig
+			opts        pool.Options
+			wantStatus  string
+			wantAuthReq bool
+			wantExclude []string
+		}{
+			{
+				name:       "missing bearer env var with secret query string",
+				serverName: "bearer_unauth",
+				srvCfg: config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       "https://example.com/mcp?api_key=supersecret",
+					Auth:      config.AuthBearer,
+					AuthEnv:   "MISSING_SYNC_PRIMITIVE_TOK",
+				},
+				opts: func() pool.Options {
+					o := fastPoolOpts()
+					o.EnvLookup = func(string) (string, bool) { return "", false }
+					return o
+				}(),
+				wantStatus:  SyncStatusAuthRequired,
+				wantAuthReq: true,
+				wantExclude: []string{"supersecret", "api_key"},
+			},
+			{
+				name:       "missing oauth token with secret query string",
+				serverName: "oauth_unauth",
+				srvCfg: config.ServerConfig{
+					Transport: config.TransportHTTP,
+					URL:       "https://example.com/mcp?token=topsecret",
+					Auth:      config.AuthOAuth,
+				},
+				opts: func() pool.Options {
+					o := fastPoolOpts()
+					o.TokenStore = auth.NewFileStore(filepath.Join(dir, "tokens.json"))
+					return o
+				}(),
+				wantStatus:  SyncStatusAuthRequired,
+				wantAuthReq: true,
+				wantExclude: []string{"topsecret", "token="},
+			},
+			{
+				name:       "failing stdio server",
+				serverName: "broken_stdio",
+				srvCfg:     mockServerConfig(t, config.ScopeShared, "fail", ""),
+				opts:       fastPoolOpts(),
+				wantStatus: SyncStatusError,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				entry, report := SyncServer(ctx, tc.serverName, tc.srvCfg, config.DefaultPolicy(), nil, dir, tc.opts)
+				assert.Equal(t, tc.wantStatus, report.Status)
+				assert.Equal(t, tc.wantAuthReq, entry.AuthRequired)
+				assert.False(t, entry.CapabilitiesKnown)
+				assert.Equal(t, ServerCapabilitiesSummary{}, entry.Capabilities)
+				assert.Equal(t, 0, report.ToolCount)
+				assert.Equal(t, 0, report.ResourceCount)
+				assert.Equal(t, 0, report.ResourceTemplateCount)
+				assert.Equal(t, 0, report.PromptCount)
+				assert.Empty(t, entry.Tools)
+				assert.Empty(t, entry.Resources)
+				assert.Empty(t, entry.ResourceTemplates)
+				assert.Empty(t, entry.Prompts)
+				assert.NotEmpty(t, report.Error)
+				assert.Equal(t, report.Error, entry.LastError)
+				for _, secret := range tc.wantExclude {
+					assert.NotContains(t, report.Error, secret)
+					assert.NotContains(t, entry.LastError, secret)
+				}
+			})
+		}
+	})
 }

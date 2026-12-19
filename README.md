@@ -1,6 +1,6 @@
 # mcp-hub
 
-`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon with an optional loopback-only Streamable HTTP `/mcp` listener. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, and end-to-end progress and cancellation forwarding. Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
+`mcp-hub` is a single-binary local Model Context Protocol (MCP) multiplexer (`hub`) backed by an auto-started Unix-domain-socket daemon with an optional loopback-only Streamable HTTP `/mcp` listener. It manages local `stdio` and remote Streamable HTTP / legacy SSE upstream MCP servers (with Bearer and OAuth 2.1 authentication), per-repository `.mcp-hub.toml` configurations with SHA-256 hash-pinned trust, native MCP Resources, Resource Templates, Resource Subscriptions, Prompts, and Completions bridging, and end-to-end progress and cancellation forwarding. Clients connect in either `passthrough` mode (`<server>__<tool>`) or four-tool `meta` mode backed by a cold-synced `catalog.json` index, tiered policy enforcement, MCP Elicitation confirmation, and bounded `result_id` output slicing.
 
 ## Architecture
 
@@ -27,8 +27,10 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
      ├── GET  /v1/results/{id}    Slice cached oversized output (?select=&offset=&max_bytes=)
      └── /v1/mcp (UDS) & /mcp (opt-in loopback TCP):
             ├── passthrough       Direct <server>__<tool> proxy (default on hub stdio)
-            └── meta              4 static tools (discover_tools, call_read, call_write,
-                                  call_destructive) with frozen manifest (default on HTTP /mcp)
+            ├── meta              4 static tools (discover_tools, call_read, call_write,
+            │                     call_destructive) with frozen manifest (default on HTTP /mcp)
+            └── protocol bridge   Resources, Resource Templates, Subscriptions (2025-11-25 &
+                                  2026-07-28), Prompts (<server>__<prompt>), and Completions
             │
             ▼
       Upstream Pool, Auth & Guardrails
@@ -37,7 +39,7 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
             │                     Bearer (auth_env) or OAuth 2.1 (tokens.json auto-refresh),
             │                     post-session 404 reset without duplicate retry
             ├── repo trust        Per-cwd .mcp-hub.toml hash-pinned in trusted.json; isolated pool/catalog
-            ├── catalog.json      Cold-synced tool schemas, SHA-256 definition hashes & drift checks
+            ├── catalog.json      Cold-synced tools, resources, templates, prompts, capabilities & drift hashes
             └── guard             Policy, HMAC-bound MRTR elicitation, coercion & gojq ResultCache
 ```
 
@@ -92,7 +94,7 @@ hub trust --list --json
 hub untrust
 hub untrust ./path/to/repo/.mcp-hub.toml
 
-# Cold-sync upstream tool definitions into catalog.json (spawns once, leaves zero idle processes)
+# Cold-sync upstream tools, resources, templates, and prompts into catalog.json (spawns once, leaves zero idle processes)
 hub sync
 hub sync linear
 hub sync --json
@@ -143,7 +145,7 @@ hub version
 hub version --json
 ```
 
-`hub sync` reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, highlights unauthenticated servers under `AUTH REQUIRED` (`run: hub login <server>` or Bearer env guidance), and prints copy-pasteable TOML snippets for candidate read-only tools. When invoked without a server name inside a trusted repository, bare `hub sync` syncs both global and trusted repo-local servers (delegating to `POST /v1/sync` to populate the running daemon's in-memory per-repo overlay when online, or running offline while keeping global `catalog.json` strictly isolated to global servers); untrusted repo servers are never executed. If any synced server fails or requires authentication, healthy global servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
+`hub sync` cold-introspects each server in a single short-lived connection (capturing tools, resources, resource templates, prompts, and capabilities, then tearing down the upstream with zero idle processes). It reports per-server tool counts broken down by safety tier (`READ/WRITE/DESTRUCTIVE`), includes `RESOURCES`, `TEMPLATES`, and `PROMPTS` table columns whenever any synced server exposes them (and optional `resource_count`, `resource_template_count`, and `prompt_count` fields in `hub sync --json`), flags tool definition changes or invalidated `read_only_overrides` under `DRIFT WARNINGS`, highlights unauthenticated servers under `AUTH REQUIRED` (`run: hub login <server>` or Bearer env guidance), and prints copy-pasteable TOML snippets for candidate read-only tools. When invoked without a server name inside a trusted repository, bare `hub sync` syncs both global and trusted repo-local servers (delegating to `POST /v1/sync` to populate the running daemon's in-memory per-repo overlay when online, or running offline while keeping global `catalog.json` strictly isolated to global servers); untrusted repo servers are never executed. If any synced server fails or requires authentication, healthy global servers are still saved to `catalog.json` and `hub sync` exits with status `1`.
 
 `hub discover`, `hub schema`, and `hub call` talk to the local Unix-socket daemon (auto-starting it when needed) and support `--profile` and `--json`. `hub call` overlays repeatable `--arg key=value` flags (JSON-parsed with quoted-string fallback) on top of `--args` or `--args-file` (`-` for stdin), writes overflow/truncation hints to `stderr` so `stdout` stays pipe-clean, and exits `1` on HTTP errors (`401`/`403`) or upstream `is_error: true`.
 
@@ -179,16 +181,28 @@ Repositories can check in a `.mcp-hub.toml` file declaring project-scoped MCP se
 - **Privilege escalation prevention:** Repo-local `.mcp-hub.toml` files strictly forbid `[daemon]`, `[policy]` tables, and `read_only_overrides` (`hub trust` rejects them and the daemon ignores them). Global `config.toml` server names always win name collisions; repo servers never shadow global servers.
 - **Cross-repo isolation:** Trusted repo servers are scoped per `cwd` inside the shared daemon with isolated pool keys and in-memory per-repo catalogs (never persisted to global `catalog.json`). `hub untrust [path]` removes the trust pin (including for already-deleted files) and reloads the daemon to evict running shared repo upstreams.
 
+## MCP Protocol Capabilities (Resources, Prompts & Completions)
+
+Both `passthrough` and `meta` modes bridge MCP content primitives natively over `hub stdio` (UDS `/v1/mcp`, `2025-11-25` and `2026-07-28`) and loopback Streamable HTTP (`/mcp`) without adding extra tool schemas or breaking meta mode's cache-stable 4-tool prefix (`tools.listChanged = false`):
+
+- **Resource & template URI namespacing (`mcp-hub://server/<server>/<rawURI>`):** `resources/list`, `resources/read`, and `resources/templates/list` prefix every upstream URI or RFC 6570 URI template (`mcp-hub://server/<server>/<rawURITemplate>`) with the lossless `mcp-hub://server/<server>/` namespace. Multiple servers exposing identical URIs (such as `file:///README.md`) stay isolated, RFC 6570 expressions (`{id}`, `{+path}`, `{?q,page}`, `{#frag}`) remain verbatim so clients can expand templates and pass the expanded URI straight to `resources/read`, and `<server>` is strictly validated without path normalization to block traversal or spoofed URIs. List endpoints support deterministic sorted aggregation with opaque base64 cursor pagination (`-32602` on invalid cursor).
+- **`ResourceLink` & `EmbeddedResource` URI rewriting:** Tool results (`meta`, `passthrough`, and `POST /v1/tools/call`) and prompt responses (`prompts/get`) automatically rewrite upstream `ResourceLink.URI` and `EmbeddedResource.Resource.URI` values to `mcp-hub://server/<server>/<rawURI>` (while leaving `StructuredContent` unmodified). Clients can follow rewritten `ResourceLink` URIs directly via `resources/read`, including dynamic or unlisted URIs.
+- **Resource subscriptions (`2025-11-25` & `2026-07-28`):** Bridges legacy `resources/subscribe` / `resources/unsubscribe`, `notifications/resources/updated`, and SEP-2575 `subscriptions/listen` + `notifications/subscriptions/acknowledged` through a ref-counted daemon subscription hub. Shared upstream subscriptions coalesce across subscribers, fan out rewritten hub URIs only to authorized sessions, automatically unsubscribe upstream on client disconnect (`hub stdio` EOF or Streamable HTTP `DELETE /mcp`), and immediately drop subscriptions on config reload or `hub untrust`. Upstream `notifications/resources/list_changed` and `notifications/prompts/list_changed` are also relayed across both protocol versions without emitting `notifications/tools/list_changed` in `meta` mode.
+- **Prompts (`<server>__<prompt>`):** `prompts/list` aggregates namespaced `<server>__<prompt>` definitions with cursor pagination, and `prompts/get` forwards arguments to the owning upstream while rewriting any embedded or linked resource URIs in the returned messages.
+- **Completions (`completion/complete`):** Routes `ref/prompt` (`<server>__<prompt>`) and `ref/resource` (`mcp-hub://server/<server>/<rawURITemplate>`) completion requests to the target upstream, returning an empty `values` list when the server does not advertise `completions`.
+- **Cold catalog & zero idle processes (`meta` mode):** In `meta` mode, `resources/list`, `resources/templates/list`, and `prompts/list` serve cached metadata from `catalog.json` (lazily cold-syncing unindexed or legacy entries once and immediately shutting down the temporary connection), leaving zero idle upstream processes until a live read, prompt get, completion, or subscription runs.
+- **Trust & profile isolation:** Every `resources/*`, `prompts/*`, `completion/complete`, and subscription request re-evaluates `--profile` filtering and `.mcp-hub.toml` SHA-256 trust; untrusted repo servers and cross-profile servers are excluded from lists and rejected without spawning.
+
 ## Progress & Cancellation Forwarding
 
-Both `passthrough` and `meta` modes forward long-running call lifecycle signals end to end across `stdio` and `http` upstreams:
+Both `passthrough` and `meta` modes forward long-running request lifecycle signals end to end across `stdio` and `http` upstreams:
 
-- **Progress notifications:** Downstream `_meta.progressToken` values (both string and numeric) are mapped through unique upstream progress tokens and relayed back via `notifications/progress` without blocking the JSON-RPC read loop.
-- **Cancellation:** Downstream `notifications/cancelled` cancels the in-flight upstream context and transmits `notifications/cancelled` to the upstream MCP server.
+- **Progress notifications:** Downstream `_meta.progressToken` values (both string and numeric) on `tools/call`, `resources/read`, and `prompts/get` are mapped through unique upstream progress tokens and relayed back via `notifications/progress` without blocking the JSON-RPC read loop.
+- **Cancellation:** Downstream `notifications/cancelled` cancels the in-flight upstream context and transmits `notifications/cancelled` to the upstream MCP server for `tools/call`, `resources/read`, `prompts/get`, and `completion/complete`.
 
 ## Meta-Mode (`hub stdio --mode meta`)
 
-Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed], linear[auth_required], project[untrusted]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
+Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` (while bridging MCP Resources, Resource Templates, Subscriptions, Prompts, and Completions natively at zero extra tool-schema token cost) and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed], linear[auth_required], project[untrusted]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
 
 | Meta-Tool | Purpose |
 |---|---|

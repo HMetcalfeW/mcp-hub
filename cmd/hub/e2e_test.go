@@ -72,6 +72,8 @@ func runE2EMockMCP(mode string, extra []string) int {
 		return runM2MockServer(extra)
 	case "m5":
 		return runM5MockServer(extra)
+	case "m6a":
+		return runM6AMockServer(extra)
 	case "slow-init":
 		return runSlowInitMockServer(extra)
 	case "multiline-err":
@@ -598,6 +600,283 @@ func runM5MockServer(extra []string) int {
 		return 1
 	}
 	return 0
+}
+
+type m6aMockFlags struct {
+	tag          string
+	pidFile      string
+	subCounter   string
+	unsubCounter string
+}
+
+func parseM6AMockFlags(extra []string) m6aMockFlags {
+	flags := m6aMockFlags{tag: "m6a"}
+	for i := 0; i < len(extra)-1; i++ {
+		switch extra[i] {
+		case "--tag":
+			flags.tag = extra[i+1]
+		case "--pid-file":
+			flags.pidFile = extra[i+1]
+		case "--sub-counter":
+			flags.subCounter = extra[i+1]
+		case "--unsub-counter":
+			flags.unsubCounter = extra[i+1]
+		}
+	}
+	return flags
+}
+
+func runM6AMockServer(extra []string) int {
+	flags := parseM6AMockFlags(extra)
+	appendFileLine(flags.pidFile, strconv.Itoa(os.Getpid()))
+
+	srv := newM6AMockServer(flags)
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func newM6AMockServer(flags m6aMockFlags) *mcp.Server {
+	opts := &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{
+			Tools:       &mcp.ToolCapabilities{ListChanged: true},
+			Resources:   &mcp.ResourceCapabilities{Subscribe: true, ListChanged: true},
+			Prompts:     &mcp.PromptCapabilities{ListChanged: true},
+			Completions: &mcp.CompletionCapabilities{},
+		},
+		SubscribeHandler: func(_ context.Context, req *mcp.SubscribeRequest) error {
+			// On 2026-07-28, record after subscriptions/acknowledged is sent (below) so
+			// s.resourceSubscriptions is guaranteed populated before tests trigger updates.
+			if req.Session == nil || req.Session.InitializeParams() == nil ||
+				req.Session.InitializeParams().ProtocolVersion < "2026-07-28" {
+				appendFileLine(flags.subCounter, req.Params.URI)
+			}
+			return nil
+		},
+		UnsubscribeHandler: func(_ context.Context, req *mcp.UnsubscribeRequest) error {
+			appendFileLine(flags.unsubCounter, req.Params.URI)
+			return nil
+		},
+		CompletionHandler: func(_ context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+			if req.Params.Ref.Type == "ref/prompt" {
+				return &mcp.CompleteResult{
+					Completion: mcp.CompletionResultDetails{
+						Values: []string{
+							flags.tag + ":prompt:" + req.Params.Ref.Name + ":" +
+								req.Params.Argument.Name + ":" + req.Params.Argument.Value,
+						},
+					},
+				}, nil
+			}
+			return &mcp.CompleteResult{
+				Completion: mcp.CompletionResultDetails{
+					Values: []string{
+						flags.tag + ":resource:" + req.Params.Ref.URI + ":" +
+							req.Params.Argument.Name + ":" + req.Params.Argument.Value,
+					},
+				},
+			}, nil
+		},
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "e2e-m6a-" + flags.tag, Version: "1.0.0"}, opts)
+	srv.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if err == nil && method == "notifications/subscriptions/acknowledged" {
+				if ack, ok := req.GetParams().(*mcp.SubscriptionsAcknowledgedParams); ok && ack != nil {
+					for _, uri := range ack.Notifications.ResourceSubscriptions {
+						appendFileLine(flags.subCounter, uri)
+					}
+				}
+			}
+			return res, err
+		}
+	})
+
+	registerM6AMockResources(srv, flags)
+	registerM6AMockPrompts(srv, flags)
+	registerM6AMockTools(srv, flags)
+	return srv
+}
+
+func registerM6AMockResources(srv *mcp.Server, flags m6aMockFlags) {
+	srv.AddResource(&mcp.Resource{
+		URI:      "file:///README.md",
+		Name:     "README",
+		MIMEType: "text/markdown",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		if tok := req.Params.GetProgressToken(); tok != nil {
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: tok,
+				Progress:      1,
+				Total:         1,
+				Message:       "read:" + flags.tag,
+			})
+			if err := sleepM6AContext(ctx, 15*time.Millisecond); err != nil {
+				return nil, err
+			}
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "text/markdown",
+					Text:     "readme:" + flags.tag,
+				},
+			},
+		}, nil
+	})
+
+	srv.AddResource(&mcp.Resource{
+		URI:      "file:///guide.md",
+		Name:     "Guide",
+		MIMEType: "text/markdown",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "text/markdown",
+					Text:     "guide:" + flags.tag,
+				},
+			},
+		}, nil
+	})
+
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "doc://items/{id}",
+		Name:        "item-by-id",
+		MIMEType:    "application/json",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "application/json",
+					Text:     "item:" + flags.tag + ":" + req.Params.URI,
+				},
+			},
+		}, nil
+	})
+}
+
+func registerM6AMockPrompts(srv *mcp.Server, flags m6aMockFlags) {
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "summarize",
+		Description: "Summarize document for " + flags.tag,
+		Arguments: []*mcp.PromptArgument{
+			{Name: "topic", Required: true},
+		},
+	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		if tok := req.Params.GetProgressToken(); tok != nil {
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: tok,
+				Progress:      1,
+				Total:         1,
+				Message:       "summarize:" + flags.tag,
+			})
+			if err := sleepM6AContext(ctx, 15*time.Millisecond); err != nil {
+				return nil, err
+			}
+		}
+		return &mcp.GetPromptResult{
+			Description: "summary:" + flags.tag,
+			Messages: []*mcp.PromptMessage{
+				{
+					Role:    "user",
+					Content: &mcp.TextContent{Text: "summarize:" + flags.tag + ":" + req.Params.Arguments["topic"]},
+				},
+				{
+					Role: "assistant",
+					Content: &mcp.EmbeddedResource{
+						Resource: &mcp.ResourceContents{
+							URI:      "file:///README.md",
+							MIMEType: "text/markdown",
+							Text:     "embedded:" + flags.tag,
+						},
+					},
+				},
+			},
+		}, nil
+	})
+}
+
+func registerM6AMockTools(srv *mcp.Server, flags m6aMockFlags) {
+	readAnn := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		IdempotentHint:  true,
+		DestructiveHint: new(false),
+	}
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "get_item_link",
+		Description: "Returns a ResourceLink to doc://items/42 and an EmbeddedResource.",
+		InputSchema: map[string]any{"type": "object"},
+		Annotations: readAnn,
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "linked:" + flags.tag},
+				&mcp.ResourceLink{
+					URI:      "doc://items/42",
+					Name:     "item-42",
+					MIMEType: "application/json",
+				},
+				&mcp.EmbeddedResource{
+					Resource: &mcp.ResourceContents{
+						URI:      "file:///README.md",
+						MIMEType: "text/markdown",
+						Text:     "embedded-tool:" + flags.tag,
+					},
+				},
+			},
+			StructuredContent: map[string]any{
+				"raw_uri": "doc://items/42",
+				"tag":     flags.tag,
+			},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_update",
+		Description: "Triggers notifications/resources/updated on file:///README.md.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"uri": map[string]any{"type": "string"},
+			},
+		},
+		Annotations: readAnn,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			URI string `json:"uri"`
+		}
+		if len(req.Params.Arguments) > 0 {
+			_ = json.Unmarshal(req.Params.Arguments, &args)
+		}
+		if args.URI == "" {
+			args.URI = "file:///README.md"
+		}
+		if err := srv.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: args.URI}); err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "updated:" + flags.tag + ":" + args.URI}},
+		}, nil
+	})
+}
+
+func sleepM6AContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 type e2eHarness struct {
@@ -1180,6 +1459,14 @@ func TestE2E(t *testing.T) {
 
 	t.Run("Milestone 5: loopback Streamable HTTP /mcp, security hardening, destructive-verb & per-server strict_destructive, and teardown", func(t *testing.T) {
 		runE2EM5LoopbackHTTP(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 6A: resources, templates, subscriptions, prompts, completions, and isolation over hub stdio", func(t *testing.T) {
+		runE2EM6AStdio(t, hubBin, mockBin)
+	})
+
+	t.Run("Milestone 6A: resources, templates, subscriptions, prompts, completions, and isolation over loopback HTTP", func(t *testing.T) {
+		runE2EM6ALoopbackHTTP(t, hubBin, mockBin)
 	})
 }
 
@@ -3127,4 +3414,760 @@ func verifyE2ELoopbackPassthrough(t *testing.T, addr, token, repoDir string) {
 	// Closing StreamableClientTransport sends DELETE /mcp, reaping the session-scoped stdio subprocess.
 	closeSess()
 	waitForPIDExit(t, sessPID)
+}
+
+type m6aE2EEnv struct {
+	h            *e2eHarness
+	repoDir      string
+	pidSrvA      string
+	pidSrvB      string
+	pidOps       string
+	pidUntrusted string
+	subSrvA      string
+	unsubSrvA    string
+}
+
+type m6aListenError struct {
+	uris []string
+	err  error
+}
+
+type m6aClientTracker struct {
+	updatesCh   chan string
+	subAckCh    chan string
+	listenErrCh chan m6aListenError
+
+	progressMu sync.Mutex
+	progresses []*mcp.ProgressNotificationParams
+}
+
+func newM6AClientTracker() *m6aClientTracker {
+	return &m6aClientTracker{
+		updatesCh:   make(chan string, 16),
+		subAckCh:    make(chan string, 16),
+		listenErrCh: make(chan m6aListenError, 16),
+	}
+}
+
+func (tr *m6aClientTracker) newClient(name string) *mcp.Client {
+	client := mcp.NewClient(&mcp.Implementation{Name: name, Version: "1.0.0"}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			if req != nil && req.Params != nil {
+				tr.updatesCh <- req.Params.URI
+			}
+		},
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			if req == nil || req.Params == nil {
+				return
+			}
+			cp := *req.Params
+			tr.progressMu.Lock()
+			tr.progresses = append(tr.progresses, &cp)
+			tr.progressMu.Unlock()
+		},
+	})
+	client.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "notifications/subscriptions/acknowledged" {
+				if ack, ok := req.GetParams().(*mcp.SubscriptionsAcknowledgedParams); ok && ack != nil {
+					for _, uri := range ack.Notifications.ResourceSubscriptions {
+						tr.subAckCh <- uri
+					}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if err != nil && method == "subscriptions/listen" && ctx.Err() == nil {
+				var uris []string
+				if p, ok := req.GetParams().(*mcp.SubscriptionsListenParams); ok && p != nil && p.Notifications != nil {
+					uris = slices.Clone(p.Notifications.ResourceSubscriptions)
+				}
+				select {
+				case tr.listenErrCh <- m6aListenError{uris: uris, err: err}:
+				default:
+				}
+			}
+			return res, err
+		}
+	})
+	return client
+}
+
+func (tr *m6aClientTracker) waitForProgress(t *testing.T, wantToken, wantMsg string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		tr.progressMu.Lock()
+		defer tr.progressMu.Unlock()
+		for _, p := range tr.progresses {
+			if p.ProgressToken == wantToken && p.Message == wantMsg {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 20*time.Millisecond, "timed out waiting for progress notification %q", wantMsg)
+}
+
+func readFileNonEmptyLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	var lines []string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	return lines
+}
+
+func waitForAllPIDsExit(t *testing.T, pidFile string) []int {
+	t.Helper()
+	lines := readFileNonEmptyLines(t, pidFile)
+	pids := make([]int, 0, len(lines))
+	for _, line := range lines {
+		pid, err := strconv.Atoi(line)
+		require.NoError(t, err, "invalid PID line %q in %s", line, pidFile)
+		pids = append(pids, pid)
+		waitForPIDExit(t, pid)
+	}
+	return pids
+}
+
+func waitForFileLineCount(t *testing.T, path, target string, want int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return countFileLinesMatching(t, path, target) >= want
+	}, 5*time.Second, 20*time.Millisecond, "timed out waiting for %d line(s) matching %q in %s", want, target, path)
+}
+
+func setupM6AE2EEnv(t *testing.T, hubBin, mockBin string, preSyncSrvA bool) m6aE2EEnv {
+	t.Helper()
+	h := newE2EHarness(t, hubBin)
+	env := m6aE2EEnv{
+		h:            h,
+		repoDir:      shortTempDir(t, "mcphub-m6a-repo-*"),
+		pidSrvA:      filepath.Join(h.runtimeDir, "srvA.pids"),
+		pidSrvB:      filepath.Join(h.runtimeDir, "srvB.pids"),
+		pidOps:       filepath.Join(h.runtimeDir, "ops.pids"),
+		pidUntrusted: filepath.Join(h.runtimeDir, "untrusted.pids"),
+		subSrvA:      filepath.Join(h.runtimeDir, "srvA.subs"),
+		unsubSrvA:    filepath.Join(h.runtimeDir, "srvA.unsubs"),
+	}
+
+	cfg := config.Default()
+	cfg.Servers["srvA"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args: []string{
+			e2eMockFlag, "m6a",
+			"--tag", "srvA",
+			"--pid-file", env.pidSrvA,
+			"--sub-counter", env.subSrvA,
+			"--unsub-counter", env.unsubSrvA,
+		},
+		Scope: config.ScopeShared,
+	}
+	cfg.Servers["srvB"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      []string{e2eMockFlag, "m6a", "--tag", "srvB", "--pid-file", env.pidSrvB},
+		Scope:     config.ScopeShared,
+	}
+	cfg.Servers["ops-srv"] = config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   mockBin,
+		Args:      []string{e2eMockFlag, "m6a", "--tag", "ops", "--pid-file", env.pidOps},
+		Scope:     config.ScopeShared,
+		Profiles:  []string{"ops"},
+	}
+	require.NoError(t, config.Save(h.cfgPath, cfg))
+
+	// Create an intentionally untrusted repo-local .mcp-hub.toml inside repoDir.
+	require.NoError(t, os.Mkdir(filepath.Join(env.repoDir, ".git"), 0o700))
+	repoTOML := fmt.Sprintf(
+		"[servers.repo-untrusted]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"m6a\", \"--tag\", \"repo-untrusted\", \"--pid-file\", %q]\nscope = \"shared\"\n",
+		mockBin, e2eMockFlag, env.pidUntrusted,
+	)
+	require.NoError(t, os.WriteFile(filepath.Join(env.repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+
+	if preSyncSrvA {
+		verifyM6AColdSyncSrvA(t, env)
+	}
+	return env
+}
+
+func verifyM6AColdSyncSrvA(t *testing.T, env m6aE2EEnv) {
+	t.Helper()
+	syncJSON, stderr, code := env.h.runHub(t, "sync", "srvA", "--json")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	assert.Empty(t, stderr)
+
+	var rep catalog.SyncReport
+	require.NoError(t, json.Unmarshal([]byte(syncJSON), &rep))
+	assert.Equal(t, 0, rep.Failed)
+	require.Len(t, rep.Servers, 1)
+	assert.Equal(t, "srvA", rep.Servers[0].Server)
+	assert.Equal(t, 2, rep.Servers[0].ToolCount)
+	assert.Equal(t, 2, rep.Servers[0].ResourceCount)
+	assert.Equal(t, 1, rep.Servers[0].ResourceTemplateCount)
+	assert.Equal(t, 1, rep.Servers[0].PromptCount)
+
+	syncTable, stderr, code := env.h.runHub(t, "sync", "srvA")
+	require.Equal(t, 0, code, "stderr: %s", stderr)
+	assert.Contains(t, syncTable, "RESOURCES")
+	assert.Contains(t, syncTable, "TEMPLATES")
+	assert.Contains(t, syncTable, "PROMPTS")
+
+	assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidSrvA))
+	// Reset pidSrvA so subsequent meta-mode list calls prove zero new spawns for pre-synced srvA.
+	require.NoError(t, os.Remove(env.pidSrvA))
+}
+
+func connectE2EM6AStdio(
+	t *testing.T,
+	h *e2eHarness,
+	cwd, proto string,
+	stdioArgs ...string,
+) (*mcp.ClientSession, *m6aClientTracker, func()) {
+	t.Helper()
+	args := append([]string{"stdio"}, stdioArgs...)
+	cmd := exec.CommandContext(context.Background(), h.hubBin, args...)
+	cmd.Dir = cwd
+	cmd.Env = h.baseEnv()
+
+	tr := newM6AClientTracker()
+	client := tr.newClient("e2e-m6a-stdio-client")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, &mcp.CommandTransport{
+		Command:           cmd,
+		TerminateDuration: 2 * time.Second,
+	}, &mcp.ClientSessionOptions{ProtocolVersion: proto})
+	require.NoError(t, err)
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			_ = sess.Close()
+		})
+	}
+	t.Cleanup(closeFn)
+	return sess, tr, closeFn
+}
+
+func connectE2EM6AStreamable(
+	t *testing.T,
+	endpoint, token string,
+) (*mcp.ClientSession, *m6aClientTracker, func()) {
+	t.Helper()
+	httpTr := &http.Transport{}
+	t.Cleanup(httpTr.CloseIdleConnections)
+
+	tr := newM6AClientTracker()
+	client := tr.newClient("e2e-m6a-http-client")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: endpoint,
+		HTTPClient: &http.Client{
+			Transport: &e2eBearerRoundTripper{base: httpTr, token: token},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			_ = sess.Close()
+		})
+	}
+	t.Cleanup(closeFn)
+	return sess, tr, closeFn
+}
+
+func runE2EM6AStdio(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	cases := []struct {
+		mode  string
+		proto string
+	}{
+		{mode: daemon.ModeMeta, proto: e2eLegacyProto},
+		{mode: daemon.ModeMeta, proto: "2026-07-28"},
+		{mode: daemon.ModePassthrough, proto: e2eLegacyProto},
+		{mode: daemon.ModePassthrough, proto: "2026-07-28"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode+"_"+tc.proto, func(t *testing.T) {
+			env := setupM6AE2EEnv(t, hubBin, mockBin, tc.mode == daemon.ModeMeta)
+			sess, tr, closeSess := connectE2EM6AStdio(t, env.h, env.repoDir, tc.proto, "--mode", tc.mode)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			verifyE2EM6ASession(ctx, t, sess, tr, env, tc.mode, tc.proto, closeSess)
+		})
+	}
+
+	t.Run("ops profile exposes profiled resources and prompts", func(t *testing.T) {
+		env := setupM6AE2EEnv(t, hubBin, mockBin, false)
+		sess, _, closeSess := connectE2EM6AStdio(t, env.h, env.repoDir, e2eLegacyProto, "--mode", daemon.ModeMeta, "--profile", "ops")
+		defer closeSess()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		verifyM6AOpsProfileAccess(ctx, t, sess)
+	})
+}
+
+func startM6AListenDaemon(
+	t *testing.T,
+	h *e2eHarness,
+) (health *daemon.HealthResponse, stdoutBuf, stderrBuf *e2eLockedBuffer, stopDaemon func() error) {
+	t.Helper()
+	stdoutBuf = &e2eLockedBuffer{}
+	stderrBuf = &e2eLockedBuffer{}
+
+	cmd := exec.CommandContext(context.Background(), h.hubBin, "daemon", "--listen", "127.0.0.1:0")
+	cmd.Env = h.baseEnv()
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+	require.NoError(t, cmd.Start())
+
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+
+	stopDaemon = makeGracefulStop(cmd, done, &waitErr)
+	t.Cleanup(func() {
+		_ = stopDaemon()
+	})
+
+	health = waitForListenDaemonHealth(t, h.runtimeDir, done, &waitErr, stderrBuf)
+	return health, stdoutBuf, stderrBuf, stopDaemon
+}
+
+func runE2EM6ALoopbackHTTP(t *testing.T, hubBin, mockBin string) {
+	t.Helper()
+	for _, mode := range []string{daemon.ModeMeta, daemon.ModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			env := setupM6AE2EEnv(t, hubBin, mockBin, mode == daemon.ModeMeta)
+			health, stdoutBuf, stderrBuf, stopDaemon := startM6AListenDaemon(t, env.h)
+			require.NotEmpty(t, health.HTTPListenAddr)
+			token := readE2EHTTPToken(t, health.HTTPTokenPath)
+
+			endpoint := "http://" + health.HTTPListenAddr + "/mcp?mode=" + mode + "&cwd=" + url.QueryEscape(env.repoDir)
+			sess, tr, closeSess := connectE2EM6AStreamable(t, endpoint, token)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			verifyE2EM6ASession(ctx, t, sess, tr, env, mode, e2eLegacyProto, closeSess)
+
+			if mode == daemon.ModeMeta {
+				opsEndpoint := "http://" + health.HTTPListenAddr + "/mcp?mode=meta&profile=ops&cwd=" + url.QueryEscape(env.repoDir)
+				opsSess, _, closeOps := connectE2EM6AStreamable(t, opsEndpoint, token)
+				verifyM6AOpsProfileAccess(ctx, t, opsSess)
+				closeOps()
+			}
+
+			require.NoError(t, stopDaemon())
+			_, tokStatErr := os.Stat(health.HTTPTokenPath)
+			require.ErrorIs(t, tokStatErr, os.ErrNotExist)
+			_, sockStatErr := os.Stat(config.SocketPath(env.h.runtimeDir))
+			require.ErrorIs(t, sockStatErr, os.ErrNotExist)
+			assert.NotContains(t, stderrBuf.String(), token)
+			assert.NotContains(t, stdoutBuf.String(), token)
+		})
+	}
+}
+
+func verifyE2EM6ASession(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6aClientTracker,
+	env m6aE2EEnv,
+	mode, proto string,
+	closeSess func(),
+) {
+	t.Helper()
+	verifyM6ACapabilitiesAndTools(ctx, t, sess, mode)
+	verifyM6AListsAndZeroIdle(ctx, t, sess, env, mode)
+	verifyM6ANegativeIsolation(ctx, t, sess, tr, env, proto)
+	verifyM6AReadsAndResourceLink(ctx, t, sess, tr, mode)
+	verifyM6APromptsAndCompletions(ctx, t, sess, tr)
+	verifyM6ASubscriptionAndDisconnect(ctx, t, sess, tr, env, mode, proto, closeSess)
+}
+
+func verifyM6ACapabilitiesAndTools(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	mode string,
+) {
+	t.Helper()
+	initRes := sess.InitializeResult()
+	require.NotNil(t, initRes)
+	require.NotNil(t, initRes.Capabilities)
+	require.NotNil(t, initRes.Capabilities.Resources)
+	assert.True(t, initRes.Capabilities.Resources.Subscribe)
+	assert.True(t, initRes.Capabilities.Resources.ListChanged)
+	require.NotNil(t, initRes.Capabilities.Prompts)
+	assert.True(t, initRes.Capabilities.Prompts.ListChanged)
+	assert.NotNil(t, initRes.Capabilities.Completions)
+
+	if mode != daemon.ModeMeta {
+		return
+	}
+	require.NotNil(t, initRes.Capabilities.Tools)
+	assert.False(t, initRes.Capabilities.Tools.ListChanged)
+	toolsRes, err := sess.ListTools(ctx, nil)
+	require.NoError(t, err)
+	toolNames := make([]string, 0, len(toolsRes.Tools))
+	for _, tool := range toolsRes.Tools {
+		toolNames = append(toolNames, tool.Name)
+	}
+	assert.ElementsMatch(t, []string{"discover_tools", "call_read", "call_write", "call_destructive"}, toolNames)
+}
+
+func verifyM6AListsAndZeroIdle(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	env m6aE2EEnv,
+	mode string,
+) {
+	t.Helper()
+	resList, err := sess.ListResources(ctx, nil)
+	require.NoError(t, err)
+	resURIs := make([]string, 0, len(resList.Resources))
+	for _, r := range resList.Resources {
+		resURIs = append(resURIs, r.URI)
+	}
+	assert.ElementsMatch(t, []string{
+		"mcp-hub://server/srvA/file:///README.md",
+		"mcp-hub://server/srvA/file:///guide.md",
+		"mcp-hub://server/srvB/file:///README.md",
+		"mcp-hub://server/srvB/file:///guide.md",
+	}, resURIs)
+
+	tmplList, err := sess.ListResourceTemplates(ctx, nil)
+	require.NoError(t, err)
+	tmplURIs := make([]string, 0, len(tmplList.ResourceTemplates))
+	for _, rt := range tmplList.ResourceTemplates {
+		tmplURIs = append(tmplURIs, rt.URITemplate)
+	}
+	assert.ElementsMatch(t, []string{
+		"mcp-hub://server/srvA/doc://items/{id}",
+		"mcp-hub://server/srvB/doc://items/{id}",
+	}, tmplURIs)
+
+	promptList, err := sess.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+	promptNames := make([]string, 0, len(promptList.Prompts))
+	for _, p := range promptList.Prompts {
+		promptNames = append(promptNames, p.Name)
+	}
+	assert.ElementsMatch(t, []string{"srvA__summarize", "srvB__summarize"}, promptNames)
+
+	if mode == daemon.ModeMeta {
+		// Pre-synced srvA needed zero spawns; lazily cold-synced srvB exited cleanly with zero idle processes.
+		assert.Empty(t, readFileNonEmptyLines(t, env.pidSrvA), "pre-synced srvA must not spawn on meta list calls")
+		lazyPIDs := waitForAllPIDsExit(t, env.pidSrvB)
+		assert.Len(t, lazyPIDs, 1, "unindexed srvB should cold-sync once and exit")
+
+		// Repeat resources/list and prompts/list: zero additional spawns and zero idle processes.
+		_, err = sess.ListResources(ctx, nil)
+		require.NoError(t, err)
+		_, err = sess.ListPrompts(ctx, nil)
+		require.NoError(t, err)
+		assert.Empty(t, readFileNonEmptyLines(t, env.pidSrvA))
+		assert.Len(t, readFileNonEmptyLines(t, env.pidSrvB), 1)
+	}
+
+	assert.Empty(t, readFileNonEmptyLines(t, env.pidOps), "out-of-profile server must not spawn")
+	assert.Empty(t, readFileNonEmptyLines(t, env.pidUntrusted), "untrusted repo server must not spawn")
+}
+
+func verifyM6AReadsAndResourceLink(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6aClientTracker,
+	mode string,
+) {
+	t.Helper()
+	// Colliding file:///README.md routes cleanly to srvA vs srvB with progress forwarding.
+	readAParams := &mcp.ReadResourceParams{URI: "mcp-hub://server/srvA/file:///README.md"}
+	readAParams.SetProgressToken("m6a-read-tok")
+	readA, err := sess.ReadResource(ctx, readAParams)
+	require.NoError(t, err)
+	require.Len(t, readA.Contents, 1)
+	assert.Equal(t, "mcp-hub://server/srvA/file:///README.md", readA.Contents[0].URI)
+	assert.Equal(t, "readme:srvA", readA.Contents[0].Text)
+	tr.waitForProgress(t, "m6a-read-tok", "read:srvA")
+
+	readB, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "mcp-hub://server/srvB/file:///README.md"})
+	require.NoError(t, err)
+	require.Len(t, readB.Contents, 1)
+	assert.Equal(t, "mcp-hub://server/srvB/file:///README.md", readB.Contents[0].URI)
+	assert.Equal(t, "readme:srvB", readB.Contents[0].Text)
+
+	// Expanded RFC 6570 resource template read.
+	expandedURI := "mcp-hub://server/srvA/doc://items/7"
+	tmplRead, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: expandedURI})
+	require.NoError(t, err)
+	require.Len(t, tmplRead.Contents, 1)
+	assert.Equal(t, expandedURI, tmplRead.Contents[0].URI)
+	assert.Equal(t, "item:srvA:doc://items/7", tmplRead.Contents[0].Text)
+
+	// Tool returning ResourceLink + EmbeddedResource -> client directly calls resources/read with rewritten URI.
+	toolRes := callM6ATool(ctx, t, sess, mode, "srvA__get_item_link", nil)
+	require.False(t, toolRes.IsError)
+	require.Len(t, toolRes.Content, 3)
+
+	rl, ok := toolRes.Content[1].(*mcp.ResourceLink)
+	require.True(t, ok, "expected *mcp.ResourceLink, got %T", toolRes.Content[1])
+	assert.Equal(t, "mcp-hub://server/srvA/doc://items/42", rl.URI)
+
+	er, ok := toolRes.Content[2].(*mcp.EmbeddedResource)
+	require.True(t, ok, "expected *mcp.EmbeddedResource, got %T", toolRes.Content[2])
+	require.NotNil(t, er.Resource)
+	assert.Equal(t, "mcp-hub://server/srvA/file:///README.md", er.Resource.URI)
+
+	scMap, ok := toolRes.StructuredContent.(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "doc://items/42", scMap["raw_uri"])
+
+	linkedRead, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: rl.URI})
+	require.NoError(t, err)
+	require.Len(t, linkedRead.Contents, 1)
+	assert.Equal(t, rl.URI, linkedRead.Contents[0].URI)
+	assert.Equal(t, "item:srvA:doc://items/42", linkedRead.Contents[0].Text)
+}
+
+func verifyM6APromptsAndCompletions(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6aClientTracker,
+) {
+	t.Helper()
+	promptParams := &mcp.GetPromptParams{
+		Name:      "srvA__summarize",
+		Arguments: map[string]string{"topic": "architecture"},
+	}
+	promptParams.SetProgressToken("m6a-prompt-tok")
+	promptRes, err := sess.GetPrompt(ctx, promptParams)
+	require.NoError(t, err)
+	assert.Equal(t, "summary:srvA", promptRes.Description)
+	require.Len(t, promptRes.Messages, 2)
+
+	userText, ok := promptRes.Messages[0].Content.(*mcp.TextContent)
+	require.True(t, ok, "expected *mcp.TextContent, got %T", promptRes.Messages[0].Content)
+	assert.Equal(t, "summarize:srvA:architecture", userText.Text)
+
+	embedded, ok := promptRes.Messages[1].Content.(*mcp.EmbeddedResource)
+	require.True(t, ok, "expected *mcp.EmbeddedResource, got %T", promptRes.Messages[1].Content)
+	require.NotNil(t, embedded.Resource)
+	assert.Equal(t, "mcp-hub://server/srvA/file:///README.md", embedded.Resource.URI)
+	assert.Equal(t, "embedded:srvA", embedded.Resource.Text)
+	tr.waitForProgress(t, "m6a-prompt-tok", "summarize:srvA")
+
+	compPrompt, err := sess.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "srvA__summarize"},
+		Argument: mcp.CompleteParamsArgument{Name: "topic", Value: "arc"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"srvA:prompt:summarize:topic:arc"}, compPrompt.Completion.Values)
+
+	compResource, err := sess.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: "mcp-hub://server/srvA/doc://items/{id}"},
+		Argument: mcp.CompleteParamsArgument{Name: "id", Value: "4"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"srvA:resource:doc://items/{id}:id:4"}, compResource.Completion.Values)
+}
+
+func verifyM6ANegativeIsolation(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6aClientTracker,
+	env m6aE2EEnv,
+	proto string,
+) {
+	t.Helper()
+	forbidden := []struct {
+		server     string
+		wantSubstr string
+	}{
+		{server: "repo-untrusted", wantSubstr: "hub trust"},
+		{server: "ops-srv", wantSubstr: "active profile"},
+	}
+
+	for _, tc := range forbidden {
+		uri := "mcp-hub://server/" + tc.server + "/file:///README.md"
+		tmplURI := "mcp-hub://server/" + tc.server + "/doc://items/{id}"
+		promptID := tc.server + "__summarize"
+
+		_, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), tc.wantSubstr)
+
+		_, err = sess.GetPrompt(ctx, &mcp.GetPromptParams{
+			Name:      promptID,
+			Arguments: map[string]string{"topic": "blocked"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), tc.wantSubstr)
+
+		assertM6ASubscribeRejected(ctx, t, sess, tr, proto, uri, tc.wantSubstr)
+
+		_, err = sess.Complete(ctx, &mcp.CompleteParams{
+			Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: promptID},
+			Argument: mcp.CompleteParamsArgument{Name: "topic", Value: "x"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), tc.wantSubstr)
+
+		_, err = sess.Complete(ctx, &mcp.CompleteParams{
+			Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: tmplURI},
+			Argument: mcp.CompleteParamsArgument{Name: "id", Value: "1"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), tc.wantSubstr)
+	}
+
+	// Path-traversal URI must fail with -32602 without spawning ops-srv.
+	_, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "mcp-hub://server/../ops-srv/file:///README.md"})
+	require.Error(t, err)
+	var rpcErr *jsonrpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, int64(jsonrpc.CodeInvalidParams), rpcErr.Code)
+
+	assert.Empty(t, readFileNonEmptyLines(t, env.pidUntrusted), "untrusted repo server must never spawn")
+	assert.Empty(t, readFileNonEmptyLines(t, env.pidOps), "out-of-profile server must never spawn")
+}
+
+func assertM6ASubscribeRejected(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6aClientTracker,
+	proto, uri, wantSubstr string,
+) {
+	t.Helper()
+	err := sess.Subscribe(ctx, &mcp.SubscribeParams{URI: uri})
+	if proto == e2eLegacyProto {
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), wantSubstr)
+		return
+	}
+	require.NoError(t, err)
+	select {
+	case le := <-tr.listenErrCh:
+		assert.Contains(t, le.uris, uri)
+		assert.Contains(t, le.err.Error(), wantSubstr)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for 2026-07-28 subscriptions/listen rejection for %s", uri)
+	}
+}
+
+func verifyM6ASubscriptionAndDisconnect(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	tr *m6aClientTracker,
+	env m6aE2EEnv,
+	mode, proto string,
+	closeSess func(),
+) {
+	t.Helper()
+	hubURI := "mcp-hub://server/srvA/file:///README.md"
+	require.NoError(t, sess.Subscribe(ctx, &mcp.SubscribeParams{URI: hubURI}))
+
+	if proto != e2eLegacyProto {
+		select {
+		case ackURI := <-tr.subAckCh:
+			assert.Equal(t, hubURI, ackURI)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for 2026-07-28 subscription ack for %s", hubURI)
+		}
+	}
+	waitForFileLineCount(t, env.subSrvA, "file:///README.md", 1)
+
+	trigRes := callM6ATool(ctx, t, sess, mode, "srvA__trigger_update", map[string]any{"uri": "file:///README.md"})
+	require.False(t, trigRes.IsError)
+
+	select {
+	case gotURI := <-tr.updatesCh:
+		assert.Equal(t, hubURI, gotURI)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for notifications/resources/updated for %s", hubURI)
+	}
+
+	// Disconnect without explicit Unsubscribe -> daemon must clean up and unsubscribe upstream.
+	closeSess()
+	waitForFileLineCount(t, env.unsubSrvA, "file:///README.md", 1)
+}
+
+func verifyM6AOpsProfileAccess(ctx context.Context, t *testing.T, sess *mcp.ClientSession) {
+	t.Helper()
+	resList, err := sess.ListResources(ctx, nil)
+	require.NoError(t, err)
+	resURIs := make([]string, 0, len(resList.Resources))
+	for _, r := range resList.Resources {
+		resURIs = append(resURIs, r.URI)
+	}
+	assert.Contains(t, resURIs, "mcp-hub://server/ops-srv/file:///README.md")
+
+	readOps, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "mcp-hub://server/ops-srv/file:///README.md"})
+	require.NoError(t, err)
+	require.Len(t, readOps.Contents, 1)
+	assert.Equal(t, "readme:ops", readOps.Contents[0].Text)
+}
+
+func callM6ATool(
+	ctx context.Context,
+	t *testing.T,
+	sess *mcp.ClientSession,
+	mode, canonicalID string,
+	args map[string]any,
+) *mcp.CallToolResult {
+	t.Helper()
+	if mode == daemon.ModeMeta {
+		metaArgs := map[string]any{"id": canonicalID}
+		if args != nil {
+			metaArgs["args"] = args
+		}
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "call_read",
+			Arguments: metaArgs,
+		})
+		require.NoError(t, err)
+		return res
+	}
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      canonicalID,
+		Arguments: args,
+	})
+	require.NoError(t, err)
+	return res
 }

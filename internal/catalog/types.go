@@ -61,14 +61,30 @@ type ToolEntry struct {
 	Tool           *mcp.Tool `json:"tool"`
 }
 
+// ServerCapabilitiesSummary persists a compact summary of the MCP capabilities
+// advertised by an upstream server during cold sync.
+type ServerCapabilitiesSummary struct {
+	Tools              bool `json:"tools,omitempty"`
+	Resources          bool `json:"resources,omitempty"`
+	ResourcesSubscribe bool `json:"resources_subscribe,omitempty"`
+	Prompts            bool `json:"prompts,omitempty"`
+	Completions        bool `json:"completions,omitempty"`
+	Logging            bool `json:"logging,omitempty"`
+}
+
 // ServerEntry persists the cold-synced catalog snapshot for one configured server.
 type ServerEntry struct {
-	Name             string      `json:"name"`
-	StaticConfigHash string      `json:"static_config_hash"`
-	SyncedAt         time.Time   `json:"synced_at"`
-	AuthRequired     bool        `json:"auth_required,omitempty"`
-	LastError        string      `json:"last_error,omitempty"`
-	Tools            []ToolEntry `json:"tools,omitempty"`
+	Name              string                    `json:"name"`
+	StaticConfigHash  string                    `json:"static_config_hash"`
+	SyncedAt          time.Time                 `json:"synced_at"`
+	AuthRequired      bool                      `json:"auth_required,omitempty"`
+	LastError         string                    `json:"last_error,omitempty"`
+	Capabilities      ServerCapabilitiesSummary `json:"capabilities,omitzero"`
+	CapabilitiesKnown bool                      `json:"capabilities_known,omitempty"`
+	Tools             []ToolEntry               `json:"tools,omitempty"`
+	Resources         []*mcp.Resource           `json:"resources,omitempty"`
+	ResourceTemplates []*mcp.ResourceTemplate   `json:"resource_templates,omitempty"`
+	Prompts           []*mcp.Prompt             `json:"prompts,omitempty"`
 }
 
 // Catalog is the persisted root structure written to catalog.json.
@@ -108,15 +124,18 @@ type TierCounts struct {
 
 // ServerSyncReport summarizes the outcome of cold-syncing a single upstream server.
 type ServerSyncReport struct {
-	Server             string              `json:"server"`
-	Status             string              `json:"status"` // "ok", "error", or "auth_required"
-	ToolCount          int                 `json:"tool_count"`
-	Tiers              TierCounts          `json:"tiers"`
-	Added              int                 `json:"added,omitempty"`
-	Removed            int                 `json:"removed,omitempty"`
-	Drift              []DriftEntry        `json:"drift,omitempty"`
-	CandidateOverrides []CandidateOverride `json:"candidate_overrides,omitempty"`
-	Error              string              `json:"error,omitempty"`
+	Server                string              `json:"server"`
+	Status                string              `json:"status"` // "ok", "error", or "auth_required"
+	ToolCount             int                 `json:"tool_count"`
+	ResourceCount         int                 `json:"resource_count,omitempty"`
+	ResourceTemplateCount int                 `json:"resource_template_count,omitempty"`
+	PromptCount           int                 `json:"prompt_count,omitempty"`
+	Tiers                 TierCounts          `json:"tiers"`
+	Added                 int                 `json:"added,omitempty"`
+	Removed               int                 `json:"removed,omitempty"`
+	Drift                 []DriftEntry        `json:"drift,omitempty"`
+	CandidateOverrides    []CandidateOverride `json:"candidate_overrides,omitempty"`
+	Error                 string              `json:"error,omitempty"`
 }
 
 // SyncReport aggregates per-server cold sync outcomes in deterministic server order.
@@ -144,7 +163,7 @@ func (c *Catalog) Clone() *Catalog {
 		Servers: make(map[string]ServerEntry, len(c.Servers)),
 	}
 	for name, entry := range c.Servers {
-		out.Servers[name] = cloneServerEntry(entry)
+		out.Servers[name] = entry.Clone()
 	}
 	return out
 }
@@ -212,6 +231,11 @@ func resolveDottedToolID(id string, knownServers []string) (server, tool, canoni
 	return matchedServer, matchedTool, CanonicalToolID(matchedServer, matchedTool), nil
 }
 
+// Clone returns a deep copy of the server entry so mutations do not alias stored metadata.
+func (e ServerEntry) Clone() ServerEntry {
+	return cloneServerEntry(e)
+}
+
 func cloneServerEntry(entry ServerEntry) ServerEntry {
 	out := entry
 	if entry.Tools != nil {
@@ -224,6 +248,93 @@ func cloneServerEntry(entry ServerEntry) ServerEntry {
 			}
 		}
 	}
+	out.Resources = cloneResources(entry.Resources)
+	out.ResourceTemplates = cloneResourceTemplates(entry.ResourceTemplates)
+	out.Prompts = clonePrompts(entry.Prompts)
+	return out
+}
+
+func cloneResources(resources []*mcp.Resource) []*mcp.Resource {
+	if resources == nil {
+		return nil
+	}
+	out := make([]*mcp.Resource, len(resources))
+	for i, r := range resources {
+		out[i] = CloneResource(r)
+	}
+	return out
+}
+
+// CloneResource returns a deep copy of r so mutations do not alias nested metadata.
+func CloneResource(r *mcp.Resource) *mcp.Resource {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Meta = cloneMeta(r.Meta)
+	cp.Annotations = cloneContentAnnotations(r.Annotations)
+	cp.Icons = cloneIcons(r.Icons)
+	return &cp
+}
+
+func cloneResourceTemplates(templates []*mcp.ResourceTemplate) []*mcp.ResourceTemplate {
+	if templates == nil {
+		return nil
+	}
+	out := make([]*mcp.ResourceTemplate, len(templates))
+	for i, rt := range templates {
+		out[i] = CloneResourceTemplate(rt)
+	}
+	return out
+}
+
+// CloneResourceTemplate returns a deep copy of rt so mutations do not alias nested metadata.
+func CloneResourceTemplate(rt *mcp.ResourceTemplate) *mcp.ResourceTemplate {
+	if rt == nil {
+		return nil
+	}
+	cp := *rt
+	cp.Meta = cloneMeta(rt.Meta)
+	cp.Annotations = cloneContentAnnotations(rt.Annotations)
+	cp.Icons = cloneIcons(rt.Icons)
+	return &cp
+}
+
+func clonePrompts(prompts []*mcp.Prompt) []*mcp.Prompt {
+	if prompts == nil {
+		return nil
+	}
+	out := make([]*mcp.Prompt, len(prompts))
+	for i, p := range prompts {
+		out[i] = ClonePrompt(p)
+	}
+	return out
+}
+
+// ClonePrompt returns a deep copy of p so mutations do not alias nested metadata.
+func ClonePrompt(p *mcp.Prompt) *mcp.Prompt {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Meta = cloneMeta(p.Meta)
+	cp.Arguments = clonePromptArguments(p.Arguments)
+	cp.Icons = cloneIcons(p.Icons)
+	return &cp
+}
+
+func clonePromptArguments(args []*mcp.PromptArgument) []*mcp.PromptArgument {
+	if args == nil {
+		return nil
+	}
+	out := make([]*mcp.PromptArgument, len(args))
+	for i, arg := range args {
+		if arg == nil {
+			continue
+		}
+		cp := *arg
+		out[i] = &cp
+	}
 	return out
 }
 
@@ -235,16 +346,37 @@ func cloneTool(t *mcp.Tool) *mcp.Tool {
 	cp.Annotations = cloneAnnotations(t.Annotations)
 	cp.InputSchema = cloneAny(t.InputSchema)
 	cp.OutputSchema = cloneAny(t.OutputSchema)
-	if t.Meta != nil {
-		cp.Meta = mcp.Meta(cloneMap(t.Meta))
+	cp.Meta = cloneMeta(t.Meta)
+	cp.Icons = cloneIcons(t.Icons)
+	return &cp
+}
+
+func cloneMeta(m mcp.Meta) mcp.Meta {
+	if m == nil {
+		return nil
 	}
-	if len(t.Icons) > 0 {
-		cp.Icons = make([]mcp.Icon, len(t.Icons))
-		for i, icon := range t.Icons {
-			icon.Sizes = slices.Clone(icon.Sizes)
-			cp.Icons[i] = icon
-		}
+	return mcp.Meta(cloneMap(m))
+}
+
+func cloneIcons(icons []mcp.Icon) []mcp.Icon {
+	if icons == nil {
+		return nil
 	}
+	out := make([]mcp.Icon, len(icons))
+	for i, icon := range icons {
+		icon.Sizes = slices.Clone(icon.Sizes)
+		out[i] = icon
+	}
+	return out
+}
+
+func cloneContentAnnotations(a *mcp.Annotations) *mcp.Annotations {
+	if a == nil {
+		return nil
+	}
+	// Struct copy preserves unexported hasPriority so explicit priority=0 survives cloning.
+	cp := *a
+	cp.Audience = slices.Clone(a.Audience)
 	return &cp
 }
 

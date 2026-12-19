@@ -239,17 +239,20 @@ type httpConnectResult struct {
 	closeIdle func()
 }
 
-func connectHTTP(ctx context.Context, spec UpstreamSpec, opts resolvedOptions) (*Upstream, error) {
+func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts resolvedOptions) (*Upstream, error) {
 	tracker := newProgressTracker(spec.Name, opts.logger)
-	res, err := connectHTTPSession(ctx, spec, opts, tracker)
+	events := newEventDispatcher(spec.Name, sessionID, opts.events, opts.logger)
+	res, err := connectHTTPSession(ctx, spec, opts, tracker, events)
 	if err != nil {
+		events.close()
 		return nil, err
 	}
 
 	res.observer.markConnected()
-	tools, err := listTools(ctx, res.session, opts.listToolsTimeout)
+	snap, stage, err := introspectUpstream(ctx, res.session, spec.Name, opts.listToolsTimeout, opts.logger)
 	if err != nil {
 		_ = res.session.Close()
+		events.close()
 		if res.closeIdle != nil {
 			res.closeIdle()
 		}
@@ -257,9 +260,9 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, opts resolvedOptions) (
 			return nil, authErr
 		}
 		if errors.Is(err, mcp.ErrSessionMissing) || res.observer.SessionReset() {
-			return nil, fmt.Errorf("%w: list tools for upstream %s: %w", ErrSessionReset, spec.Name, err)
+			return nil, fmt.Errorf("%w: %s for upstream %s: %w", ErrSessionReset, stage, spec.Name, err)
 		}
-		return nil, fmt.Errorf("list tools for upstream %s: %w", spec.Name, err)
+		return nil, fmt.Errorf("%s for upstream %s: %w", stage, spec.Name, err)
 	}
 
 	u := &Upstream{
@@ -272,8 +275,13 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, opts resolvedOptions) (
 		httpObserver:      res.observer,
 		httpCloseIdle:     res.closeIdle,
 		progress:          tracker,
+		events:            events,
+		capabilities:      snap.capabilities,
 		sem:               make(chan struct{}, spec.MaxInflight),
-		tools:             tools,
+		tools:             snap.tools,
+		resources:         snap.resources,
+		resourceTemplates: snap.resourceTemplates,
+		prompts:           snap.prompts,
 		done:              make(chan struct{}),
 	}
 	u.healthy.Store(true)
@@ -285,6 +293,7 @@ func connectHTTPSession(
 	spec UpstreamSpec,
 	opts resolvedOptions,
 	tracker *progressTracker,
+	events *eventDispatcher,
 ) (*httpConnectResult, error) {
 	connectCtx, cancelConnect := context.WithTimeout(ctx, opts.connectTimeout)
 	defer cancelConnect()
@@ -298,7 +307,7 @@ func connectHTTPSession(
 		}
 	}()
 
-	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, rawOAuth)
+	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, rawOAuth)
 	if err == nil {
 		res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
 		succeeded = true
@@ -313,7 +322,7 @@ func connectHTTPSession(
 		"server", spec.Name,
 		"error", err,
 	)
-	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, rawOAuth)
+	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, events, rawOAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -342,6 +351,7 @@ func connectStreamableHTTP(
 	spec UpstreamSpec,
 	opts resolvedOptions,
 	tracker *progressTracker,
+	events *eventDispatcher,
 	rawOAuth mcpauth.OAuthHandler,
 ) (*httpConnectResult, *httpStatusObserver, error) {
 	probeCtx, cancelProbe := context.WithCancel(connectCtx)
@@ -382,7 +392,7 @@ func connectStreamableHTTP(
 		MaxRetries:   streamableMaxRetries,
 	}
 
-	client := newMCPClient(opts, tracker)
+	client := newMCPClient(opts, tracker, events)
 	session, err := client.Connect(probeCtx, transport, nil)
 	if err != nil {
 		if baseCloseIdle != nil {
@@ -402,6 +412,7 @@ func connectLegacySSE(
 	spec UpstreamSpec,
 	opts resolvedOptions,
 	tracker *progressTracker,
+	events *eventDispatcher,
 	rawOAuth mcpauth.OAuthHandler,
 ) (*httpConnectResult, error) {
 	sseCtx, cancelSSE := context.WithCancel(connectCtx)
@@ -439,7 +450,7 @@ func connectLegacySSE(
 		HTTPClient: newStreamingHTTPClient(opts.httpClient, obsRT),
 	}
 
-	client := newMCPClient(opts, tracker)
+	client := newMCPClient(opts, tracker, events)
 	session, err := client.Connect(sseCtx, transport, &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
 	})

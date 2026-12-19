@@ -5,16 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
@@ -605,6 +609,141 @@ func TestSyncFormattingHelpers(t *testing.T) {
 		assert.Contains(t, buf.String(), "AUTH REQUIRED:")
 		assert.Contains(t, buf.String(), `open-srv: configure auth = "bearer" or "oauth" for server "open-srv" in config.toml`)
 		assert.NotContains(t, buf.String(), "run: hub login")
+	})
+
+	t.Run("writeSyncTable renders primitive columns only when non-zero and stays single-line", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name           string
+			servers        []catalog.ServerSyncReport
+			wantContain    []string
+			wantNotContain []string
+			wantLines      int
+		}{
+			{
+				name: "tools only keeps backward-compatible columns",
+				servers: []catalog.ServerSyncReport{
+					{
+						Server:    "github",
+						Status:    catalog.SyncStatusOK,
+						ToolCount: 3,
+						Tiers:     catalog.TierCounts{Read: 1, Write: 1, Destructive: 1},
+						Added:     3,
+					},
+				},
+				wantContain:    []string{"SERVER", "STATUS", "TOOLS", "READ/WRITE/DESTRUCTIVE", "CHANGES", "github", "1/1/1", "+3"},
+				wantNotContain: []string{"RESOURCES", "TEMPLATES", "PROMPTS", "ERROR"},
+				wantLines:      2,
+			},
+			{
+				name: "resources only shows RESOURCES column",
+				servers: []catalog.ServerSyncReport{
+					{Server: "fs", Status: catalog.SyncStatusOK, ToolCount: 1, ResourceCount: 4},
+				},
+				wantContain:    []string{"RESOURCES", "fs", "4"},
+				wantNotContain: []string{"TEMPLATES", "PROMPTS", "ERROR"},
+				wantLines:      2,
+			},
+			{
+				name: "templates only shows TEMPLATES column",
+				servers: []catalog.ServerSyncReport{
+					{Server: "tmpl", Status: catalog.SyncStatusOK, ToolCount: 1, ResourceTemplateCount: 2},
+				},
+				wantContain:    []string{"TEMPLATES", "tmpl", "2"},
+				wantNotContain: []string{"RESOURCES", "PROMPTS", "ERROR"},
+				wantLines:      2,
+			},
+			{
+				name: "prompts only shows PROMPTS column",
+				servers: []catalog.ServerSyncReport{
+					{Server: "prompts", Status: catalog.SyncStatusOK, ToolCount: 1, PromptCount: 3},
+				},
+				wantContain:    []string{"PROMPTS", "prompts", "3"},
+				wantNotContain: []string{"RESOURCES", "TEMPLATES", "ERROR"},
+				wantLines:      2,
+			},
+			{
+				name: "all primitives mixed with error renders every column on single lines",
+				servers: []catalog.ServerSyncReport{
+					{
+						Server:                "docs",
+						Status:                catalog.SyncStatusOK,
+						ToolCount:             2,
+						ResourceCount:         5,
+						ResourceTemplateCount: 2,
+						PromptCount:           3,
+						Tiers:                 catalog.TierCounts{Read: 1, Write: 1},
+						Added:                 2,
+					},
+					{
+						Server: "broken",
+						Status: catalog.SyncStatusError,
+						Error:  "line1\n\tline2",
+					},
+				},
+				wantContain: []string{"RESOURCES", "TEMPLATES", "PROMPTS", "ERROR", "docs", "broken", "line1 line2"},
+				wantLines:   3,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var buf bytes.Buffer
+				require.NoError(t, writeSyncTable(&buf, tc.servers))
+				out := buf.String()
+				for _, sub := range tc.wantContain {
+					assert.Contains(t, out, sub)
+				}
+				for _, absent := range tc.wantNotContain {
+					assert.NotContains(t, out, absent)
+				}
+				lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+				require.Len(t, lines, tc.wantLines, "got:\n%s", out)
+				for _, line := range lines {
+					assert.NotContains(t, line, "\t")
+					assert.NotContains(t, line, "\r")
+				}
+			})
+		}
+	})
+
+	t.Run("writeSyncOutput JSON encodes non-zero primitive counts and omits zero counts", func(t *testing.T) {
+		t.Parallel()
+		rep := &catalog.SyncReport{
+			Servers: []catalog.ServerSyncReport{
+				{
+					Server:                "docs",
+					Status:                catalog.SyncStatusOK,
+					ToolCount:             2,
+					ResourceCount:         3,
+					ResourceTemplateCount: 1,
+					PromptCount:           4,
+				},
+				{
+					Server:    "tools-only",
+					Status:    catalog.SyncStatusOK,
+					ToolCount: 1,
+				},
+			},
+		}
+		var outBuf, errBuf bytes.Buffer
+		code := writeSyncOutput(appIO{stdout: &outBuf, stderr: &errBuf}, rep, true)
+		require.Equal(t, exitOK, code)
+		assert.Empty(t, errBuf.String())
+
+		var raw struct {
+			Servers []map[string]any `json:"servers"`
+		}
+		require.NoError(t, json.Unmarshal(outBuf.Bytes(), &raw))
+		require.Len(t, raw.Servers, 2)
+		assert.InDelta(t, float64(3), raw.Servers[0]["resource_count"], 0)
+		assert.InDelta(t, float64(1), raw.Servers[0]["resource_template_count"], 0)
+		assert.InDelta(t, float64(4), raw.Servers[0]["prompt_count"], 0)
+
+		assert.NotContains(t, raw.Servers[1], "resource_count")
+		assert.NotContains(t, raw.Servers[1], "resource_template_count")
+		assert.NotContains(t, raw.Servers[1], "prompt_count")
 	})
 }
 
@@ -1218,5 +1357,412 @@ auth = "oauth"
 		assert.Contains(t, textOut, "CANDIDATE read_only_overrides")
 		assert.Contains(t, textOut, `tool = "get_summary"`)
 		assert.NotContains(t, textOut, `tool = "delete_item"`)
+	})
+}
+
+const syncHelperModeFlag = "--sync-helper-mode"
+
+// TestSyncHelperProcess runs as a stdio MCP mock subprocess when invoked with
+// "-- --sync-helper-mode <mode>", enabling full primitive sync CLI tests
+// across shared and session scopes without network sockets.
+func TestSyncHelperProcess(_ *testing.T) {
+	args := flag.Args()
+	if len(args) < 2 || args[0] != syncHelperModeFlag {
+		return
+	}
+	os.Exit(runSyncPrimitivesHelper(args))
+}
+
+func runSyncPrimitivesHelper(args []string) int {
+	var mode, pidFile string
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case syncHelperModeFlag:
+			mode = args[i+1]
+		case "--pid-file":
+			pidFile = args[i+1]
+		}
+	}
+	if pidFile != "" {
+		tmp := pidFile + ".tmp"
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err == nil {
+			_ = os.Rename(tmp, pidFile)
+		}
+	}
+	if mode == "fail" {
+		_, _ = fmt.Fprintln(os.Stderr, "sync helper intentional failure")
+		return 2
+	}
+
+	srv, ok := newSyncHelperMCPServer(mode)
+	if !ok {
+		_, _ = fmt.Fprintf(os.Stderr, "unknown sync helper mode %q\n", mode)
+		return 2
+	}
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func newSyncHelperMCPServer(mode string) (*mcp.Server, bool) {
+	noopTool := func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	}
+	readRes := func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: "body"}},
+		}, nil
+	}
+	getPrompt := func(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{
+			Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: "msg"}}},
+		}, nil
+	}
+
+	switch mode {
+	case "full":
+		srv := mcp.NewServer(&mcp.Implementation{Name: "sync-helper-full", Version: "1.0.0"}, &mcp.ServerOptions{
+			SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+			UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+			CompletionHandler: func(context.Context, *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+				return &mcp.CompleteResult{}, nil
+			},
+		})
+		srv.AddTool(&mcp.Tool{
+			Name:        "read_index",
+			Description: "Read index",
+			InputSchema: map[string]any{"type": "object"},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, noopTool)
+		srv.AddTool(&mcp.Tool{
+			Name:        "write_note",
+			Description: "Write note",
+			InputSchema: map[string]any{"type": "object"},
+		}, noopTool)
+		srv.AddResource(&mcp.Resource{URI: "file:///docs/z.md", Name: "z_doc", MIMEType: "text/markdown"}, readRes)
+		srv.AddResource(&mcp.Resource{URI: "file:///docs/a.md", Name: "a_doc", MIMEType: "text/markdown"}, readRes)
+		srv.AddResourceTemplate(&mcp.ResourceTemplate{
+			URITemplate: "file:///docs/{+path}",
+			Name:        "doc_path",
+			MIMEType:    "text/markdown",
+		}, readRes)
+		srv.AddPrompt(&mcp.Prompt{
+			Name:        "summarize_doc",
+			Description: "Summarize document",
+			Arguments:   []*mcp.PromptArgument{{Name: "uri", Required: true}},
+		}, getPrompt)
+		srv.AddPrompt(&mcp.Prompt{
+			Name:        "review_code",
+			Description: "Review code",
+		}, getPrompt)
+		return srv, true
+
+	case "repo-full":
+		srv := mcp.NewServer(&mcp.Implementation{Name: "sync-helper-repo", Version: "1.0.0"}, &mcp.ServerOptions{
+			SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+			UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+		})
+		srv.AddTool(&mcp.Tool{
+			Name:        "repo_tool",
+			Description: "Repo tool",
+			InputSchema: map[string]any{"type": "object"},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, noopTool)
+		srv.AddResource(&mcp.Resource{URI: "file:///repo/secret.md", Name: "repo_secret", MIMEType: "text/markdown"}, readRes)
+		srv.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "file:///repo/{id}", Name: "repo_item"}, readRes)
+		srv.AddPrompt(&mcp.Prompt{Name: "repo_secret_prompt", Description: "Repo prompt"}, getPrompt)
+		return srv, true
+
+	case "tools-only":
+		srv := mcp.NewServer(&mcp.Implementation{Name: "sync-helper-tools", Version: "1.0.0"}, &mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{},
+		})
+		srv.AddTool(&mcp.Tool{
+			Name:        "ping",
+			Description: "Ping tool",
+			InputSchema: map[string]any{"type": "object"},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, noopTool)
+		return srv, true
+
+	default:
+		return nil, false
+	}
+}
+
+func syncHelperServerConfig(scope, mode, pidFile string) config.ServerConfig {
+	args := []string{"-test.run=^TestSyncHelperProcess$", "--", syncHelperModeFlag, mode}
+	if pidFile != "" {
+		args = append(args, "--pid-file", pidFile)
+	}
+	return config.ServerConfig{
+		Transport: config.TransportStdio,
+		Command:   os.Args[0],
+		Args:      args,
+		Scope:     scope,
+	}
+}
+
+func assertSyncPIDExited(t *testing.T, pidFile string) {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, err)
+	require.Positive(t, pid)
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "cold sync must leave zero idle processes (pid=%d)", pid)
+}
+
+func TestRunSyncPrimitivesAndRepoIsolation(t *testing.T) {
+	t.Run("global sync persists resources templates prompts and capabilities with zero idle processes", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		pidFull := filepath.Join(runtimeDir, "full.pid")
+		pidTools := filepath.Join(runtimeDir, "tools.pid")
+		cfg := config.Default()
+		cfg.Servers["full-docs"] = syncHelperServerConfig(config.ScopeShared, "full", pidFull)
+		cfg.Servers["tools-only"] = syncHelperServerConfig(config.ScopeSession, "tools-only", pidTools)
+		require.NoError(t, config.Save(cfgPath, cfg))
+
+		// JSON sync reports primitive counts for full-docs and omits them for tools-only.
+		stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rep))
+		assert.Equal(t, 0, rep.Failed)
+		require.Len(t, rep.Servers, 2)
+		assert.Equal(t, "full-docs", rep.Servers[0].Server)
+		assert.Equal(t, 2, rep.Servers[0].ToolCount)
+		assert.Equal(t, 2, rep.Servers[0].ResourceCount)
+		assert.Equal(t, 1, rep.Servers[0].ResourceTemplateCount)
+		assert.Equal(t, 2, rep.Servers[0].PromptCount)
+
+		assert.Equal(t, "tools-only", rep.Servers[1].Server)
+		assert.Equal(t, 1, rep.Servers[1].ToolCount)
+		assert.Equal(t, 0, rep.Servers[1].ResourceCount)
+		assert.Equal(t, 0, rep.Servers[1].ResourceTemplateCount)
+		assert.Equal(t, 0, rep.Servers[1].PromptCount)
+
+		var rawJSON struct {
+			Servers []map[string]any `json:"servers"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(stdout), &rawJSON))
+		require.Len(t, rawJSON.Servers, 2)
+		assert.InDelta(t, float64(2), rawJSON.Servers[0]["resource_count"], 0)
+		assert.InDelta(t, float64(1), rawJSON.Servers[0]["resource_template_count"], 0)
+		assert.InDelta(t, float64(2), rawJSON.Servers[0]["prompt_count"], 0)
+		assert.NotContains(t, rawJSON.Servers[1], "resource_count")
+		assert.NotContains(t, rawJSON.Servers[1], "resource_template_count")
+		assert.NotContains(t, rawJSON.Servers[1], "prompt_count")
+
+		// Global catalog.json persists capabilities, resources, templates, and prompts.
+		catPath := config.CatalogPath(filepath.Join(runtimeDir, "cache"))
+		cat, err := catalog.Load(catPath)
+		require.NoError(t, err)
+
+		fullEntry := cat.Servers["full-docs"]
+		assert.True(t, fullEntry.CapabilitiesKnown)
+		assert.Equal(t, catalog.ServerCapabilitiesSummary{
+			Tools:              true,
+			Resources:          true,
+			ResourcesSubscribe: true,
+			Prompts:            true,
+			Completions:        true,
+			Logging:            true,
+		}, fullEntry.Capabilities)
+		require.Len(t, fullEntry.Resources, 2)
+		assert.Equal(t, "file:///docs/a.md", fullEntry.Resources[0].URI)
+		assert.Equal(t, "file:///docs/z.md", fullEntry.Resources[1].URI)
+		require.Len(t, fullEntry.ResourceTemplates, 1)
+		assert.Equal(t, "file:///docs/{+path}", fullEntry.ResourceTemplates[0].URITemplate)
+		require.Len(t, fullEntry.Prompts, 2)
+		assert.Equal(t, "review_code", fullEntry.Prompts[0].Name)
+		assert.Equal(t, "summarize_doc", fullEntry.Prompts[1].Name)
+
+		toolsEntry := cat.Servers["tools-only"]
+		assert.True(t, toolsEntry.CapabilitiesKnown)
+		assert.Equal(t, catalog.ServerCapabilitiesSummary{Tools: true}, toolsEntry.Capabilities)
+		assert.Empty(t, toolsEntry.Resources)
+		assert.Empty(t, toolsEntry.ResourceTemplates)
+		assert.Empty(t, toolsEntry.Prompts)
+
+		assertSyncPIDExited(t, pidFull)
+		assertSyncPIDExited(t, pidTools)
+
+		// Table output renders primitive columns when present and omits them for tools-only.
+		textOut, stderr, code := invokeRun(context.Background(), []string{"sync"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		assert.Contains(t, textOut, "RESOURCES")
+		assert.Contains(t, textOut, "TEMPLATES")
+		assert.Contains(t, textOut, "PROMPTS")
+		assert.Contains(t, textOut, "full-docs")
+		assert.Contains(t, textOut, "tools-only")
+
+		toolsOnlyOut, stderr, code := invokeRun(context.Background(), []string{"sync", "tools-only"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		assert.NotContains(t, toolsOnlyOut, "RESOURCES")
+		assert.NotContains(t, toolsOnlyOut, "TEMPLATES")
+		assert.NotContains(t, toolsOnlyOut, "PROMPTS")
+	})
+
+	t.Run("bare and targeted repo sync isolate repo resources templates and prompts from global catalog.json", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		pidGlobal := filepath.Join(runtimeDir, "global.pid")
+		pidRepo := filepath.Join(runtimeDir, "repo.pid")
+
+		cfg := config.Default()
+		cfg.Servers["global-tools"] = syncHelperServerConfig(config.ScopeShared, "tools-only", pidGlobal)
+		require.NoError(t, config.Save(cfgPath, cfg))
+
+		repoDir := shortTempDir(t, "mcphub-sync-prim-repo-*")
+		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
+		repoTOML := fmt.Sprintf(
+			"[servers.repo-docs]\ntransport = \"stdio\"\ncommand = %q\nargs = [\"-test.run=^TestSyncHelperProcess$\", \"--\", %q, \"repo-full\", \"--pid-file\", %q]\nscope = \"shared\"\n",
+			os.Args[0], syncHelperModeFlag, pidRepo,
+		)
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
+		t.Chdir(repoDir)
+
+		_, stderr, code := invokeRun(context.Background(), []string{"trust"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+		catPath := config.CatalogPath(filepath.Join(runtimeDir, "cache"))
+
+		// Targeted repo sync reports repo primitives without touching global catalog.json.
+		targetOut, stderr, code := invokeRun(context.Background(), []string{"sync", "repo-docs", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var targetRep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(targetOut), &targetRep))
+		assert.Equal(t, 0, targetRep.Failed)
+		require.Len(t, targetRep.Servers, 1)
+		assert.Equal(t, "repo-docs", targetRep.Servers[0].Server)
+		assert.Equal(t, 1, targetRep.Servers[0].ToolCount)
+		assert.Equal(t, 1, targetRep.Servers[0].ResourceCount)
+		assert.Equal(t, 1, targetRep.Servers[0].ResourceTemplateCount)
+		assert.Equal(t, 1, targetRep.Servers[0].PromptCount)
+		assertSyncPIDExited(t, pidRepo)
+
+		globalCat, err := catalog.Load(catPath)
+		require.NoError(t, err)
+		assert.NotContains(t, globalCat.Servers, "repo-docs")
+
+		// Bare sync in trusted repo syncs both, persists only global-tools, and never leaks repo primitives.
+		bareOut, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+
+		var bareRep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(bareOut), &bareRep))
+		assert.Equal(t, 0, bareRep.Failed)
+		require.Len(t, bareRep.Servers, 2)
+		assert.Equal(t, "global-tools", bareRep.Servers[0].Server)
+		assert.Equal(t, 0, bareRep.Servers[0].ResourceCount)
+		assert.Equal(t, "repo-docs", bareRep.Servers[1].Server)
+		assert.Equal(t, 1, bareRep.Servers[1].ResourceCount)
+		assert.Equal(t, 1, bareRep.Servers[1].ResourceTemplateCount)
+		assert.Equal(t, 1, bareRep.Servers[1].PromptCount)
+
+		globalCat, err = catalog.Load(catPath)
+		require.NoError(t, err)
+		require.Contains(t, globalCat.Servers, "global-tools")
+		assert.True(t, globalCat.Servers["global-tools"].CapabilitiesKnown)
+		assert.NotContains(t, globalCat.Servers, "repo-docs")
+
+		rawGlobalCat, err := os.ReadFile(catPath)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawGlobalCat), "repo-docs")
+		assert.NotContains(t, string(rawGlobalCat), "file:///repo/secret.md")
+		assert.NotContains(t, string(rawGlobalCat), "file:///repo/{id}")
+		assert.NotContains(t, string(rawGlobalCat), "repo_secret_prompt")
+
+		assertSyncPIDExited(t, pidGlobal)
+		assertSyncPIDExited(t, pidRepo)
+
+		// Bare text sync renders repo primitive columns cleanly without leaking internal repo: keys.
+		textOut, stderr, code := invokeRun(context.Background(), []string{"sync"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.Empty(t, stderr)
+		assert.Contains(t, textOut, "RESOURCES")
+		assert.Contains(t, textOut, "TEMPLATES")
+		assert.Contains(t, textOut, "PROMPTS")
+		assert.Contains(t, textOut, "global-tools")
+		assert.Contains(t, textOut, "repo-docs")
+		assert.NotContains(t, textOut, "repo:")
+	})
+
+	t.Run("negative failed and auth-required sync record zero primitives with redacted errors", func(t *testing.T) {
+		runtimeDir, cfgPath := setupIsolatedEnv(t)
+
+		pidBroken := filepath.Join(runtimeDir, "broken.pid")
+		cfg := config.Default()
+		cfg.Servers["broken-srv"] = syncHelperServerConfig(config.ScopeShared, "fail", pidBroken)
+		cfg.Servers["bearer-unauth"] = config.ServerConfig{
+			Transport: config.TransportHTTP,
+			URL:       "https://example.com/mcp?api_key=supersecret",
+			Auth:      config.AuthBearer,
+			AuthEnv:   "SYNC_PRIMITIVE_MISSING_TOKEN",
+		}
+		require.NoError(t, config.Save(cfgPath, cfg))
+
+		jsonOut, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stderr)
+		assert.NotContains(t, jsonOut, "supersecret")
+		assert.NotContains(t, jsonOut, "api_key")
+		assert.NotContains(t, jsonOut, "resource_count")
+		assert.NotContains(t, jsonOut, "resource_template_count")
+		assert.NotContains(t, jsonOut, "prompt_count")
+
+		var rep catalog.SyncReport
+		require.NoError(t, json.Unmarshal([]byte(jsonOut), &rep))
+		assert.Equal(t, 2, rep.Failed)
+		require.Len(t, rep.Servers, 2)
+		assert.Equal(t, catalog.SyncStatusAuthRequired, rep.Servers[0].Status)
+		assert.Equal(t, catalog.SyncStatusError, rep.Servers[1].Status)
+		for _, srv := range rep.Servers {
+			assert.Equal(t, 0, srv.ResourceCount)
+			assert.Equal(t, 0, srv.ResourceTemplateCount)
+			assert.Equal(t, 0, srv.PromptCount)
+		}
+
+		catPath := config.CatalogPath(filepath.Join(runtimeDir, "cache"))
+		cat, err := catalog.Load(catPath)
+		require.NoError(t, err)
+		for _, name := range []string{"bearer-unauth", "broken-srv"} {
+			entry := cat.Servers[name]
+			assert.False(t, entry.CapabilitiesKnown)
+			assert.Empty(t, entry.Resources)
+			assert.Empty(t, entry.ResourceTemplates)
+			assert.Empty(t, entry.Prompts)
+		}
+		assert.True(t, cat.Servers["bearer-unauth"].AuthRequired)
+		assert.False(t, cat.Servers["broken-srv"].AuthRequired)
+
+		rawCat, err := os.ReadFile(catPath)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawCat), "supersecret")
+		assert.NotContains(t, string(rawCat), "api_key")
+		assertSyncPIDExited(t, pidBroken)
+
+		textOut, stderr, code := invokeRun(context.Background(), []string{"sync"})
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, textOut, "AUTH REQUIRED:")
+		assert.Contains(t, textOut, "SYNC_PRIMITIVE_MISSING_TOKEN")
+		assert.NotContains(t, textOut, "RESOURCES")
+		assert.NotContains(t, textOut, "TEMPLATES")
+		assert.NotContains(t, textOut, "PROMPTS")
+		assert.NotContains(t, textOut, "supersecret")
 	})
 }
