@@ -32,6 +32,7 @@ type Options struct {
 	HTTPClient          *http.Client                      // optional base client (transport/TLS cloned; Timeout kept 0 for SSE)
 	TokenStore          auth.Store
 	OAuthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
+	Events              *UpstreamEventCallbacks // optional; leave nil during cold sync to avoid background subscriptions/listen
 }
 
 type resolvedOptions struct {
@@ -45,6 +46,8 @@ type resolvedOptions struct {
 	httpClient          *http.Client
 	tokenStore          auth.Store
 	oauthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
+	events              *UpstreamEventCallbacks
+	subTracker          *resourceSubTracker
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -75,6 +78,13 @@ func resolveOptions(opts Options) resolvedOptions {
 	if envLookup == nil {
 		envLookup = os.LookupEnv
 	}
+	var events *UpstreamEventCallbacks
+	if opts.Events != nil {
+		cp := *opts.Events
+		if cp.hasAny() {
+			events = &cp
+		}
+	}
 	return resolvedOptions{
 		logger:              logger,
 		clientInfo:          clientInfo,
@@ -86,6 +96,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		httpClient:          opts.HTTPClient,
 		tokenStore:          opts.TokenStore,
 		oauthHandlerFactory: opts.OAuthHandlerFactory,
+		events:              events,
 	}
 }
 
@@ -250,7 +261,7 @@ func (p *Pool) runSharedStart(
 		_ = stale.Close()
 	}
 
-	u, err := connectUpstream(startCtx, spec, "", p.opts)
+	u, err := connectUpstreamWithSession(startCtx, spec, "", "", p.opts)
 	p.finishSharedStart(spec.Name, pending, u, err)
 }
 
@@ -315,7 +326,7 @@ func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec U
 		_ = stale.Close()
 	}
 
-	u, err := connectUpstream(startCtx, spec, cwd, p.opts)
+	u, err := connectUpstreamWithSession(startCtx, spec, sessionID, cwd, p.opts)
 	if err != nil {
 		return nil, p.finishFailedSessionStart(sessionID, ps, err)
 	}

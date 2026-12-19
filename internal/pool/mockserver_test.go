@@ -9,12 +9,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
@@ -124,6 +127,8 @@ func runMockServer(mode string, extra []string) int {
 		return 1
 	case "progress":
 		return runProgressMockServer()
+	case "full":
+		return runFullMockServer(extra)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mock mode: %s\n", mode)
 		return 2
@@ -576,4 +581,497 @@ func runProgressMockServer() int {
 		return 1
 	}
 	return 0
+}
+
+type fullMockConfig struct {
+	legacy           bool
+	resourcesErrCode int
+	templatesErrCode int
+	promptsErrCode   int
+	slowStartedFile  string
+	slowStartedCh    chan<- struct{}
+}
+
+type fullMockState struct {
+	mu               sync.Mutex
+	subscribed       map[string]int
+	listenCount      atomic.Int32
+	subscribeCalls   atomic.Int32
+	unsubscribeCalls atomic.Int32
+	activeSlow       atomic.Int64
+	maxSlow          atomic.Int64
+}
+
+type fullStatsPayload struct {
+	ProtocolVersion  string   `json:"protocol_version"`
+	ListenCount      int32    `json:"listen_count"`
+	SubscribeCalls   int32    `json:"subscribe_calls"`
+	UnsubscribeCalls int32    `json:"unsubscribe_calls"`
+	SubscribedURIs   []string `json:"subscribed_uris"`
+	ActiveSlow       int64    `json:"active_slow"`
+	MaxSlow          int64    `json:"max_slow"`
+}
+
+func runFullMockServer(extra []string) int {
+	flags := parseMockFlags(extra)
+	cfg := fullMockConfig{
+		legacy:          flags["--legacy"] == "true",
+		slowStartedFile: flags["--slow-started-file"],
+	}
+	if code, err := strconv.Atoi(flags["--resources-err-code"]); err == nil {
+		cfg.resourcesErrCode = code
+	}
+	if code, err := strconv.Atoi(flags["--templates-err-code"]); err == nil {
+		cfg.templatesErrCode = code
+	}
+	if code, err := strconv.Atoi(flags["--prompts-err-code"]); err == nil {
+		cfg.promptsErrCode = code
+	}
+
+	srv, _ := newFullMCPServer(cfg)
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func newFullMCPServer(cfg fullMockConfig) (*mcp.Server, *fullMockState) {
+	state := &fullMockState{
+		subscribed: make(map[string]int),
+	}
+	opts := &mcp.ServerOptions{
+		PageSize: 2,
+		SubscribeHandler: func(_ context.Context, req *mcp.SubscribeRequest) error {
+			state.subscribeCalls.Add(1)
+			state.mu.Lock()
+			state.subscribed[req.Params.URI]++
+			state.mu.Unlock()
+			return nil
+		},
+		UnsubscribeHandler: func(_ context.Context, req *mcp.UnsubscribeRequest) error {
+			state.unsubscribeCalls.Add(1)
+			state.mu.Lock()
+			if cur := state.subscribed[req.Params.URI]; cur <= 1 {
+				delete(state.subscribed, req.Params.URI)
+			} else {
+				state.subscribed[req.Params.URI] = cur - 1
+			}
+			state.mu.Unlock()
+			return nil
+		},
+		CompletionHandler: buildFullCompletionHandler(state, cfg),
+	}
+	if cfg.legacy {
+		opts.SupportedProtocolVersions = []string{LegacyProtocolVersion}
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "mock-full", Version: "1.0.0"}, opts)
+	srv.AddReceivingMiddleware(buildFullMockMiddleware(state, cfg))
+	addFullMockResources(srv, state, cfg)
+	addFullMockResourceTemplates(srv)
+	addFullMockPrompts(srv, state, cfg)
+	addFullMockTools(srv, state)
+	return srv, state
+}
+
+func buildFullMockMiddleware(state *fullMockState, cfg fullMockConfig) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch method {
+			case "subscriptions/listen":
+				state.listenCount.Add(1)
+			case "resources/list":
+				if cfg.resourcesErrCode != 0 {
+					return nil, &jsonrpc.Error{Code: int64(cfg.resourcesErrCode), Message: "resources/list unsupported"}
+				}
+			case "resources/templates/list":
+				if cfg.templatesErrCode != 0 {
+					return nil, &jsonrpc.Error{Code: int64(cfg.templatesErrCode), Message: "resources/templates/list unsupported"}
+				}
+			case "prompts/list":
+				if cfg.promptsErrCode != 0 {
+					return nil, &jsonrpc.Error{Code: int64(cfg.promptsErrCode), Message: "prompts/list unsupported"}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
+}
+
+func buildFullCompletionHandler(
+	state *fullMockState,
+	cfg fullMockConfig,
+) func(context.Context, *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+	return func(ctx context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+		if req.Params.Argument.Value == "slow" {
+			if err := waitSlowOperation(ctx, state, cfg); err != nil {
+				return nil, err
+			}
+			return &mcp.CompleteResult{
+				Completion: mcp.CompletionResultDetails{Values: []string{"slow-done"}},
+			}, nil
+		}
+
+		prefix := req.Params.Argument.Value
+		var candidates []string
+		hasMore := false
+		switch req.Params.Ref.Type {
+		case "ref/prompt":
+			candidates = []string{"alpha", "alpine", "beta", "gamma"}
+			if req.Params.Context != nil && req.Params.Context.Arguments["scope"] == "short" {
+				candidates = []string{"alpha"}
+			}
+		case "ref/resource":
+			candidates = []string{"item-1", "item-2", "item-10"}
+			hasMore = true
+		}
+
+		matched := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			if strings.HasPrefix(c, prefix) {
+				matched = append(matched, c)
+			}
+		}
+		total := len(matched)
+		if hasMore && total > 0 {
+			total++
+		}
+		return &mcp.CompleteResult{
+			Completion: mcp.CompletionResultDetails{
+				Values:  matched,
+				Total:   total,
+				HasMore: hasMore && len(matched) > 0,
+			},
+		}, nil
+	}
+}
+
+func addFullMockResources(srv *mcp.Server, state *fullMockState, cfg fullMockConfig) {
+	doc1Ann := &mcp.Annotations{
+		Audience:     []mcp.Role{"user"},
+		LastModified: "2026-01-01T00:00:00Z",
+	}
+	doc1Ann.SetPriority(0)
+	srv.AddResource(&mcp.Resource{
+		URI:         "file:///doc-1.md",
+		Name:        "doc-1",
+		Title:       "Document 1",
+		Description: "first mock document",
+		MIMEType:    "text/markdown",
+		Size:        13,
+		Annotations: doc1Ann,
+		Icons: []mcp.Icon{{
+			Source:   "https://example.com/doc.svg",
+			MIMEType: "image/svg+xml",
+			Sizes:    []string{"any"},
+			Theme:    mcp.IconThemeLight,
+		}},
+		Meta: mcp.Meta{
+			"nested": map[string]any{"owner": "team-a"},
+			"tags":   []any{"alpha", "beta"},
+		},
+	}, staticTextResourceHandler("doc-1 content"))
+
+	srv.AddResource(&mcp.Resource{URI: "file:///doc-2.md", Name: "doc-2", MIMEType: "text/plain"}, staticTextResourceHandler("doc-2 content"))
+	srv.AddResource(&mcp.Resource{URI: "file:///doc-3.md", Name: "doc-3", MIMEType: "text/plain"}, staticTextResourceHandler("doc-3 content"))
+
+	srv.AddResource(&mcp.Resource{URI: "file:///progress", Name: "progress-doc", MIMEType: "text/plain"},
+		func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			emitMockProgress(ctx, req.Session, req.Params.GetProgressToken(), "res-step", 3)
+			return &mcp.ReadResourceResult{
+				Contents: []*mcp.ResourceContents{{
+					URI:      req.Params.URI,
+					MIMEType: "text/plain",
+					Text:     "progress-resource-done",
+				}},
+			}, nil
+		})
+
+	srv.AddResource(&mcp.Resource{URI: "file:///slow", Name: "slow-doc", MIMEType: "text/plain"},
+		func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			if err := waitSlowOperation(ctx, state, cfg); err != nil {
+				return nil, err
+			}
+			return &mcp.ReadResourceResult{
+				Contents: []*mcp.ResourceContents{{
+					URI:      req.Params.URI,
+					MIMEType: "text/plain",
+					Text:     "slow-resource-done",
+				}},
+			}, nil
+		})
+}
+
+func staticTextResourceHandler(text string) mcp.ResourceHandler {
+	return func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: "text/plain",
+				Text:     text,
+			}},
+		}, nil
+	}
+}
+
+func addFullMockResourceTemplates(srv *mcp.Server) {
+	tmplAnn := &mcp.Annotations{
+		Audience:     []mcp.Role{"assistant"},
+		LastModified: "2026-02-01T00:00:00Z",
+	}
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "file:///items/{id}",
+		Name:        "items",
+		Title:       "Item Lookup",
+		Description: "lookup item by id",
+		MIMEType:    "application/json",
+		Annotations: tmplAnn,
+		Icons:       []mcp.Icon{{Source: "https://example.com/item.png", Sizes: []string{"32x32"}}},
+		Meta:        mcp.Meta{"nested": map[string]any{"kind": "item"}},
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: "application/json",
+				Text:     "item:" + req.Params.URI,
+			}},
+		}, nil
+	})
+
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "file:///docs/{+path}",
+		Name:        "docs-path",
+		MIMEType:    "text/markdown",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: "text/markdown",
+				Text:     "doc:" + req.Params.URI,
+			}},
+		}, nil
+	})
+
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "file:///logs/{service}{?level}",
+		Name:        "logs",
+		MIMEType:    "text/plain",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: "text/plain",
+				Text:     "log:" + req.Params.URI,
+			}},
+		}, nil
+	})
+}
+
+func addFullMockPrompts(srv *mcp.Server, state *fullMockState, cfg fullMockConfig) {
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "summarize",
+		Title:       "Summarize",
+		Description: "summarize a topic",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "topic", Description: "topic to summarize", Required: true},
+			{Name: "tone", Description: "optional tone"},
+		},
+		Icons: []mcp.Icon{{Source: "https://example.com/prompt.svg", Sizes: []string{"16x16"}}},
+		Meta:  mcp.Meta{"nested": map[string]any{"category": "writing"}},
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		topic := req.Params.Arguments["topic"]
+		tone := req.Params.Arguments["tone"]
+		text := "Summarize " + topic
+		if tone != "" {
+			text += " (" + tone + ")"
+		}
+		return &mcp.GetPromptResult{
+			Description: "Summary prompt",
+			Messages: []*mcp.PromptMessage{{
+				Role:    "user",
+				Content: &mcp.TextContent{Text: text},
+			}},
+		}, nil
+	})
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "review",
+		Description: "review a file",
+		Arguments:   []*mcp.PromptArgument{{Name: "file", Required: true}},
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{
+			Description: "Review prompt",
+			Messages: []*mcp.PromptMessage{{
+				Role:    "user",
+				Content: &mcp.TextContent{Text: "Review " + req.Params.Arguments["file"]},
+			}},
+		}, nil
+	})
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "progress_prompt",
+		Description: "emits progress before returning prompt",
+	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		emitMockProgress(ctx, req.Session, req.Params.GetProgressToken(), "prompt-step", 3)
+		return &mcp.GetPromptResult{
+			Description: "Progress prompt",
+			Messages: []*mcp.PromptMessage{{
+				Role:    "user",
+				Content: &mcp.TextContent{Text: "progress-prompt-done"},
+			}},
+		}, nil
+	})
+
+	srv.AddPrompt(&mcp.Prompt{
+		Name:        "slow_prompt",
+		Description: "blocks until cancelled or timeout",
+	}, func(ctx context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		if err := waitSlowOperation(ctx, state, cfg); err != nil {
+			return nil, err
+		}
+		return &mcp.GetPromptResult{
+			Description: "Slow prompt",
+			Messages: []*mcp.PromptMessage{{
+				Role:    "user",
+				Content: &mcp.TextContent{Text: "slow-prompt-done"},
+			}},
+		}, nil
+	})
+}
+
+func addFullMockTools(srv *mcp.Server, state *fullMockState) {
+	objSchema := map[string]any{"type": "object"}
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "stats",
+		Description: "returns protocol and subscription stats",
+		InputSchema: objSchema,
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		state.mu.Lock()
+		uris := make([]string, 0, len(state.subscribed))
+		for uri := range state.subscribed {
+			uris = append(uris, uri)
+		}
+		state.mu.Unlock()
+		slices.Sort(uris)
+
+		payload := fullStatsPayload{
+			ListenCount:      state.listenCount.Load(),
+			SubscribeCalls:   state.subscribeCalls.Load(),
+			UnsubscribeCalls: state.unsubscribeCalls.Load(),
+			SubscribedURIs:   uris,
+			ActiveSlow:       state.activeSlow.Load(),
+			MaxSlow:          state.maxSlow.Load(),
+		}
+		if ip := req.Session.InitializeParams(); ip != nil {
+			payload.ProtocolVersion = ip.ProtocolVersion
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "trigger_resource_update",
+		Description: "emits notifications/resources/updated for uri",
+		InputSchema: objSchema,
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			URI string `json:"uri"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if err := srv.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: args.URI}); err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "updated:" + args.URI}},
+		}, nil
+	})
+
+	srv.AddTool(&mcp.Tool{
+		Name:        "mutate_lists",
+		Description: "dynamically adds a resource, template, prompt, or tool",
+		InputSchema: objSchema,
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args struct {
+			AddResource string `json:"add_resource"`
+			AddTemplate string `json:"add_template"`
+			AddPrompt   string `json:"add_prompt"`
+			AddTool     string `json:"add_tool"`
+		}
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args.AddResource != "" {
+			uri := args.AddResource
+			srv.AddResource(&mcp.Resource{URI: uri, Name: uri, MIMEType: "text/plain"}, staticTextResourceHandler("dynamic:"+uri))
+		}
+		if args.AddTemplate != "" {
+			tmpl := args.AddTemplate
+			srv.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: tmpl, Name: tmpl}, staticTextResourceHandler("dynamic-tmpl"))
+		}
+		if args.AddPrompt != "" {
+			name := args.AddPrompt
+			srv.AddPrompt(&mcp.Prompt{Name: name, Description: "dynamic prompt"}, func(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				return &mcp.GetPromptResult{
+					Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: "dynamic:" + name}}},
+				}, nil
+			})
+		}
+		if args.AddTool != "" {
+			name := args.AddTool
+			srv.AddTool(&mcp.Tool{Name: name, Description: "dynamic tool", InputSchema: objSchema},
+				func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: name}}}, nil
+				})
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "mutated"}},
+		}, nil
+	})
+}
+
+func emitMockProgress(ctx context.Context, sess *mcp.ServerSession, tok any, label string, steps int) {
+	if tok == nil || sess == nil {
+		return
+	}
+	for i := 1; i <= steps; i++ {
+		_ = sess.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+			ProgressToken: tok,
+			Progress:      float64(i),
+			Total:         float64(steps),
+			Message:       label + "-" + strconv.Itoa(i),
+		})
+	}
+	time.Sleep(15 * time.Millisecond)
+}
+
+func waitSlowOperation(ctx context.Context, state *fullMockState, cfg fullMockConfig) error {
+	cur := state.activeSlow.Add(1)
+	defer state.activeSlow.Add(-1)
+	for {
+		prev := state.maxSlow.Load()
+		if cur <= prev || state.maxSlow.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	if cfg.slowStartedFile != "" {
+		_ = os.WriteFile(cfg.slowStartedFile, []byte("started\n"), 0o600)
+	}
+	if cfg.slowStartedCh != nil {
+		select {
+		case cfg.slowStartedCh <- struct{}{}:
+		default:
+		}
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

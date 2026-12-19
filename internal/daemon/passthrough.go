@@ -65,17 +65,40 @@ func (d *Daemon) buildPassthroughMCPServer(
 	upstreams []*passthroughServerHandle,
 	getSessionID func() string,
 ) (*mcp.Server, int) {
+	var (
+		sessionID string
+		params    passthroughParams
+	)
+	if len(upstreams) > 0 && upstreams[0] != nil {
+		sessionID = upstreams[0].sessionID
+		params = passthroughParams{
+			profile: upstreams[0].profile,
+			cwd:     upstreams[0].cwd,
+		}
+	}
+	if sessionID == "" && getSessionID != nil {
+		sessionID = getSessionID()
+	}
+	return d.buildPassthroughMCPServerForSession(sessionID, params, upstreams, getSessionID)
+}
+
+func (d *Daemon) buildPassthroughMCPServerForSession(
+	sessionID string,
+	params passthroughParams,
+	upstreams []*passthroughServerHandle,
+	getSessionID func() string,
+) (*mcp.Server, int) {
+	sess := newMCPSessionHandle(sessionID, ModePassthrough, params, upstreams)
 	mcpServer := mcp.NewServer(
 		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
-		&mcp.ServerOptions{
-			Logger:       d.logger,
-			GetSessionID: getSessionID,
-			Capabilities: &mcp.ServerCapabilities{
-				Tools: &mcp.ToolCapabilities{},
-			},
-		},
+		d.bridgeServerOptions(sess, "", &mcp.ToolCapabilities{}, getSessionID),
 	)
+	sess.mcpServer = mcpServer
+	d.subHub.registerSessionHandle(sess)
 
+	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
+	// daemon shutdown cancels callCtx outermost (go-sdk wraps right-to-left).
+	d.attachProtocolBridge(mcpServer, sess)
 	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 
 	toolCount := 0
@@ -118,7 +141,7 @@ func (d *Daemon) runPassthroughSession(
 		return
 	}
 
-	mcpServer, toolCount := d.buildPassthroughMCPServer(upstreams, nil)
+	mcpServer, toolCount := d.buildPassthroughMCPServerForSession(sessionID, params, upstreams, nil)
 
 	d.logger.Info("starting passthrough MCP session",
 		"func", "daemon.runPassthroughSession",
@@ -139,6 +162,7 @@ func (d *Daemon) runPassthroughSession(
 }
 
 func (d *Daemon) releaseSessionUpstreams(sessionID string) {
+	d.subHub.unregisterSession(sessionID)
 	d.untrackRepoSession(sessionID)
 
 	// Use a fresh background context so session subprocess teardown always completes
@@ -234,6 +258,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 			!curSrv.MatchesProfile(handle.profile) ||
 			!d.isRepoServerCurrent(curView.repoPath, curView.repoHash, handle.serverName, curSrv) {
 			handle.closeLocalSessionUpstream()
+			d.subHub.removeLiveUpstreamForSession(handle.sessionID, TokenStoreKey(handle.repoPath, handle.serverName))
 			if curView.isUntrustedServer(handle.serverName) {
 				return effectiveView{}, config.ServerConfig{}, nil, UntrustedServerMessage(handle.serverName, curView.trustStatus), nil
 			}
@@ -246,6 +271,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 		curSrv, ok := curCfg.Servers[handle.serverName]
 		if !ok || !curSrv.MatchesProfile(handle.profile) {
 			handle.closeLocalSessionUpstream()
+			d.subHub.removeLiveUpstreamForSession(handle.sessionID, handle.serverName)
 			return effectiveView{}, config.ServerConfig{}, nil, fmt.Sprintf("server %q is no longer configured or active for this profile", handle.serverName), nil
 		}
 		view = effectiveView{
@@ -342,6 +368,7 @@ func (d *Daemon) registerUpstreamTools(
 				return nil, err
 			}
 			d.clearServerError(poolServerKey(curView, handle.serverName))
+			res = rewriteToolResultResourceURIs(handle.serverName, res)
 			if res == nil || !res.IsError {
 				return res, nil
 			}
@@ -396,35 +423,7 @@ func progressSinkForRequest(req *mcp.CallToolRequest, logger *slog.Logger) pool.
 	if req == nil || req.Params == nil || req.Session == nil {
 		return nil
 	}
-	rawTok := req.Params.GetProgressToken()
-	if rawTok == nil {
-		return nil
-	}
-	tok, ok := normalizeProgressToken(rawTok)
-	if !ok {
-		if logger != nil {
-			logger.Debug("ignoring unsupported downstream progressToken type",
-				"func", "daemon.progressSinkForRequest",
-				"token_type", fmt.Sprintf("%T", rawTok),
-			)
-		}
-		return nil
-	}
-
-	session := req.Session
-	return func(fwdCtx context.Context, update pool.ProgressUpdate) {
-		if err := session.NotifyProgress(fwdCtx, &mcp.ProgressNotificationParams{
-			ProgressToken: tok,
-			Progress:      update.Progress,
-			Total:         update.Total,
-			Message:       update.Message,
-		}); err != nil && fwdCtx.Err() == nil && logger != nil {
-			logger.Debug("failed to forward progress notification downstream",
-				"func", "daemon.progressSinkForRequest",
-				"error", err,
-			)
-		}
-	}
+	return progressSinkForParams(req.Session, req.Params, logger)
 }
 
 func buildProxiedTool(serverName string, orig *mcp.Tool) *mcp.Tool {

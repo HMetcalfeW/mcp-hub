@@ -85,6 +85,8 @@ type Daemon struct {
 	trustStore         *config.TrustStore
 	poolOpts           pool.Options
 	pool               *pool.Pool
+	subHub             *subscriptionHub
+	bridgePageSize     int
 	resultCache        *guard.ResultCache
 	confirmer          *guard.Confirmer
 
@@ -208,7 +210,12 @@ func New(opts Options) (*Daemon, error) {
 	if d.poolOpts.OAuthHandlerFactory == nil {
 		d.poolOpts.OAuthHandlerFactory = d.oauthHandlerForSpec
 	}
-	d.pool = pool.New(d.poolOpts)
+	d.subHub = newSubscriptionHub(d)
+	livePoolOpts := d.poolOpts
+	livePoolOpts.Events = d.upstreamEventCallbacks(d.poolOpts.Events)
+	// Keep d.poolOpts.Events nil so cold sync never opens background subscriptions/listen streams.
+	d.poolOpts.Events = nil
+	d.pool = pool.New(livePoolOpts)
 	return d, nil
 }
 
@@ -548,6 +555,7 @@ func (d *Daemon) logDaemonListening(sockPath string) {
 func (d *Daemon) abortStartup() {
 	d.sessionCancel()
 	d.markSyncShuttingDown()
+	d.subHub.close()
 	_ = d.pool.Close(context.Background())
 	d.closeAllOAuthHandlers()
 	d.cleanupHTTPToken()
@@ -744,6 +752,7 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 		)
 	}
 	d.syncWG.Wait()
+	d.subHub.close()
 
 	poolCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

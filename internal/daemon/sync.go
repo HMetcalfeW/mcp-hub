@@ -15,6 +15,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 const (
@@ -306,6 +307,27 @@ func (d *Daemon) updateServerCatalogTools(
 	tools []*mcp.Tool,
 ) catalog.ServerEntry {
 	entry := catalog.BuildServerEntry(serverName, srvCfg, tools, time.Now().UTC())
+	return d.commitServerCatalogEntryWithOptions(view, serverName, entry, "", false, true)
+}
+
+func (d *Daemon) updateServerCatalogSnapshot(
+	view effectiveView,
+	serverName string,
+	srvCfg config.ServerConfig,
+	u *pool.Upstream,
+	tools []*mcp.Tool,
+) catalog.ServerEntry {
+	if u == nil || u.Scope() == pool.ScopeSession {
+		return d.updateServerCatalogTools(view, serverName, srvCfg, tools)
+	}
+	snap := catalog.ServerSnapshot{
+		Capabilities:      catalog.SummarizeCapabilities(u.ServerCapabilities()),
+		Tools:             tools,
+		Resources:         u.Resources(),
+		ResourceTemplates: u.ResourceTemplates(),
+		Prompts:           u.Prompts(),
+	}
+	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC())
 	d.commitServerCatalogEntry(view, serverName, entry, "", false)
 	return entry
 }
@@ -328,34 +350,41 @@ func (d *Daemon) commitServerCatalogEntry(
 	syncErr string,
 	isAuthErr bool,
 ) {
+	d.commitServerCatalogEntryWithOptions(view, serverName, entry, syncErr, isAuthErr, false)
+}
+
+func preserveCatalogPrimitives(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
+	if base == nil {
+		return entry
+	}
+	prev, ok := base.Servers[serverName]
+	if !ok || prev.StaticConfigHash != entry.StaticConfigHash || !prev.CapabilitiesKnown {
+		return entry
+	}
+	cloned := prev.Clone()
+	entry.Capabilities = cloned.Capabilities
+	entry.CapabilitiesKnown = true
+	entry.Resources = cloned.Resources
+	entry.ResourceTemplates = cloned.ResourceTemplates
+	entry.Prompts = cloned.Prompts
+	return entry
+}
+
+func (d *Daemon) commitServerCatalogEntryWithOptions(
+	view effectiveView,
+	serverName string,
+	entry catalog.ServerEntry,
+	syncErr string,
+	isAuthErr bool,
+	preservePrimitives bool,
+) catalog.ServerEntry {
 	poolKey := poolServerKey(view, serverName)
 
 	d.catUpdateMu.Lock()
 	defer d.catUpdateMu.Unlock()
 
 	if view.isRepoServer(serverName) && view.repoPath != "" {
-		if !d.isRepoServerHashCurrent(view.repoPath, serverName, entry.StaticConfigHash) {
-			d.logger.Debug("skipping stale repo catalog commit after repo config or trust change",
-				"func", "daemon.commitServerCatalogEntry",
-				"repo_path", view.repoPath,
-				"server", serverName,
-			)
-			return
-		}
-		d.catMu.Lock()
-		nextRepo := d.repoCats[view.repoPath].Clone()
-		if nextRepo == nil {
-			nextRepo = catalog.NewCatalog()
-		}
-		nextRepo.Servers[serverName] = entry
-		d.repoCats[view.repoPath] = nextRepo
-		d.catMu.Unlock()
-
-		if srvCfg, ok := view.cfg.Servers[serverName]; ok {
-			d.trackRepoServer(poolKey, view.repoPath, serverName, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-		}
-		d.updateServerErrorState(poolKey, syncErr, isAuthErr)
-		return
+		return d.commitRepoServerCatalogEntryLocked(view, poolKey, serverName, entry, syncErr, isAuthErr, preservePrimitives)
 	}
 
 	latestSrv, exists := d.configSnapshot().Servers[serverName]
@@ -364,12 +393,15 @@ func (d *Daemon) commitServerCatalogEntry(
 			"func", "daemon.commitServerCatalogEntry",
 			"server", serverName,
 		)
-		return
+		return entry
 	}
 
 	next := d.catalogSnapshot().Clone()
 	if next == nil {
 		next = catalog.NewCatalog()
+	}
+	if preservePrimitives {
+		entry = preserveCatalogPrimitives(next, serverName, entry)
 	}
 	next.Servers[serverName] = entry
 
@@ -385,6 +417,42 @@ func (d *Daemon) commitServerCatalogEntry(
 	d.catMu.Unlock()
 
 	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
+	return entry.Clone()
+}
+
+func (d *Daemon) commitRepoServerCatalogEntryLocked(
+	view effectiveView,
+	poolKey, serverName string,
+	entry catalog.ServerEntry,
+	syncErr string,
+	isAuthErr bool,
+	preservePrimitives bool,
+) catalog.ServerEntry {
+	if !d.isRepoServerHashCurrent(view.repoPath, serverName, entry.StaticConfigHash) {
+		d.logger.Debug("skipping stale repo catalog commit after repo config or trust change",
+			"func", "daemon.commitServerCatalogEntry",
+			"repo_path", view.repoPath,
+			"server", serverName,
+		)
+		return entry
+	}
+	d.catMu.Lock()
+	nextRepo := d.repoCats[view.repoPath].Clone()
+	if nextRepo == nil {
+		nextRepo = catalog.NewCatalog()
+	}
+	if preservePrimitives {
+		entry = preserveCatalogPrimitives(nextRepo, serverName, entry)
+	}
+	nextRepo.Servers[serverName] = entry
+	d.repoCats[view.repoPath] = nextRepo
+	d.catMu.Unlock()
+
+	if srvCfg, ok := view.cfg.Servers[serverName]; ok {
+		d.trackRepoServer(poolKey, view.repoPath, serverName, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+	}
+	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
+	return entry.Clone()
 }
 
 func (d *Daemon) updateServerErrorState(poolKey, syncErr string, isAuthErr bool) {
@@ -449,11 +517,43 @@ func discoverSyncTargets(cfg *config.Config, profile string, req catalog.SearchR
 	return slices.Sorted(maps.Keys(selected))
 }
 
+func needsServerSync(
+	cat *catalog.Catalog,
+	serverName string,
+	srvCfg config.ServerConfig,
+	requireCapabilities bool,
+) bool {
+	status, entry := catalog.ServerIndexStatus(cat, serverName, srvCfg)
+	if status == catalog.StatusUnindexed {
+		return true
+	}
+	return requireCapabilities && status == catalog.StatusIndexed && (entry == nil || !entry.CapabilitiesKnown)
+}
+
 func (d *Daemon) ensureServersIndexed(
 	ctx context.Context,
 	view effectiveView,
 	serverNames []string,
 	cwd string,
+) *catalog.Catalog {
+	return d.ensureServersIndexedInternal(ctx, view, serverNames, cwd, false)
+}
+
+func (d *Daemon) ensureServersIndexedForCapabilities(
+	ctx context.Context,
+	view effectiveView,
+	serverNames []string,
+	cwd string,
+) *catalog.Catalog {
+	return d.ensureServersIndexedInternal(ctx, view, serverNames, cwd, true)
+}
+
+func (d *Daemon) ensureServersIndexedInternal(
+	ctx context.Context,
+	view effectiveView,
+	serverNames []string,
+	cwd string,
+	requireCapabilities bool,
 ) *catalog.Catalog {
 	cat := d.catalogForView(view)
 	if view.cfg == nil || len(serverNames) == 0 {
@@ -466,8 +566,7 @@ func (d *Daemon) ensureServersIndexed(
 		if !ok {
 			continue
 		}
-		status, _ := catalog.ServerIndexStatus(cat, name, srvCfg)
-		if status == catalog.StatusUnindexed {
+		if needsServerSync(cat, name, srvCfg, requireCapabilities) {
 			unindexed = append(unindexed, name)
 		}
 	}
@@ -476,7 +575,7 @@ func (d *Daemon) ensureServersIndexed(
 	}
 
 	if len(unindexed) == 1 {
-		_ = d.syncServerSingleflight(ctx, view, unindexed[0], cwd)
+		_ = d.syncServerSingleflightInternal(ctx, view, unindexed[0], cwd, requireCapabilities)
 		return d.catalogForView(view)
 	}
 
@@ -488,7 +587,7 @@ func (d *Daemon) ensureServersIndexed(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			_ = d.syncServerSingleflight(ctx, view, srvName, cwd)
+			_ = d.syncServerSingleflightInternal(ctx, view, srvName, cwd, requireCapabilities)
 		}(name)
 	}
 	wg.Wait()
@@ -499,6 +598,15 @@ func (d *Daemon) syncServerSingleflight(
 	ctx context.Context,
 	view effectiveView,
 	serverName, cwd string,
+) error {
+	return d.syncServerSingleflightInternal(ctx, view, serverName, cwd, false)
+}
+
+func (d *Daemon) syncServerSingleflightInternal(
+	ctx context.Context,
+	view effectiveView,
+	serverName, cwd string,
+	requireCapabilities bool,
 ) error {
 	srvCfg, ok := view.cfg.Servers[serverName]
 	if !ok {
@@ -524,7 +632,7 @@ func (d *Daemon) syncServerSingleflight(
 			d.syncMu.Unlock()
 			return nil
 		}
-		if status, _ := catalog.ServerIndexStatus(d.catalogForView(view), serverName, srvCfg); status != catalog.StatusUnindexed {
+		if !needsServerSync(d.catalogForView(view), serverName, srvCfg, requireCapabilities) {
 			d.syncMu.Unlock()
 			return nil
 		}

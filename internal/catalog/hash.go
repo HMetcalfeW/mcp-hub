@@ -420,9 +420,74 @@ func IsReadOnlyCandidate(toolName string, tool *mcp.Tool, effectiveTier guard.Ti
 	return !hasDestructiveVerb(toolName)
 }
 
+// ServerSnapshot holds the introspected capabilities and MCP primitives
+// captured from a single upstream server connection.
+type ServerSnapshot struct {
+	Capabilities      ServerCapabilitiesSummary
+	Tools             []*mcp.Tool
+	Resources         []*mcp.Resource
+	ResourceTemplates []*mcp.ResourceTemplate
+	Prompts           []*mcp.Prompt
+}
+
+// SummarizeCapabilities extracts a compact boolean summary of the MCP
+// capabilities advertised by an upstream server during handshake.
+func SummarizeCapabilities(caps *mcp.ServerCapabilities) ServerCapabilitiesSummary {
+	if caps == nil {
+		return ServerCapabilitiesSummary{}
+	}
+	summary := ServerCapabilitiesSummary{
+		Tools:              caps.Tools != nil,
+		Resources:          caps.Resources != nil,
+		ResourcesSubscribe: caps.Resources != nil && caps.Resources.Subscribe,
+		Prompts:            caps.Prompts != nil,
+		Completions:        caps.Completions != nil,
+	}
+	//nolint:staticcheck // SA1019: summarize upstream Logging capability during SEP-2577 deprecation window
+	summary.Logging = caps.Logging != nil
+	return summary
+}
+
 // BuildServerEntry constructs a deterministic ServerEntry with sorted ToolEntries
 // and canonical definition hashes.
 func BuildServerEntry(name string, srv config.ServerConfig, tools []*mcp.Tool, syncedAt time.Time) ServerEntry {
+	if !syncedAt.IsZero() {
+		syncedAt = syncedAt.UTC()
+	}
+	return ServerEntry{
+		Name:             name,
+		StaticConfigHash: StaticConfigHash(srv),
+		SyncedAt:         syncedAt,
+		Tools:            buildToolEntries("catalog.BuildServerEntry", name, tools),
+	}
+}
+
+// BuildServerEntryFromSnapshot constructs a deterministic ServerEntry from an
+// introspected ServerSnapshot, setting CapabilitiesKnown to true and cloning
+// and deterministically sorting tools, resources, resource templates, and prompts.
+func BuildServerEntryFromSnapshot(
+	name string,
+	srv config.ServerConfig,
+	snap ServerSnapshot,
+	syncedAt time.Time,
+) ServerEntry {
+	if !syncedAt.IsZero() {
+		syncedAt = syncedAt.UTC()
+	}
+	return ServerEntry{
+		Name:              name,
+		StaticConfigHash:  StaticConfigHash(srv),
+		SyncedAt:          syncedAt,
+		Capabilities:      snap.Capabilities,
+		CapabilitiesKnown: true,
+		Tools:             buildToolEntries("catalog.BuildServerEntryFromSnapshot", name, snap.Tools),
+		Resources:         buildResources(snap.Resources),
+		ResourceTemplates: buildResourceTemplates(snap.ResourceTemplates),
+		Prompts:           buildPrompts(snap.Prompts),
+	}
+}
+
+func buildToolEntries(fn, name string, tools []*mcp.Tool) []ToolEntry {
 	entries := make([]ToolEntry, 0, len(tools))
 	for _, t := range tools {
 		if t == nil {
@@ -431,7 +496,7 @@ func BuildServerEntry(name string, srv config.ServerConfig, tools []*mcp.Tool, s
 		defHash, err := DefinitionHash(t)
 		if err != nil {
 			slog.Warn("skipping tool with unhashable definition",
-				"func", "catalog.BuildServerEntry",
+				"func", fn,
 				"server", name,
 				"tool", t.Name,
 				"err", err,
@@ -447,15 +512,31 @@ func BuildServerEntry(name string, srv config.ServerConfig, tools []*mcp.Tool, s
 	slices.SortFunc(entries, func(a, b ToolEntry) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-	if !syncedAt.IsZero() {
-		syncedAt = syncedAt.UTC()
+	return entries
+}
+
+func buildResources(resources []*mcp.Resource) []*mcp.Resource {
+	cloned := normalizeResourcesForSave(cloneResources(resources))
+	if len(cloned) == 0 {
+		return nil
 	}
-	return ServerEntry{
-		Name:             name,
-		StaticConfigHash: StaticConfigHash(srv),
-		SyncedAt:         syncedAt,
-		Tools:            entries,
+	return cloned
+}
+
+func buildResourceTemplates(templates []*mcp.ResourceTemplate) []*mcp.ResourceTemplate {
+	cloned := normalizeResourceTemplatesForSave(cloneResourceTemplates(templates))
+	if len(cloned) == 0 {
+		return nil
 	}
+	return cloned
+}
+
+func buildPrompts(prompts []*mcp.Prompt) []*mcp.Prompt {
+	cloned := normalizePromptsForSave(clonePrompts(prompts))
+	if len(cloned) == 0 {
+		return nil
+	}
+	return cloned
 }
 
 // CompareDrift compares a previous ServerEntry against a newly synced ServerEntry,

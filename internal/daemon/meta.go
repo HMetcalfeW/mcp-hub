@@ -74,21 +74,20 @@ func (d *Daemon) buildMetaMCPServer(
 	view := d.resolveEffectiveView(params.cwd)
 	cat := d.catalogForView(view)
 	manifest := catalog.FormatManifestWithUntrusted(cat, view.cfg, view.untrustedServers, params.profile)
+	sess := newMCPSessionHandle(sessionID, ModeMeta, params, nil)
 
+	// Non-nil Tools with ListChanged: false hard-suppresses tools/list_changed
+	// notifications so client LLM prompt prefixes stay cache-stable.
 	mcpServer := mcp.NewServer(
 		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
-		&mcp.ServerOptions{
-			Instructions: manifest,
-			Logger:       d.logger,
-			GetSessionID: getSessionID,
-			// Non-nil Tools with ListChanged: false hard-suppresses tools/list_changed
-			// notifications so client LLM prompt prefixes stay cache-stable.
-			Capabilities: &mcp.ServerCapabilities{
-				Tools: &mcp.ToolCapabilities{ListChanged: false},
-			},
-		},
+		d.bridgeServerOptions(sess, manifest, &mcp.ToolCapabilities{ListChanged: false}, getSessionID),
 	)
+	sess.mcpServer = mcpServer
+	d.subHub.registerSessionHandle(sess)
 
+	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
+	// daemon shutdown cancels callCtx outermost (go-sdk wraps right-to-left).
+	d.attachProtocolBridge(mcpServer, sess)
 	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 	d.registerMetaTools(mcpServer, sessionID, params, manifest)
 	return mcpServer
@@ -595,7 +594,7 @@ func (d *Daemon) refreshAndResolveCatalogTool(
 		return nil, mapUpstreamCallError(srvName, srvCfg, "failed to refresh tools for server", refErr)
 	}
 
-	refreshedEntry := d.updateServerCatalogTools(view, srvName, srvCfg, tools)
+	refreshedEntry := d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, tools)
 	te, found := findCatalogTool(refreshedEntry.Tools, toolName)
 	if !found {
 		return nil, &toolCallError{
@@ -760,7 +759,7 @@ func (d *Daemon) acquireAndCheckRugPull(
 	liveTools := u.Tools()
 	liveTool := findLiveTool(liveTools, rt.toolName)
 	if liveTool == nil {
-		d.updateServerCatalogTools(view, rt.srvName, rt.srvCfg, liveTools)
+		d.updateServerCatalogSnapshot(view, rt.srvName, rt.srvCfg, u, liveTools)
 		return nil, "", nil, &toolCallError{
 			status: http.StatusNotFound,
 			msg:    fmt.Sprintf("tool %q is no longer advertised by server %q", rt.toolName, rt.srvName),
@@ -798,7 +797,7 @@ func (d *Daemon) handleLiveToolDrift(
 		"old_hash", cachedHash,
 		"new_hash", liveHash,
 	)
-	d.updateServerCatalogTools(view, rt.srvName, rt.srvCfg, liveTools)
+	d.updateServerCatalogSnapshot(view, rt.srvName, rt.srvCfg, u, liveTools)
 
 	liveTier, _, _, liveStale, err := catalog.ClassifyTool(liveTool, view.cfg.Policy.EffectiveStrictDestructive(rt.srvName), rt.srvCfg.ReadOnlyOverrides)
 	if err != nil {
@@ -892,6 +891,7 @@ func (d *Daemon) invokeUpstreamAndGuard(
 	}
 
 	d.clearServerError(poolServerKey(view, rt.srvName))
+	res = rewriteToolResultResourceURIs(rt.srvName, res)
 
 	guarded, resultID = guard.GuardResult(res, guard.OutputOptions{
 		Mode:           ModeMeta,
@@ -930,7 +930,7 @@ func (d *Daemon) handleInvalidParamsRefresh(
 		))
 	}
 
-	d.updateServerCatalogTools(view, srvName, srvCfg, tools)
+	d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, tools)
 	liveTool := findLiveTool(tools, toolName)
 	if liveTool == nil {
 		return toolErrorResult(fmt.Sprintf(
@@ -1009,6 +1009,15 @@ func (d *Daemon) acquireUpstream(
 	}
 
 	d.clearServerError(poolKey)
+	ownerSessionID := ""
+	if u.Scope() == pool.ScopeSession {
+		ownerSessionID = sessionID
+	}
+	repoPath := ""
+	if isRepo {
+		repoPath = view.repoPath
+	}
+	d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u)
 	return u, nil
 }
 
@@ -1065,6 +1074,8 @@ func (d *Daemon) discardUntrustedUpstream(
 		}
 	}
 
+	d.subHub.detachPoolKey(poolKey)
+
 	teardownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
@@ -1087,6 +1098,7 @@ func (d *Daemon) discardUntrustedUpstream(
 
 	untracked := d.untrackRepoServerIfSpec(poolKey, spec)
 	if !cur.repoTrusted {
+		d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(view.repoPath))
 		d.evictOAuthHandlers(poolKey, "")
 		d.clearServerError(poolKey)
 		d.deleteRepoCatalog(view.repoPath)
