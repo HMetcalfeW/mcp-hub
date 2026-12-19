@@ -421,3 +421,7 @@ make smoke    # Run real-binary CLI smoke regression suite against bin/hub
 make test-sdk # Run TypeScript and Python SDK tests against bin/hub
 make clean    # Remove bin/ and coverage.out
 ```
+
+## License
+
+mcp-hub, including the TypeScript and Python SDKs, is licensed under the [Apache License 2.0](LICENSE).
