@@ -354,38 +354,76 @@ func writeSyncReport(w io.Writer, report *catalog.SyncReport) error {
 	return writeSyncCandidates(w, report.Servers)
 }
 
-func writeSyncTable(w io.Writer, servers []catalog.ServerSyncReport) error {
-	hasErrors := false
+type syncTableColumns struct {
+	resources bool
+	templates bool
+	prompts   bool
+	errors    bool
+}
+
+func detectSyncTableColumns(servers []catalog.ServerSyncReport) syncTableColumns {
+	var cols syncTableColumns
 	for _, srv := range servers {
+		if srv.ResourceCount > 0 {
+			cols.resources = true
+		}
+		if srv.ResourceTemplateCount > 0 {
+			cols.templates = true
+		}
+		if srv.PromptCount > 0 {
+			cols.prompts = true
+		}
 		if srv.Error != "" {
-			hasErrors = true
-			break
+			cols.errors = true
 		}
 	}
+	return cols
+}
 
+func writeSyncTable(w io.Writer, servers []catalog.ServerSyncReport) error {
+	cols := detectSyncTableColumns(servers)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if hasErrors {
-		if _, err := fmt.Fprintln(tw, "SERVER\tSTATUS\tTOOLS\tREAD/WRITE/DESTRUCTIVE\tCHANGES\tERROR"); err != nil {
-			return err
-		}
-	} else {
-		if _, err := fmt.Fprintln(tw, "SERVER\tSTATUS\tTOOLS\tREAD/WRITE/DESTRUCTIVE\tCHANGES"); err != nil {
-			return err
-		}
+
+	headers := []string{"SERVER", "STATUS", "TOOLS", "READ/WRITE/DESTRUCTIVE"}
+	if cols.resources {
+		headers = append(headers, "RESOURCES")
+	}
+	if cols.templates {
+		headers = append(headers, "TEMPLATES")
+	}
+	if cols.prompts {
+		headers = append(headers, "PROMPTS")
+	}
+	headers = append(headers, "CHANGES")
+	if cols.errors {
+		headers = append(headers, "ERROR")
+	}
+	if _, err := fmt.Fprintln(tw, strings.Join(headers, "\t")); err != nil {
+		return err
 	}
 
+	row := make([]string, 0, len(headers))
 	for _, srv := range servers {
-		tiers := formatTierCounts(srv.Tiers)
-		changes := formatSyncChanges(srv)
-		var err error
-		if hasErrors {
-			_, err = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n",
-				srv.Server, srv.Status, srv.ToolCount, tiers, changes, sanitizeTableError(srv.Error))
-		} else {
-			_, err = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n",
-				srv.Server, srv.Status, srv.ToolCount, tiers, changes)
+		row = append(row[:0],
+			srv.Server,
+			srv.Status,
+			strconv.Itoa(srv.ToolCount),
+			formatTierCounts(srv.Tiers),
+		)
+		if cols.resources {
+			row = append(row, strconv.Itoa(srv.ResourceCount))
 		}
-		if err != nil {
+		if cols.templates {
+			row = append(row, strconv.Itoa(srv.ResourceTemplateCount))
+		}
+		if cols.prompts {
+			row = append(row, strconv.Itoa(srv.PromptCount))
+		}
+		row = append(row, formatSyncChanges(srv))
+		if cols.errors {
+			row = append(row, sanitizeTableError(srv.Error))
+		}
+		if _, err := fmt.Fprintln(tw, strings.Join(row, "\t")); err != nil {
 			return err
 		}
 	}

@@ -65,6 +65,7 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 
 	evictions := changedSharedServers(oldCfg, newCfg)
 	d.evictSharedServers(evictions)
+	d.subHub.reconcileConfigReload(oldCfg, newCfg)
 	d.evictChangedGlobalOAuthHandlers(oldCfg, newCfg)
 	repoEvicted := d.reconcileReposOnReload(newCfg)
 	oauthEvicted := d.reconcileOAuthOnReload(newCfg)
@@ -164,6 +165,7 @@ func (d *Daemon) evictSharedServers(evictions []sharedEviction) {
 	defer cancel()
 
 	for _, ev := range evictions {
+		d.subHub.detachPoolKey(ev.name)
 		if err := d.pool.EvictSharedIfSpec(evictCtx, ev.name, ev.oldSpec); err != nil {
 			d.logger.Warn("failed to evict changed shared upstream during reload",
 				"func", "daemon.evictSharedServers",
@@ -207,6 +209,7 @@ func (d *Daemon) reconcileReposOnReload(newCfg *config.Config) []string {
 func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records []trackedRepoServer) []string {
 	var evicted []string
 	for _, rec := range records {
+		d.subHub.detachPoolKey(rec.poolKey)
 		if rec.spec.Scope == config.ScopeShared {
 			if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
 				d.logger.Warn("failed to evict untrusted or removed shared repo upstream",
@@ -222,6 +225,7 @@ func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records 
 		d.untrackRepoServer(rec.poolKey)
 		d.clearServerError(rec.poolKey)
 	}
+	d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(repoPath))
 	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, ""))
 	d.evictOAuthHandlersByPrefix(repoPoolKeyPrefix(repoPath))
 	d.deleteRepoCatalog(repoPath)
@@ -265,12 +269,17 @@ func (d *Daemon) reconcileTrackedRepoRecord(
 	newSpec := serverConfigToSpec(rec.poolKey, newSrv)
 	if rec.spec.Equal(newSpec) {
 		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
+		d.subHub.updateLiveUpstreamConfig(rec.poolKey, newSrv)
+		if !slices.Equal(rec.srvCfg.Profiles, newSrv.Profiles) {
+			d.subHub.dropIneligibleProfileSubscriptions(rec.poolKey, newSrv)
+		}
 		return ""
 	}
 	return d.evictModifiedRepoRecord(ctx, repoPath, rec, newSrv)
 }
 
 func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+	d.subHub.detachPoolKey(rec.poolKey)
 	var evictedKey string
 	if rec.spec.Scope == config.ScopeShared {
 		if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
@@ -296,6 +305,7 @@ func (d *Daemon) evictModifiedRepoRecord(
 	rec trackedRepoServer,
 	newSrv config.ServerConfig,
 ) string {
+	d.subHub.detachPoolKey(rec.poolKey)
 	var evictedKey string
 	if rec.spec.Scope == config.ScopeShared {
 		if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
@@ -412,6 +422,7 @@ func (d *Daemon) reconcileRepoOAuthOnReload(
 }
 
 func (d *Daemon) evictLoggedOutOAuth(ctx context.Context, poolKey string, runningShared map[string]struct{}) string {
+	d.subHub.detachPoolKey(poolKey)
 	if err := d.pool.EvictShared(ctx, poolKey); err != nil {
 		d.logger.Warn("failed to evict logged-out shared OAuth upstream",
 			"func", "daemon.reconcileOAuthOnReload",

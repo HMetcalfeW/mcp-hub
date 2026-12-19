@@ -384,7 +384,7 @@ func (d *Daemon) streamableServerForRequest(req *http.Request) *mcp.Server {
 			return nil
 		}
 		var toolCount int
-		mcpServer, toolCount = d.buildPassthroughMCPServer(upstreams, getSessionID)
+		mcpServer, toolCount = d.buildPassthroughMCPServerForSession(sessionID, params, upstreams, getSessionID)
 		d.logger.Info("starting loopback HTTP passthrough MCP session",
 			"func", "daemon.streamableServerForRequest",
 			"session_id", sessionID,
@@ -415,9 +415,7 @@ func (d *Daemon) buildProbeMCPServer(sessionID string) *mcp.Server {
 		&mcp.ServerOptions{
 			Logger:       d.logger,
 			GetSessionID: func() string { return sessionID },
-			Capabilities: &mcp.ServerCapabilities{
-				Tools: &mcp.ToolCapabilities{},
-			},
+			Capabilities: bridgeServerCapabilities(&mcp.ToolCapabilities{}),
 		},
 	)
 }

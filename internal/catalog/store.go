@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
 )
 
@@ -86,7 +88,43 @@ func normalizeForSave(cat *Catalog) *Catalog {
 		slices.SortFunc(entry.Tools, func(a, b ToolEntry) int {
 			return cmp.Compare(a.Name, b.Name)
 		})
+		entry.Resources = normalizeResourcesForSave(entry.Resources)
+		entry.ResourceTemplates = normalizeResourceTemplatesForSave(entry.ResourceTemplates)
+		entry.Prompts = normalizePromptsForSave(entry.Prompts)
 		snapshot.Servers[name] = entry
 	}
 	return snapshot
+}
+
+func normalizeResourcesForSave(resources []*mcp.Resource) []*mcp.Resource {
+	if len(resources) == 0 {
+		return resources
+	}
+	filtered := slices.DeleteFunc(resources, func(r *mcp.Resource) bool { return r == nil })
+	slices.SortFunc(filtered, func(a, b *mcp.Resource) int {
+		return cmp.Or(cmp.Compare(a.URI, b.URI), cmp.Compare(a.Name, b.Name))
+	})
+	return filtered
+}
+
+func normalizeResourceTemplatesForSave(templates []*mcp.ResourceTemplate) []*mcp.ResourceTemplate {
+	if len(templates) == 0 {
+		return templates
+	}
+	filtered := slices.DeleteFunc(templates, func(rt *mcp.ResourceTemplate) bool { return rt == nil })
+	slices.SortFunc(filtered, func(a, b *mcp.ResourceTemplate) int {
+		return cmp.Or(cmp.Compare(a.URITemplate, b.URITemplate), cmp.Compare(a.Name, b.Name))
+	})
+	return filtered
+}
+
+func normalizePromptsForSave(prompts []*mcp.Prompt) []*mcp.Prompt {
+	if len(prompts) == 0 {
+		return prompts
+	}
+	filtered := slices.DeleteFunc(prompts, func(p *mcp.Prompt) bool { return p == nil })
+	slices.SortFunc(filtered, func(a, b *mcp.Prompt) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return filtered
 }

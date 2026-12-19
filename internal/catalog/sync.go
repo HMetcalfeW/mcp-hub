@@ -12,8 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
@@ -51,12 +49,12 @@ func SyncServer(
 		return failedSyncResult(name, norm, now, errMsg)
 	}
 
-	tools, err := introspectServerTools(ctx, name, norm, cwd, poolOpts, logger)
+	snap, err := introspectServerSnapshot(ctx, name, norm, cwd, poolOpts, logger)
 	if err != nil {
 		return handleSyncAcquireError(logger, name, norm, now, err)
 	}
 
-	entry := BuildServerEntry(name, norm, tools, now)
+	entry := BuildServerEntryFromSnapshot(name, norm, snap, now)
 	tiers, candidates := summarizeEntryTools(name, entry, policy.EffectiveStrictDestructive(name), norm.ReadOnlyOverrides)
 	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
 
@@ -64,33 +62,42 @@ func SyncServer(
 		"func", "catalog.SyncServer",
 		"server", name,
 		"tools", len(entry.Tools),
+		"resources", len(entry.Resources),
+		"resource_templates", len(entry.ResourceTemplates),
+		"prompts", len(entry.Prompts),
 		"added", added,
 		"removed", removed,
 		"drift", len(drift),
 	)
 
 	report := ServerSyncReport{
-		Server:             name,
-		Status:             SyncStatusOK,
-		ToolCount:          len(entry.Tools),
-		Tiers:              tiers,
-		Added:              added,
-		Removed:            removed,
-		Drift:              drift,
-		CandidateOverrides: candidates,
+		Server:                name,
+		Status:                SyncStatusOK,
+		ToolCount:             len(entry.Tools),
+		ResourceCount:         len(entry.Resources),
+		ResourceTemplateCount: len(entry.ResourceTemplates),
+		PromptCount:           len(entry.Prompts),
+		Tiers:                 tiers,
+		Added:                 added,
+		Removed:               removed,
+		Drift:                 drift,
+		CandidateOverrides:    candidates,
 	}
 	return entry, report
 }
 
-func introspectServerTools(
+func introspectServerSnapshot(
 	ctx context.Context,
 	name string,
 	norm config.ServerConfig,
 	cwd string,
 	poolOpts pool.Options,
 	logger *slog.Logger,
-) ([]*mcp.Tool, error) {
+) (ServerSnapshot, error) {
 	spec := serverToUpstreamSpec(name, norm)
+	// Keep Events nil during cold sync so go-sdk never opens background
+	// subscriptions/listen streams on protocol version 2026-07-28.
+	poolOpts.Events = nil
 	syncPool := pool.New(poolOpts)
 	defer func() {
 		// Use a fresh context so upstream process groups are still reaped when ctx cancels.
@@ -98,7 +105,7 @@ func introspectServerTools(
 		defer cancel()
 		if closeErr := syncPool.Close(teardownCtx); closeErr != nil {
 			logger.Warn("failed to close cold sync pool",
-				"func", "catalog.introspectServerTools",
+				"func", "catalog.introspectServerSnapshot",
 				"server", name,
 				"err", closeErr,
 			)
@@ -112,9 +119,15 @@ func introspectServerTools(
 
 	upstream, err := syncPool.Acquire(ctx, sessionID, cwd, spec)
 	if err != nil {
-		return nil, err
+		return ServerSnapshot{}, err
 	}
-	return upstream.Tools(), nil
+	return ServerSnapshot{
+		Capabilities:      SummarizeCapabilities(upstream.ServerCapabilities()),
+		Tools:             upstream.Tools(),
+		Resources:         upstream.Resources(),
+		ResourceTemplates: upstream.ResourceTemplates(),
+		Prompts:           upstream.Prompts(),
+	}, nil
 }
 
 func handleSyncAcquireError(

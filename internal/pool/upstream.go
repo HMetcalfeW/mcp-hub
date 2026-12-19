@@ -19,7 +19,8 @@ import (
 )
 
 // Upstream wraps a live stdio or HTTP/SSE MCP client session, its optional process group,
-// cached tool definitions, progress router, and a bounded concurrency semaphore for CallTool.
+// cached tool definitions, progress router, and a bounded concurrency semaphore (sem)
+// gating and tracking (inflight) in-flight MCP requests (CallTool, ReadResource, GetPrompt, and Complete).
 type Upstream struct {
 	spec              UpstreamSpec
 	session           *mcp.ClientSession
@@ -32,12 +33,22 @@ type Upstream struct {
 	httpCloseIdleOnce sync.Once
 	httpCloseIdle     func()
 	progress          *progressTracker
+	events            *eventDispatcher
+	subs              *resourceSubTracker
+	capabilities      *mcp.ServerCapabilities
 
 	sem      chan struct{}
 	inflight atomic.Int64
 
 	toolsMu sync.RWMutex
 	tools   []*mcp.Tool
+
+	resourcesMu       sync.RWMutex
+	resources         []*mcp.Resource
+	resourceTemplates []*mcp.ResourceTemplate
+
+	promptsMu sync.RWMutex
+	prompts   []*mcp.Prompt
 
 	lastErrMu sync.RWMutex
 	lastErr   string
@@ -64,32 +75,59 @@ func connectUpstream(
 	cwd string,
 	opts resolvedOptions,
 ) (*Upstream, error) {
+	return connectUpstreamWithSession(ctx, spec, "", cwd, opts)
+}
+
+func connectUpstreamWithSession(
+	ctx context.Context,
+	spec UpstreamSpec,
+	sessionID, cwd string,
+	opts resolvedOptions,
+) (*Upstream, error) {
 	spec = spec.Normalized()
+	subTracker := newResourceSubTracker()
+	opts.subTracker = subTracker
+
+	var (
+		u   *Upstream
+		err error
+	)
 	if spec.Transport == TransportHTTP {
-		return connectHTTP(ctx, spec, opts)
+		u, err = connectHTTP(ctx, spec, sessionID, opts)
+	} else {
+		u, err = connectStdio(ctx, spec, sessionID, cwd, opts)
 	}
-	return connectStdio(ctx, spec, cwd, opts)
+	if err != nil {
+		subTracker.failAll(ErrUpstreamClosed)
+		return nil, err
+	}
+	u.subs = subTracker
+	subTracker.attachUpstream(u)
+	return u, nil
 }
 
 func connectStdio(
 	ctx context.Context,
 	spec UpstreamSpec,
-	cwd string,
+	sessionID, cwd string,
 	opts resolvedOptions,
 ) (*Upstream, error) {
 	tracker := newProgressTracker(spec.Name, opts.logger)
-	session, pgid, stderrCol, err := connectWithFallback(ctx, spec, cwd, opts, tracker)
+	events := newEventDispatcher(spec.Name, sessionID, opts.events, opts.logger)
+	session, pgid, stderrCol, err := connectWithFallback(ctx, spec, cwd, opts, tracker, events)
 	if err != nil {
+		events.close()
 		return nil, err
 	}
 
-	tools, err := listTools(ctx, session, opts.listToolsTimeout)
+	snap, stage, err := introspectUpstream(ctx, session, spec.Name, opts.listToolsTimeout, opts.logger)
 	if err != nil {
 		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger, func() {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 		})
+		events.close()
 		stderrCol.Flush()
-		return nil, wrapWithStderr("list tools for upstream "+spec.Name, err, stderrCol)
+		return nil, wrapWithStderr(stage+" for upstream "+spec.Name, err, stderrCol)
 	}
 
 	u := &Upstream{
@@ -101,8 +139,13 @@ func connectStdio(
 		logger:            opts.logger,
 		stderr:            stderrCol,
 		progress:          tracker,
+		events:            events,
+		capabilities:      snap.capabilities,
 		sem:               make(chan struct{}, spec.MaxInflight),
-		tools:             tools,
+		tools:             snap.tools,
+		resources:         snap.resources,
+		resourceTemplates: snap.resourceTemplates,
+		prompts:           snap.prompts,
 		done:              make(chan struct{}),
 	}
 	u.healthy.Store(true)
@@ -115,11 +158,12 @@ func connectWithFallback(
 	cwd string,
 	opts resolvedOptions,
 	tracker *progressTracker,
+	events *eventDispatcher,
 ) (*mcp.ClientSession, int, *stderrCollector, error) {
 	connectCtx, cancel := context.WithTimeout(ctx, opts.connectTimeout)
 	defer cancel()
 
-	session, pgid, stderrCol, started, err := connectOnce(connectCtx, spec, cwd, opts, tracker, nil)
+	session, pgid, stderrCol, started, err := connectOnce(connectCtx, spec, cwd, opts, tracker, events, nil)
 	if err == nil {
 		return session, pgid, stderrCol, nil
 	}
@@ -140,7 +184,7 @@ func connectWithFallback(
 		"error", err,
 	)
 	legacyOpts := &mcp.ClientSessionOptions{ProtocolVersion: LegacyProtocolVersion}
-	session, pgid, stderrCol, started, err = connectOnce(connectCtx, spec, cwd, opts, tracker, legacyOpts)
+	session, pgid, stderrCol, started, err = connectOnce(connectCtx, spec, cwd, opts, tracker, events, legacyOpts)
 	if err != nil {
 		if started {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
@@ -157,6 +201,7 @@ func connectOnce(
 	cwd string,
 	opts resolvedOptions,
 	tracker *progressTracker,
+	events *eventDispatcher,
 	sessionOpts *mcp.ClientSessionOptions,
 ) (session *mcp.ClientSession, pgid int, stderrCol *stderrCollector, started bool, err error) {
 	var extra io.Writer
@@ -166,7 +211,7 @@ func connectOnce(
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
-	client := newMCPClient(opts, tracker)
+	client := newMCPClient(opts, tracker, events)
 	transport := &mcp.CommandTransport{
 		Command:           cmd,
 		TerminateDuration: opts.terminateDuration,
@@ -183,7 +228,7 @@ func connectOnce(
 	return session, pgid, stderrCol, started, nil
 }
 
-func newMCPClient(opts resolvedOptions, tracker *progressTracker) *mcp.Client {
+func newMCPClient(opts resolvedOptions, tracker *progressTracker, events *eventDispatcher) *mcp.Client {
 	clientOpts := &mcp.ClientOptions{
 		Logger: opts.logger,
 		// Explicitly pass empty capabilities so go-sdk does not advertise roots by default.
@@ -192,7 +237,12 @@ func newMCPClient(opts resolvedOptions, tracker *progressTracker) *mcp.Client {
 	if tracker != nil {
 		clientOpts.ProgressNotificationHandler = tracker.handleNotification
 	}
-	return mcp.NewClient(opts.clientInfo, clientOpts)
+	events.configureClientOptions(clientOpts)
+	client := mcp.NewClient(opts.clientInfo, clientOpts)
+	if opts.subTracker != nil {
+		opts.subTracker.installMiddleware(client)
+	}
+	return client
 }
 
 func listTools(ctx context.Context, session *mcp.ClientSession, timeout time.Duration) ([]*mcp.Tool, error) {
@@ -246,6 +296,9 @@ func (u *Upstream) monitor() {
 
 	err := u.session.Wait()
 	u.healthy.Store(false)
+	if u.subs != nil {
+		u.subs.failAll(ErrUpstreamClosed)
+	}
 	u.closeDone()
 
 	if !u.closed.Load() {
@@ -275,6 +328,7 @@ func (u *Upstream) monitor() {
 	if !u.closed.Load() {
 		u.killProcessGroupOnce()
 		u.closeHTTPIdleOnce()
+		u.events.close()
 		if u.stderr != nil {
 			u.stderr.Flush()
 		}
@@ -370,29 +424,11 @@ func (u *Upstream) CallToolWithProgress(
 	rawArgs json.RawMessage,
 	sink ProgressSink,
 ) (*mcp.CallToolResult, error) {
-	if !u.Healthy() {
-		return nil, ErrUpstreamClosed
-	}
-	if err := ctx.Err(); err != nil {
+	release, err := u.acquireSlot(ctx)
+	if err != nil {
 		return nil, err
 	}
-
-	select {
-	case u.sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-u.done:
-		return nil, ErrUpstreamClosed
-	}
-	u.inflight.Add(1)
-	defer func() {
-		u.inflight.Add(-1)
-		<-u.sem
-	}()
-
-	if !u.Healthy() {
-		return nil, ErrUpstreamClosed
-	}
+	defer release()
 
 	params := &mcp.CallToolParams{
 		Name:      toolName,
@@ -416,8 +452,9 @@ func (u *Upstream) classifyCallError(ctx context.Context, err error) error {
 		return err
 	}
 	if errors.Is(err, mcp.ErrSessionMissing) || (u.httpObserver != nil && u.httpObserver.SessionReset()) {
-		u.markSessionReset()
-		return fmt.Errorf("%w: %w", ErrSessionReset, err)
+		wrapped := fmt.Errorf("%w: %w", ErrSessionReset, err)
+		u.markSessionReset(wrapped)
+		return wrapped
 	}
 	if errors.Is(err, auth.ErrAuthRequired) {
 		u.setLastError(err.Error())
@@ -425,14 +462,20 @@ func (u *Upstream) classifyCallError(ctx context.Context, err error) error {
 	}
 	if errors.Is(err, mcp.ErrConnectionClosed) {
 		u.healthy.Store(false)
+		if u.subs != nil {
+			u.subs.failAll(err)
+		}
 		u.closeDone()
 	}
 	return err
 }
 
-func (u *Upstream) markSessionReset() {
+func (u *Upstream) markSessionReset(err error) {
 	u.healthy.Store(false)
 	u.setLastError(ErrSessionReset.Error())
+	if u.subs != nil {
+		u.subs.failAll(err)
+	}
 	u.closeDone()
 	if u.session != nil {
 		_ = u.session.Close()
@@ -444,7 +487,8 @@ func (u *Upstream) SpecEqual(spec UpstreamSpec) bool {
 	return u.spec.Equal(spec)
 }
 
-// Inflight returns the number of currently executing CallTool requests.
+// Inflight returns the number of currently executing MCP requests
+// (CallTool, ReadResource, GetPrompt, and Complete).
 func (u *Upstream) Inflight() int {
 	return int(u.inflight.Load())
 }
@@ -460,12 +504,16 @@ func (u *Upstream) Close() error {
 	u.closeOnce.Do(func() {
 		u.closed.Store(true)
 		u.healthy.Store(false)
+		if u.subs != nil {
+			u.subs.failAll(ErrUpstreamClosed)
+		}
 		u.closeDone()
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.logger, u.killProcessGroupOnce)
 		if u.monDone != nil {
 			<-u.monDone
 		}
+		u.events.close()
 		u.closeHTTPIdleOnce()
 		if u.stderr != nil {
 			u.stderr.Flush()
