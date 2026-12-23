@@ -847,6 +847,8 @@ func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.Se
 			Code:    jsonrpc.CodeInvalidRequest,
 			Message: formatAuthRequiredMessage(srvName, srvCfg, err),
 		}
+	case errors.Is(err, auth.ErrForbidden):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: redactServerError(err, srvCfg.URL)}
 	case errors.Is(err, errRepoUntrusted):
 		return invalidParamsError(err.Error())
 	case errors.Is(err, pool.ErrSessionReset):

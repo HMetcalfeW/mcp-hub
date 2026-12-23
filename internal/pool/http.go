@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
 
@@ -33,6 +34,8 @@ type httpStatusObserver struct {
 	connected    atomic.Bool
 	sessionReset atomic.Bool
 	tooLarge     atomic.Bool
+
+	streamLost atomic.Bool
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
@@ -132,6 +135,19 @@ func (o *httpStatusObserver) authHint() string {
 	}
 }
 
+// errWriteRejected matches jsonrpc2.ErrRejected, which go-sdk does not export:
+// wire errors compare by code. A write failing with it leaves the connection up.
+var errWriteRejected = &jsonrpc.Error{Code: -32005, Message: "rejected by transport"}
+
+// keepSession stops a refused request from ending the connection. go-sdk's
+// legacy SSE transport does that for any other write error.
+func (o *httpStatusObserver) keepSession(err error) error {
+	if o.isConnecting() || !errors.Is(err, auth.ErrForbidden) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, errWriteRejected)
+}
+
 // rehint replaces the hint of an authentication error made elsewhere. It has to
 // run before anything wraps err, which would fix the old text into the message.
 func (o *httpStatusObserver) rehint(err error) error {
@@ -160,7 +176,7 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
-		err = rt.observer.rehint(err)
+		err = rt.observer.keepSession(rt.observer.rehint(err))
 		if rt.observer.isConnecting() {
 			rt.observer.resetStreamableUnsupported()
 		}
@@ -175,7 +191,7 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			authErr := rt.observer.classifyAuthStatus(resp)
 			netutil.DrainAndClose(resp.Body, 0)
 			rt.observer.recordAuthError(authErr)
-			return nil, authErr
+			return nil, rt.observer.keepSession(authErr)
 		}
 		return resp, nil
 	}
@@ -226,6 +242,14 @@ func (h *observingOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSo
 }
 
 func (h *observingOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
+	// Once connected, a plain 403 refuses the request and says nothing about
+	// the token, so the handler is not asked about it.
+	if !h.observer.isConnecting() && resp != nil &&
+		resp.StatusCode == http.StatusForbidden && !auth.IsInsufficientScope(resp.Header) {
+		err := h.observer.classifyAuthStatus(resp)
+		netutil.DrainAndClose(resp.Body, 0)
+		return err
+	}
 	err := h.observer.rehint(h.inner.Authorize(ctx, req, resp))
 	if err != nil && isAuthError(err) {
 		h.observer.recordAuthError(err)
@@ -415,7 +439,7 @@ func connectStreamableHTTP(
 	}
 
 	obsRT := &observingRoundTripper{
-		base:          innerRT,
+		base:          &standaloneStreamGuard{base: innerRT, observer: observer, logger: opts.logger},
 		observer:      observer,
 		delegateOAuth: delegateOAuth,
 	}
@@ -429,7 +453,8 @@ func connectStreamableHTTP(
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, observer, false)
-	session, err := client.Connect(probeCtx, tracker.tap(transport), nil)
+	client.AddSendingMiddleware(markRequests)
+	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
 	if err != nil {
 		err = quoteOrigin(observer.markTooLarge(err))
 		if baseCloseIdle != nil {
@@ -472,10 +497,14 @@ func connectLegacySSE(
 			Base:      baseRT,
 		})
 	case AuthOAuth:
+		var handler mcpauth.OAuthHandler
+		if rawOAuth != nil {
+			handler = &observingOAuthHandler{inner: rawOAuth, observer: sseObserver}
+		}
 		innerRT = auth.NewOAuthRoundTripper(auth.OAuthRoundTripperOptions{
 			Server:   spec.Name,
 			Endpoint: spec.URL,
-			Handler:  rawOAuth,
+			Handler:  handler,
 			Base:     baseRT,
 		})
 	}
