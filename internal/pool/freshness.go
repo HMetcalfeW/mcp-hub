@@ -71,8 +71,8 @@ func (u *Upstream) unheard() bool {
 
 // mayBeOld applies to a list read at last. A loss of the event stream counts as
 // one change; while it lasts the list ages in unheardFresh. Without Fresh only
-// changes and losses count. A clock that shows no time or negative time passed
-// cannot be trusted.
+// changes and losses count. A clock that shows negative time passed cannot be
+// trusted; none passed is a coarse clock.
 func (u *Upstream) mayBeOld(last listMark, now time.Time) bool {
 	limit := u.fresh
 	if u.unheard() {
@@ -90,7 +90,7 @@ func (u *Upstream) mayBeOld(last listMark, now time.Time) bool {
 		return false
 	}
 	age := now.Sub(last.at)
-	return age <= 0 || age >= limit
+	return age < 0 || age >= limit
 }
 
 func (u *Upstream) clock() time.Time {

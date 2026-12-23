@@ -617,6 +617,13 @@ func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
 	}
 	assert.Equal(t, int32(1), lists.Load())
 
+	// The last read lies ahead: the clock was set back.
+	f.up.toolsMu.Lock()
+	f.up.allRead.at = time.Now().Round(0).Add(time.Hour)
+	f.up.toolsMu.Unlock()
+	assert.True(t, relist(), "a clock set back is not trusted")
+	assert.Equal(t, int32(2), lists.Load())
+
 	unheardFresh = 10 * time.Millisecond
 	time.Sleep(2 * unheardFresh)
 	assert.True(t, relist(), "and again once the time has passed")

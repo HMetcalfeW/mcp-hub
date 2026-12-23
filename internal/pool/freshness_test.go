@@ -666,13 +666,24 @@ func TestANoticeDuringAReadLeavesTheListStale(t *testing.T) {
 	})
 }
 
-// A clock that has not moved since the read cannot say how old the list is.
-func TestAListReadNoTimeAgoIsReadAgain(t *testing.T) {
+// Some clocks are coarse: two uses can fall on one tick.
+func TestUsesOnOneClockTickReadOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m := newMemServer(t, "a")
-		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		m := newMemServer(t, "a", true)
+		tick := time.Now()
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour, Now: func() time.Time { return tick }}), m)
 		toolNames(t, u)
-		assert.EqualValues(t, 2, m.lists.Load())
+		assert.EqualValues(t, 1, m.lists.Load())
+
+		m.drop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		for range 3 {
+			toolNames(t, u)
+			_, err := u.RefreshMissed(t.Context())
+			require.NoError(t, err)
+		}
+		assert.EqualValues(t, 3, m.lists.Load(), "the loss is one read for each of the two")
 	})
 }
 
