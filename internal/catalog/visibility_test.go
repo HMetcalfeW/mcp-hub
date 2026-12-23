@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,9 @@ func TestManifestShowsOnlySafeNames(t *testing.T) {
 func TestManifestCounts(t *testing.T) {
 	cat, cfg := madeUp(t, map[string][]string{"b": {"z"}, "a": {"y", "x"}})
 	assert.Equal(t, "Servers: a[2]: x, y; b[1]: z", FormatManifest(cat, cfg, ""))
+	// Whatever order the catalog holds them in.
+	slices.Reverse(cat.Servers["a"].Tools)
+	assert.Equal(t, "y", cat.Servers["a"].Tools[0].Name)
 	cfg.Daemon.Advertise = servercfg.AdvertiseNames
 	assert.Equal(t, "Servers: a[2]: x, y; b[1]: z", FormatManifest(cat, cfg, ""))
 	cfg.Daemon.Advertise = servercfg.AdvertiseCounts
