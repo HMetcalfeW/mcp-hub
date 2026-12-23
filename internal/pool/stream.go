@@ -99,9 +99,9 @@ func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
 	lost, now := u.EventStreamLost(), time.Now().Round(0)
 	opened := o.streamOpened.Load()
 	o.mu.Lock()
-	// No time or negative time passed is a clock that cannot be trusted.
+	// Negative time passed is a clock that cannot be trusted. None is a coarse one.
 	age := now.Sub(o.listedAt)
-	old := opened != o.listed.Load() || lost && (!o.listedLost || age <= 0 || age >= unheardFresh)
+	old := opened != o.listed.Load() || lost && (!o.listedLost || age < 0 || age >= unheardFresh)
 	o.mu.Unlock()
 	if !old {
 		return false, nil
