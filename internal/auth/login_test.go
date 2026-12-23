@@ -372,18 +372,33 @@ func TestLoginNegativeCases(t *testing.T) {
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		opener, waitCB := testutil.SimulateBrowser(t, mock.Server.Client())
 
-		_, err := Login(context.Background(), LoginOptions{
-			Server:          "bad-state",
-			Endpoint:        mock.Endpoint(),
-			Store:           store,
-			OpenBrowser:     opener,
-			HTTPClient:      mock.Server.Client(),
-			CallbackTimeout: 200 * time.Millisecond,
+		// The login ends once the callback has been answered, however long
+		// that takes: a short CallbackTimeout could close it first.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var (
+			cbStatus int
+			cbBody   string
+		)
+		answered := make(chan struct{})
+		_, err := Login(ctx, LoginOptions{
+			Server:   "bad-state",
+			Endpoint: mock.Endpoint(),
+			Store:    store,
+			OpenBrowser: func(openCtx context.Context, rawURL string) error {
+				openErr := opener(openCtx, rawURL)
+				go func() {
+					defer close(answered)
+					cbStatus, cbBody = waitCB()
+					cancel()
+				}()
+				return openErr
+			},
+			HTTPClient: mock.Server.Client(),
 		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "timed out")
+		require.ErrorIs(t, err, context.Canceled, "a wrong state must leave the login waiting")
 
-		cbStatus, cbBody := waitCB()
+		<-answered
 		assert.Equal(t, http.StatusBadRequest, cbStatus)
 		assert.Contains(t, cbBody, "invalid or missing OAuth state parameter")
 
