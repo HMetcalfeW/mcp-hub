@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -15,6 +16,16 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
+
+type askedHandler struct {
+	*countingOAuthHandler
+	asked atomic.Int32
+}
+
+func (h *askedHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
+	h.asked.Add(1)
+	return h.countingOAuthHandler.Authorize(ctx, req, resp)
+}
 
 // A handler may answer every Authorize with "sign in again". A plain 403 on a
 // connected server must not reach it.
@@ -63,8 +74,9 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 				}
 				inner.ServeHTTP(w, r)
 			}))
+			handler := &askedHandler{countingOAuthHandler: &countingOAuthHandler{token: "tok"}}
 			p := newTestPool(t, Options{OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
-				return &countingOAuthHandler{token: "tok"}
+				return handler
 			}})
 			u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
 				Name: "oauth-test", Transport: TransportHTTP, URL: ts.URL, Auth: cmp.Or(tc.auth, AuthOAuth),
@@ -73,6 +85,8 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 
 			_, err = u.CallTool(context.Background(), "refused", nil)
 			require.ErrorIs(t, err, tc.want)
+			// A request for more scopes is still the handler's to answer.
+			assert.Equal(t, tc.challenge != "", handler.asked.Load() > 0)
 			if tc.want == auth.ErrForbidden {
 				assert.NotErrorIs(t, err, auth.ErrAuthRequired)
 				_, err = u.CallTool(context.Background(), "ping_tool", nil)

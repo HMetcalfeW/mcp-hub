@@ -176,3 +176,13 @@ func TestRefusedToolIsAToolErrorInPassthrough(t *testing.T) {
 	assert.Contains(t, extractResultText(t, res), "403")
 	assert.False(t, mustCallTool(ctx, t, session, "picky__ping").IsError)
 }
+
+func TestEventStreamSettingReachesTheUpstream(t *testing.T) {
+	srv := config.ServerConfig{Transport: config.TransportHTTP, URL: "http://127.0.0.1:1"}
+	on := srv
+	on.EventStream = true
+
+	assert.False(t, serverConfigToSpec("s", srv).EventStream)
+	assert.True(t, serverConfigToSpec("s", on).EventStream)
+	assert.NotEqual(t, catalog.StaticConfigHash(srv), catalog.StaticConfigHash(on), "indexed capabilities differ")
+}

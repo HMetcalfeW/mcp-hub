@@ -62,3 +62,10 @@ func TestStandaloneStreamIsOptional(t *testing.T) {
 		assert.Eventually(t, func() bool { return gets.Load() > 0 }, 5*time.Second, 20*time.Millisecond)
 	})
 }
+
+func TestEventStreamIsPartOfTheSpec(t *testing.T) {
+	spec := UpstreamSpec{Name: "s", Transport: TransportHTTP, URL: "http://127.0.0.1:1"}
+	on := spec
+	on.EventStream = true
+	assert.False(t, spec.Equal(on), "a reload must reconnect")
+}
