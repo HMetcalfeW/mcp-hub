@@ -194,10 +194,8 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 	}
 
 	var conf Confirmation
-	if c.Confirm != nil {
-		if conf, err = c.Confirm(p); err != nil {
-			return Reply{}, err
-		}
+	if conf, err = c.confirm(p); err != nil {
+		return Reply{}, err
 	}
 	if conf.Reply != nil {
 		return Reply{Result: conf.Reply, Tier: p.Tier}, nil
@@ -211,6 +209,26 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 		return Reply{}, err
 	}
 	return c.send(ctx, u, a)
+}
+
+// confirm asks for the person's part. A call that needs an approval, or carries
+// one, must not repeat a key in its arguments.
+func (c *call) confirm(p Prepared) (conf Confirmation, err error) {
+	needs := p.Decision.Action == guard.ActionAsk
+	if !needs && c.Confirm != nil {
+		if conf, err = c.Confirm(p); err != nil {
+			return conf, err
+		}
+	}
+	if needs || conf.Approved {
+		if err := guard.CheckRepeatedKeys(p.Args); err != nil {
+			return Confirmation{}, refuse(BadArgs, "arguments for %q cannot be approved: %v", c.Tool.ID, err)
+		}
+	}
+	if needs && c.Confirm != nil {
+		return c.Confirm(p)
+	}
+	return conf, nil
 }
 
 // resolve asks the server for its tools once when the definition is not known.

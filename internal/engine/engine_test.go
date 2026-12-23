@@ -461,3 +461,25 @@ func TestDistrustedAnnotationsDoNotMakeAToolRead(t *testing.T) {
 	assert.Equal(t, guard.TierWrite, h.seen[1].Tier)
 	assert.Equal(t, catalog.FromDefault, h.seen[1].TierSource)
 }
+
+// With a key repeated, the person and the server may read different values.
+func TestCallThatNeedsAnApprovalRepeatsNoKey(t *testing.T) {
+	for name, a := range map[string]guard.Action{"asks": guard.ActionAsk, "carries an approval": guard.ActionAllow} {
+		h := newHost(t)
+		h.decide = action(a)
+		asked := 0
+		r := request()
+		r.Args = json.RawMessage(`{"n":{"a":1,"a":2}}`)
+		r.Confirm = func(Prepared) (Confirmation, error) { asked++; return Confirmation{Approved: true}, nil }
+		_, err := Run(t.Context(), h, r)
+		requireRefused(t, err, BadArgs)
+		assert.Zero(t, h.calls.Load(), name)
+		assert.Equal(t, a == guard.ActionAllow, asked == 1, "%s: nobody is asked about such a call", name)
+	}
+
+	h := newHost(t)
+	r := request()
+	r.Args = json.RawMessage(`{"n":{"a":1,"a":2}}`)
+	_, err := Run(t.Context(), h, r)
+	require.NoError(t, err, "a call nobody approves is sent as it came")
+}

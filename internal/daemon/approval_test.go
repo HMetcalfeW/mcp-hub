@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,34 +113,80 @@ func TestApprovalEndsWhenTheDefinitionChanges(t *testing.T) {
 // approval in its continuation, which must end with the definition too.
 func TestCarriedApprovalEndsWhenTheDefinitionChanges(t *testing.T) {
 	t.Parallel()
-	dir := shortTempDir(t)
-	cfg := config.Default()
-	cfg.Policy.DefaultDestructive = config.PolicyAsk
-	cfg.Servers["srv"] = sbMockServerConfig(config.ScopeSession)
-	sock, d := startSBTestDaemon(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
-	f := approvalFixture{sock: sock}
+	d, call := interruptible(t, config.PolicyAsk)
+	asked, err := call("", "")
+	require.NoError(t, err)
+	interrupted, err := call(asked.RequestState, "confirm")
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(interrupted.RequestState, mrtrTokenPrefix), interrupted.RequestState)
+
+	redescribe(d)
+	_, err = call(interrupted.RequestState, "elicit")
+	require.ErrorContains(t, err, "definition changed since it was confirmed")
+	_, err = call(interrupted.RequestState, "elicit")
+	require.ErrorContains(t, err, "not found", "the refused continuation is dropped, not left pending")
+}
+
+// The person approves one value; a repeated key sends the server another first.
+func TestApprovalRefusesRepeatedKeys(t *testing.T) {
+	t.Parallel()
+	f := newApprovalFixture(t)
 	sess := f.session(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	call := func(args, approval string) *mcp.CallToolResult {
+		params := &mcp.CallToolParams{
+			Name:      metaToolCallWrite,
+			Arguments: json.RawMessage(`{"id":"srv__unannotated_get","args":` + args + `}`),
+		}
+		if approval != "" {
+			params.RequestState = approval
+			params.InputResponses = mcp.InputResponseMap{
+				"confirm": &mcp.ElicitResult{Action: elicitActionAccept, Content: map[string]any{"confirm": true}},
+			}
+		}
+		res, err := sess.CallTool(ctx, params)
+		require.NoError(t, err)
+		return res
+	}
 
-	call := func(state, key string, content map[string]any) (*mcp.CallToolResult, error) {
+	approval := call(`{"id":"2"}`, "").RequestState
+	require.NotEmpty(t, approval)
+	refused := call(`{"id":"1","id":"2"}`, approval)
+	assert.True(t, refused.IsError)
+	assert.Contains(t, extractResultText(t, refused), "repeated")
+	assert.True(t, call(`{"id":"1","id":"2"}`, "").IsError, "and nobody is asked about it")
+	assert.Zero(t, countLines(t, f.counter))
+}
+
+// interruptible is a destructive tool whose server asks a question mid-call.
+func interruptible(t *testing.T, action string) (*Daemon, func(state, key string) (*mcp.CallToolResult, error)) {
+	t.Helper()
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Policy.DefaultDestructive = action
+	cfg.Servers["srv"] = sbMockServerConfig(config.ScopeSession)
+	sock, d := startSBTestDaemon(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
+	sess := approvalFixture{sock: sock}.session(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return d, func(state, key string) (*mcp.CallToolResult, error) {
 		params := &mcp.CallToolParams{Name: metaToolCallDestructive, Arguments: map[string]any{
 			"id": "srv__danger_elicit", "args": map[string]any{"mode": "form", "message": "Confirm upstream"},
 		}}
 		if state != "" {
 			params.RequestState = state
+			content := map[string]any{"confirm": true, "approved": true}
 			params.InputResponses = mcp.InputResponseMap{key: &mcp.ElicitResult{Action: elicitActionAccept, Content: content}}
 		}
 		return sess.CallTool(ctx, params)
 	}
-	asked, err := call("", "", nil)
-	require.NoError(t, err)
-	interrupted, err := call(asked.RequestState, "confirm", map[string]any{"confirm": true})
-	require.NoError(t, err)
-	require.True(t, strings.HasPrefix(interrupted.RequestState, mrtrTokenPrefix), interrupted.RequestState)
+}
 
-	// Another call records a new definition.
+// redescribe records a new definition, as another call reading the list would.
+func redescribe(d *Daemon) {
 	d.catMu.Lock()
+	defer d.catMu.Unlock()
 	for i, te := range d.cat.Servers["srv"].Tools {
 		if te.Name == "danger_elicit" {
 			changed := *te.Tool
@@ -147,8 +194,20 @@ func TestCarriedApprovalEndsWhenTheDefinitionChanges(t *testing.T) {
 			d.cat.Servers["srv"].Tools[i].Tool = &changed
 		}
 	}
-	d.catMu.Unlock()
+}
 
-	_, err = call(interrupted.RequestState, "elicit", map[string]any{"approved": true})
-	require.ErrorContains(t, err, "MRTR state signature mismatch")
+// Nobody confirmed an allowed call, so nothing ties its continuation to the
+// definition it started under.
+func TestAllowedContinuationSurvivesANewDescription(t *testing.T) {
+	t.Parallel()
+	d, call := interruptible(t, config.PolicyAllow)
+	interrupted, err := call("", "")
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(interrupted.RequestState, mrtrTokenPrefix), interrupted.RequestState)
+
+	redescribe(d)
+	done, err := call(interrupted.RequestState, "elicit")
+	require.NoError(t, err)
+	assert.False(t, done.IsError)
+	assert.False(t, done.NeedsInput())
 }
