@@ -45,13 +45,14 @@ func (f ToolFilter) Hidden(name string) string {
 	return ""
 }
 
-// Unmatched returns the settings' patterns that match none of names.
+// Unmatched returns the settings' patterns that match none of names, each once
+// and as written.
 func (f ToolFilter) Unmatched(names []string) []string {
 	var out []string
 	for _, list := range f.lists() {
 		for _, p := range list.patterns {
-			if !slices.ContainsFunc(names, func(n string) bool { return matchPattern(p, n) }) {
-				out = append(out, fmt.Sprintf("%s: %q", list.setting, p))
+			if !slices.Contains(out, p) && !slices.ContainsFunc(names, func(n string) bool { return matchPattern(p, n) }) {
+				out = append(out, p)
 			}
 		}
 	}

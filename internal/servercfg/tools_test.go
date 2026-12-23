@@ -44,7 +44,8 @@ func TestToolFilterHidden(t *testing.T) {
 
 func TestToolFilterUnmatched(t *testing.T) {
 	f := ToolFilter{Only: []string{"get_*", "nope"}, Hide: []string{"delete_*", "gone_*"}}
-	assert.Equal(t, []string{`only_tools: "nope"`, `hide_tools: "gone_*"`}, f.Unmatched([]string{"get_file", "delete_repo"}))
+	assert.Equal(t, []string{"nope", "gone_*"}, f.Unmatched([]string{"get_file", "delete_repo"}))
+	assert.Equal(t, []string{"x"}, ToolFilter{Only: []string{"x"}, Hide: []string{"x"}}.Unmatched(nil))
 	assert.Empty(t, ToolFilter{}.Unmatched(nil))
 }
 

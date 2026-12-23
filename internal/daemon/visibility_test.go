@@ -146,7 +146,7 @@ func TestMetaModeAndHTTPRefuseHiddenTools(t *testing.T) {
 	require.Len(t, listed.Servers, 1)
 	st := listed.Servers[0]
 	require.Len(t, st.Tools, len(richTools))
-	assert.Equal(t, []string{`hide_tools: "gone_*"`}, st.Unmatched)
+	assert.Equal(t, []string{"gone_*"}, st.Unmatched)
 	visible := 0
 	for _, tool := range st.Tools {
 		assert.Positive(t, tool.Tokens)
@@ -452,4 +452,101 @@ func TestAQueuedCallOfAToolHiddenMeanwhileIsNotSent(t *testing.T) {
 		}
 		assert.Zero(t, ran.Load(), mode)
 	}
+}
+
+// A daemon with one HTTP server, whose connection a call has opened.
+func announcedDaemon(t *testing.T, up *mcp.Server, hide []string) (*Daemon, *lockedBuffer) {
+	t.Helper()
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil))
+	t.Cleanup(ts.Close)
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, HideTools: hide}
+	log := &lockedBuffer{}
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0",
+		Logger: slog.New(slog.NewTextHandler(log, nil)),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, status, msg := d.execHTTPToolCall(ctx, ToolCallRequest{ID: "up__get"})
+	require.Equal(t, http.StatusOK, status, msg)
+	return d, log
+}
+
+func addTool(up *mcp.Server, name string) {
+	up.AddTool(&mcp.Tool{
+		Name: name, InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{}, nil
+	})
+}
+
+func catalogHas(d *Daemon, name string) bool {
+	return slices.ContainsFunc(d.catalogSnapshot().Servers["up"].Tools, func(te catalog.ToolEntry) bool {
+		return te.Name == name
+	})
+}
+
+func TestAnAnnouncedListReachesTheCatalog(t *testing.T) {
+	t.Parallel()
+	up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	addTool(up, "get")
+	d, _ := announcedDaemon(t, up, nil)
+	addTool(up, "later")
+	require.Eventually(t, func() bool { return catalogHas(d, "later") }, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestAServerThatAnnouncesAfterEveryReadIsReadOncePerSecond(t *testing.T) {
+	t.Parallel()
+	up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	addTool(up, "get")
+	var (
+		lists atomic.Int32
+		noisy atomic.Bool
+	)
+	noisy.Store(true)
+	up.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if method == "tools/list" {
+				lists.Add(1)
+				if noisy.Load() {
+					addTool(up, "get")
+				}
+			}
+			return res, err
+		}
+	})
+	d, _ := announcedDaemon(t, up, nil)
+	time.Sleep(3 * time.Second)
+	got := lists.Load()
+	assert.GreaterOrEqual(t, got, int32(2))
+	assert.LessOrEqual(t, got, int32(7), "one read a second, and the first ones")
+
+	noisy.Store(false)
+	addTool(up, "last")
+	require.Eventually(t, func() bool { return catalogHas(d, "last") }, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestARenameThatHidingMissesIsLogged(t *testing.T) {
+	t.Parallel()
+	up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	addTool(up, "get")
+	addTool(up, "delete_repo")
+	d, log := announcedDaemon(t, up, []string{"delete_repo"})
+	assert.NotContains(t, log.String(), catalog.UnmatchedWarning)
+
+	up.RemoveTools("delete_repo")
+	addTool(up, "drop_repo")
+	require.Eventually(t, func() bool { return strings.Contains(log.String(), catalog.UnmatchedWarning) },
+		5*time.Second, 20*time.Millisecond, log.String())
+	assert.Contains(t, log.String(), "patterns=[delete_repo]")
+
+	// Said once, not at each further notice.
+	addTool(up, "another")
+	require.Eventually(t, func() bool { return catalogHas(d, "another") }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, 1, strings.Count(log.String(), catalog.UnmatchedWarning), log.String())
 }

@@ -837,7 +837,9 @@ func (h *subscriptionHub) onUpstreamToolListChanged(poolKey, ownerSessionID stri
 	}
 	ctx, cancel := context.WithTimeout(h.d.sessionCtx, upstreamRefreshTimeout)
 	defer cancel()
-	if _, err := ref.upstream.RefreshTools(ctx); err != nil {
+	before := ref.upstream.Tools()
+	tools, err := ref.upstream.RefreshTools(ctx)
+	if err != nil {
 		h.d.logger.Debug("failed to refresh tools on list_changed notification",
 			"func", "daemon.subscriptionHub.onUpstreamToolListChanged",
 			"server", ref.serverName,
@@ -847,6 +849,7 @@ func (h *subscriptionHub) onUpstreamToolListChanged(poolKey, ownerSessionID stri
 	}
 	h.commitRefSnapshotToCatalog(ref)
 	h.d.offerListed(ref.upstream)
+	h.d.warnNewlyUnmatched(ref, before, tools)
 }
 
 func (h *subscriptionHub) onUpstreamResourceSubscriptionEnded(poolKey, ownerSessionID, rawURI string) {

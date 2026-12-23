@@ -75,7 +75,10 @@ type eventDispatcher struct {
 	callbacks UpstreamEventCallbacks
 	logger    *slog.Logger
 
-	ch       chan upstreamEvent
+	ch chan upstreamEvent
+	// tools holds a tools/list_changed notice not yet passed on. One is enough:
+	// the read it asks for covers every notice before it, and none is dropped.
+	tools    chan struct{}
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
@@ -96,6 +99,7 @@ func newEventDispatcher(
 		callbacks: *callbacks,
 		logger:    logger,
 		ch:        make(chan upstreamEvent, eventQueueSize),
+		tools:     make(chan struct{}, 1),
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
@@ -153,7 +157,10 @@ func (d *eventDispatcher) handlePromptListChanged(_ context.Context, _ *mcp.Prom
 }
 
 func (d *eventDispatcher) handleToolListChanged(_ context.Context, _ *mcp.ToolListChangedRequest) {
-	d.enqueue(upstreamEvent{kind: eventToolListChanged})
+	select {
+	case d.tools <- struct{}{}:
+	default:
+	}
 }
 
 func (d *eventDispatcher) enqueue(ev upstreamEvent) {
@@ -180,19 +187,48 @@ func (d *eventDispatcher) enqueue(ev upstreamEvent) {
 	}
 }
 
+// toolNoticePause is the least time between two tool list notices passed on,
+// each of which costs a read of the list: a server may answer every read with
+// another notice.
+const toolNoticePause = time.Second
+
 func (d *eventDispatcher) run() {
 	defer close(d.done)
+	var (
+		next time.Time        // when a tool notice may be passed on again
+		due  <-chan time.Time // set while one waits for that
+	)
+	passOn := func() {
+		due, next = nil, time.Now().Add(toolNoticePause)
+		select {
+		case <-d.tools: // came before the read that is about to be asked for
+		default:
+		}
+		d.dispatch(upstreamEvent{kind: eventToolListChanged})
+	}
 	for {
 		select {
 		case <-d.stop:
 			return
 		default:
 		}
+		notices := d.tools
+		if due != nil {
+			notices = nil
+		}
 		select {
 		case <-d.stop:
 			return
 		case ev := <-d.ch:
 			d.dispatch(ev)
+		case <-notices:
+			if wait := time.Until(next); wait > 0 {
+				due = time.After(wait)
+				continue
+			}
+			passOn()
+		case <-due:
+			passOn()
 		}
 	}
 }

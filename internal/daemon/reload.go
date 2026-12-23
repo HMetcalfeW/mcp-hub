@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
@@ -94,6 +97,31 @@ func (d *Daemon) warnUnmatched(cfg *config.Config) {
 		if patterns := catalog.UnmatchedPatterns(cat, name, cfg.Servers[name]); len(patterns) > 0 {
 			d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnUnmatched", "server", name, "patterns", patterns)
 		}
+	}
+}
+
+// warnNewlyUnmatched is warnUnmatched for one server whose announced list
+// replaced another: it says nothing when the same patterns matched nothing
+// before, so a server that keeps announcing does not fill the log.
+func (d *Daemon) warnNewlyUnmatched(ref liveUpstreamRef, before, after []*mcp.Tool) {
+	cwd := ""
+	if ref.repoPath != "" {
+		cwd = filepath.Dir(ref.repoPath)
+	}
+	srv, ok := d.currentServer(ref.repoPath != "", cwd, ref.serverName)
+	if !ok {
+		return
+	}
+	unmatched := func(tools []*mcp.Tool) []string {
+		names := make([]string, len(tools))
+		for i, t := range tools {
+			names[i] = t.Name
+		}
+		return srv.ToolFilter().Unmatched(names)
+	}
+	if patterns := unmatched(after); len(patterns) > 0 && !slices.Equal(patterns, unmatched(before)) {
+		d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnNewlyUnmatched",
+			"server", ref.serverName, "patterns", patterns)
 	}
 }
 

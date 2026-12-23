@@ -94,7 +94,7 @@ func writeToolsList(w io.Writer, resp *daemon.ToolsListResponse) error {
 		fmt.Fprintf(&b, "  passthrough mode: about %d tokens; meta mode: about %d tokens\n",
 			srv.PassthroughTokens, srv.MetaTokens)
 		for _, pattern := range srv.Unmatched {
-			fmt.Fprintf(&b, "  matches no tool: %s\n", pattern)
+			fmt.Fprintf(&b, "  matches no tool: %q\n", pattern)
 		}
 	}
 	_, err := io.WriteString(w, b.String())
@@ -111,7 +111,7 @@ func printableName(name string) string {
 // writeUnmatched warns of patterns that match no tool, which hide nothing.
 func writeUnmatched(w io.Writer, server string, patterns []string) {
 	for _, pattern := range patterns {
-		writef(w, "warning: server %s: %s matches no tool\n", server, pattern)
+		writef(w, "warning: server %s: pattern %q matches no tool\n", server, pattern)
 	}
 }
 

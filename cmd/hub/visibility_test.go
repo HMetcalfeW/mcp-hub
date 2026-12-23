@@ -50,14 +50,14 @@ func TestToolsCommand(t *testing.T) {
 	assert.NotContains(t, out, "\x1b", "a server writes nothing to the terminal")
 	assert.Contains(t, out, "about ")
 	assert.Contains(t, out, "passthrough mode: about ")
-	assert.Contains(t, out, `matches no tool: hide_tools: "nope"`)
+	assert.Contains(t, out, `matches no tool: "nope"`)
 
 	_, errOut, code = invokeRun(ctx, []string{"ls"})
 	require.Equal(t, exitOK, code, errOut)
-	assert.Contains(t, errOut, `warning: server gh: hide_tools: "nope" matches no tool`)
+	assert.Contains(t, errOut, `warning: server gh: pattern "nope" matches no tool`)
 	out, errOut, code = invokeRun(ctx, []string{"sync"})
 	require.Equal(t, exitOK, code, errOut)
-	assert.Contains(t, out, `warning: server gh: hide_tools: "nope" matches no tool`)
+	assert.Contains(t, out, `warning: server gh: pattern "nope" matches no tool`)
 
 	out, errOut, code = invokeRun(ctx, []string{"tools", "--json"})
 	require.Equal(t, exitOK, code, errOut)

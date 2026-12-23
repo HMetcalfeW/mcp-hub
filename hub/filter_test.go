@@ -149,7 +149,7 @@ func TestAMisspeltPatternIsReported(t *testing.T) {
 	})
 	assert.Empty(t, h.Status()[0].Unmatched, "nothing is known before a list is read")
 	got := listOne(t, h, "fake")
-	want := []string{`only_tools: "gte_*"`, `hide_tools: "delete_repos"`}
+	want := []string{"gte_*", "delete_repos"}
 	assert.Equal(t, want, got.Status.Unmatched)
 	assert.Equal(t, want, h.Status()[0].Unmatched)
 }

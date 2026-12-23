@@ -448,12 +448,18 @@ func (d *Daemon) handleFilter(handle *passthroughServerHandle) (config.ToolFilte
 
 // currentFilter is the tool filter a server has now.
 func (d *Daemon) currentFilter(isRepo bool, cwd, serverName string) (config.ToolFilter, bool) {
+	srv, ok := d.currentServer(isRepo, cwd, serverName)
+	return srv.ToolFilter(), ok
+}
+
+// currentServer is a server's settings now; a repository's are read for cwd.
+func (d *Daemon) currentServer(isRepo bool, cwd, serverName string) (config.ServerConfig, bool) {
 	cfg := d.configSnapshot()
 	if isRepo {
 		cfg = d.resolveEffectiveView(cwd).cfg
 	}
 	srv, ok := cfg.Servers[serverName]
-	return srv.ToolFilter(), ok
+	return srv, ok
 }
 
 // refuseHiddenTools answers a passthrough call to a hidden tool, which the

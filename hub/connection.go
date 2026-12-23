@@ -203,10 +203,16 @@ func (l *link) close(ctx context.Context) error {
 }
 
 // relist reads the list a server announced. A load that is running may have
-// read before the notice, so another follows it.
+// read before the notice, so another follows it. The pool passes notices on no
+// faster than the list may be read.
 func (h *Hub) relist(l *link) {
 	h.spawn("relist", func() {
-		<-h.load(l).done
+		l.mu.Lock()
+		running := l.loading
+		l.mu.Unlock()
+		if running != nil {
+			<-running.done
+		}
 		<-h.load(l).done
 	})
 }
