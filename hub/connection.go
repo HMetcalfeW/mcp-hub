@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type link struct {
 	loading *load
 	up      *pool.Upstream
 	tools   []*mcp.Tool // those within the limits
+	raw     []*mcp.Tool // as read, to know a list already taken
 	leftOut int         // definitions over the size limit
 	listed  time.Time
 	read    uint64 // counts the lists taken
@@ -166,9 +168,8 @@ func (h *Hub) runLoad(l *link, ld *load) {
 		if up, err = l.pool.Acquire(h.ctx, "", "", l.spec); err != nil {
 			break
 		}
-		var tools []*mcp.Tool
-		if tools, err = up.FreshTools(h.ctx); err == nil {
-			l.take(up, tools)
+		if _, err = up.FreshTools(h.ctx); err == nil {
+			l.take(up)
 			break
 		}
 		if up.Healthy() {
@@ -218,22 +219,25 @@ func (h *Hub) connect(ctx context.Context, l *link) (*pool.Upstream, error) {
 func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
 	var err error
 	goroutine.Do(ctx, func(ctx context.Context) {
-		var tools []*mcp.Tool
-		if tools, err = up.RefreshTools(ctx); err == nil {
-			l.take(up, tools)
+		if _, err = up.RefreshTools(ctx); err == nil {
+			l.take(up)
 		}
 	})
 	return err
 }
 
-// take keeps a list read on up, unless it is the one already held.
-func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
+// take keeps the newest list of up, unless it is the one already held.
+func (l *link) take(up *pool.Upstream) {
 	l.mu.Lock()
-	listed := up.Listed()
-	if up == l.up && listed.Equal(l.listed) {
+	// Asked for under the lock, so that an older list never replaces a newer one.
+	// Not told apart by time: two reads can be within one tick of the clock.
+	listed, tools := up.Listed(), up.Tools()
+	if up == l.up && slices.Equal(tools, l.raw) {
+		l.listed = listed
 		l.mu.Unlock()
 		return
 	}
+	l.raw = tools
 	first := l.read == 0
 	l.up, l.listed, l.leftOut = up, listed, 0
 	l.read++
