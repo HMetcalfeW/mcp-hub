@@ -190,7 +190,7 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 
 		Unlisted: slices.Clone(cand.Unlisted.Names),
 	}, c.server.link.limits)
-	c.record.Rule = v.Rule
+	c.record.Rule, c.record.Reason = v.Rule, v.Reason
 	switch v.Action {
 	case Allow:
 		c.record.Action = Allow
@@ -199,7 +199,8 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 		c.record.Action = Ask
 		c.decision = guard.Decision{Action: guard.ActionAsk, Reason: v.Reason}
 	default:
-		c.decision = refuse(cmp.Or(v.Reason, "the policy refused it"))
+		c.record.Reason = cmp.Or(v.Reason, "the policy refused it")
+		c.decision = refuse(c.record.Reason)
 	}
 	return c.decision
 }

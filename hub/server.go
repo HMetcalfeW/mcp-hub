@@ -61,6 +61,7 @@ type ServerStatus struct {
 	// OverLimit is how many more tools the server lists than Limits.Tools. The
 	// hub stops counting at ten times the limit.
 	OverLimit       int
+	Unusable        int       // left out: no name of its own, or a definition that cannot be read
 	Listed          time.Time // when the tool list was last read
 	NextTry         time.Time // when an unavailable server is tried again
 	ProtocolVersion string    // agreed with the server

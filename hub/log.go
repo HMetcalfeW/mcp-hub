@@ -2,7 +2,9 @@ package hub
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 )
 
@@ -69,6 +71,8 @@ func (l *logHandler) Handle(_ context.Context, r slog.Record) error {
 		switch kind, known := logKeys[a.Key]; {
 		case a.Key == "func":
 			ours = v.Kind() == slog.KindString && strings.HasPrefix(v.String(), "pool.")
+		case a.Key == "reason" && v.Kind() == slog.KindString:
+			kv = append(kv, a.Key, plainReason(v.String()))
 		case known && kind == v.Kind():
 			kv = append(kv, a.Key, v.Any())
 		default:
@@ -83,6 +87,16 @@ func (l *logHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 	l.log(Level(r.Level), r.Message, kv...)
 	return nil
+}
+
+// plainReason keeps of the pool's reason only an HTTP status: the rest can
+// quote a server or a token source.
+func plainReason(reason string) string {
+	var code int
+	if _, err := fmt.Sscanf(reason, "HTTP %d", &code); err == nil {
+		return "HTTP " + strconv.Itoa(code)
+	}
+	return "the request failed"
 }
 
 func (l *logHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

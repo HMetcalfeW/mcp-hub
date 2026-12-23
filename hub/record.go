@@ -33,8 +33,9 @@ type CallRecord struct {
 	Tier                       Tier
 	TierSource                 TierSource
 	Action                     Action // Refuse also when the policy was not reached
-	Rule                       string
-	Approved                   bool // a person approved this call
+	Rule                       string // the Verdict's
+	Reason                     string // the Verdict's, or why the policy gave none
+	Approved                   bool   // a person approved this call
 	Outcome                    Outcome
 	Sent                       bool   // the request may have reached the server
 	Cause                      Cause  // why the server could not be used

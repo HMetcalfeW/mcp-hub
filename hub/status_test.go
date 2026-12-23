@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -272,4 +273,42 @@ func TestListedServerThatGoesAway(t *testing.T) {
 			assert.Equal(t, hub.StateReady, h.Status()[0].State)
 		})
 	}
+}
+
+func TestToolsThatCannotBeUsedAreCounted(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "twice", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "a", InputSchema: map[string]any{"type": "object"}}, nil)
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if list, ok := res.(*mcp.ListToolsResult); ok {
+				list.Tools = append(list.Tools, list.Tools[0], &mcp.Tool{InputSchema: map[string]any{"type": "object"}})
+			}
+			return res, err
+		}
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	t.Cleanup(ts.Close)
+	h := newHub(t, hub.Options{}, hub.Server{Name: "twice", URL: ts.URL})
+	r, err := h.Search(t.Context(), hub.SearchRequest{})
+	require.NoError(t, err)
+	assert.Len(t, r.Matches, 1)
+	status := h.Status()[0]
+	assert.Equal(t, 2, status.Unusable)
+	assert.Contains(t, status.Reason, "2 tools left out: name missing or listed twice")
+}
+
+func TestRecordSaysWhy(t *testing.T) {
+	server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{named("a", "")}})
+	verdict := hub.Verdict{Action: hub.Refuse, Rule: "r", Reason: "not on Fridays"}
+	var rec records
+	h := newHub(t, hub.Options{Observe: rec.observe, Policy: func(context.Context, hub.PolicyCall) hub.Verdict { return verdict }}, fake(server))
+	_, err := call(t, h, "fake__a", "")
+	require.Error(t, err)
+	assert.Equal(t, "not on Fridays", rec.last(t).Reason)
+
+	verdict = hub.Verdict{}
+	_, err = call(t, h, "fake__a", "")
+	require.Error(t, err)
+	assert.Equal(t, "the policy refused it", rec.last(t).Reason)
 }
