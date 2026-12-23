@@ -302,26 +302,6 @@ func LoadRepoConfig(path string) (*RepoConfig, error) {
 	}, nil
 }
 
-// ShadowsRepoServer reports whether name collides with a global server definition
-// or any global policy rule ([policy.servers.<name>] or [policy.tools] "<name>__*").
-func (c *Config) ShadowsRepoServer(name string) bool {
-	if c == nil || name == "" {
-		return false
-	}
-	if _, exists := c.Servers[name]; exists {
-		return true
-	}
-	if _, exists := c.Policy.Servers[name]; exists {
-		return true
-	}
-	for key := range c.Policy.Tools {
-		if srv, _, ok := strings.Cut(key, "__"); ok && srv == name {
-			return true
-		}
-	}
-	return false
-}
-
 func collectShadowedRepoServers(c *Config) map[string]struct{} {
 	if c == nil {
 		return nil

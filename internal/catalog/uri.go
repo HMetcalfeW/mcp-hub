@@ -11,7 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 // ResourceURIPrefix is the fixed scheme and host prefix for hub-namespaced resource URIs.
@@ -31,7 +31,7 @@ var (
 // expressions ({id}, {+path}, {?q,page}, {#frag}) remain valid, and any
 // upstream URI that mimics ResourceURIPrefix still routes back to serverName.
 func EncodeResourceURI(serverName, rawURI string) (string, error) {
-	if err := config.ValidateServerName(serverName); err != nil {
+	if err := servercfg.ValidateServerName(serverName); err != nil {
 		return "", fmt.Errorf("%w: invalid server name %q: %w", ErrInvalidResourceURI, serverName, err)
 	}
 	if err := validateRawResourceURI(rawURI); err != nil {
@@ -53,7 +53,7 @@ func DecodeResourceURI(hubURI string) (serverName, rawURI string, err error) {
 	if !ok {
 		return "", "", fmt.Errorf("%w: missing server/uri separator", ErrInvalidResourceURI)
 	}
-	if err := config.ValidateServerName(srv); err != nil {
+	if err := servercfg.ValidateServerName(srv); err != nil {
 		return "", "", fmt.Errorf("%w: invalid server name %q: %w", ErrInvalidResourceURI, srv, err)
 	}
 	if err := validateRawResourceURI(raw); err != nil {
@@ -74,7 +74,7 @@ func ResolvePromptID(id string) (serverName, promptName string, err error) {
 	if !ok {
 		return "", "", fmt.Errorf("%w: %q must use <server>__<prompt>", ErrInvalidPromptID, id)
 	}
-	if err := config.ValidateServerName(srv); err != nil {
+	if err := servercfg.ValidateServerName(srv); err != nil {
 		return "", "", fmt.Errorf("%w: %q: %w", ErrInvalidPromptID, id, err)
 	}
 	if prompt == "" || strings.TrimSpace(prompt) != prompt || hasControlChar(prompt) {
