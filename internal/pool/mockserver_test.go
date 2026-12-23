@@ -399,6 +399,10 @@ func runGrandchildMockServer(extra []string) int {
 	if flags["--inherit-stdout"] == "true" {
 		child.Stdout = os.Stdout
 	}
+	if flags["--detach"] == "true" {
+		detach(child)
+		child.Stderr = os.Stderr
+	}
 	if err := child.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "spawn grandchild: %v\n", err)
 		return 1
