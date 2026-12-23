@@ -1,5 +1,6 @@
-// Package atomicfile provides 0600 atomic file replacement and sibling .lock
-// POSIX flock coordination for mcp-hub persistence stores.
+// Package atomicfile provides private atomic file replacement and sibling .lock
+// coordination (flock on Unix, LockFileEx on Windows) for mcp-hub persistence
+// stores.
 package atomicfile
 
 import (
@@ -11,12 +12,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
 
-// EnsurePrivateDir creates dir with 0700 permissions and explicitly tightens
-// existing directory permissions to 0700. Used by secret-bearing stores (such
-// as tokens.json) so overly permissive pre-existing directories are locked down.
+// EnsurePrivateDir creates dir and restricts it to the current user: mode 0700
+// on Unix, a protected access control list on Windows (see RestrictDir). Used by
+// secret-bearing stores (such as tokens.json) so overly permissive pre-existing
+// directories are locked down.
 func EnsurePrivateDir(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("directory path is required")
@@ -24,9 +25,8 @@ func EnsurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
-	// Explicitly enforce 0700 even if the directory pre-existed with looser permissions.
-	//nolint:gosec // G302: directory requires 0700 owner rwx traversal permissions
-	if err := os.Chmod(dir, 0o700); err != nil {
+	// Enforced even if the directory pre-existed with looser permissions.
+	if err := RestrictDir(dir); err != nil {
 		return fmt.Errorf("chmod directory %q: %w", dir, err)
 	}
 	return nil
@@ -56,16 +56,16 @@ func WriteFile(path string, data []byte) error {
 		removeTempFile(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := replaceFile(tmpPath, path); err != nil {
 		removeTempFile(tmpPath)
 		return fmt.Errorf("rename %q: %w", path, err)
 	}
 	return nil
 }
 
-// Lock acquires an exclusive blocking POSIX flock (retrying EINTR) on
+// Lock acquires an exclusive blocking advisory lock on
 // <path>.lock (0600 inside a 0700 parent directory) and returns an idempotent
-// unlock function that releases the flock and closes the descriptor.
+// unlock function that releases the lock and closes the descriptor.
 func Lock(path string) (unlock func(), err error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("lock path is required")
@@ -143,17 +143,8 @@ func validateFD(rawFD uintptr, lockPath string) (int, error) {
 	return int(rawFD), nil
 }
 
-func flockExclusive(fd int) error {
-	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}
-
 func releaseLock(lockFile *os.File, fd int, lockPath string) {
-	if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+	if err := UnlockFD(fd); err != nil {
 		slog.Warn("failed to unlock lock file", "func", "atomicfile.Lock", "path", lockPath, "err", err)
 	}
 	if err := lockFile.Close(); err != nil {

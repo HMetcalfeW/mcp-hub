@@ -144,7 +144,7 @@ func TestLoginFullOAuth21FlowDCRAndLogout(t *testing.T) {
 
 	info, err := os.Stat(storePath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	testutil.AssertMode(t, 0o600, info)
 
 	// Logout removes the persisted token cleanly and is idempotent.
 	require.NoError(t, Logout(store, "github"))
@@ -629,15 +629,18 @@ func TestBrowserCommandForOS(t *testing.T) {
 		goos    string
 		rawURL  string
 		wantBin string
-		wantErr bool
-		redact  []string
+		// wantArgs defaults to the URL alone.
+		wantArgs []string
+		wantErr  bool
+		redact   []string
 	}{
 		{name: "darwin https", goos: "darwin", rawURL: "https://auth.example.com/authorize", wantBin: "open"},
 		{name: "darwin uppercase HTTPS", goos: "darwin", rawURL: "HTTPS://AUTH.EXAMPLE.COM/authorize?state=ok", wantBin: "open"},
 		{name: "linux http loopback", goos: "linux", rawURL: "http://127.0.0.1:8080/authorize", wantBin: "xdg-open"},
 		{name: "linux uppercase HTTP loopback", goos: "linux", rawURL: "HTTP://127.0.0.1:8080/authorize", wantBin: "xdg-open"},
 		{name: "darwin http localhost", goos: "darwin", rawURL: "http://localhost:8080/authorize", wantBin: "open"},
-		{name: "unsupported OS", goos: "windows", rawURL: "https://auth.example.com/authorize", wantErr: true},
+		{name: "unsupported OS", goos: "plan9", rawURL: "https://auth.example.com/authorize", wantErr: true},
+		{name: "windows never goes through a shell", goos: "windows", rawURL: "https://auth.example.com/authorize?a=1&b=2", wantBin: "rundll32", wantArgs: []string{"url.dll,FileProtocolHandler", "https://auth.example.com/authorize?a=1&b=2"}},
 		{
 			name:    "disallowed file scheme",
 			goos:    "darwin",
@@ -702,7 +705,11 @@ func TestBrowserCommandForOS(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantBin, bin)
-			assert.Equal(t, []string{tc.rawURL}, args)
+			wantArgs := tc.wantArgs
+			if wantArgs == nil {
+				wantArgs = []string{tc.rawURL}
+			}
+			assert.Equal(t, wantArgs, args)
 		})
 	}
 }

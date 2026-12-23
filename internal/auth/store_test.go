@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestAuthRequiredError(t *testing.T) {
@@ -167,15 +169,15 @@ func TestFileStoreCRUDAndPermissions(t *testing.T) {
 
 	dirInfo, err := os.Stat(parentDir)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o700, dirInfo)
 
 	fileInfo, err := os.Stat(storePath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o600, fileInfo)
 
 	lockInfo, err := os.Stat(storePath + ".lock")
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), lockInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o600, lockInfo)
 
 	gotZ, err := store.Get("zulu")
 	require.NoError(t, err)

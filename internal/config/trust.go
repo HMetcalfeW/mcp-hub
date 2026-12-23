@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -36,6 +35,9 @@ const (
 
 // maxRepoConfigBytes bounds repo-local .mcp-hub.toml reads to 1 MiB.
 const maxRepoConfigBytes int64 = 1 << 20
+
+// errSymlinkLeaf is how openNoFollow reports a leaf that redirects elsewhere.
+var errSymlinkLeaf = errors.New("leaf is a symlink")
 
 // RepoConfig holds a loaded and validated repo-local .mcp-hub.toml file.
 type RepoConfig struct {
@@ -407,7 +409,7 @@ func (s *TrustStore) validatePath() error {
 }
 
 func (s *TrustStore) loadUnlocked() (*trustStoreFile, error) {
-	raw, err := os.ReadFile(s.path)
+	raw, err := atomicfile.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &trustStoreFile{
@@ -481,7 +483,7 @@ func canonicalExistingDir(cwd string) (string, bool, error) {
 
 // canonicalParentFilePath resolves symlinks on the parent directory only
 // (e.g. macOS /var -> /private/var) without statting or following the leaf,
-// leaving leaf validation to readRegularFileNoFollow's atomic O_NOFOLLOW open.
+// leaving leaf validation to readRegularFileNoFollow's atomic no-follow open.
 func canonicalParentFilePath(p string) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -498,13 +500,9 @@ func canonicalParentFilePath(p string) (string, error) {
 // symlink and without blocking on FIFOs, verifies on the open descriptor that
 // the target is a regular file, and reads at most maxBytes.
 func readRegularFileNoFollow(canonical string, maxBytes int64) ([]byte, error) {
-	// O_NOFOLLOW rejects any leaf symlink atomically in the kernel (including
-	// relative symlinks inside the same directory); O_NONBLOCK prevents open(2)
-	// from hanging on a FIFO before fstat verifies Mode().IsRegular().
-	//nolint:gosec // G304: canonical is the parent-resolved repo-local .mcp-hub.toml path opened with O_NOFOLLOW
-	f, err := os.OpenFile(canonical, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openNoFollow(canonical)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, errSymlinkLeaf) {
 			// Reject symlinked .mcp-hub.toml files so an untrusted repo cannot
 			// alias another repo's trusted config path.
 			return nil, fmt.Errorf("%w: repo config %q must not be a symlink", ErrInvalidConfig, canonical)

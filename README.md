@@ -34,7 +34,7 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
             │
             ▼
       Upstream Pool, Auth & Guardrails
-            ├── stdio transport   session (per-client cwd & allowlisted env, -pgid teardown) or shared
+            ├── stdio transport   session (per-client cwd & allowlisted env, process-tree teardown) or shared
             ├── http transport    Streamable HTTP with automatic legacy SSE fallback (400/404/405),
             │                     Bearer (auth_env) or OAuth 2.1 (tokens.json auto-refresh),
             │                     post-session 404 reset without duplicate retry
@@ -51,6 +51,20 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
 | Runtime dir (`api.sock`, `hubd.lock`, `hubd.log`, optional `http.token` `0600`) | `MCP_HUB_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `$TMPDIR/mcp-hub-<uid>` |
 | Cache dir (`catalog.json`, `0600` in `0700` dir) | `MCP_HUB_CACHE_DIR` | `$XDG_CACHE_HOME/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `~/.cache/mcp-hub` |
 | Auth dir (`tokens.json`, `0600` in `0700` dir) | `MCP_HUB_AUTH_DIR` | `$XDG_DATA_HOME/mcp-hub`, `~/Library/Application Support/mcp-hub` (macOS), or `~/.local/share/mcp-hub` |
+
+On Windows the defaults are `%APPDATA%\mcp-hub\` for config and `%LOCALAPPDATA%\mcp-hub\` `run\`, `cache\` and `data\` for the runtime, cache and auth directories. The `XDG_*` and `MCP_HUB_*` variables override them on every platform.
+
+## Platform Notes
+
+mcp-hub runs on Linux, macOS and Windows (10 version 1803 / Server 2019 or later, for Unix-domain sockets). On Windows:
+
+- **Stopping servers:** each stdio server runs in its own job object, so stopping it also stops the processes it started, and servers die with the hub even if it is killed. There is no `SIGTERM`: the hub closes the server's stdin, waits up to 3 seconds for it to exit and 250 ms for anything it started, then terminates the job.
+- **Daemon folder:** an auto-started daemon works from the `cwd` subfolder of its runtime directory, so it does not lock the folder you started it from. Relative `command`, `args` and file paths of a `shared` server resolve there, as do those of a `session` server whose client sends no folder.
+- **Stopping the daemon:** end it with `taskkill /F /PID <pid>`. It cannot run its shutdown steps, so `api.sock` and `http.token` stay behind; the next start replaces them.
+- **File protection:** Windows ignores the `0600`/`0700` modes described in this document. The runtime and auth directories instead get an access control list admitting only your account, `SYSTEM` and `Administrators`, and the hub refuses to use them if that cannot be set (for example on a FAT volume, or in a directory owned by another account). Because that list replaces the directory's existing one, point `MCP_HUB_RUNTIME_DIR`, `MCP_HUB_AUTH_DIR` and the matching `XDG_*` variables only at folders meant for mcp-hub. The config and cache directories keep the permissions they inherit, which under your user profile normally exclude other users; keep them there.
+- **Secrets:** `tokens.json` and `http.token` are stored in plain text. The access control list keeps other users out, but not administrators or other programs running as you.
+- **Commands:** `command` is run directly, not through a shell. A `.cmd` or `.bat` file (such as `npx`) is run by `cmd.exe`, which re-interprets characters like `&` and `%` in arguments.
+- **Not supported:** the TypeScript and Python SDKs under `sdk/` have not been ported to or tested on Windows.
 
 ## Build
 
@@ -333,7 +347,7 @@ env = ["KUBECONFIG"]
 ### Environment Allowlist Rule
 
 - `env` and `auth_env` entries must contain **variable names only** (`^[A-Za-z_][A-Za-z0-9_]*$`). Entries containing `=` are rejected without echoing the secret so plaintext secrets are never stored in `config.toml`.
-- Stdio upstreams receive a minimal safe baseline environment (`PATH`, `HOME`, `TMPDIR`, locale/XDG/TLS vars). For `session`-scoped stdio servers only, variables named in `env` are resolved from the daemon's environment at spawn time; `scope = "shared"` stdio servers and all `http` servers forbid `env`.
+- Stdio upstreams receive a minimal safe baseline environment (`PATH`, `HOME`, `TMPDIR`, locale/XDG/TLS vars; on Windows also the system and profile variables programs need to start, such as `SystemRoot`, `PATHEXT` and `USERPROFILE`). For `session`-scoped stdio servers only, variables named in `env` are resolved from the daemon's environment at spawn time; `scope = "shared"` stdio servers and all `http` servers forbid `env`.
 - `auth_env` is used only on `transport = "http"` with `auth = "bearer"` and is allowed on both `shared` and `session` scopes.
 
 ### Profile Matching Semantics

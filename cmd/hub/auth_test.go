@@ -81,7 +81,7 @@ func TestRunLoginAndLogout(t *testing.T) {
 		tokensPath := config.TokensPath(filepath.Join(runtimeDir, "auth"))
 		info, err := os.Stat(tokensPath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		testutil.AssertMode(t, 0o600, info)
 
 		store := auth.NewFileStore(tokensPath)
 		rec, err := store.Get("remote-oauth")

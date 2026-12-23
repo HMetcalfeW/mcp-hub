@@ -11,13 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 type syncBuffer struct {
@@ -217,7 +218,7 @@ func TestPoolSharedSpecChangeReplacesStale(t *testing.T) {
 		assert.True(t, u2.Healthy())
 		assert.True(t, u2.SpecEqual(spec2))
 		assert.NotEqual(t, pid1, pid2)
-		assert.ErrorIs(t, syscall.Kill(pid1, 0), syscall.ESRCH)
+		assert.True(t, testutil.ProcessGone(pid1))
 	})
 
 	t.Run("concurrent acquire with differing spec waits and replaces in-flight start", func(t *testing.T) {
@@ -260,9 +261,10 @@ func TestPoolSessionIsolationCwdAndEnv(t *testing.T) {
 	t.Setenv("ALLOWED_VAR", "allowed-value")
 	t.Setenv("UNLISTED_SECRET", "top-secret-value")
 
-	p := newTestPool(t, Options{})
+	// Before the pool, so cleanup stops the servers before removing their folders.
 	dir1 := t.TempDir()
 	dir2 := t.TempDir()
+	p := newTestPool(t, Options{})
 
 	spec := mockSpec(t, "sess-srv", ScopeSession, "normal")
 	spec.Env = []string{"ALLOWED_VAR"}
@@ -484,13 +486,13 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 			info := decodeTextJSON[grandchildPayload](t, res)
 			require.Positive(t, info.GrandchildPID)
 			t.Cleanup(func() {
-				_ = syscall.Kill(info.GrandchildPID, syscall.SIGKILL)
+				testutil.KillProcess(info.GrandchildPID)
 			})
-			require.NoError(t, syscall.Kill(info.GrandchildPID, 0), "grandchild should be alive before release")
+			require.True(t, testutil.ProcessAlive(info.GrandchildPID), "grandchild should be alive before release")
 
 			require.NoError(t, p.ReleaseSession(ctx, tc.sessionID))
 			assert.False(t, sessUp.Healthy())
-			assert.ErrorIs(t, syscall.Kill(info.GrandchildPID, 0), syscall.ESRCH, "grandchild must be dead after ReleaseSession")
+			assert.True(t, testutil.ProcessGone(info.GrandchildPID), "grandchild must be dead after ReleaseSession")
 		})
 	}
 
@@ -532,7 +534,7 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 			return true
 		}, 2*time.Second, 5*time.Millisecond)
 		t.Cleanup(func() {
-			_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+			testutil.KillProcess(spawnedPID)
 		})
 
 		require.NoError(t, p.ReleaseSession(ctx, "sess-race"))
@@ -547,7 +549,7 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 		for _, st := range p.Status() {
 			assert.NotEqual(t, "sess-inflight-srv", st.Name)
 		}
-		assert.ErrorIs(t, syscall.Kill(spawnedPID, 0), syscall.ESRCH)
+		assert.True(t, testutil.ProcessGone(spawnedPID))
 	})
 }
 
@@ -567,7 +569,7 @@ func TestPoolEvictShared(t *testing.T) {
 
 	require.NoError(t, p.EvictShared(ctx, "evict-me"))
 	assert.False(t, u1.Healthy())
-	require.ErrorIs(t, syscall.Kill(pid1, 0), syscall.ESRCH)
+	require.True(t, testutil.ProcessGone(pid1))
 
 	u2, err := p.Acquire(ctx, "s1", "", spec)
 	require.NoError(t, err)
@@ -610,7 +612,7 @@ func TestPoolEvictShared(t *testing.T) {
 			return true
 		}, 2*time.Second, 5*time.Millisecond)
 		t.Cleanup(func() {
-			_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+			testutil.KillProcess(spawnedPID)
 		})
 
 		// Second waiter joins the same in-flight start and must also get ErrUpstreamClosed without respawning.
@@ -638,7 +640,7 @@ func TestPoolEvictShared(t *testing.T) {
 		require.NoError(t, readErr)
 		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 		assert.Len(t, lines, 1, "waiters must not respawn evicted shared server")
-		assert.ErrorIs(t, syscall.Kill(spawnedPID, 0), syscall.ESRCH)
+		assert.True(t, testutil.ProcessGone(spawnedPID))
 	})
 }
 
@@ -670,7 +672,7 @@ func waitForPendingSharedPID(t *testing.T, p *Pool, serverName, startsFile strin
 		return true
 	}, 2*time.Second, 5*time.Millisecond)
 	t.Cleanup(func() {
-		_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+		testutil.KillProcess(spawnedPID)
 	})
 	return spawnedPID, pendDone
 }
@@ -754,7 +756,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 
 				if tc.wantEvicted {
 					assert.False(t, u.Healthy())
-					require.ErrorIs(t, syscall.Kill(pidBefore, 0), syscall.ESRCH)
+					require.True(t, testutil.ProcessGone(pidBefore))
 					p.mu.Lock()
 					_, present := p.shared[tc.runningSpec.Name]
 					p.mu.Unlock()
@@ -800,7 +802,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 		assert.False(t, stillStarting)
 		assert.False(t, stillShared)
 		require.ErrorIs(t, <-acqErrCh, ErrUpstreamClosed)
-		assert.ErrorIs(t, syscall.Kill(spawnedPID, 0), syscall.ESRCH)
+		assert.True(t, testutil.ProcessGone(spawnedPID))
 	})
 
 	t.Run("pending shared start with different spec is left uninterrupted", func(t *testing.T) {
@@ -989,6 +991,8 @@ func TestPoolCrashNoRetryAndHealthyReplacement(t *testing.T) {
 		res, err := su2.CallTool(ctx, "boom", nil)
 		require.NoError(t, err)
 		require.NotEmpty(t, res.Content)
+		// Stop the server now: its working directory is this subtest's folder.
+		require.NoError(t, p.ReleaseSession(context.Background(), "sess-crash"))
 	})
 }
 
@@ -1008,9 +1012,9 @@ func TestPoolListToolsTimeoutAndNoToolsServer(t *testing.T) {
 		gcPID, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
 		require.NoError(t, parseErr)
 		t.Cleanup(func() {
-			_ = syscall.Kill(gcPID, syscall.SIGKILL)
+			testutil.KillProcess(gcPID)
 		})
-		assert.ErrorIs(t, syscall.Kill(gcPID, 0), syscall.ESRCH, "grandchild must be killed when ListToolsTimeout fires")
+		assert.True(t, testutil.ProcessGone(gcPID), "grandchild must be killed when ListToolsTimeout fires")
 	})
 
 	t.Run("server without tools capability acquires with empty tools", func(t *testing.T) {

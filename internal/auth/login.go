@@ -807,6 +807,9 @@ func browserCommandForOS(goos, rawURL string) (string, []string, error) {
 		return "open", []string{rawURL}, nil
 	case "linux":
 		return "xdg-open", []string{rawURL}, nil
+	case "windows":
+		// Not "cmd /c start": a shell would interpret the & in query strings.
+		return "rundll32", []string{"url.dll,FileProtocolHandler", rawURL}, nil
 	default:
 		return "", nil, fmt.Errorf("automatic browser launch is not supported on %s", goos)
 	}

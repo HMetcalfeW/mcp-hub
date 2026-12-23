@@ -1,24 +1,25 @@
 package atomicfile
 
 import (
-	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func assertPerm(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, want, info.Mode().Perm())
+	testutil.AssertMode(t, want, info)
 }
 
 func assertNoTempFiles(t *testing.T, dir string) {
@@ -38,6 +39,9 @@ func fixturePath(t *testing.T, kind string) string {
 		require.NoError(t, os.WriteFile(p, []byte("x"), 0o600))
 		return filepath.Join(p, "t")
 	case "ro":
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows directory mode bits do not restrict writes")
+		}
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses directory write permissions")
 		}
@@ -135,8 +139,8 @@ func TestLock(t *testing.T) {
 		probe, err := os.OpenFile(path+".lock", os.O_RDWR, 0o600)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = probe.Close() })
-		err = syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		assert.True(t, errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN), "got %v", err)
+		err = TryLockFD(int(probe.Fd()))
+		assert.True(t, IsLockBusy(err), "got %v", err)
 	})
 }
 
