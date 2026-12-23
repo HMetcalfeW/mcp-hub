@@ -1,15 +1,11 @@
 package auth
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,17 +23,14 @@ const (
 	maxRefreshFormBytes   = 1 << 20
 )
 
-// PersistingTokenSource wraps an OAuth token with mutex-serialized refresh and
-// atomic persistence back to a Store when a refresh succeeds.
+// PersistingTokenSource is a Refresher over a token Store, for callers that want
+// an oauth2.TokenSource.
 type PersistingTokenSource struct {
-	mu            sync.Mutex
-	store         Store
-	record        TokenRecord
-	displayServer string
-	httpClient    *http.Client
-	logger        *slog.Logger
-	current       *oauth2.Token
-	onPersist     func(ts *PersistingTokenSource, updatedAt time.Time)
+	secretive
+	refresher  *Refresher
+	httpClient *http.Client
+	offered    seed
+	onPersist  func(ts *PersistingTokenSource, updatedAt time.Time)
 }
 
 var _ oauth2.TokenSource = (*PersistingTokenSource)(nil)
@@ -61,150 +54,45 @@ func newPersistingTokenSourceWithClient(
 	if record.Token == nil {
 		return nil, fmt.Errorf("%w: token is required", ErrInvalidStore)
 	}
-	logger = hublog.Or(logger)
 	if refreshClient == nil {
 		refreshClient = cloneRefreshHTTPClient(nil)
 	}
-
-	cp := record.Clone()
 	display := strings.TrimSpace(displayServer)
 	if display == "" {
-		display = cp.Server
+		display = record.Server
+	}
+
+	opts := RefresherOptions{
+		Server:             display,
+		Endpoint:           record.Endpoint,
+		Key:                record.Server,
+		Logger:             logger,
+		PersistAccessToken: true,
+	}
+	if store != nil {
+		opts.Store = &recordCredentials{records: store, endpoint: record.Endpoint}
 	}
 	return &PersistingTokenSource{
-		store:         store,
-		record:        cp,
-		displayServer: display,
-		httpClient:    refreshClient,
-		logger:        logger,
-		current:       cloneToken(cp.Token),
-		onPersist:     onPersist,
+		refresher:  keep(store, newRefresher(opts, refreshClient, newCredentialState())),
+		httpClient: refreshClient,
+		offered:    seed{cred: credentialFrom(record)},
+		onPersist:  onPersist,
 	}, nil
 }
 
 // Token returns a valid access token, refreshing and persisting on expiry.
 // Missing refresh tokens and OAuth token-endpoint rejections return *AuthRequiredError
-// (unwrapping only to ErrAuthRequired); transient network errors are returned unwrapped.
+// (unwrapping only to ErrAuthRequired). A token endpoint that cannot be reached or
+// read returns ErrUnavailable.
 func (s *PersistingTokenSource) Token() (*oauth2.Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.current != nil && s.current.Valid() {
-		return cloneToken(s.current), nil
-	}
-	if s.current == nil || s.current.RefreshToken == "" {
-		return nil, NewAuthRequiredError(
-			s.displayServer,
-			s.record.Endpoint,
-			loginHint(s.displayServer),
-			"access token expired without refresh token",
-		)
-	}
-	if strings.TrimSpace(s.record.TokenURL) == "" {
-		return nil, NewAuthRequiredError(
-			s.displayServer,
-			s.record.Endpoint,
-			loginHint(s.displayServer),
-			"access token expired and token endpoint is unavailable",
-		)
-	}
-
-	return s.refreshLocked()
-}
-
-func (s *PersistingTokenSource) refreshLocked() (*oauth2.Token, error) {
-	refreshCtx, cancel := context.WithTimeout(context.Background(), defaultRefreshTimeout)
-	defer cancel()
-	refreshCtx = context.WithValue(refreshCtx, oauth2.HTTPClient, refreshHTTPClient(s.httpClient, s.record.Resource))
-
-	expired := cloneToken(s.current)
-	expired.AccessToken = ""
-
-	newTok, err := s.record.OAuth2Config().TokenSource(refreshCtx, expired).Token()
+	cred, saved, err := s.refresher.token(context.Background(), &s.offered)
 	if err != nil {
-		return nil, s.classifyRefreshError(err)
+		return nil, err
 	}
-
-	updated := cloneToken(newTok)
-	if updated.RefreshToken == "" {
-		updated.RefreshToken = s.current.RefreshToken
+	if !saved.IsZero() && s.onPersist != nil {
+		s.onPersist(s, saved)
 	}
-
-	prevUpdatedAt := s.record.UpdatedAt
-	nextUpdatedAt := time.Now().UTC()
-	if !nextUpdatedAt.After(prevUpdatedAt) {
-		nextUpdatedAt = prevUpdatedAt.Add(time.Nanosecond)
-	}
-
-	nextRecord := s.record.Clone()
-	nextRecord.Token = cloneToken(updated)
-	nextRecord.UpdatedAt = nextUpdatedAt
-
-	s.current = updated
-	if s.persistRefreshedLocked(nextRecord, prevUpdatedAt) {
-		s.record = nextRecord
-		if s.onPersist != nil {
-			s.onPersist(s, nextUpdatedAt)
-		}
-	}
-	return cloneToken(updated), nil
-}
-
-func (s *PersistingTokenSource) persistRefreshedLocked(nextRecord TokenRecord, prevUpdatedAt time.Time) bool {
-	if s.store == nil {
-		return true
-	}
-
-	if condStore, ok := s.store.(ConditionalStore); ok && !prevUpdatedAt.IsZero() {
-		written, err := condStore.PutIfMatch(nextRecord.Clone(), prevUpdatedAt)
-		if err != nil {
-			s.logger.Warn("failed to persist refreshed OAuth token",
-				"func", "auth.PersistingTokenSource.persistRefreshedLocked",
-				"server", s.displayServer,
-				"err", err,
-			)
-			return false
-		}
-		if !written {
-			s.logger.Info("skipped persisting refreshed OAuth token because stored record changed concurrently",
-				"func", "auth.PersistingTokenSource.persistRefreshedLocked",
-				"server", s.displayServer,
-			)
-			return false
-		}
-		return true
-	}
-
-	if err := s.store.Put(nextRecord.Clone()); err != nil {
-		s.logger.Warn("failed to persist refreshed OAuth token",
-			"func", "auth.PersistingTokenSource.persistRefreshedLocked",
-			"server", s.displayServer,
-			"err", err,
-		)
-		return false
-	}
-	return true
-}
-
-func (s *PersistingTokenSource) classifyRefreshError(err error) error {
-	var retrieveErr *oauth2.RetrieveError
-	if errors.As(err, &retrieveErr) {
-		code := retrieveErr.ErrorCode
-		if code == "" {
-			if retrieveErr.Response != nil {
-				code = "HTTP " + strconv.Itoa(retrieveErr.Response.StatusCode)
-			} else {
-				code = "unknown_error"
-			}
-		}
-		return NewAuthRequiredError(
-			s.displayServer,
-			s.record.Endpoint,
-			loginHint(s.displayServer),
-			"token refresh failed ("+code+")",
-		)
-	}
-	return fmt.Errorf("refresh token for server %q: %w", s.displayServer, err)
+	return cred.oauth2Token(), nil
 }
 
 // DaemonOAuthHandlerOptions configures a non-interactive DaemonOAuthHandler.
@@ -254,7 +142,8 @@ func NewDaemonOAuthHandler(opts DaemonOAuthHandlerOptions) *DaemonOAuthHandler {
 }
 
 // CloseIdleConnections closes any idle keep-alive connections held by the
-// handler's shared refresh HTTP client.
+// handler's shared refresh HTTP client. It saves nothing: a token that is in
+// flight or waiting to be saved belongs to the store, see FileStore.Flush.
 func (h *DaemonOAuthHandler) CloseIdleConnections() {
 	if h != nil && h.refreshClient != nil {
 		h.refreshClient.CloseIdleConnections()
@@ -360,74 +249,6 @@ func (h *DaemonOAuthHandler) Authorize(_ context.Context, _ *http.Request, resp 
 		hint,
 		"upstream server returned HTTP "+strconv.Itoa(resp.StatusCode),
 	)
-}
-
-func refreshHTTPClient(base *http.Client, resource string) *http.Client {
-	res := strings.TrimSpace(resource)
-	if res == "" {
-		return base
-	}
-	var cp http.Client
-	if base != nil {
-		cp = *base
-	}
-	baseRT := cp.Transport
-	if isNilRoundTripper(baseRT) {
-		baseRT = http.DefaultTransport
-	}
-	cp.Transport = &refreshResourceRoundTripper{
-		base:     baseRT,
-		resource: res,
-	}
-	return &cp
-}
-
-// refreshResourceRoundTripper injects RFC 8707's resource parameter into
-// x/oauth2 refresh_token POST bodies because golang.org/x/oauth2 exposes no
-// AuthCodeOption hook for refresh requests.
-type refreshResourceRoundTripper struct {
-	base     http.RoundTripper
-	resource string
-}
-
-func (rt *refreshResourceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	base := rt.base
-	if isNilRoundTripper(base) {
-		base = http.DefaultTransport
-	}
-	if req == nil || req.Method != http.MethodPost || req.Body == nil || rt.resource == "" {
-		return base.RoundTrip(req)
-	}
-	mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/x-www-form-urlencoded" {
-		return base.RoundTrip(req)
-	}
-
-	body, readErr := io.ReadAll(io.LimitReader(req.Body, maxRefreshFormBytes+1))
-	_ = req.Body.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if int64(len(body)) > maxRefreshFormBytes {
-		return nil, fmt.Errorf("refresh form body exceeds %d bytes", maxRefreshFormBytes)
-	}
-
-	outBody := body
-	if vals, parseErr := url.ParseQuery(string(body)); parseErr == nil &&
-		vals.Get("grant_type") == "refresh_token" &&
-		vals.Get("resource") == "" {
-		vals.Set("resource", rt.resource)
-		outBody = []byte(vals.Encode())
-	}
-
-	cloned := req.Clone(req.Context())
-	cloned.Body = io.NopCloser(bytes.NewReader(outBody))
-	cloned.ContentLength = int64(len(outBody))
-	cloned.Header.Del("Content-Length")
-	cloned.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(outBody)), nil
-	}
-	return base.RoundTrip(cloned)
 }
 
 // followWithinOrigin is a CheckRedirect that stays on the scheme, host and port

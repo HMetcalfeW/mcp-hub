@@ -227,7 +227,8 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-		ts, err := NewPersistingTokenSource(&failingPutStore{putErr: errors.New("disk full")}, TokenRecord{
+		files := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+		rec := TokenRecord{
 			Server:   "github",
 			Endpoint: "https://mcp.example.com/mcp",
 			Token: &oauth2.Token{
@@ -238,7 +239,9 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			ClientID:  "cid",
 			TokenURL:  srv.URL,
 			AuthStyle: oauth2.AuthStyleInParams,
-		}, srv.Client(), logger)
+		}
+		require.NoError(t, files.Put(rec))
+		ts, err := NewPersistingTokenSource(&failingPutStore{Store: files, putErr: errors.New("disk full")}, rec, srv.Client(), logger)
 		require.NoError(t, err)
 
 		tok, err := ts.Token()
@@ -688,7 +691,10 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 	t.Run("ConditionalStore PutIfMatch error logs warning without secrets", func(t *testing.T) {
 		t.Parallel()
 		const secretAccess = "cond-secret-access-token"
+		storePath := filepath.Join(t.TempDir(), "tokens.json")
 		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			// Corrupt the file while the request is out, so that PutIfMatch returns ErrInvalidStore.
+			assert.NoError(t, os.WriteFile(storePath, []byte("{corrupt"), 0o600))
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token": secretAccess,
@@ -698,7 +704,6 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		}))
 		t.Cleanup(tokenSrv.Close)
 
-		storePath := filepath.Join(t.TempDir(), "tokens.json")
 		store := NewFileStore(storePath)
 		rec := TokenRecord{
 			Server:   "linear",
@@ -715,8 +720,6 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		require.NoError(t, store.Put(rec))
 		storedRec, err := store.Get("linear")
 		require.NoError(t, err)
-		// Corrupt the file on disk before refresh so PutIfMatch returns ErrInvalidStore.
-		require.NoError(t, os.WriteFile(storePath, []byte("{corrupt"), 0o600))
 
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))

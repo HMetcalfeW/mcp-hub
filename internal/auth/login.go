@@ -43,6 +43,7 @@ const (
 
 // LoginOptions configures the interactive OAuth 2.1 loopback login flow.
 type LoginOptions struct {
+	secretive
 	Server          string
 	TokenKey        string // optional storage key in Store; defaults to Server when empty
 	DisplayServer   string // optional human-facing server name for prompts/errors; defaults to Server
@@ -158,10 +159,19 @@ func Logout(store Store, server string) error {
 	if server == "" {
 		return errors.New("server name is required")
 	}
+	// Wait out a refresh in flight. Sign-out still happens when the wait fails.
+	if locker, ok := store.(keyLocker); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), lockWait)
+		defer cancel()
+		if unlock, err := locker.lockKey(ctx, server); err == nil {
+			defer unlock()
+		}
+	}
 	return store.Delete(server)
 }
 
 type resolvedLoginOpts struct {
+	secretive
 	server          string
 	tokenKey        string
 	displayServer   string
@@ -566,6 +576,7 @@ func (h *loginOAuthHandler) authErr() error {
 }
 
 type callbackPayload struct {
+	secretive
 	code  string
 	state string
 	iss   string
