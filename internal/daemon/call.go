@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -61,14 +60,16 @@ func (d *Daemon) execMetaToolCall(
 		Args: rawArgs,
 		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
 			mrtrMeta.argsHash = canonicalJSONHash(p.Args)
+			mrtrMeta.defHash = p.Hash
+			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args}
 			confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
-				req, sessionID, calledTier, p.Decision, target.ID, p.Args, mrtrMeta, reqState, inResp,
+				req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
 			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
 			sent = true
-			mrtrMeta.argsHash = canonicalJSONHash(a.Args)
+			mrtrMeta.argsHash, mrtrMeta.defHash = canonicalJSONHash(a.Args), a.Hash
 			mrtrState, mrtrResp := "", mcp.InputResponseMap(nil)
 			if isMRTRToken(reqState) {
 				mrtrState = reqState
@@ -133,10 +134,8 @@ func extractCallToolMRTRParams(req *mcp.CallToolRequest) (string, mcp.InputRespo
 func (d *Daemon) checkMetaToolConfirmation(
 	req *mcp.CallToolRequest,
 	sessionID string,
-	calledTier guard.Tier,
 	dec guard.Decision,
-	toolID string,
-	coercedArgs json.RawMessage,
+	subject guard.Subject,
 	mrtrMeta mrtrCallMeta,
 	reqState string,
 	inResp mcp.InputResponseMap,
@@ -157,12 +156,12 @@ func (d *Daemon) checkMetaToolConfirmation(
 				bridge.mrtr.abortByToken(reqState)
 				return false, toolErrorResult(fmt.Sprintf(
 					"tool %q (%s) requires user confirmation under current policy; unconfirmed continuation aborted — retry to confirm",
-					toolID, calledTier,
+					subject.Tool, subject.Tier,
 				)), nil
 			}
 			return true, nil, nil
 		}
-		outcome := d.confirmer.CheckOrPrompt(req, calledTier, toolID, coercedArgs)
+		outcome := d.confirmer.CheckOrPrompt(req, subject)
 		switch outcome.Status {
 		case guard.ConfirmNeedsInput, guard.ConfirmDenied:
 			return false, outcome.Result, nil

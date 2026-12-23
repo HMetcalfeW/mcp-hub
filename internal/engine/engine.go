@@ -74,6 +74,7 @@ type Confirmation struct {
 type Allowed struct {
 	Tier     guard.Tier
 	Args     json.RawMessage
+	Hash     string // of the definition the call is sent under
 	Approved bool
 }
 
@@ -251,7 +252,7 @@ func (c *call) prepare() (Prepared, error) {
 // open connects and compares the definition the server lists on that
 // connection with the one the policy saw.
 func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstream, Allowed, error) {
-	a := Allowed{Tier: p.Tier, Args: p.Args, Approved: approved}
+	a := Allowed{Tier: p.Tier, Args: p.Args, Hash: p.Hash, Approved: approved}
 	u := c.conn
 	if u == nil {
 		var err error
@@ -301,7 +302,7 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	if a.Args, err = guard.CoerceArgs(c.Args, live.InputSchema); err != nil {
 		return nil, a, refuse(BadArgs, "failed to coerce arguments after tool drift for %q: %v", c.Tool.ID, err)
 	}
-	a.Tier = tier
+	a.Tier, a.Hash = tier, hash
 	return u, a, nil
 }
 

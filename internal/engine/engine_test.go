@@ -171,13 +171,13 @@ func TestApprovalIsForOneCall(t *testing.T) {
 	h.decide = action(guard.ActionAsk)
 	confirmer := guard.NewConfirmer(guard.ConfirmerOptions{})
 	// The person saw and approved a=1.
-	state, err := confirmer.Mint(guard.TierWrite, toolID, json.RawMessage(`{"n":{"a":1}}`))
+	state, err := confirmer.Mint(guard.Subject{Tool: toolID, Tier: guard.TierWrite, Args: json.RawMessage(`{"n":{"a":1}}`)})
 	require.NoError(t, err)
 	run := func(args string) error {
 		r := request()
 		r.Args = json.RawMessage(args)
 		r.Confirm = func(p Prepared) (Confirmation, error) {
-			err := confirmer.Redeem(state, p.Tier, r.Tool.ID, p.Args)
+			err := confirmer.Redeem(state, guard.Subject{Tool: r.Tool.ID, Tier: p.Tier, Args: p.Args})
 			return Confirmation{Approved: err == nil}, nil
 		}
 		_, err := Run(t.Context(), h, r)
