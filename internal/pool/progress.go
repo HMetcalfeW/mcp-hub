@@ -55,6 +55,8 @@ type progressTracker struct {
 	seq  atomic.Uint64
 	mu   sync.RWMutex
 	subs map[string]*progressSub
+	live map[*progressSub]struct{} // forwarders that have not returned
+	hook panicHook
 }
 
 func newProgressTracker(server string, logger *slog.Logger) *progressTracker {
@@ -62,6 +64,7 @@ func newProgressTracker(server string, logger *slog.Logger) *progressTracker {
 		server: server,
 		logger: logger,
 		subs:   make(map[string]*progressSub),
+		live:   make(map[*progressSub]struct{}),
 	}
 }
 
@@ -80,9 +83,10 @@ func (t *progressTracker) register(ctx context.Context, sink ProgressSink) (stri
 
 	t.mu.Lock()
 	t.subs[token] = sub
+	t.live[sub] = struct{}{}
 	t.mu.Unlock()
 
-	go t.forward(sub, sink)
+	goSafe(t.logger, t.server, "progress callback", t.hook.fire, func() { t.forward(sub, sink) })
 
 	var once sync.Once
 	return token, func() {
@@ -221,7 +225,12 @@ func (t *progressTracker) unregister(token string) {
 }
 
 func (t *progressTracker) forward(sub *progressSub, sink ProgressSink) {
-	defer close(sub.done)
+	defer func() {
+		t.mu.Lock()
+		delete(t.live, sub)
+		t.mu.Unlock()
+		close(sub.done)
+	}()
 	defer sub.cancel()
 	for {
 		select {

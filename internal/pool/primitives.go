@@ -17,6 +17,7 @@ import (
 const (
 	eventQueueSize  = 64
 	eventCloseGrace = 100 * time.Millisecond
+	emptyListWait   = time.Second
 
 	// go-sdk uses -31001 internally for unsupported optional methods on some peers.
 	codeUnsupportedMethod = -31001
@@ -78,6 +79,7 @@ type eventDispatcher struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
+	hook     panicHook
 }
 
 func newEventDispatcher(
@@ -97,7 +99,7 @@ func newEventDispatcher(
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
-	go d.run()
+	goSafe(logger, poolKey, "event callback", d.hook.fire, d.run)
 	return d
 }
 
@@ -256,6 +258,12 @@ func introspectUpstream(
 	if err != nil {
 		return upstreamSnapshot{}, "list tools", err
 	}
+	if len(tools) == 0 && offersTools(sessionCapabilities(session)) {
+		tools, err = listToolsAgain(ctx, session, serverName, timeout, logger)
+		if err != nil {
+			return upstreamSnapshot{}, "list tools", err
+		}
+	}
 	resources, err := listResources(ctx, session, serverName, timeout, logger)
 	if err != nil {
 		return upstreamSnapshot{}, "list resources", err
@@ -275,6 +283,35 @@ func introspectUpstream(
 		resourceTemplates: templates,
 		prompts:           prompts,
 	}, "", nil
+}
+
+// listToolsAgain covers a server that lists nothing while it is still starting.
+// A second read that fails leaves the empty list; only a done ctx is an error.
+func listToolsAgain(
+	ctx context.Context,
+	session *mcp.ClientSession,
+	serverName string,
+	timeout time.Duration,
+	logger *slog.Logger,
+) ([]*mcp.Tool, error) {
+	select {
+	case <-time.After(emptyListWait):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	tools, err := listTools(ctx, session, timeout)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("upstream listed no tools and the second read failed",
+				"func", "pool.listToolsAgain", "server", serverName, "error", err)
+		}
+		return []*mcp.Tool{}, ctx.Err()
+	}
+	return tools, nil
+}
+
+func offersTools(caps *mcp.ServerCapabilities) bool {
+	return caps != nil && caps.Tools != nil
 }
 
 func sessionCapabilities(session *mcp.ClientSession) *mcp.ServerCapabilities {
@@ -409,6 +446,8 @@ func (u *Upstream) acquireSlot(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	case <-u.done:
 		return nil, ErrUpstreamClosed
+	case <-u.gate.draining():
+		return nil, ErrPoolClosed
 	}
 
 	u.inflight.Add(1)
@@ -457,9 +496,14 @@ func (u *Upstream) RefreshResources(ctx context.Context) ([]*mcp.Resource, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx, end, err := u.gate.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	resources, err := listResources(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
-		err = u.classifyCallError(ctx, err)
+		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh resources for upstream %q: %w", u.spec.Name, err)
 	}
 	u.resourcesMu.Lock()
@@ -477,9 +521,14 @@ func (u *Upstream) RefreshResourceTemplates(ctx context.Context) ([]*mcp.Resourc
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx, end, err := u.gate.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	templates, err := listResourceTemplates(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
-		err = u.classifyCallError(ctx, err)
+		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh resource templates for upstream %q: %w", u.spec.Name, err)
 	}
 	u.resourcesMu.Lock()
@@ -496,9 +545,14 @@ func (u *Upstream) RefreshPrompts(ctx context.Context) ([]*mcp.Prompt, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx, end, err := u.gate.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	prompts, err := listPrompts(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
-		err = u.classifyCallError(ctx, err)
+		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh prompts for upstream %q: %w", u.spec.Name, err)
 	}
 	u.promptsMu.Lock()
@@ -525,7 +579,7 @@ func (u *Upstream) ReadResourceWithOptions(
 	uri string,
 	opts CallOptions,
 ) (*mcp.ReadResourceResult, error) {
-	release, err := u.acquireSlot(ctx)
+	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +599,7 @@ func (u *Upstream) ReadResourceWithOptions(
 
 	res, err := u.session.ReadResource(ctx, params)
 	if err != nil {
-		return nil, u.classifyCallError(ctx, err)
+		return nil, u.gate.explain(u.classifyCallError(ctx, err))
 	}
 	return res, nil
 }
@@ -570,7 +624,7 @@ func (u *Upstream) GetPromptWithOptions(
 	args map[string]string,
 	opts CallOptions,
 ) (*mcp.GetPromptResult, error) {
-	release, err := u.acquireSlot(ctx)
+	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -591,14 +645,14 @@ func (u *Upstream) GetPromptWithOptions(
 
 	res, err := u.session.GetPrompt(ctx, params)
 	if err != nil {
-		return nil, u.classifyCallError(ctx, err)
+		return nil, u.gate.explain(u.classifyCallError(ctx, err))
 	}
 	return res, nil
 }
 
 // Complete requests argument autocompletion suggestions with bounded concurrency.
 func (u *Upstream) Complete(ctx context.Context, params *mcp.CompleteParams) (*mcp.CompleteResult, error) {
-	release, err := u.acquireSlot(ctx)
+	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +660,7 @@ func (u *Upstream) Complete(ctx context.Context, params *mcp.CompleteParams) (*m
 
 	res, err := u.session.Complete(ctx, params)
 	if err != nil {
-		return nil, u.classifyCallError(ctx, err)
+		return nil, u.gate.explain(u.classifyCallError(ctx, err))
 	}
 	return res, nil
 }
