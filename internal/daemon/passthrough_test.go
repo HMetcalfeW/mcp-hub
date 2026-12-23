@@ -48,7 +48,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv(testSpawnEnv) == "1" && len(os.Args) >= 2 && os.Args[1] == "daemon" {
 		os.Exit(runTestSpawnedDaemon())
 	}
-	os.Exit(m.Run())
+	os.Exit(testutil.RunWithThrowawayHome(m.Run))
 }
 
 func runTestSpawnedDaemon() int {

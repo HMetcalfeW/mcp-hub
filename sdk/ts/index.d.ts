@@ -246,6 +246,8 @@ export interface ToolCallResponse {
   content?: ContentBlock[];
   structured_content?: unknown;
   result_id?: string;
+  unlisted_arguments?: string[];
+  argument_note?: string;
 }
 
 export interface SliceResult {
