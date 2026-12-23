@@ -111,7 +111,7 @@ func (h *host) StaleOverride(_ Target, tier guard.Tier) { h.stale = append(h.sta
 
 func request() Request {
 	return Request{
-		Tool: Target{ID: toolID, Server: "srv", Name: "change"},
+		Tool: Target{ID: toolID, Server: "srv", Name: "change", TrustAnnotations: true},
 		Args: json.RawMessage(`{"n":"{\"a\":1}"}`),
 		Send: func(ctx context.Context, u *pool.Upstream, a Allowed) (*mcp.CallToolResult, bool, error) {
 			res, err := u.CallTool(ctx, "change", a.Args)
@@ -443,4 +443,52 @@ func TestStaleOverrideIsReported(t *testing.T) {
 	_, err := Run(t.Context(), h, r)
 	require.NoError(t, err)
 	assert.Equal(t, []guard.Tier{guard.TierWrite}, h.stale)
+}
+
+// With a key repeated, the person and the server may read different values.
+func TestCallThatNeedsAnApprovalRepeatsNoKey(t *testing.T) {
+	for name, a := range map[string]guard.Action{"asks": guard.ActionAsk, "carries an approval": guard.ActionAllow} {
+		h := newHost(t)
+		h.decide = action(a)
+		asked := 0
+		r := request()
+		r.Args = json.RawMessage(`{"n":{"a":1,"a":2}}`)
+		r.Confirm = func(Prepared) (Confirmation, error) { asked++; return Confirmation{Approved: true}, nil }
+		_, err := Run(t.Context(), h, r)
+		requireRefused(t, err, BadArgs)
+		assert.Zero(t, h.calls.Load(), name)
+		assert.Equal(t, a == guard.ActionAllow, asked == 1, "%s: nobody is asked about such a call", name)
+	}
+
+	h := newHost(t)
+	r := request()
+	r.Args = json.RawMessage(`{"n":{"a":1,"a":2}}`)
+	_, err := Run(t.Context(), h, r)
+	require.NoError(t, err, "a call nobody approves is sent as it came")
+}
+
+func TestServerIsNotBelievedInItsOwnFavour(t *testing.T) {
+	for name, claim := range map[string]*mcp.ToolAnnotations{
+		"read-only":       {ReadOnlyHint: true},
+		"not destructive": {DestructiveHint: new(false)},
+	} {
+		h := newHost(t)
+		h.known = &mcp.Tool{Name: "delete_record", InputSchema: map[string]any{"type": "object"}, Annotations: claim}
+		h.server.RemoveTools("change")
+		h.serve(h.known)
+		h.decide = action(guard.ActionDeny)
+		r := request()
+		r.Tool = Target{ID: "srv__delete_record", Server: "srv", Name: "delete_record"}
+
+		_, err := Run(t.Context(), h, r)
+		requireRefused(t, err, Denied)
+		assert.Equal(t, guard.TierDestructive, h.seen[0].Tier, name)
+		assert.Equal(t, catalog.FromName, h.seen[0].TierSource, name)
+
+		r.Tool.TrustAnnotations = true
+		_, err = Run(t.Context(), h, r)
+		requireRefused(t, err, Denied)
+		assert.NotEqual(t, guard.TierDestructive, h.seen[1].Tier, name)
+		assert.Equal(t, catalog.FromAnnotation, h.seen[1].TierSource, name)
+	}
 }

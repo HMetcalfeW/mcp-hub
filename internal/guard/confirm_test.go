@@ -2,6 +2,8 @@ package guard
 
 import (
 	"encoding/json"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,4 +87,73 @@ func TestSpentStateStaysSpentWhenTheClockGoesBack(t *testing.T) {
 
 	now = start
 	require.Error(t, c.Redeem(first, s))
+}
+
+func TestApprovalsWorkAfterTheClockIsSetBack(t *testing.T) {
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := start
+	c := NewConfirmer(ConfirmerOptions{Now: func() time.Time { return now }})
+	s := Subject{Tool: "srv__tool", Tier: TierWrite}
+	spend := func() (string, error) {
+		state, err := c.Mint(s)
+		require.NoError(t, err)
+		return state, c.Redeem(state, s)
+	}
+	first, err := spend()
+	require.NoError(t, err)
+	now = start.Add(6 * time.Minute)
+	_, err = spend()
+	require.NoError(t, err)
+
+	now = start.Add(-time.Hour)
+	_, err = spend()
+	require.NoError(t, err)
+	now = start.Add(time.Minute)
+	require.Error(t, c.Redeem(first, s), "still spent when the clock comes forward again")
+}
+
+func TestOneCallerCannotVoidAnothersApprovals(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := NewConfirmer(ConfirmerOptions{MaxNonces: 2, Now: func() time.Time { return now }})
+	mine := Subject{Caller: "mine", Tool: "srv__tool", Tier: TierWrite}
+	theirs := Subject{Caller: "theirs", Tool: "srv__tool", Tier: TierWrite}
+	waiting, err := c.Mint(mine)
+	require.NoError(t, err)
+	spent, err := c.Mint(mine)
+	require.NoError(t, err)
+	require.NoError(t, c.Redeem(spent, mine))
+
+	for range 5 {
+		now = now.Add(time.Second)
+		state, err := c.Mint(theirs)
+		require.NoError(t, err)
+		require.NoError(t, c.Redeem(state, theirs))
+	}
+	require.NoError(t, c.Redeem(waiting, mine))
+	require.ErrorContains(t, c.Redeem(spent, mine), "already used", "nor make room by forgetting what another used")
+}
+
+func TestStateCannotBeGivenALaterExpiry(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := NewConfirmer(ConfirmerOptions{Now: func() time.Time { return now }})
+	s := Subject{Tool: "srv__tool", Tier: TierWrite}
+	state, err := c.Mint(s)
+	require.NoError(t, err)
+
+	parts := strings.Split(state, ".")
+	parts[1] = strconv.FormatInt(now.Add(24*time.Hour).Unix(), 10)
+	now = now.Add(time.Hour)
+	require.Error(t, c.Redeem(strings.Join(parts, "."), s))
+}
+
+func TestStateRefusesRepeatedKeys(t *testing.T) {
+	c := NewConfirmer(ConfirmerOptions{})
+	state, err := c.Mint(Subject{Tool: "srv__tool", Tier: TierWrite, Args: json.RawMessage(`{"n":2,"o":[{"k":1}]}`)})
+	require.NoError(t, err)
+	for _, args := range []string{`{"n":1,"n":2,"o":[{"k":1}]}`, `{"n":2,"o":[{"k":0,"k":1}]}`} {
+		s := Subject{Tool: "srv__tool", Tier: TierWrite, Args: json.RawMessage(args)}
+		require.ErrorContains(t, c.Redeem(state, s), "repeated", args)
+		_, err := c.Mint(s)
+		require.ErrorContains(t, err, "repeated", args)
+	}
 }

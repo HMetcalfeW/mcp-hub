@@ -23,6 +23,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 const (
@@ -37,7 +39,7 @@ func TestMain(m *testing.M) {
 	if mode := os.Getenv(testHelperEnv); mode != "" {
 		os.Exit(runMockServer(mode, nil))
 	}
-	os.Exit(m.Run())
+	os.Exit(testutil.RunWithThrowawayHome(m.Run))
 }
 
 type echoInfoPayload struct {

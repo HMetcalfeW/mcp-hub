@@ -25,6 +25,9 @@ type Target struct {
 	// Strict and Overrides are the server's classification settings.
 	Strict    bool
 	Overrides []servercfg.ReadOnlyOverride
+	// TrustAnnotations believes what the server's annotations say in a tool's
+	// favour, read-only above all. A claim of harm is always believed.
+	TrustAnnotations bool
 }
 
 // Host is the part of a call that belongs to the program: its tool lists, its
@@ -194,10 +197,8 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 	}
 
 	var conf Confirmation
-	if c.Confirm != nil {
-		if conf, err = c.Confirm(p); err != nil {
-			return Reply{}, err
-		}
+	if conf, err = c.confirm(p); err != nil {
+		return Reply{}, err
 	}
 	if conf.Reply != nil {
 		return Reply{Result: conf.Reply, Tier: p.Tier}, nil
@@ -211,6 +212,26 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 		return Reply{}, err
 	}
 	return c.send(ctx, u, a)
+}
+
+// confirm asks for the person's part. A call that needs an approval, or carries
+// one, must not repeat a key in its arguments.
+func (c *call) confirm(p Prepared) (conf Confirmation, err error) {
+	needs := p.Decision.Action == guard.ActionAsk
+	if !needs && c.Confirm != nil {
+		if conf, err = c.Confirm(p); err != nil {
+			return conf, err
+		}
+	}
+	if needs || conf.Approved {
+		if err := guard.CheckRepeatedKeys(p.Args); err != nil {
+			return Confirmation{}, refuse(BadArgs, "arguments for %q cannot be approved: %v", c.Tool.ID, err)
+		}
+	}
+	if needs && c.Confirm != nil {
+		return c.Confirm(p)
+	}
+	return conf, nil
 }
 
 // resolve asks the server for its tools once when the definition is not known.
@@ -237,9 +258,17 @@ func (c *call) resolve(ctx context.Context) error {
 }
 
 func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
-	class, err := catalog.Classify(def, c.Tool.Strict, c.Tool.Overrides)
+	class, err := classify(c.Tool, def)
 	if err == nil {
 		c.tier, c.hash = class.Tier, class.Hash
+	}
+	return class, err
+}
+
+func classify(t Target, def *mcp.Tool) (catalog.Classification, error) {
+	class, err := catalog.Classify(def, t.Strict, t.Overrides)
+	if err == nil && !t.TrustAnnotations {
+		class = class.Distrust(def.Name, t.Strict)
 	}
 	return class, err
 }
@@ -382,9 +411,9 @@ func correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *js
 		))
 	}
 
-	tier, _, _, _, err := catalog.ClassifyTool(live, t.Strict, t.Overrides)
-	if err != nil {
-		tier = guard.TierWrite
+	tier := guard.TierWrite
+	if class, err := classify(t, live); err == nil {
+		tier = class.Tier
 	}
 
 	var b strings.Builder
