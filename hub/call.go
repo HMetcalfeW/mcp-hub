@@ -86,7 +86,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 		return nil, err
 	}
 	c.server, c.record.Server = s, s.cfg.Name
-	args, err := canonicalArgs(r.Args)
+	args, err := c.canonical(r.Args)
 	if err != nil {
 		return nil, failed(s.cfg.Name, err.Error(), "correct the arguments", ErrInvalidArgs)
 	}
@@ -122,6 +122,7 @@ type call struct {
 
 	unlisted []string
 	given    []byte // the arguments before any repair
+	from, to []byte // the last arguments encoded, and what came of them
 	repaired bool
 	asked    bool // the policy has answered
 	decision guard.Decision
@@ -129,6 +130,19 @@ type call struct {
 }
 
 var _ engine.Host = (*call)(nil)
+
+// canonical is canonicalArgs, done once: the engine hands every step the same
+// bytes unless it has repaired them.
+func (c *call) canonical(raw json.RawMessage) (json.RawMessage, error) {
+	if c.to != nil && (bytes.Equal(raw, c.from) || bytes.Equal(raw, c.to)) {
+		return c.to, nil
+	}
+	out, err := canonicalArgs(raw)
+	if err == nil {
+		c.from, c.to = raw, out
+	}
+	return out, err
+}
 
 func (c *call) Cached(context.Context, engine.Target) (*mcp.Tool, error) { return c.entry.def, nil }
 
@@ -160,7 +174,7 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 		}
 		return c.decision
 	}
-	args, err := canonicalArgs(cand.Args)
+	args, err := c.canonical(cand.Args)
 	if err != nil {
 		return refuse(err.Error())
 	}
@@ -221,7 +235,7 @@ func (c *call) confirm(p engine.Prepared) (engine.Confirmation, error) {
 	if !needs {
 		return engine.Confirmation{}, nil
 	}
-	args, err := canonicalArgs(p.Args)
+	args, err := c.canonical(p.Args)
 	if err != nil {
 		return engine.Confirmation{}, err
 	}
@@ -294,7 +308,7 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) er
 // send makes the request. It makes it again only when the server said it did
 // not run it, because the session was gone.
 func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
-	args, err := canonicalArgs(a.Args)
+	args, err := c.canonical(a.Args)
 	if err != nil {
 		return nil, false, c.callError(false, err)
 	}
