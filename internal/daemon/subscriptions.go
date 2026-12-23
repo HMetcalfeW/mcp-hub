@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -19,6 +20,9 @@ const (
 	upstreamUnsubscribeTimeout = 5 * time.Second
 	upstreamRefreshTimeout     = 10 * time.Second
 	upstreamResubscribeTimeout = 10 * time.Second
+	// defaultResubscribeWait is how long after its restart callers of a stdio
+	// server are held for its subscriptions. Restoring goes on after it.
+	defaultResubscribeWait     = time.Second
 	maxConcurrentNotifications = 32
 
 	// Sentinel keys used exclusively to trigger go-sdk's internal debounced
@@ -45,6 +49,9 @@ type liveUpstreamRef struct {
 	serverName string
 	repoPath   string
 	srvCfg     config.ServerConfig
+	// resubscribed closes when the subscriptions held before this instance have
+	// been sent to it. It is nil when there were none.
+	resubscribed <-chan struct{}
 }
 
 type upstreamSubEntry struct {
@@ -85,7 +92,8 @@ type sessionNotifyTarget struct {
 }
 
 type subscriptionHub struct {
-	d *Daemon
+	resubscribeWait time.Duration // defaultResubscribeWait when zero
+	d               *Daemon
 
 	mu            sync.Mutex
 	closed        bool
@@ -183,25 +191,45 @@ func cloneServerConfigProfiles(srvCfg config.ServerConfig) config.ServerConfig {
 	return srvCfg
 }
 
+// awaitResubscribe holds a caller of a restarted stdio server until restored
+// closes or ctx ends, and reports whether restored closed.
+// Its next request would otherwise overtake the subscriptions on the same pipe.
+func (h *subscriptionHub) awaitResubscribe(ctx context.Context, transport string, restored <-chan struct{}) bool {
+	if restored == nil || transport != pool.TransportStdio {
+		return false
+	}
+	select {
+	case <-restored:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// recordLiveUpstream notes that u serves poolKey. When u replaces an instance
+// that held subscriptions, they are sent to u again, and the returned channel
+// closes once that is done or resubscribeWait has passed since the restart.
+// It is nil when there is nothing to wait for.
 func (h *subscriptionHub) recordLiveUpstream(
 	poolKey, ownerSessionID, serverName, repoPath string,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
-) {
+) <-chan struct{} {
 	if h == nil || poolKey == "" || u == nil {
-		return
+		return nil
 	}
 	key := upstreamInstanceKey{poolKey: poolKey, ownerSessionID: ownerSessionID}
-	var toResub []upstreamSubKey
+	var (
+		toResub      []upstreamSubKey
+		resubscribed <-chan struct{}
+		done         chan struct{}
+	)
 
 	h.mu.Lock()
 	if !h.closed {
 		prev, existed := h.liveUpstreams[key]
-		h.liveUpstreams[key] = liveUpstreamRef{
-			upstream:   u,
-			serverName: serverName,
-			repoPath:   repoPath,
-			srvCfg:     cloneServerConfigProfiles(srvCfg),
+		if existed && prev.upstream == u {
+			resubscribed = prev.resubscribed
 		}
 		// Only trigger resubscription when tracking a new or replaced upstream instance
 		// so repeated acquires of the same pointer cannot cause retry storms.
@@ -209,17 +237,32 @@ func (h *subscriptionHub) recordLiveUpstream(
 			toResub = h.collectResubscribeKeysLocked(poolKey, ownerSessionID, u)
 			if len(toResub) > 0 {
 				h.bgWG.Add(1)
+				done = make(chan struct{})
+				resubscribed = done
 			}
+		}
+		h.liveUpstreams[key] = liveUpstreamRef{
+			upstream:     u,
+			serverName:   serverName,
+			repoPath:     repoPath,
+			srvCfg:       cloneServerConfigProfiles(srvCfg),
+			resubscribed: resubscribed,
 		}
 	}
 	h.mu.Unlock()
 
 	if len(toResub) > 0 {
+		release := sync.OnceFunc(func() { close(done) })
+		// One wait for all callers: a server that hangs must not hold each in turn.
+		timer := time.AfterFunc(cmp.Or(h.resubscribeWait, defaultResubscribeWait), release)
 		go func() {
 			defer h.bgWG.Done()
+			defer release()
+			defer timer.Stop()
 			h.resubscribeKeys(toResub, u)
 		}()
 	}
+	return resubscribed
 }
 
 func (h *subscriptionHub) collectResubscribeKeysLocked(
@@ -320,7 +363,7 @@ func (h *subscriptionHub) finishResubscribe(
 		h.releaseEntryInFlightLocked(key, entry, done)
 		h.mu.Unlock()
 		if !errors.Is(subErr, pool.ErrUpstreamClosed) && h.d.sessionCtx.Err() == nil {
-			h.d.logger.Debug("failed to re-subscribe upstream resource after reconnect",
+			h.d.logger.Warn("failed to re-subscribe upstream resource after reconnect",
 				"func", "daemon.subscriptionHub.finishResubscribe",
 				"server", logicalServerName(key.poolKey),
 				"uri", key.rawURI,
