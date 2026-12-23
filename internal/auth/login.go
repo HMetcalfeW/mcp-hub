@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -55,6 +56,7 @@ type LoginOptions struct {
 	HTTPClient      *http.Client
 	CallbackTimeout time.Duration // default 3m
 	Logger          *slog.Logger
+	ErrorLog        *log.Logger // the callback server's own errors; default discards
 }
 
 // LoginResult summarizes the credentials persisted by Login.
@@ -75,7 +77,7 @@ func Login(ctx context.Context, opts LoginOptions) (*LoginResult, error) {
 	}
 	defer resolved.oauthClient.CloseIdleConnections()
 
-	cbServer, err := startCallbackServer(ctx, resolved.logger)
+	cbServer, err := startCallbackServer(ctx, resolved.errorLog)
 	if err != nil {
 		return nil, err
 	}
@@ -173,6 +175,7 @@ type resolvedLoginOpts struct {
 	oauthClient     *http.Client
 	callbackTimeout time.Duration
 	logger          *slog.Logger
+	errorLog        *log.Logger
 }
 
 func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
@@ -198,6 +201,10 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 		timeout = defaultCallbackTimeout
 	}
 	logger := hublog.Or(opts.Logger)
+	errorLog := opts.ErrorLog
+	if errorLog == nil {
+		errorLog = log.New(io.Discard, "", 0)
+	}
 	openBrowser := opts.OpenBrowser
 	if openBrowser == nil {
 		openBrowser = openBrowserDefault
@@ -217,6 +224,7 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 		oauthClient:     cloneLoginHTTPClient(opts.HTTPClient),
 		callbackTimeout: timeout,
 		logger:          logger,
+		errorLog:        errorLog,
 	}, nil
 }
 
@@ -561,7 +569,7 @@ type callbackServer struct {
 	expectedState string
 }
 
-func startCallbackServer(ctx context.Context, logger *slog.Logger) (*callbackServer, error) {
+func startCallbackServer(ctx context.Context, errorLog *log.Logger) (*callbackServer, error) {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -585,7 +593,7 @@ func startCallbackServer(ctx context.Context, logger *slog.Logger) (*callbackSer
 	cb.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: callbackHeaderReadTimeout,
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		ErrorLog:          errorLog,
 	}
 
 	go func() {

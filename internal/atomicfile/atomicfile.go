@@ -39,7 +39,7 @@ func EnsurePrivateDir(dir string) error {
 // close, and rename. Existing parent directory permissions are preserved so
 // read-only parent directories fail cleanly. Any temporary file is removed on
 // error; log hears of one that could not be, and nil discards.
-func WriteFile(path string, data []byte, log ...*slog.Logger) error {
+func WriteFile(path string, data []byte, log *slog.Logger) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("file path is required")
 	}
@@ -56,11 +56,11 @@ func WriteFile(path string, data []byte, log ...*slog.Logger) error {
 	tmpPath := tmpFile.Name()
 
 	if err := writeAndSyncTemp(tmpFile, data); err != nil {
-		removeTempFile(tmpPath, log...)
+		removeTempFile(tmpPath, log)
 		return err
 	}
 	if err := replaceFile(tmpPath, path); err != nil {
-		removeTempFile(tmpPath, log...)
+		removeTempFile(tmpPath, log)
 		return fmt.Errorf("rename %q: %w", path, err)
 	}
 	return nil
@@ -70,7 +70,7 @@ func WriteFile(path string, data []byte, log ...*slog.Logger) error {
 // <path>.lock (0600 inside a 0700 parent directory) and returns an idempotent
 // unlock function that releases the lock and closes the descriptor. log hears
 // of a release that failed, and nil discards.
-func Lock(path string, log ...*slog.Logger) (unlock func(), err error) {
+func Lock(path string, log *slog.Logger) (unlock func(), err error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("lock path is required")
 	}
@@ -96,7 +96,7 @@ func Lock(path string, log ...*slog.Logger) (unlock func(), err error) {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			releaseLock(lockFile, fd, lockPath, log...)
+			releaseLock(lockFile, fd, lockPath, log)
 		})
 	}, nil
 }
@@ -120,9 +120,9 @@ func writeAndSyncTemp(f *os.File, data []byte) (retErr error) {
 	return nil
 }
 
-func removeTempFile(tmpPath string, log ...*slog.Logger) {
+func removeTempFile(tmpPath string, log *slog.Logger) {
 	if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		hublog.Or(log...).Warn("failed to remove temp file", "func", "atomicfile.WriteFile", "path", tmpPath, "err", err)
+		hublog.Or(log).Warn("failed to remove temp file", "func", "atomicfile.WriteFile", "path", tmpPath, "err", err)
 	}
 }
 
@@ -147,11 +147,11 @@ func validateFD(rawFD uintptr, lockPath string) (int, error) {
 	return int(rawFD), nil
 }
 
-func releaseLock(lockFile *os.File, fd int, lockPath string, log ...*slog.Logger) {
+func releaseLock(lockFile *os.File, fd int, lockPath string, log *slog.Logger) {
 	if err := UnlockFD(fd); err != nil {
-		hublog.Or(log...).Warn("failed to unlock lock file", "func", "atomicfile.Lock", "path", lockPath, "err", err)
+		hublog.Or(log).Warn("failed to unlock lock file", "func", "atomicfile.Lock", "path", lockPath, "err", err)
 	}
 	if err := lockFile.Close(); err != nil {
-		hublog.Or(log...).Warn("failed to close lock file", "func", "atomicfile.Lock", "path", lockPath, "err", err)
+		hublog.Or(log).Warn("failed to close lock file", "func", "atomicfile.Lock", "path", lockPath, "err", err)
 	}
 }

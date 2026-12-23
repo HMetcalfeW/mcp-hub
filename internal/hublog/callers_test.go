@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"path/filepath"
 	"slices"
@@ -14,16 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// These take a logger last and discard without one, so a caller that leaves it
-// out loses a line without any other sign. The number is the argument count.
-var takesLogger = map[string]int{
-	"RewriteContentResourceURIs":       3,
-	"RewritePromptMessageResourceURIs": 3,
-	"RewriteReadResourceResultURIs":    4,
-	"BuildServerEntry":                 5,
-	"BuildServerEntryFromSnapshot":     5,
-	"atomicfile.Lock":                  2,
-	"atomicfile.WriteFile":             3,
+// These take a logger last. Every caller there is today belongs to the daemon
+// or a command, whose lines have always gone to the global logger. A library
+// caller with a logger of its own needs an exception here.
+var takeLogger = []string{
+	"RewriteContentResourceURIs", "RewritePromptMessageResourceURIs",
+	"RewriteReadResourceResultURIs", "BuildServerEntry",
+	"BuildServerEntryFromSnapshot", "atomicfile.Lock", "atomicfile.WriteFile",
 }
 
 // The daemon's and the commands' own files, which choose the global logger.
@@ -36,14 +34,15 @@ var mayChooseGlobal = []string{
 var globalLogFuncs = []string{
 	"slog.Default", "slog.Debug", "slog.DebugContext", "slog.Info", "slog.InfoContext",
 	"slog.Warn", "slog.WarnContext", "slog.Error", "slog.ErrorContext", "slog.Log", "slog.LogAttrs",
-	"log.Print", "log.Printf", "log.Println", "log.Fatal", "log.Fatalf", "log.Panic", "log.Panicf",
+	"log.Default", "log.Print", "log.Printf", "log.Println", "log.Fatal", "log.Fatalf", "log.Panic", "log.Panicf",
 }
 
 func TestCallersChooseTheLogger(t *testing.T) {
 	t.Parallel()
 
+	seen := map[string]bool{}
 	files := token.NewFileSet()
-	err := filepath.WalkDir("..", func(path string, d fs.DirEntry, err error) error {
+	check := func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
 		}
@@ -51,35 +50,58 @@ func TestCallersChooseTheLogger(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		rel := strings.TrimPrefix(filepath.ToSlash(path), "../")
+		rel, library := strings.CutPrefix(filepath.ToSlash(path), "../")
+		library = library && !strings.HasPrefix(rel, "../")
 		ast.Inspect(file, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			var name, qualified string
-			switch fn := call.Fun.(type) {
-			case *ast.Ident:
-				name = fn.Name
-			case *ast.SelectorExpr:
-				name = fn.Sel.Name
-				if x, ok := fn.X.(*ast.Ident); ok {
-					qualified = x.Name + "." + name
+			at := func() token.Position { return files.Position(n.Pos()) }
+			switch n := n.(type) {
+			case *ast.CompositeLit:
+				if n.Type != nil && types.ExprString(n.Type) == "auth.LoginOptions" {
+					assert.Equal(t, "log.Default()", field(n, "ErrorLog"), "%s: the command shows the server's errors", at())
+					seen["auth.LoginOptions"] = true
 				}
-			}
-			want, ok := takesLogger[qualified]
-			if !ok {
-				want, ok = takesLogger[name]
-			}
-			if ok {
-				assert.Len(t, call.Args, want, "%s: pass a logger", files.Position(call.Pos()))
-			}
-			if slices.Contains(globalLogFuncs, qualified) {
-				assert.Contains(t, mayChooseGlobal, rel, "%s uses the global logger", files.Position(call.Pos()))
+			case *ast.CallExpr:
+				name := types.ExprString(n.Fun)
+				short := name[strings.LastIndex(name, ".")+1:]
+				for _, want := range takeLogger {
+					if want == name || want == short {
+						assert.Equal(t, "slog.Default()", lastArg(n), "%s: wrong logger", at())
+						seen[want] = true
+					}
+				}
+				if name == "startCallbackServer" {
+					assert.Equal(t, "resolved.errorLog", lastArg(n), "%s", at())
+					seen[name] = true
+				}
+				if library && slices.Contains(globalLogFuncs, name) {
+					assert.Contains(t, mayChooseGlobal, rel, "%s uses the global logger", at())
+				}
 			}
 			return true
 		})
 		return nil
-	})
-	require.NoError(t, err)
+	}
+	require.NoError(t, filepath.WalkDir("..", check))
+	require.NoError(t, filepath.WalkDir("../../cmd", check))
+
+	// A renamed function would otherwise leave its check matching nothing.
+	for _, name := range append([]string{"auth.LoginOptions", "startCallbackServer"}, takeLogger...) {
+		assert.True(t, seen[name], "no call of %s found", name)
+	}
+}
+
+func lastArg(call *ast.CallExpr) string {
+	if len(call.Args) == 0 {
+		return ""
+	}
+	return types.ExprString(call.Args[len(call.Args)-1])
+}
+
+func field(lit *ast.CompositeLit, name string) string {
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok && types.ExprString(kv.Key) == name {
+			return types.ExprString(kv.Value)
+		}
+	}
+	return ""
 }

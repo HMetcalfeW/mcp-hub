@@ -92,13 +92,13 @@ func ResolvePromptID(id string) (serverName, promptName string, err error) {
 // are preserved untouched. Resource URIs that cannot be encoded are cleared
 // (fail-closed) rather than passed through un-namespaced, and log hears of
 // each; nil discards.
-func RewriteContentResourceURIs(serverName string, blocks []mcp.Content, log ...*slog.Logger) []mcp.Content {
+func RewriteContentResourceURIs(serverName string, blocks []mcp.Content, log *slog.Logger) []mcp.Content {
 	if len(blocks) == 0 {
 		return blocks
 	}
 	var out []mcp.Content
 	for i, block := range blocks {
-		rewritten, changed := rewriteContentBlock("catalog.RewriteContentResourceURIs", serverName, block, hublog.Or(log...))
+		rewritten, changed := rewriteContentBlock("catalog.RewriteContentResourceURIs", serverName, block, hublog.Or(log))
 		if !changed {
 			continue
 		}
@@ -117,7 +117,7 @@ func RewriteContentResourceURIs(serverName string, blocks []mcp.Content, log ...
 // *mcp.EmbeddedResource URIs inside prompt messages into the hub namespace for
 // serverName without mutating the input slice or message structs. Resource URIs
 // that cannot be encoded are cleared (fail-closed).
-func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessage, log ...*slog.Logger) []*mcp.PromptMessage {
+func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessage, log *slog.Logger) []*mcp.PromptMessage {
 	if len(msgs) == 0 {
 		return msgs
 	}
@@ -126,7 +126,7 @@ func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessa
 		if msg == nil || msg.Content == nil {
 			continue
 		}
-		rewritten, changed := rewriteContentBlock("catalog.RewritePromptMessageResourceURIs", serverName, msg.Content, hublog.Or(log...))
+		rewritten, changed := rewriteContentBlock("catalog.RewritePromptMessageResourceURIs", serverName, msg.Content, hublog.Or(log))
 		if !changed {
 			continue
 		}
@@ -148,11 +148,11 @@ func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessa
 // When an upstream omits ResourceContents.URI or returns a URI that cannot be
 // encoded, fallbackHubURI is used if valid for serverName, or the URI is
 // cleared (fail-closed).
-func RewriteReadResourceResultURIs(serverName, fallbackHubURI string, res *mcp.ReadResourceResult, log ...*slog.Logger) *mcp.ReadResourceResult {
+func RewriteReadResourceResultURIs(serverName, fallbackHubURI string, res *mcp.ReadResourceResult, log *slog.Logger) *mcp.ReadResourceResult {
 	if res == nil || len(res.Contents) == 0 {
 		return res
 	}
-	logger := hublog.Or(log...)
+	logger := hublog.Or(log)
 	validFallback := validateFallbackHubURI(serverName, fallbackHubURI, logger)
 	var contents []*mcp.ResourceContents
 	for i, item := range res.Contents {
