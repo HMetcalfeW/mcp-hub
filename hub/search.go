@@ -24,8 +24,12 @@ type Tool struct {
 	Definition *mcp.Tool // a copy of what the server sent
 	Tier       Tier
 	TierSource TierSource
-	ClaimsRead bool   // the server says read-only, whether or not that is believed
-	Hash       string // SHA-256 over the whole definition
+	ClaimsRead bool // the server says read-only, whether or not that is believed
+	// Hash is SHA-256 over the definition's name, title, description, input and
+	// output schemas and annotations: what says what the tool does. It leaves
+	// out _meta and icons, so a change of those alone voids no approval or
+	// Server.Accepted entry. A program that acts on either compares it itself.
+	Hash string
 }
 
 // SearchRequest is one search.
@@ -77,7 +81,9 @@ func (s *server) list() (map[string]*entry, bool) {
 	if s.read != l.read {
 		s.read = l.read
 		s.entries = make(map[string]*entry, len(l.tools))
-		for _, def := range l.tools {
+		// A filter of what is offered goes before this cut.
+		usable, _ := l.counts()
+		for _, def := range l.tools[:usable] {
 			if e := s.classify(def); e != nil {
 				s.entries[def.Name] = e
 			}
@@ -219,7 +225,7 @@ func (h *Hub) resolve(id string) (*server, string, error) {
 	}
 	s := h.server(prefix)
 	if s == nil {
-		return nil, "", fmt.Errorf("%w: there is no server %q; search for the tool again", ErrUnknownTool, prefix)
+		return nil, "", unknownTool(prefix, "there is no such server")
 	}
 	return s, name, nil
 }

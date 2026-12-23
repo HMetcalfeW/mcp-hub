@@ -43,7 +43,8 @@ func TestPolicyIsAskedOnceAboutWhatIsSent(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assert.Len(t, res.Content, 1, "nothing unlisted, nothing to say")
+	assert.Len(t, res.Result.Content, 1)
+	assert.Empty(t, res.Notes, "nothing unlisted, nothing to say")
 	assert.Empty(t, seen.Unlisted)
 
 	const want = `{"id":12345678901234567890,"n":{"a":2}}`
@@ -268,9 +269,9 @@ func TestArgumentsTheSchemaDoesNotListAreSentAndReported(t *testing.T) {
 		ID: "fake__change", Args: []byte(`{"id":1,"force":true}`), Approval: ask.State,
 	})
 	require.NoError(t, err)
-	require.Len(t, res.Content, 2)
-	assert.Equal(t, "done", res.Content[0].(*mcp.TextContent).Text)
-	assert.Contains(t, res.Content[1].(*mcp.TextContent).Text, `does not list these arguments: "force"`)
+	assert.Equal(t, "done", text(t, res), "the server's content as it was")
+	require.Len(t, res.Notes, 1)
+	assert.Contains(t, res.Notes[0], `does not list these arguments: "force"`)
 	assert.Equal(t, []string{`{"force":true,"id":1}`}, s.calls())
 }
 

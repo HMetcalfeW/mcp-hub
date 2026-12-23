@@ -11,7 +11,7 @@ type Server struct {
 	Name             string            // letters, digits, ".", "_", "-"; at most 64; no "__"
 	URL              string            // https, or http to a loopback host
 	Tags             []string          // extra search words
-	Tokens           TokenSource       // nil sends no Authorization header
+	Tokens           TokenSource       // nil sends none; pass the same value to keep the connection
 	Transport        http.RoundTripper // nil is a clone of http.DefaultTransport; it sees the token
 	Accepted         map[string]string // tool name to the Hash a person accepted as read-only
 	TrustAnnotations bool              // believe what the server says in its tools' favour
@@ -19,7 +19,8 @@ type Server struct {
 }
 
 // TokenSource supplies one server's access token. It must be safe for
-// concurrent use.
+// concurrent use. Later versions may look for further methods by type
+// assertion; an implementation may add them and never has to.
 type TokenSource interface {
 	// Token is called for every request, so it answers from memory. An error
 	// means sign-in is required, unless it wraps ErrUnavailable.
@@ -46,14 +47,24 @@ const (
 	StateUnavailable    State = "unavailable"
 )
 
+// ServerInfo is what a server says it is, cut to 128 bytes each.
+type ServerInfo struct{ Name, Version string }
+
 // ServerStatus is one server now.
 type ServerStatus struct {
-	Name    string
-	State   State
-	Reason  string // the hub's own words, never the server's
-	Tools   int
-	Listed  time.Time // when the tool list was last read
-	NextTry time.Time // when an unavailable server is tried again
+	Name       string
+	State      State
+	Reason     string // the hub's own words, never the server's
+	Cause      Cause  // empty when nothing failed
+	HTTPStatus int    // of the failing answer, where there was one
+	Tools      int
+	// OverLimit is how many more tools the server lists than Limits.Tools. The
+	// hub stops counting at ten times the limit.
+	OverLimit       int
+	Listed          time.Time // when the tool list was last read
+	NextTry         time.Time // when an unavailable server is tried again
+	ProtocolVersion string    // agreed with the server
+	ServerInfo      ServerInfo
 }
 
 // Status reports every server, ordered by name, without touching the network.

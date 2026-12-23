@@ -71,15 +71,18 @@ func TestSearchGivesTwentyByDefault(t *testing.T) {
 
 func TestListLimits(t *testing.T) {
 	server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{
-		named("a", ""), named("b", strings.Repeat("long ", 100)), named("c", ""), named("d", ""),
+		named("a", ""), named("b", strings.Repeat("long ", 100)), named("c", ""), named("d", ""), named("e", ""),
 	}})
 	set := fake(server)
 	set.Limits = hub.Limits{Tools: 3}
 	h := newHub(t, hub.Options{Limits: hub.Limits{Tools: 1, DefinitionBytes: 200}}, set)
 	r, err := h.Search(t.Context(), hub.SearchRequest{})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"fake__a", "fake__c"}, ids(r), "three taken, one of them too large")
-	assert.Equal(t, "1 tools left out: definition over the size limit", h.Status()[0].Reason)
+	assert.Equal(t, []string{"fake__a", "fake__c", "fake__d"}, ids(r), "three that fit the size limit")
+	status := h.Status()[0]
+	assert.Equal(t, 3, status.Tools)
+	assert.Equal(t, 1, status.OverLimit)
+	assert.Equal(t, "1 tools left out: over Limits.Tools; 1 tools left out: definition over the size limit", status.Reason)
 	_, err = h.Tool(t.Context(), "fake__b")
 	require.ErrorIs(t, err, hub.ErrUnknownTool)
 }

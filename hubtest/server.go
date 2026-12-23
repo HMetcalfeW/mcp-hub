@@ -23,6 +23,7 @@ type Server struct {
 	mcp       *mcp.Server
 	transport http.RoundTripper
 	authorize func(string) bool
+	intercept func(http.ResponseWriter, *http.Request) bool
 	done      chan struct{}
 
 	mu       sync.Mutex
@@ -38,6 +39,9 @@ type ServerOptions struct {
 	// Authorize, when set, is asked about the bearer token of every request. A
 	// false answer is HTTP 401.
 	Authorize func(token string) bool
+	// Intercept, when set, sees every request first, its body readable. True
+	// means it has answered; false leaves the request to the server.
+	Intercept func(http.ResponseWriter, *http.Request) bool
 }
 
 // Tool is a definition and what a call to it does.
@@ -63,6 +67,7 @@ func NewServer(tb testing.TB, o ServerOptions) *Server {
 	s := &Server{
 		mcp:       mcp.NewServer(&mcp.Implementation{Name: "hubtest", Version: "1"}, nil),
 		authorize: o.Authorize,
+		intercept: o.Intercept,
 		done:      make(chan struct{}),
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, nil)
@@ -138,6 +143,9 @@ func (s *Server) serve(next http.Handler) http.Handler {
 			fault, s.faults = s.fault, s.faults-1
 		}
 		s.mu.Unlock()
+		if s.intercept != nil && s.intercepted(w, r) {
+			return
+		}
 
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if fault == FaultReject || (s.authorize != nil && !s.authorize(token)) {
@@ -159,6 +167,18 @@ func (s *Server) serve(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		}
 	})
+}
+
+// intercepted gives Intercept a copy of the body, and the server the whole of it.
+func (s *Server) intercepted(w http.ResponseWriter, r *http.Request) bool {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return false
+	}
+	seen := r.Clone(r.Context())
+	seen.Body = io.NopCloser(bytes.NewReader(body))
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return s.intercept(w, seen)
 }
 
 // callsTool reads the body to see the method, and puts it back.

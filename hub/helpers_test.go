@@ -43,7 +43,7 @@ type records struct {
 	all []hub.CallRecord
 }
 
-func (r *records) observe(c hub.CallRecord) {
+func (r *records) observe(_ context.Context, c hub.CallRecord) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.all = append(r.all, c)
@@ -88,7 +88,7 @@ func allow(context.Context, hub.PolicyCall) hub.Verdict {
 	return hub.Verdict{Action: hub.Allow, Rule: "allow-all"}
 }
 
-func call(t *testing.T, h *hub.Hub, id, args string) (*mcp.CallToolResult, error) {
+func call(t *testing.T, h *hub.Hub, id, args string) (*hub.CallResult, error) {
 	t.Helper()
 	r := hub.CallRequest{ID: id}
 	if args != "" {
@@ -97,9 +97,9 @@ func call(t *testing.T, h *hub.Hub, id, args string) (*mcp.CallToolResult, error
 	return h.Call(t.Context(), r)
 }
 
-func text(t *testing.T, res *mcp.CallToolResult) string {
+func text(t *testing.T, res *hub.CallResult) string {
 	t.Helper()
 	require.NotNil(t, res)
-	require.Len(t, res.Content, 1)
-	return res.Content[0].(*mcp.TextContent).Text
+	require.Len(t, res.Result.Content, 1)
+	return res.Result.Content[0].(*mcp.TextContent).Text
 }

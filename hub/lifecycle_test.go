@@ -224,7 +224,7 @@ func TestCloseNamesAFunctionThatDoesNotReturn(t *testing.T) {
 func TestPanickingObserverAndLoggerDoNotFailACall(t *testing.T) {
 	h := newHub(t, hub.Options{
 		Policy:  allow,
-		Observe: func(hub.CallRecord) { panic("observer") },
+		Observe: func(context.Context, hub.CallRecord) { panic("observer") },
 		Log:     func(hub.Level, string, ...any) { panic("logger") },
 	}, fake(oneTool(t)))
 	_, err := call(t, h, "fake__change", "")

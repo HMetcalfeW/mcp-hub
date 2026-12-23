@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -25,17 +27,24 @@ type link struct {
 	limits    Limits
 	pool      *pool.Pool // of this server alone, for its own limits
 	spec      pool.UpstreamSpec
+	wire      *tokenTransport
+	log       func(Level, string, ...any)
 	closeIdle func()
 
 	mu      sync.Mutex
 	used    bool
+	retired bool // replaced before its first use, so never to connect
 	loading *load
 	up      *pool.Upstream
 	tools   []*mcp.Tool // those within the limits
-	leftOut int
+	leftOut int         // definitions over the size limit
 	listed  time.Time
 	read    uint64 // counts the lists taken
-	failure error  // of the last load
+	warned  bool   // about tools over Limits.Tools
+
+	failure error // of the last load
+	cause   Cause // of failure
+	code    int   // of failure, the HTTP status
 }
 
 // load is one connect and tools/list, shared by all who need it.
@@ -54,6 +63,7 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 			base, closeIdle = clone, clone.CloseIdleConnections
 		}
 	}
+	wire := h.transport(s, base)
 	return &link{
 		name:   s.Name,
 		cfg:    s,
@@ -65,7 +75,7 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 			ListToolsTimeout: limits.List,
 			Fresh:            limits.Fresh,
 			RetryMax:         limits.RetryMax,
-			MaxTools:         limits.Tools,
+			MaxTools:         readBound(limits.Tools),
 			DrainOnClose:     true,
 			NeutralHints:     true,
 			ToolsOnly:        true,
@@ -77,10 +87,18 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 			URL:           s.URL,
 			MaxInflight:   limits.Inflight,
 			ResponseBytes: limits.ResponseBytes,
-			RoundTripper:  h.transport(s, base),
+			RoundTripper:  wire,
 		},
+		wire:      wire,
+		log:       h.log,
 		closeIdle: closeIdle,
 	}
+}
+
+// readBound is how many tools are read from a server that may use n. The rest
+// are counted, so that a person can be told what is missing.
+func readBound(n int) int {
+	return 10 * min(n, math.MaxInt/10)
 }
 
 func (l *link) same(s Server, limits Limits) bool {
@@ -96,10 +114,12 @@ func sameValue(a, b any) bool {
 	return reflect.ValueOf(a).Comparable() && a == b
 }
 
-func (l *link) wasUsed() bool {
+// retireUnused is true when nothing has used l, and keeps it so.
+func (l *link) retireUnused() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.used
+	l.retired = !l.used
+	return l.retired
 }
 
 func (l *link) close(ctx context.Context) error {
@@ -117,6 +137,11 @@ func (h *Hub) load(l *link) *load {
 		return l.loading
 	}
 	ld := &load{done: make(chan struct{})}
+	if l.retired {
+		ld.err = pool.ErrPoolClosed
+		close(ld.done)
+		return ld
+	}
 	l.loading, l.used = ld, true
 	if !h.spawn("connect", func() { h.runLoad(l, ld) }) {
 		l.loading, ld.err = nil, pool.ErrPoolClosed
@@ -158,7 +183,12 @@ func (h *Hub) runLoad(l *link, ld *load) {
 func (h *Hub) finishLoad(l *link, ld *load, up *pool.Upstream, err error) {
 	l.mu.Lock()
 	changed := (l.failure == nil) != (err == nil)
-	l.loading, l.failure = nil, err
+	l.loading, l.failure, l.cause, l.code = nil, err, "", 0
+	if err != nil {
+		code, wire := l.wire.last()
+		l.cause, l.code = causeOf(err, wire, code)
+	}
+	cause, code := l.cause, l.code
 	ld.up, ld.err = up, err
 	l.mu.Unlock()
 	close(ld.done)
@@ -166,7 +196,7 @@ func (h *Hub) finishLoad(l *link, ld *load, up *pool.Upstream, err error) {
 	switch {
 	case !changed || h.ctx.Err() != nil:
 	case err != nil:
-		_, reason := describe(err)
+		_, reason := describe(cause, code)
 		h.log(LevelWarn, "server not usable", "server", l.name, "reason", reason)
 	default:
 		h.log(LevelInfo, "server usable again", "server", l.name)
@@ -199,11 +229,12 @@ func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
 // take keeps a list read on up, unless it is the one already held.
 func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	listed := up.Listed()
 	if up == l.up && listed.Equal(l.listed) {
+		l.mu.Unlock()
 		return
 	}
+	first := l.read == 0
 	l.up, l.listed, l.leftOut = up, listed, 0
 	l.read++
 	l.tools = make([]*mcp.Tool, 0, len(tools))
@@ -219,37 +250,96 @@ func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
 		seen[t.Name] = true
 		l.tools = append(l.tools, t)
 	}
+	count, over := l.counts()
+	warn := over > 0 && !l.warned
+	l.warned = l.warned || warn
+	l.mu.Unlock()
+
+	// Not under the lock: the program's logger may ask for the status.
+	if first {
+		l.log(LevelInfo, "server listed", "server", l.name, "tools", count, "protocol_version", up.ProtocolVersion())
+	}
+	if warn {
+		l.log(LevelWarn, "tools left out: the server lists more than Limits.Tools", "server", l.name, "tools", over)
+	}
+}
+
+// counts is how many tools can be used and how many are over Limits.Tools. The
+// caller holds mu.
+func (l *link) counts() (usable, over int) {
+	usable = min(len(l.tools), l.limits.Tools)
+	return usable, len(l.tools) - usable
 }
 
 func (l *link) status() ServerStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := ServerStatus{Name: l.name, State: StateIdle, Tools: len(l.tools), Listed: l.listed}
+	count, over := l.counts()
+	s := ServerStatus{Name: l.name, State: StateIdle, Tools: count, OverLimit: over, Listed: l.listed}
+	if l.up != nil {
+		s.ProtocolVersion = l.up.ProtocolVersion()
+		name, version := l.up.ServerInfo()
+		s.ServerInfo = ServerInfo{Name: clip(name), Version: clip(version)}
+	}
+	signedOut, code := l.wire.signedOut()
 	switch {
 	case l.failure != nil:
-		s.State, s.Reason = describe(l.failure)
+		s.Cause, s.HTTPStatus = l.cause, l.code
+		s.State, s.Reason = describe(l.cause, l.code)
 		s.NextTry = l.pool.NextTry(l.name)
+	case signedOut:
+		s.Cause, s.HTTPStatus = CauseSignIn, code
+		s.State, s.Reason = describe(CauseSignIn, code)
 	case l.up != nil && l.up.Healthy():
 		s.State = StateReady
 	}
-	if l.leftOut > 0 && s.Reason == "" {
-		s.Reason = fmt.Sprintf("%d tools left out: definition over the size limit", l.leftOut)
+	if s.Reason == "" {
+		s.Reason = leftOut(over, l.leftOut)
 	}
 	return s
 }
 
-// describe says what a failed connect or list means, without the server's text.
-func describe(err error) (State, string) {
-	switch {
-	case errors.Is(err, auth.ErrAuthRequired):
-		return StateSignInRequired, "sign-in required"
-	case errors.Is(err, pool.ErrResponseTooLarge):
-		return StateUnavailable, "its answer is over the size limit"
-	case errors.Is(err, auth.ErrForbidden):
-		return StateUnavailable, "it refuses access"
-	case errors.Is(err, context.DeadlineExceeded):
-		return StateUnavailable, "it did not answer in time"
-	default:
-		return StateUnavailable, "it cannot be reached"
+// leftOut says which of a server's tools cannot be used.
+func leftOut(over, tooLarge int) string {
+	var why []string
+	if over > 0 {
+		why = append(why, fmt.Sprintf("%d tools left out: over Limits.Tools", over))
 	}
+	if tooLarge > 0 {
+		why = append(why, fmt.Sprintf("%d tools left out: definition over the size limit", tooLarge))
+	}
+	return strings.Join(why, "; ")
+}
+
+// clip bounds a string a server wrote.
+func clip(s string) string {
+	const most = 128
+	if len(s) <= most {
+		return s
+	}
+	return strings.ToValidUTF8(s[:most], "")
+}
+
+// describe says what a cause means, without the server's text.
+func describe(cause Cause, code int) (State, string) {
+	if cause == CauseSignIn {
+		return StateSignInRequired, "sign-in required"
+	}
+	reason := map[Cause]string{
+		CauseDNS:       "its host name does not resolve",
+		CauseRefused:   "the connection was refused or could not be made",
+		CauseTLS:       "the TLS connection failed",
+		CauseTimeout:   "it did not answer in time",
+		CauseTooLarge:  "its answer is over the size limit",
+		CauseForbidden: "it refuses access",
+		CauseProtocol:  "it does not answer as an MCP server",
+		CauseClosed:    "its connection was closed",
+	}[cause]
+	switch {
+	case cause == CauseHTTP:
+		reason = "it answers HTTP " + strconv.Itoa(code)
+	case reason == "":
+		reason = "it cannot be reached"
+	}
+	return StateUnavailable, reason
 }

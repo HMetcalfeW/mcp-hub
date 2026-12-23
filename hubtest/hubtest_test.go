@@ -70,7 +70,7 @@ func TestFaultsMeetToolCallsOnly(t *testing.T) {
 		Limits: hub.Limits{Call: 100 * time.Millisecond},
 	})
 	t.Cleanup(func() { assert.NoError(t, h.Close(context.Background())) })
-	call := func() (*mcp.CallToolResult, error) {
+	call := func() (*hub.CallResult, error) {
 		return h.Call(t.Context(), hub.CallRequest{ID: "fake__a", Args: []byte(`{"n":1}`)})
 	}
 
@@ -78,7 +78,7 @@ func TestFaultsMeetToolCallsOnly(t *testing.T) {
 	require.ErrorIs(t, err, hub.ErrNoAnswer)
 	res, err := call()
 	require.NoError(t, err)
-	assert.Equal(t, `{"n":1}`, res.Content[0].(*mcp.TextContent).Text)
+	assert.Equal(t, `{"n":1}`, res.Result.Content[0].(*mcp.TextContent).Text)
 
 	s.Fail(FaultHang, 1)
 	_, err = call()
