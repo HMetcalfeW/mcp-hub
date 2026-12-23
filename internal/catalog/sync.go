@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 const (
@@ -29,8 +29,8 @@ const (
 func SyncServer(
 	ctx context.Context,
 	name string,
-	srv config.ServerConfig,
-	policy config.PolicyConfig,
+	srv servercfg.ServerConfig,
+	policy servercfg.PolicyConfig,
 	prev *ServerEntry,
 	cwd string,
 	poolOpts pool.Options,
@@ -39,7 +39,7 @@ func SyncServer(
 	now := time.Now().UTC()
 	logger := syncLogger(poolOpts.Logger)
 
-	if norm.Transport != config.TransportStdio && norm.Transport != config.TransportHTTP {
+	if norm.Transport != servercfg.TransportStdio && norm.Transport != servercfg.TransportHTTP {
 		errMsg := fmt.Sprintf("unsupported transport %q", norm.Transport)
 		logger.Warn("cold sync skipped unsupported transport",
 			"func", "catalog.SyncServer",
@@ -89,7 +89,7 @@ func SyncServer(
 func introspectServerSnapshot(
 	ctx context.Context,
 	name string,
-	norm config.ServerConfig,
+	norm servercfg.ServerConfig,
 	cwd string,
 	poolOpts pool.Options,
 	logger *slog.Logger,
@@ -133,7 +133,7 @@ func introspectServerSnapshot(
 func handleSyncAcquireError(
 	logger *slog.Logger,
 	name string,
-	norm config.ServerConfig,
+	norm servercfg.ServerConfig,
 	now time.Time,
 	err error,
 ) (ServerEntry, ServerSyncReport) {
@@ -180,7 +180,7 @@ func scrubSyncError(err error, serverURL string) string {
 
 func replaceURLInError(msg, rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
-	redacted := config.RedactURL(trimmed)
+	redacted := servercfg.RedactURL(trimmed)
 	if redacted == "" || redacted == rawURL {
 		return msg
 	}
@@ -198,7 +198,7 @@ func replaceURLInError(msg, rawURL string) string {
 // prunes removed servers on full syncs, and returns a server-sorted SyncReport.
 func SyncAll(
 	ctx context.Context,
-	cfg *config.Config,
+	cfg *servercfg.Config,
 	existing *Catalog,
 	serverFilter, cwd string,
 	poolOpts pool.Options,
@@ -244,7 +244,7 @@ func SyncAll(
 	}, nil
 }
 
-func resolveSyncTargets(cfg *config.Config, serverFilter string) ([]string, error) {
+func resolveSyncTargets(cfg *servercfg.Config, serverFilter string) ([]string, error) {
 	if serverFilter == "" {
 		return cfg.SortedServerNames(), nil
 	}
@@ -254,7 +254,7 @@ func resolveSyncTargets(cfg *config.Config, serverFilter string) ([]string, erro
 	return []string{serverFilter}, nil
 }
 
-func prepareNextCatalog(existing *Catalog, cfg *config.Config, pruneRemoved bool) *Catalog {
+func prepareNextCatalog(existing *Catalog, cfg *servercfg.Config, pruneRemoved bool) *Catalog {
 	nextCat := existing.Clone()
 	if nextCat == nil {
 		nextCat = NewCatalog()
@@ -275,7 +275,7 @@ func prepareNextCatalog(existing *Catalog, cfg *config.Config, pruneRemoved bool
 
 func runSyncBatch(
 	ctx context.Context,
-	cfg *config.Config,
+	cfg *servercfg.Config,
 	existing *Catalog,
 	targets []string,
 	cwd string,
@@ -311,7 +311,7 @@ func runSyncBatch(
 	return entries, reports
 }
 
-func serverToUpstreamSpec(name string, srv config.ServerConfig) pool.UpstreamSpec {
+func serverToUpstreamSpec(name string, srv servercfg.ServerConfig) pool.UpstreamSpec {
 	return pool.UpstreamSpec{
 		Name:        name,
 		Transport:   srv.Transport,
@@ -326,7 +326,7 @@ func serverToUpstreamSpec(name string, srv config.ServerConfig) pool.UpstreamSpe
 	}
 }
 
-func authRequiredSyncResult(name string, srv config.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
+func authRequiredSyncResult(name string, srv servercfg.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
 	entry := ServerEntry{
 		Name:             name,
 		StaticConfigHash: StaticConfigHash(srv),
@@ -342,7 +342,7 @@ func authRequiredSyncResult(name string, srv config.ServerConfig, syncedAt time.
 	return entry, report
 }
 
-func failedSyncResult(name string, srv config.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
+func failedSyncResult(name string, srv servercfg.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {
 	entry := ServerEntry{
 		Name:             name,
 		StaticConfigHash: StaticConfigHash(srv),
@@ -361,7 +361,7 @@ func summarizeEntryTools(
 	serverName string,
 	entry ServerEntry,
 	strictDestructive bool,
-	overrides []config.ReadOnlyOverride,
+	overrides []servercfg.ReadOnlyOverride,
 ) (TierCounts, []CandidateOverride) {
 	var counts TierCounts
 	var candidates []CandidateOverride

@@ -11,6 +11,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 )
 
 func TestGuardResultMetaAndMultimodal(t *testing.T) {
@@ -25,7 +27,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("small meta result returned untouched without caching", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		orig := &mcp.CallToolResult{
 			Content:           []mcp.Content{&mcp.TextContent{Text: `{"ok":true}`}},
 			StructuredContent: map[string]any{"ok": true},
@@ -46,7 +48,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("meta JSON overflow caches payload, clears StructuredContent, emits ShapeSkeleton and result_id", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		items := make([]map[string]any, 40)
 		for i := range items {
 			items[i] = map[string]any{"id": i, "body": strings.Repeat("a", 80)}
@@ -87,7 +89,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("meta plain text overflow caches non-JSON without ShapeSkeleton", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		bigText := strings.Repeat("log line with utf8 日本語\n", 100)
 		orig := &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: bigText}},
@@ -108,12 +110,12 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 		assert.Contains(t, txt, id)
 
 		_, err := cache.Slice(context.Background(), id, `.`, 0, 256)
-		assert.ErrorIs(t, err, ErrNotJSON)
+		assert.ErrorIs(t, err, resultcache.ErrNotJSON)
 	})
 
 	t.Run("meta StructuredContent-only overflow prepends guarded TextContent", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		orig := &mcp.CallToolResult{
 			StructuredContent: map[string]any{"data": strings.Repeat("z", 1000)},
 		}
@@ -136,7 +138,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("meta oversized non-JSON text paired with small StructuredContent caches full text", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		bigText := strings.Repeat("build output line\n", 100)
 		smallStruct := map[string]any{"ok": true}
 		orig := &mcp.CallToolResult{
@@ -170,12 +172,12 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 		assert.Equal(t, bigText, sliced.Content)
 
 		_, err = cache.Slice(context.Background(), id, ".", 0, 256)
-		assert.ErrorIs(t, err, ErrNotJSON)
+		assert.ErrorIs(t, err, resultcache.ErrNotJSON)
 	})
 
 	t.Run("meta oversized JSON text paired with small StructuredContent caches JSON text", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		items := make([]map[string]any, 30)
 		for i := range items {
 			items[i] = map[string]any{"id": i, "label": strings.Repeat("v", 40)}
@@ -214,7 +216,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("meta both oversized text and StructuredContent clears StructuredContent and caches larger payload", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 
 		// Case 1: oversized non-JSON text is larger than oversized StructuredContent.
 		bigLog := strings.Repeat("trace line\n", 200) // 2200 bytes
@@ -258,7 +260,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("meta overflow without cache or tiny budget fits strictly within MaxOutputBytes", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		bigJSON := `{"msg":"` + strings.Repeat("x", 1000) + `"}`
 
 		// Cache == nil
@@ -302,7 +304,7 @@ func TestGuardResultMetaAndMultimodal(t *testing.T) {
 
 	t.Run("multimodal content blocks preserved untouched in meta overflow", func(t *testing.T) {
 		t.Parallel()
-		cache := NewResultCache(ResultCacheOptions{})
+		cache := resultcache.NewResultCache(resultcache.ResultCacheOptions{})
 		img := &mcp.ImageContent{Data: []byte("png-bytes"), MIMEType: "image/png"}
 		aud := &mcp.AudioContent{Data: []byte("wav-bytes"), MIMEType: "audio/wav"}
 		link := &mcp.ResourceLink{URI: "file:///tmp/a.txt", Name: "a.txt"}

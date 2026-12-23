@@ -22,7 +22,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
-	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 )
 
 const maxCallArgsBytes = 4 << 20 // 4 MiB
@@ -777,7 +777,7 @@ func runCallResultSlice(ctx context.Context, client *daemon.Client, parsed callA
 	return exitOK
 }
 
-func writeResultSliceOutput(stdout, stderr io.Writer, sliceRes *guard.SliceResult) error {
+func writeResultSliceOutput(stdout, stderr io.Writer, sliceRes *resultcache.SliceResult) error {
 	if sliceRes.Content != "" {
 		if _, err := io.WriteString(stdout, sliceRes.Content); err != nil {
 			return err

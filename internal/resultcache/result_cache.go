@@ -1,9 +1,12 @@
-package guard
+// Package resultcache keeps tool results too large to return and reads them back
+// in pieces, or through a jq expression.
+package resultcache
 
 import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,10 +29,8 @@ const (
 	DefaultCacheTTL = 10 * time.Minute
 	// DefaultJQTimeout bounds execution time of a gojq select expression.
 	DefaultJQTimeout = 500 * time.Millisecond
-	// DefaultMaxOutputBytes is the default output byte ceiling for tool results and slices.
+	// DefaultMaxOutputBytes is the default output byte ceiling for a slice.
 	DefaultMaxOutputBytes = 16384
-	// DefaultMaxErrorBytes is the default error text byte ceiling.
-	DefaultMaxErrorBytes = 32768
 
 	resultIDRandBytes = 12
 	maxJQItems        = 16384
@@ -59,7 +60,7 @@ type CachedResult struct {
 }
 
 // ResultCacheOptions configures bounds, TTL, and jq timeout for ResultCache.
-type ResultCacheOptions struct {
+type ResultCacheOptions struct { //nolint:revive // the move keeps the name
 	MaxEntries int           // default 256
 	MaxBytes   int64         // default 64 MiB
 	TTL        time.Duration // default 10m
@@ -420,4 +421,12 @@ func slicePayloadUTF8(id, toolID, payload string, offset, maxBytes int) (*SliceR
 		NextOffset: nextOffset,
 		Content:    payload[start:end],
 	}, nil
+}
+
+func mustRandomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return b
 }

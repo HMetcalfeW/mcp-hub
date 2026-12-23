@@ -25,6 +25,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -596,7 +597,7 @@ func TestMetaModeCallReadSlicingMultimodalAndValidation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, jqRes.IsError)
-	var jqSlice guard.SliceResult
+	var jqSlice resultcache.SliceResult
 	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, jqRes)), &jqSlice))
 	assert.Equal(t, "40", jqSlice.Content)
 	assert.False(t, jqSlice.Truncated)
@@ -611,7 +612,7 @@ func TestMetaModeCallReadSlicingMultimodalAndValidation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, offRes.IsError)
-	var offSlice guard.SliceResult
+	var offSlice resultcache.SliceResult
 	require.NoError(t, json.Unmarshal([]byte(extractResultText(t, offRes)), &offSlice))
 	assert.Equal(t, 10, offSlice.Offset)
 	assert.True(t, offSlice.Truncated)

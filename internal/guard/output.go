@@ -15,6 +15,11 @@ import (
 )
 
 const (
+	// DefaultMaxOutputBytes is the default output byte ceiling for tool results.
+	DefaultMaxOutputBytes = 16384
+	// DefaultMaxErrorBytes is the default error text byte ceiling.
+	DefaultMaxErrorBytes = 32768
+
 	modePassthrough = "passthrough"
 
 	skeletonMaxDepth      = 4
@@ -23,6 +28,11 @@ const (
 	skeletonLargeStrBytes = 64
 )
 
+// ResultStore keeps a result too large to return, so it can be read back later.
+type ResultStore interface {
+	Put(toolID, payload string, isJSON bool) (resultID string, stored bool)
+}
+
 // OutputOptions controls output size capping, passthrough schema safety, and caching.
 type OutputOptions struct {
 	Mode            string // "meta" or "passthrough"
@@ -30,7 +40,8 @@ type OutputOptions struct {
 	MaxOutputBytes  int
 	MaxErrorBytes   int
 	HasOutputSchema bool
-	Cache           *ResultCache
+	// Cache may be left nil. A nil pointer of a concrete type is not nil here.
+	Cache ResultStore
 }
 
 // GuardResult enforces error and output size guardrails while preserving non-text
