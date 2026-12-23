@@ -970,11 +970,7 @@ func runProgressMockUpstream(extra []string) int {
 					Total:         float64(steps),
 					Message:       fmt.Sprintf("step-%d", i),
 				})
-				time.Sleep(10 * time.Millisecond)
 			}
-			// Give jsonrpc2's sequential notification goroutine time to deliver the final
-			// notification before the response frame unblocks CallTool and unregisters the token.
-			time.Sleep(25 * time.Millisecond)
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("steps:%d", steps)}},

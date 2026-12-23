@@ -401,7 +401,7 @@ func connectStreamableHTTP(
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	session, err := client.Connect(probeCtx, transport, nil)
+	session, err := client.Connect(probeCtx, tracker.tap(transport), nil)
 	if err != nil {
 		if baseCloseIdle != nil {
 			baseCloseIdle()
@@ -461,7 +461,7 @@ func connectLegacySSE(
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	session, err := client.Connect(sseCtx, transport, &mcp.ClientSessionOptions{
+	session, err := client.Connect(sseCtx, tracker.tap(transport), &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
 	})
 	if err != nil {

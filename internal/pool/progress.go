@@ -1,21 +1,29 @@
 package pool
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
+	methodProgress = "notifications/progress"
+
 	progressQueueSize   = 32
 	progressSendTimeout = 2 * time.Second
 	progressDrainBudget = 100 * time.Millisecond
 	progressCancelGrace = 50 * time.Millisecond
+	// progressArrivalBudget bounds the wait for notifications already read off
+	// the wire to reach their handler.
+	progressArrivalBudget = time.Second
 )
 
 // ProgressUpdate represents an upstream MCP notifications/progress payload.
@@ -33,6 +41,10 @@ type progressSub struct {
 	cancel context.CancelFunc
 	ch     chan ProgressUpdate
 	done   chan struct{}
+
+	read     atomic.Uint64 // notifications read off the wire
+	handled  atomic.Uint64 // notifications handleNotification is finished with
+	advanced chan struct{} // signals that handled grew
 }
 
 type progressTracker struct {
@@ -58,10 +70,11 @@ func (t *progressTracker) register(ctx context.Context, sink ProgressSink) (stri
 	token := "hub-prog-" + strconv.FormatUint(t.seq.Add(1), 10)
 	subCtx, subCancel := context.WithCancel(ctx)
 	sub := &progressSub{
-		ctx:    subCtx,
-		cancel: subCancel,
-		ch:     make(chan ProgressUpdate, progressQueueSize),
-		done:   make(chan struct{}),
+		ctx:      subCtx,
+		cancel:   subCancel,
+		ch:       make(chan ProgressUpdate, progressQueueSize),
+		done:     make(chan struct{}),
+		advanced: make(chan struct{}, 1),
 	}
 
 	t.mu.Lock()
@@ -78,7 +91,84 @@ func (t *progressTracker) register(ctx context.Context, sink ProgressSink) (stri
 	}
 }
 
+// tap reports every progress notification the connection reads, at the time it is
+// read. go-sdk gives a response to its caller right then, while notifications read
+// before it may still be queued for their handler. LoggingTransport is used because
+// it forwards the unexported methods of the connection it wraps.
+func (t *progressTracker) tap(transport mcp.Transport) mcp.Transport {
+	return &mcp.LoggingTransport{Transport: transport, Writer: progressReadTap{t}}
+}
+
+type progressReadTap struct{ t *progressTracker }
+
+// Write receives one "read: <message>" or "write: <message>" line per message.
+func (p progressReadTap) Write(line []byte) (int, error) {
+	data, ok := bytes.CutPrefix(line, []byte("read: "))
+	if ok && bytes.Contains(data, []byte(methodProgress)) {
+		p.t.noteRead(data)
+	}
+	return len(line), nil
+}
+
+// noteRead counts data if handleNotification will be called for it.
+func (t *progressTracker) noteRead(data []byte) {
+	msg, err := jsonrpc.DecodeMessage(bytes.TrimSpace(data))
+	req, ok := msg.(*jsonrpc.Request)
+	if err != nil || !ok || req.IsCall() || req.Method != methodProgress {
+		return
+	}
+	var params mcp.ProgressNotificationParams
+	if json.Unmarshal(req.Params, &params) != nil {
+		return
+	}
+	if sub := t.lookup(params.ProgressToken); sub != nil {
+		sub.read.Add(1)
+	}
+}
+
+func (t *progressTracker) lookup(token any) *progressSub {
+	name, ok := token.(string)
+	if !ok {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.subs[name]
+}
+
+// awaitRead returns once every notification read so far has been handled. Those
+// read later follow the response and may be dropped.
+func (s *progressSub) awaitRead() {
+	want := s.read.Load()
+	if s.handled.Load() >= want {
+		return
+	}
+	timer := time.NewTimer(progressArrivalBudget)
+	defer timer.Stop()
+	for s.handled.Load() < want {
+		select {
+		case <-s.advanced:
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func (s *progressSub) noteHandled() {
+	s.handled.Add(1)
+	select {
+	case s.advanced <- struct{}{}:
+	default:
+	}
+}
+
 func (t *progressTracker) unregister(token string) {
+	if sub := t.lookup(token); sub != nil {
+		sub.awaitRead()
+	}
+
 	t.mu.Lock()
 	sub := t.subs[token]
 	if sub != nil {
@@ -153,8 +243,10 @@ func (t *progressTracker) handleNotification(_ context.Context, req *mcp.Progres
 	}
 	select {
 	case sub.ch <- update:
+		sub.noteHandled()
 		t.mu.RUnlock()
 	default:
+		sub.noteHandled()
 		t.mu.RUnlock()
 		if t.logger != nil {
 			t.logger.Debug("dropped upstream progress notification due to slow downstream sink",

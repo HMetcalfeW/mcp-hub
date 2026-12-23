@@ -717,9 +717,6 @@ func registerM6AMockResources(srv *mcp.Server, flags m6aMockFlags) {
 				Total:         1,
 				Message:       "read:" + flags.tag,
 			})
-			if err := sleepM6AContext(ctx, 15*time.Millisecond); err != nil {
-				return nil, err
-			}
 		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
@@ -780,9 +777,6 @@ func registerM6AMockPrompts(srv *mcp.Server, flags m6aMockFlags) {
 				Total:         1,
 				Message:       "summarize:" + flags.tag,
 			})
-			if err := sleepM6AContext(ctx, 15*time.Millisecond); err != nil {
-				return nil, err
-			}
 		}
 		return &mcp.GetPromptResult{
 			Description: "summary:" + flags.tag,
@@ -869,17 +863,6 @@ func registerM6AMockTools(srv *mcp.Server, flags m6aMockFlags) {
 			Content: []mcp.Content{&mcp.TextContent{Text: "updated:" + flags.tag + ":" + args.URI}},
 		}, nil
 	})
-}
-
-func sleepM6AContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 type e2eHarness struct {

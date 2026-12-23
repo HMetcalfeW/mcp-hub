@@ -530,12 +530,6 @@ func runProgressMockServer() int {
 				}
 			}
 		}
-		// Give jsonrpc2's async notification goroutine a brief scheduling window
-		// to deliver the final notification before the tool response returns.
-		if tok != nil {
-			time.Sleep(15 * time.Millisecond)
-		}
-
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
@@ -1048,7 +1042,6 @@ func emitMockProgress(ctx context.Context, sess *mcp.ServerSession, tok any, lab
 			Message:       label + "-" + strconv.Itoa(i),
 		})
 	}
-	time.Sleep(15 * time.Millisecond)
 }
 
 func waitSlowOperation(ctx context.Context, state *fullMockState, cfg fullMockConfig) error {

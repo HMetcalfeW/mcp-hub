@@ -323,30 +323,12 @@ func addProgressTool(srv *mcp.Server) {
 					Total:         float64(steps),
 					Message:       "step-" + strconv.Itoa(i),
 				})
-				if err := sleepCtx(ctx, 10*time.Millisecond); err != nil {
-					return nil, err
-				}
-			}
-			// Allow final Streamable HTTP progress frame to flush before returning CallToolResult.
-			if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
-				return nil, err
 			}
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: "progress-done"}},
 		}, nil
 	})
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 func addWaitCancelTool(srv *mcp.Server, m *MockOAuthMCPServer) {
