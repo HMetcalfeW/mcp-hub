@@ -89,7 +89,7 @@ func (s *server) listLocked() (map[string]*entry, bool) {
 		tools, _, _ := l.visible()
 		s.entries = make(map[string]*entry, len(tools))
 		for _, def := range tools {
-			if e := s.classify(def); e != nil {
+			if e := classify(l.set, def); e != nil {
 				s.entries[def.Name] = e
 			}
 		}
@@ -97,18 +97,24 @@ func (s *server) listLocked() (map[string]*entry, bool) {
 	return s.entries, l.read > 0
 }
 
-// classify is the engine's classification, for a tool not being called.
-func (s *server) classify(def *mcp.Tool) *entry {
-	c, err := catalog.Classify(def, false, s.target(def.Name).Overrides)
+// classification is the engine's, for a tool of set not being called.
+func classification(set Server, def *mcp.Tool) (catalog.Classification, error) {
+	target := (&server{cfg: set}).target(def.Name)
+	c, err := catalog.Classify(def, false, target.Overrides)
+	if err == nil && !set.TrustAnnotations {
+		c = c.Distrust(def.Name, false)
+	}
+	return c, err
+}
+
+func classify(set Server, def *mcp.Tool) *entry {
+	c, err := classification(set, def)
 	if err != nil {
 		return nil
 	}
-	if !s.cfg.TrustAnnotations {
-		c = c.Distrust(def.Name, false)
-	}
 	return &entry{
 		def: def, tier: Tier(c.Tier), source: TierSource(c.Source), hash: c.Hash,
-		doc: catalog.NewDoc(s.cfg.Name, s.cfg.Tags, def),
+		doc: catalog.NewDoc(set.Name, set.Tags, def),
 	}
 }
 

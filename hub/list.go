@@ -28,10 +28,9 @@ type ServerTools struct {
 	// The definitions are copies that later calls of List return again until
 	// Generation changes: do not modify them.
 	Tools []Tool
-	// Generation is another number only when the definitions in Tools are
-	// others than before, and 0 while Tools is nil. A program that keeps its own
-	// copy has nothing to do while it is the same. Tier and TierSource follow the
-	// Server now set, which can change them without a new Generation.
+	// Generation is another number only when the definitions in Tools, their
+	// Tier or TierSource are others than before, and 0 while Tools is nil. A
+	// program that keeps its own copy has nothing to do while it is the same.
 	Generation uint64
 }
 

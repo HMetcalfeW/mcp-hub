@@ -43,7 +43,8 @@ type Options struct {
 	Log     LogFunc          // nil discards
 	Limits  Limits           // a zero field takes its default
 	// Changed hears that a server's definitions that are not hidden are others
-	// than before: its first list, a new one, or new OnlyTools or HideTools.
+	// or their tiers are others than before: its first list, a new one, or new
+	// settings of the Server.
 	// ServerTools.Generation has moved then. It runs on a goroutine of its own,
 	// several at once, and not after Close returned. Nil hears nothing.
 	Changed func(server string)
@@ -112,7 +113,7 @@ func (h *Hub) SetServers(servers []Server) error {
 		} else {
 			l = h.newLink(s, limits)
 		}
-		if l.setFilter(s.filter()) {
+		if l.use(s) {
 			h.changed(s.Name) // on a goroutine, so h.mu is not held for it
 		}
 		next[s.Name] = &server{cfg: s, link: l}

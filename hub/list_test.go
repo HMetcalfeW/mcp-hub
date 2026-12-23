@@ -200,3 +200,25 @@ func TestChangedFollowsTheGeneration(t *testing.T) {
 	require.ErrorIs(t, h.SetServers([]hub.Server{server}), hub.ErrClosed)
 	silent()
 }
+
+func TestTierBelongsToTheGeneration(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get")}})
+	server := hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport()}
+	var heard atomic.Int32
+	h := newHub(t, hub.Options{Changed: func(string) { heard.Add(1) }}, server)
+
+	before := listOne(t, h, "fake")
+	require.Len(t, before.Tools, 1)
+	require.Eventually(t, func() bool { return heard.Load() == 1 }, 5*time.Second, time.Millisecond)
+
+	server.Accepted = map[string]string{"get": before.Tools[0].Hash}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	after := listOne(t, h, "fake")
+	assert.NotEqual(t, before.Tools[0].Tier, after.Tools[0].Tier)
+	assert.Greater(t, after.Generation, before.Generation)
+	require.Eventually(t, func() bool { return heard.Load() == 2 }, 5*time.Second, time.Millisecond)
+
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Equal(t, after.Generation, listOne(t, h, "fake").Generation)
+}

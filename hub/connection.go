@@ -17,7 +17,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
@@ -40,7 +39,8 @@ type link struct {
 
 	mu      sync.Mutex
 	used    bool
-	filter  servercfg.ToolFilter // of the Server now set
+	set     Server               // as now set; its filter and classification
+	filter  servercfg.ToolFilter // of set
 	loading *load
 	up      *pool.Upstream
 	tools   []*mcp.Tool     // those read, each name once
@@ -115,11 +115,11 @@ func sameValue(a, b any) bool {
 	return reflect.ValueOf(a).Comparable() && a == b
 }
 
-// setFilter reports a new generation.
-func (l *link) setFilter(f servercfg.ToolFilter) bool {
+// use takes the settings of the Server now set, and reports a new generation.
+func (l *link) use(s Server) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.filter = f
+	l.set, l.filter = s, s.filter()
 	return l.regenerate()
 }
 
@@ -142,7 +142,7 @@ func (l *link) visible() (tools []*mcp.Tool, hidden, leftOut int) {
 }
 
 // regenerate takes a new generation when the definitions of the tools not
-// hidden are others than before, and reports that. The caller holds mu.
+// hidden, or their tiers, are others than before, and reports that. The caller holds mu.
 func (l *link) regenerate() bool {
 	if l.read == 0 {
 		return false
@@ -150,8 +150,8 @@ func (l *link) regenerate() bool {
 	tools, _, _ := l.visible()
 	hashes := make([]string, 0, len(tools))
 	for _, t := range tools {
-		if hash, err := catalog.DefinitionHash(t); err == nil {
-			hashes = append(hashes, hash)
+		if c, err := classification(l.set, t); err == nil {
+			hashes = append(hashes, c.Hash+string(c.Tier)+string(c.Source))
 		}
 	}
 	slices.Sort(hashes)
