@@ -1,13 +1,3 @@
-// Package hub connects one program to many MCP servers and gives it one
-// catalogue, one search and one guarded call path over all of them.
-//
-// Every option's zero value is the safe one: a tool call needs a person's
-// approval unless the tool is known to be read-only, and a server's own word
-// for that is not believed. The package reads no file and no environment
-// variable, except that a Server without a Transport honours the proxy
-// variables as net/http does. It starts no goroutine until a server is used.
-//
-// Set fields by name in composite literals: later versions add fields.
 package hub
 
 import (
