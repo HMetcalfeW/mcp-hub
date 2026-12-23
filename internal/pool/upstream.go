@@ -50,6 +50,21 @@ type Upstream struct {
 
 	toolsMu sync.RWMutex
 	tools   []*mcp.Tool
+	// Guarded by toolsMu: when tools was read, the change count it covers, and
+	// how many times it was read again.
+	listedAt  time.Time
+	listedGen uint64
+	reads     uint64
+
+	fresh    time.Duration
+	now      func() time.Time
+	marks    *listMarks
+	listLock chan struct{}
+
+	gate       *workGate     // nil without DrainOnClose
+	failClosed chan struct{} // closed once fail has closed the session
+	failOnce   sync.Once
+	failed     atomic.Bool
 
 	resourcesMu       sync.RWMutex
 	resources         []*mcp.Resource
@@ -95,6 +110,9 @@ func connectUpstreamWithSession(
 	spec = spec.Normalized()
 	subTracker := newResourceSubTracker()
 	opts.subTracker = subTracker
+	if opts.fresh > 0 {
+		opts.marks = &listMarks{}
+	}
 
 	var (
 		u   *Upstream
@@ -111,6 +129,7 @@ func connectUpstreamWithSession(
 	}
 	u.subs = subTracker
 	subTracker.attachUpstream(u)
+	u.adopt(opts)
 	if u.bridgeDispatch != nil {
 		u.clientMRTRDisabled = u.bridgeDispatch.clientMRTRDisabled
 		u.usesDynamicRoots = u.bridgeDispatch.dynamicRoots
@@ -261,11 +280,13 @@ func newMCPClient(
 		clientOpts.ProgressNotificationHandler = tracker.handleNotification
 	}
 	events.configureClientOptions(clientOpts)
+	opts.marks.watch(clientOpts)
 	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
 	}
+	client.AddSendingMiddleware(uncachedLists(opts.marks != nil))
 	if installRoots {
 		rs := &rootsState{}
 		if bridgeDisp != nil {
@@ -323,7 +344,7 @@ func normalizeToolArgs(rawArgs json.RawMessage) any {
 func (u *Upstream) startMonitor(onExit func(*Upstream)) {
 	u.onExit = onExit
 	u.monDone = make(chan struct{})
-	go u.monitor()
+	goSafe(u.logger, u.spec.Name, "monitor", u.fail, u.monitor)
 }
 
 func (u *Upstream) monitor() {
@@ -436,18 +457,68 @@ func (u *Upstream) Tools() []*mcp.Tool {
 	return slices.Clone(u.tools)
 }
 
+// FreshTools returns the cached tool definitions, reading them again first when
+// Options.Fresh says they are too old, the server reported a change, or the
+// server offers tools and listed none. Concurrent callers share one read.
+func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
+	stale, reads := u.listStale()
+	if !stale {
+		return u.Tools(), nil
+	}
+	select {
+	case u.listLock <- struct{}{}:
+		defer func() { <-u.listLock }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-u.done:
+		return nil, ErrUpstreamClosed
+	}
+	if stale, now := u.listStale(); !stale || now != reads {
+		return u.Tools(), nil
+	}
+	return u.RefreshTools(ctx)
+}
+
+func (u *Upstream) listStale() (stale bool, reads uint64) {
+	if u.fresh <= 0 {
+		return false, 0
+	}
+	u.toolsMu.RLock()
+	defer u.toolsMu.RUnlock()
+	stale = u.now().Sub(u.listedAt) >= u.fresh ||
+		u.marks.changed.Load() != u.listedGen ||
+		(len(u.tools) == 0 && offersTools(u.capabilities))
+	return stale, u.reads
+}
+
+// Listed is when the tool list was last read.
+func (u *Upstream) Listed() time.Time {
+	u.toolsMu.RLock()
+	defer u.toolsMu.RUnlock()
+	return u.listedAt
+}
+
 // RefreshTools re-queries the upstream's paginated tools/list endpoint and updates the cache.
 func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	if !u.Healthy() {
 		return nil, ErrUpstreamClosed
 	}
+	ctx, end, err := u.gate.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	// Read before listing, so a change reported during the read stays unseen.
+	gen, started := u.marks.count(), u.clock()
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout)
 	if err != nil {
-		err = u.classifyCallError(ctx, err)
+		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err)
 	}
 	u.toolsMu.Lock()
 	u.tools = tools
+	u.listedAt, u.listedGen = started, gen
+	u.reads++
 	u.toolsMu.Unlock()
 	return slices.Clone(tools), nil
 }
@@ -477,7 +548,7 @@ func (u *Upstream) CallToolWithOptions(
 	rawArgs json.RawMessage,
 	opts CallOptions,
 ) (*mcp.CallToolResult, error) {
-	release, err := u.acquireSlot(ctx)
+	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +569,7 @@ func (u *Upstream) CallToolWithOptions(
 
 	res, err := u.session.CallTool(ctx, params)
 	if err != nil {
-		return nil, u.classifyCallError(ctx, err)
+		return nil, u.gate.explain(u.classifyCallError(ctx, err))
 	}
 	return res, nil
 }
@@ -565,7 +636,7 @@ func (u *Upstream) Close() error {
 		}
 		u.closeDone()
 
-		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.logger, u.killProcessGroupOnce)
+		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.killProcessGroupOnce)
 		if u.monDone != nil {
 			<-u.monDone
 		}

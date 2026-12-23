@@ -36,6 +36,17 @@ type Options struct {
 	// NeutralHints keeps this program's commands and config file out of
 	// authentication errors, for a caller that is another program.
 	NeutralHints bool
+
+	// Fresh is how old a tool list may be before FreshTools reads it again; it
+	// also makes a tools/list_changed notice count. Zero keeps the first list.
+	Fresh time.Duration
+	// RetryMax is the longest pause after failed connects to a shared server.
+	// Zero tries again on every Acquire.
+	RetryMax time.Duration
+	// DrainOnClose makes Close let calls in flight finish until its context
+	// ends, then cancel them, and report what is still running.
+	DrainOnClose bool
+	Now          func() time.Time // default: time.Now
 }
 
 type resolvedOptions struct {
@@ -53,6 +64,11 @@ type resolvedOptions struct {
 	subTracker          *resourceSubTracker
 	bridge              *SessionBridge
 	neutralHints        bool
+	fresh               time.Duration
+	retryMax            time.Duration
+	drain               bool
+	now                 func() time.Time
+	marks               *listMarks
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -90,6 +106,10 @@ func resolveOptions(opts Options) resolvedOptions {
 			events = &cp
 		}
 	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
 	return resolvedOptions{
 		logger:              logger,
 		clientInfo:          clientInfo,
@@ -103,6 +123,10 @@ func resolveOptions(opts Options) resolvedOptions {
 		oauthHandlerFactory: opts.OAuthHandlerFactory,
 		events:              events,
 		neutralHints:        opts.NeutralHints,
+		fresh:               opts.Fresh,
+		retryMax:            opts.RetryMax,
+		drain:               opts.DrainOnClose,
+		now:                 now,
 	}
 }
 
@@ -121,6 +145,7 @@ type pendingStart struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
 	evicted bool
+	hint    *retryHint
 	u       *Upstream
 	err     error
 }
@@ -146,6 +171,8 @@ type Pool struct {
 	sessions       map[string]map[string]*Upstream
 	sessionStarts  map[string]map[*pendingSessionStart]struct{}
 	sessionBridges map[string]*SessionBridge
+	backoffs       map[string]*backoff
+	tracked        []*Upstream // with DrainOnClose: all that may still have a goroutine
 }
 
 // New constructs a Pool with the provided options and defaults.
@@ -160,6 +187,7 @@ func New(opts Options) *Pool {
 		sessions:       make(map[string]map[string]*Upstream),
 		sessionStarts:  make(map[string]map[*pendingSessionStart]struct{}),
 		sessionBridges: make(map[string]*SessionBridge),
+		backoffs:       make(map[string]*backoff),
 	}
 }
 
@@ -263,6 +291,14 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 			return nil, err
 		}
 
+		if err := p.backingOffLocked(spec); err != nil {
+			p.mu.Unlock()
+			if stale != nil {
+				_ = stale.Close()
+			}
+			return nil, err
+		}
+
 		// Derive shared startCtx from p.poolCtx so a short deadline on one caller
 		// does not abort a shared start for healthy concurrent waiters.
 		startCtx, cancel := context.WithCancel(p.poolCtx)
@@ -271,11 +307,17 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 			done:   make(chan struct{}),
 			cancel: cancel,
 		}
+		if p.opts.retryMax > 0 {
+			pending.hint = &retryHint{}
+			startCtx = context.WithValue(startCtx, retryHintKey{}, pending.hint)
+		}
 		p.starting[spec.Name] = pending
 		p.startWG.Add(1)
 		p.mu.Unlock()
 
-		go p.runSharedStart(startCtx, cancel, spec, pending, stale)
+		goSafe(p.opts.logger, spec.Name, "connect", nil, func() {
+			p.runSharedStart(startCtx, cancel, spec, pending, stale)
+		})
 
 		u, retry, err := waitPendingShared(ctx, pending, spec)
 		if retry {
@@ -309,6 +351,13 @@ func (p *Pool) runSharedStart(
 ) {
 	defer p.startWG.Done()
 	defer cancel()
+	finished := false
+	defer func() {
+		// Only a panic gets here unfinished; the waiters still need an answer.
+		if !finished {
+			p.finishSharedStart(spec.Name, pending, nil, errPanicked)
+		}
+	}()
 
 	if stale != nil {
 		_ = stale.Close()
@@ -318,6 +367,7 @@ func (p *Pool) runSharedStart(
 	// Shared upstreams must never attach a per-session SessionBridge.
 	opts.bridge = nil
 	u, err := connectUpstreamWithSession(startCtx, spec, "", "", opts)
+	finished = true
 	p.finishSharedStart(spec.Name, pending, u, err)
 }
 
@@ -342,8 +392,11 @@ func (p *Pool) finishSharedStart(
 		err = ErrUpstreamClosed
 		closeAfter = u
 	case err != nil:
+		p.connectFailedLocked(pending, err)
 	default:
+		delete(p.backoffs, serverName)
 		p.shared[serverName] = u
+		p.trackLocked(u)
 		u.startMonitor(p.onSharedExit)
 		pending.u = u
 	}
@@ -505,6 +558,7 @@ func (p *Pool) storeSessionUpstreamLocked(sessionID string, spec UpstreamSpec, u
 		toClose = existing
 	}
 	sessMap[spec.Name] = u
+	p.trackLocked(u)
 	u.startMonitor(func(dead *Upstream) {
 		p.onSessionExit(sessionID, dead)
 	})
@@ -594,6 +648,7 @@ func (p *Pool) EvictShared(ctx context.Context, serverName string) error {
 	p.mu.Lock()
 	u := p.shared[serverName]
 	delete(p.shared, serverName)
+	delete(p.backoffs, serverName)
 	pending := p.starting[serverName]
 	if pending != nil {
 		pending.evicted = true
@@ -624,6 +679,9 @@ func (p *Pool) EvictSharedIfSpec(ctx context.Context, serverName string, oldSpec
 		pending *pendingStart
 	)
 	p.mu.Lock()
+	if b := p.backoffs[serverName]; b != nil && b.spec.Equal(target) {
+		delete(p.backoffs, serverName)
+	}
 	if cur := p.shared[serverName]; cur != nil && cur.SpecEqual(target) {
 		u = cur
 		delete(p.shared, serverName)
@@ -712,12 +770,17 @@ func (p *Pool) Close(ctx context.Context) error {
 	}
 	p.closed = true
 	upstreams := p.collectAllLocked()
+	tracked := p.tracked
+	p.tracked = nil
 	clear(p.shared)
 	clear(p.sessions)
 	clear(p.sessionBridges)
 	p.poolCancel()
 	p.mu.Unlock()
 
+	if p.opts.drain {
+		return p.drainAndClose(ctx, upstreams, tracked)
+	}
 	err := closeUpstreams(ctx, upstreams)
 	p.startWG.Wait()
 	return err
@@ -734,21 +797,21 @@ func closeUpstreams(ctx context.Context, upstreams []*Upstream) error {
 	)
 	for _, u := range upstreams {
 		wg.Add(1)
-		go func(up *Upstream) {
+		goSafe(u.logger, u.spec.Name, "close", nil, func() {
 			defer wg.Done()
-			if err := up.Close(); err != nil {
+			if err := u.Close(); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
 			}
-		}(u)
+		})
 	}
 
 	done := make(chan struct{})
-	go func() {
+	goSafe(nil, "", "close", nil, func() {
 		wg.Wait()
 		close(done)
-	}()
+	})
 
 	select {
 	case <-done:

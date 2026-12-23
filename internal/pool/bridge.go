@@ -66,6 +66,7 @@ type asyncQueue[T any] struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
+	hook     panicHook
 }
 
 func newAsyncQueue[T any](serverName, eventKind string, logger *slog.Logger, handler func(T)) *asyncQueue[T] {
@@ -78,7 +79,7 @@ func newAsyncQueue[T any](serverName, eventKind string, logger *slog.Logger, han
 		stop:       make(chan struct{}),
 		done:       make(chan struct{}),
 	}
-	go q.run()
+	goSafe(logger, serverName, "bridge callback", q.hook.fire, q.run)
 	return q
 }
 

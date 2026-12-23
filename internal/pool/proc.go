@@ -205,9 +205,11 @@ func closeSessionAndGroup(
 	}
 
 	closeCh := make(chan error, 1)
-	go func() {
-		closeCh <- session.Close()
-	}()
+	goSafe(logger, "", "session close", nil, func() {
+		err := errPanicked
+		defer func() { closeCh <- err }()
+		err = session.Close()
+	})
 
 	var closeErr error
 	timer := time.NewTimer(terminateDuration)
