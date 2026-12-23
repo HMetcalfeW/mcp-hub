@@ -622,6 +622,9 @@ func (d *daemonDoor) asked(t *testing.T) string {
 		assert.Equal(t, d.door, line["door"])
 		if line["outcome"] == "refused" {
 			assert.NotEmpty(t, line["reason"], "why it was refused")
+			if line["policy"] != nil {
+				assert.NotEmpty(t, line["rule"], "what refused it")
+			}
 		}
 	}
 	last := got[len(got)-1]
