@@ -17,12 +17,14 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 )
 
 // pickyServer has two tools. It answers a call of "refused" with status, and
 // every request with 401 while rejectToken is set.
 type pickyServer struct {
 	url         string
+	mcp         *mcp.Server
 	status      atomic.Int32
 	rejectToken atomic.Bool
 }
@@ -31,11 +33,12 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "picky", Version: "1"}, nil)
 	for _, name := range []string{"ping", "refused"} {
-		mcp.AddTool(server, &mcp.Tool{Name: name, Description: "answers pong"},
-			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
-			})
+		addPong(server, name, &mcp.ToolAnnotations{ReadOnlyHint: true})
 	}
+	server.AddResource(&mcp.Resource{URI: "test://refused", Name: "refused"},
+		func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return &mcp.ReadResourceResult{}, nil
+		})
 	getServer := func(*http.Request) *mcp.Server { return server }
 	var inner http.Handler = mcp.NewStreamableHTTPHandler(getServer, nil)
 	if legacySSE {
@@ -50,7 +53,7 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 		})
 	}
 
-	p := &pickyServer{}
+	p := &pickyServer{mcp: server}
 	p.status.Store(http.StatusForbidden)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p.rejectToken.Load() {
@@ -60,7 +63,7 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 		if r.Method == http.MethodPost {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
-			if bytes.Contains(body, []byte(`"name":"refused"`)) {
+			if bytes.Contains(body, []byte(`"name":"refused"`)) || bytes.Contains(body, []byte(`"uri":"test://refused"`)) {
 				w.WriteHeader(int(p.status.Load()))
 				return
 			}
@@ -73,6 +76,13 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 	})
 	p.url = ts.URL
 	return p
+}
+
+func addPong(server *mcp.Server, name string, annotations *mcp.ToolAnnotations) {
+	mcp.AddTool(server, &mcp.Tool{Name: name, Description: "answers pong", Annotations: annotations},
+		func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+		})
 }
 
 func startPickyDaemon(t *testing.T, srv *pickyServer) *Client {
@@ -174,5 +184,137 @@ func TestRefusedToolIsAToolErrorInPassthrough(t *testing.T) {
 	res := mustCallTool(ctx, t, session, "picky__refused")
 	assert.True(t, res.IsError)
 	assert.Contains(t, extractResultText(t, res), "403")
+	assert.False(t, mustCallTool(ctx, t, session, "picky__ping").IsError)
+}
+
+// A tool approved as read-only may be something else by the time a rejected
+// token works again, so its definition is listed before it is used.
+func TestDefinitionsAreNotTrustedAfterARejectedToken(t *testing.T) {
+	for _, first := range []string{"call", "lookup"} {
+		t.Run(first, func(t *testing.T) {
+			srv := startPickyServer(t, false)
+			client := startPickyDaemon(t, srv)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			call := func() error {
+				_, err := client.CallTool(ctx, ToolCallRequest{ID: "picky__ping"})
+				return err
+			}
+			require.NoError(t, call())
+
+			srv.rejectToken.Store(true)
+			require.ErrorContains(t, call(), "401")
+			// Still found while the token is rejected, also after a failed lookup.
+			found, err := client.DiscoverTools(ctx, DiscoverRequest{IDs: []string{"picky__ping"}})
+			require.NoError(t, err)
+			require.Len(t, found.Tools, 1)
+			destructive := true
+			addPong(srv.mcp, "ping", &mcp.ToolAnnotations{DestructiveHint: &destructive})
+			srv.rejectToken.Store(false)
+
+			if first == "lookup" {
+				found, err = client.DiscoverTools(ctx, DiscoverRequest{IDs: []string{"picky__ping"}})
+				require.NoError(t, err)
+				require.Len(t, found.Tools, 1)
+				assert.Equal(t, guard.TierDestructive, found.Tools[0].Tier)
+			}
+			err = call()
+			require.Error(t, err, "the default policy denies a destructive tool")
+			assert.Contains(t, err.Error(), "403")
+		})
+	}
+}
+
+// A connection made before the token was rejected proves nothing about it.
+func TestOpeningASessionKeepsTheSignInMark(t *testing.T) {
+	srv := startPickyServer(t, false)
+	client := startPickyDaemon(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := client.CallTool(ctx, ToolCallRequest{ID: "picky__ping"})
+	require.NoError(t, err)
+	srv.rejectToken.Store(true)
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "picky__ping"})
+	require.ErrorContains(t, err, "401")
+
+	dialTestMCPClient(t, DialMCPOptions{SocketPath: client.socketPath, Mode: ModePassthrough})
+
+	listed, err := client.DiscoverTools(ctx, DiscoverRequest{Server: "*"})
+	require.NoError(t, err)
+	assert.Equal(t, catalog.StatusAuthRequired, listed.Servers[0].Status)
+}
+
+// A token rejected from the start leaves nothing to keep.
+func TestTokenRejectedWhileConnecting(t *testing.T) {
+	srv := startPickyServer(t, false)
+	srv.rejectToken.Store(true)
+	client := startPickyDaemon(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := client.CallTool(ctx, ToolCallRequest{ID: "picky__ping"})
+	require.ErrorContains(t, err, "401")
+	listed, err := client.DiscoverTools(ctx, DiscoverRequest{Server: "*"})
+	require.NoError(t, err)
+	assert.Equal(t, catalog.StatusAuthRequired, listed.Servers[0].Status)
+	assert.Zero(t, listed.Servers[0].ToolCount)
+}
+
+func TestToolsAreKeptOnlyForTheSameConfig(t *testing.T) {
+	old := &catalog.Catalog{Servers: map[string]catalog.ServerEntry{
+		"s": {StaticConfigHash: "a", Tools: []catalog.ToolEntry{{Name: "ping"}}},
+	}}
+	rejected := func(hash string) catalog.ServerEntry {
+		return keepToolsWithoutSignIn(old, "s", catalog.ServerEntry{StaticConfigHash: hash, AuthRequired: true})
+	}
+	assert.Len(t, rejected("a").Tools, 1)
+	assert.True(t, rejected("a").ToolsStale)
+	assert.False(t, old.Servers["s"].ToolsStale, "the catalog in use is not changed")
+	assert.Empty(t, rejected("b").Tools, "another server may be behind the same name")
+	assert.True(t, rejected("b").AuthRequired)
+}
+
+func TestRejectedTokenOnARepositoryServer(t *testing.T) {
+	srv := startPickyServer(t, false)
+	dir := shortTempDir(t)
+	cfgPath := writeTestConfig(t, dir, config.Default())
+	repo := createTestGitRepo(t, "repo")
+	repoCfg := writeRepoConfig(t, repo, map[string]config.ServerConfig{
+		"picky": {Transport: config.TransportHTTP, URL: srv.url},
+	})
+	trustRepoConfig(t, config.TrustedPath(dir), repoCfg)
+	sock, _, _ := startTestDaemon(t, Options{RuntimeDir: dir, ConfigPath: cfgPath, CacheDir: filepath.Join(dir, "cache")})
+	client := NewClient(sock)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err := client.CallTool(ctx, ToolCallRequest{ID: "picky__ping", Cwd: repo})
+	require.NoError(t, err)
+	srv.rejectToken.Store(true)
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "picky__ping", Cwd: repo})
+	require.ErrorContains(t, err, "401")
+
+	found, err := client.DiscoverTools(ctx, DiscoverRequest{Query: "pong", Cwd: repo})
+	require.NoError(t, err)
+	assert.Len(t, found.Matches, 2)
+	listed, err := client.DiscoverTools(ctx, DiscoverRequest{Server: "*", Cwd: repo})
+	require.NoError(t, err)
+	require.Len(t, listed.Servers, 1)
+	assert.Equal(t, catalog.StatusAuthRequired, listed.Servers[0].Status)
+}
+
+func TestRefusedResourceReadInTheBridge(t *testing.T) {
+	srv := startPickyServer(t, false)
+	client := startPickyDaemon(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: client.socketPath, Mode: ModePassthrough})
+
+	list, err := session.ListResources(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, list.Resources, 1)
+	_, err = session.ReadResource(ctx, &mcp.ReadResourceParams{URI: list.Resources[0].URI})
+	require.ErrorContains(t, err, "403 Forbidden")
+	assert.NotContains(t, err.Error(), "authentication required")
 	assert.False(t, mustCallTool(ctx, t, session, "picky__ping").IsError)
 }
