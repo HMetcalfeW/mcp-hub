@@ -35,19 +35,21 @@ func init() {
 }
 
 type bridgeMockFlags struct {
-	tag           string
-	startCounter  string
-	subCounter    string
-	unsubCounter  string
-	wireLog       string
-	failSubFile   string
-	subDelayMS    int
-	unsubDelayMS  int
-	noSubscribe   bool
-	noCompletions bool
-	legacyOnly    bool
-	badPrompts    bool
-	extraCount    int
+	tag            string
+	startCounter   string
+	subCounter     string
+	unsubCounter   string
+	wireLog        string
+	failSubFile    string
+	hangSubFile    string
+	dieOnceSubFile string
+	subDelayMS     int
+	unsubDelayMS   int
+	noSubscribe    bool
+	noCompletions  bool
+	legacyOnly     bool
+	badPrompts     bool
+	extraCount     int
 }
 
 func parseBridgeMockFlags(args []string) bridgeMockFlags {
@@ -77,6 +79,16 @@ func parseBridgeMockFlags(args []string) bridgeMockFlags {
 		case "--wire-log":
 			if i+1 < len(args) {
 				cfg.wireLog = args[i+1]
+				i++
+			}
+		case "--hang-sub-file":
+			if i+1 < len(args) {
+				cfg.hangSubFile = args[i+1]
+				i++
+			}
+		case "--die-once-sub-file":
+			if i+1 < len(args) {
+				cfg.dieOnceSubFile = args[i+1]
 				i++
 			}
 		case "--fail-sub-file":
@@ -163,6 +175,15 @@ func buildBridgeMockMCPServer(cfg bridgeMockFlags) *mcp.Server {
 		opts.SubscribeHandler = func(_ context.Context, req *mcp.SubscribeRequest) error {
 			if cfg.subDelayMS > 0 {
 				time.Sleep(time.Duration(cfg.subDelayMS) * time.Millisecond)
+			}
+			if cfg.hangSubFile != "" {
+				if _, err := os.Stat(cfg.hangSubFile); err == nil {
+					appendCounterLine(cfg.subCounter, "HANG:"+req.Params.URI)
+					select {}
+				}
+			}
+			if cfg.dieOnceSubFile != "" && os.Remove(cfg.dieOnceSubFile) == nil {
+				os.Exit(1)
 			}
 			if cfg.failSubFile != "" {
 				if _, err := os.Stat(cfg.failSubFile); err == nil {
@@ -2589,8 +2610,12 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 			return len(d.pool.Status()) == 0
 		}, 5*time.Second, 20*time.Millisecond)
 
-		_, err := cs1.ReadResource(ctx, &mcp.ReadResourceParams{URI: hubURI})
-		require.NoError(t, err)
+		// The read waits for the resubscribe, so it runs beside the steps below.
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := cs1.ReadResource(ctx, &mcp.ReadResourceParams{URI: hubURI})
+			readErr <- err
+		}()
 
 		// Wait until background resubscribe owns entry.inFlight, then remove last subscriber!
 		require.Eventually(t, func() bool {
@@ -2601,6 +2626,7 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 		}, 3*time.Second, 5*time.Millisecond)
 
 		d.subHub.unsubscribe("del-1", "alpha", "file:///README.md", true)
+		require.NoError(t, <-readErr)
 
 		// finishResubscribe must detect len(entry.sessions)==0 and execute orphan Unsubscribe.
 		lines := waitForCounterLines(t, wireLog, 3)
@@ -2626,7 +2652,7 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 		d.subHub.mu.Lock()
 		d.subHub.upstreamSubs[subKey] = errEntry
 		d.subHub.mu.Unlock()
-		err = d.subHub.finishSubscribe("del-1", "alpha", subKey, errEntry, ref.upstream, true, context.Canceled)
+		err := d.subHub.finishSubscribe("del-1", "alpha", subKey, errEntry, ref.upstream, true, context.Canceled)
 		require.ErrorIs(t, err, context.Canceled)
 		d.subHub.mu.Lock()
 		assert.Nil(t, d.subHub.upstreamSubs[subKey])

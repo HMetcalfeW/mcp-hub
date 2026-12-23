@@ -444,18 +444,40 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 	}
 }
 
+// acquireUpstream returns the upstream for a caller that is about to use it.
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
 	view effectiveView,
 	sessionID, cwd, srvName string,
 	srvCfg config.ServerConfig,
 ) (*pool.Upstream, error) {
+	u, restored, err := d.startUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
+	if err != nil {
+		return nil, err
+	}
+	transport := serverConfigToSpec(poolServerKey(view, srvName), srvCfg).Normalized().Transport
+	if d.subHub.awaitResubscribe(ctx, transport, restored) && !u.Healthy() {
+		// Restoring the subscriptions ended the server. Start it again and do
+		// not wait for them a second time, so the caller still has its chance.
+		u, _, err = d.startUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
+	}
+	return u, err
+}
+
+// startUpstream is acquireUpstream without the wait. The channel closes once the
+// subscriptions held before a restart have been restored, and may be nil.
+func (d *Daemon) startUpstream(
+	ctx context.Context,
+	view effectiveView,
+	sessionID, cwd, srvName string,
+	srvCfg config.ServerConfig,
+) (*pool.Upstream, <-chan struct{}, error) {
 	poolKey := poolServerKey(view, srvName)
 	spec := serverConfigToSpec(poolKey, srvCfg)
 	isRepo := view.isRepoServer(srvName)
 
 	if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
-		return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
+		return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 	}
 	if isRepo && srvCfg.Transport == config.TransportHTTP && srvCfg.Auth == config.AuthOAuth {
 		d.recordOAuthRepoPath(poolKey, view.repoPath)
@@ -473,7 +495,7 @@ func (d *Daemon) acquireUpstream(
 		if ctx.Err() == nil {
 			if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
 				d.clearServerError(poolKey)
-				return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
+				return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 			}
 			if errors.Is(err, auth.ErrAuthRequired) {
 				d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
@@ -481,13 +503,13 @@ func (d *Daemon) acquireUpstream(
 				d.setServerError(poolKey, redactServerError(err, srvCfg.URL), false)
 			}
 		}
-		return nil, err
+		return nil, nil, err
 	}
 
 	if isRepo {
 		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
 			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
+			return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 		}
 		d.trackRepoServer(poolKey, view.repoPath, srvName, srvCfg, spec)
 		if spec.Normalized().Scope == config.ScopeSession {
@@ -497,7 +519,7 @@ func (d *Daemon) acquireUpstream(
 		// ahead of tracking cannot leave an untrusted upstream registered or live.
 		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
 			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-			return nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
+			return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
 		}
 	}
 
@@ -515,8 +537,7 @@ func (d *Daemon) acquireUpstream(
 	if isRepo {
 		repoPath = view.repoPath
 	}
-	d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u)
-	return u, nil
+	return u, d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u), nil
 }
 
 // relistMissed reads u's lists again where a change may have gone unnoticed, so

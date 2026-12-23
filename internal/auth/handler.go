@@ -277,6 +277,12 @@ func (h *DaemonOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSourc
 		)
 	}
 
+	// The read stays under h.mu. A record read before another caller's refresh
+	// was saved would otherwise replace the newer source, and its refresh token,
+	// already used, would be sent again.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	rec, err := h.store.Get(h.tokenKey)
 	if err != nil {
 		if errors.Is(err, ErrTokenNotFound) {
@@ -302,13 +308,10 @@ func (h *DaemonOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSourc
 	if strings.TrimSpace(rec.Server) == "" {
 		rec.Server = h.tokenKey
 	}
-	return h.cachedTokenSource(*rec)
+	return h.cachedTokenSourceLocked(*rec)
 }
 
-func (h *DaemonOAuthHandler) cachedTokenSource(rec TokenRecord) (*PersistingTokenSource, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+func (h *DaemonOAuthHandler) cachedTokenSourceLocked(rec TokenRecord) (*PersistingTokenSource, error) {
 	if h.cachedTS != nil && h.cachedUpdatedAt.Equal(rec.UpdatedAt) && h.cachedEndpoint == rec.Endpoint {
 		return h.cachedTS, nil
 	}
