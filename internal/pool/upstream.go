@@ -602,21 +602,23 @@ func (u *Upstream) CallToolWithOptions(
 	rawArgs json.RawMessage,
 	opts CallOptions,
 ) (*mcp.CallToolResult, error) {
-	// The wait for a slot can be long, and the caller decided before it.
-	before := u.changes()
+	// The caller decided on the list held now; the wait for a slot can be long.
+	u.toolsMu.RLock()
+	decidedOn := u.toolsRead.changes
+	u.toolsMu.RUnlock()
 	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	// A caller with its own check judges by the definition; without one, any
-	// change stops the call.
+	// A caller with its own check judges by the definition. Without one, and
+	// with Fresh, any change stops the call; without Fresh nothing is refused.
 	if opts.Before != nil {
 		if err := opts.Before(); err != nil {
 			return nil, err
 		}
-	} else if u.changes() != before {
-		return nil, fmt.Errorf("%w: call to %q not sent", ErrListChanged, toolName)
+	} else if u.fresh > 0 && u.changes() != decidedOn {
+		return nil, fmt.Errorf("%w: call to %q not sent; read the tool again and retry", ErrListChanged, toolName)
 	}
 
 	params := &mcp.CallToolParams{
