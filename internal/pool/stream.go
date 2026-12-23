@@ -78,14 +78,6 @@ func (u *Upstream) EventStreamLost() bool {
 	return o != nil && (o.streamLost.Load() || o.streamOver.Load())
 }
 
-// streamBack ends a loss. A change made in the gap was never told, so the gap
-// counts as one: the next use of the tool list reads it again.
-func (o *httpStatusObserver) streamBack() {
-	if o.streamLost.Swap(false) && o.marks != nil {
-		o.marks.changed.Add(1)
-	}
-}
-
 // warnStreamLost logs the loss once a session.
 func (o *httpStatusObserver) warnStreamLost(logger *slog.Logger, reason string, level slog.Level) {
 	if !o.streamWarned.CompareAndSwap(false, true) {

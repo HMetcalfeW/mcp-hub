@@ -43,6 +43,7 @@ type httpStatusObserver struct {
 	streamOver   atomic.Bool
 	streamWarned atomic.Bool
 	marks        *listMarks
+	served       atomic.Bool // the standalone stream was received at least once
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc

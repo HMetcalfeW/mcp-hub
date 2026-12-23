@@ -121,14 +121,6 @@ func (u *Upstream) tasks() []task {
 	if u.events != nil {
 		add("event callback", u.events.done)
 	}
-	if b := u.bridgeDispatch; b != nil {
-		if b.logQueue != nil {
-			add("bridge callback", b.logQueue.done)
-		}
-		if b.elicitCompleteQueue != nil {
-			add("bridge callback", b.elicitCompleteQueue.done)
-		}
-	}
 	if t := u.progress; t != nil {
 		t.mu.RLock()
 		for sub := range t.live {

@@ -35,6 +35,9 @@ type memServer struct {
 	lists      atomic.Int64
 	empty      atomic.Int64 // tools/list answers that are still empty
 	hidden     atomic.Bool  // hide "late" from tools/list
+	noStream   atomic.Bool  // answer the event stream with 405
+	notify     atomic.Bool  // report a change during every tools/list
+	failAgain  atomic.Bool  // fail every tools/list but the first
 
 	release chan struct{}         // closed: "hold" answers
 	stall   atomic.Pointer[stall] // holds back tools/list answers
@@ -117,7 +120,13 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 			if !ok {
 				return res, err
 			}
-			m.lists.Add(1)
+			if m.lists.Add(1) > 1 && m.failAgain.Load() {
+				return nil, errors.New("still starting")
+			}
+			if m.notify.Load() {
+				m.addTool("echo")
+				time.Sleep(time.Second) // for the notice to arrive first
+			}
 			// The answer is already made: what changes from here on is not in it.
 			if st := m.stall.Load(); st != nil {
 				<-st.open
@@ -147,6 +156,10 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 	listener := &memListener{conns: make(chan net.Conn), done: make(chan struct{})}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.requests.Add(1)
+		if m.noStream.Load() && r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		if code := m.status.Load(); code != 0 {
 			if v, _ := m.retryAfter.Load().(string); v != "" {
 				w.Header().Set("Retry-After", v)
@@ -410,6 +423,7 @@ func TestNoBackOff(t *testing.T) {
 		status   int
 	}{
 		"off":             {0, http.StatusInternalServerError},
+		"forbidden":       {time.Minute, http.StatusForbidden},
 		"sign-in refused": {time.Minute, http.StatusUnauthorized},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -424,6 +438,7 @@ func TestNoBackOff(t *testing.T) {
 					require.NotErrorIs(t, err, ErrBackingOff)
 					assert.Greater(t, m.requests.Load(), before)
 					assert.Equal(t, tc.status == http.StatusUnauthorized, errors.Is(err, auth.ErrAuthRequired))
+					assert.Equal(t, tc.status == http.StatusForbidden, errors.Is(err, auth.ErrForbidden))
 				}
 				assert.Zero(t, p.NextTry("a"))
 			})
@@ -452,7 +467,7 @@ func TestRetryWait(t *testing.T) {
 	assert.Zero(t, retryAfter("soon", now))
 }
 
-// 1: the older read began before the notice, so its list is not for this caller.
+// A change reported during a read makes it read again, for whoever waits.
 func TestFreshToolsAfterANoticeDoesNotTakeAnOlderRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
@@ -474,8 +489,9 @@ func TestFreshToolsAfterANoticeDoesNotTakeAnOlderRead(t *testing.T) {
 		synctest.Wait()
 
 		close(st.open)
-		assert.NotContains(t, <-first, "late")
+		assert.Contains(t, <-first, "late")
 		assert.Contains(t, <-second, "late")
+		assert.EqualValues(t, 3, m.lists.Load(), "one read for the connect, one stale, one again")
 	})
 }
 
@@ -595,6 +611,190 @@ func TestAChangeMadeWhileTheStreamWasAwayIsRead(t *testing.T) {
 		time.Sleep(time.Second)
 		toolNames(t, u)
 		assert.Equal(t, reads, m.lists.Load(), "one gap is one read")
+	})
+}
+
+func TestAServerThatAlwaysReportsAChangeIsReadThreeTimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		time.Sleep(time.Hour)
+		m.notify.Store(true)
+		assert.Contains(t, toolNames(t, u), "echo")
+		assert.EqualValues(t, 1+maxReads, m.lists.Load())
+	})
+}
+
+// A notice that arrives during a read is not covered by that read.
+func TestANoticeDuringAReadLeavesTheListStale(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		time.Sleep(time.Second)
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
+		read := make(chan error, 1)
+		go func() {
+			_, err := u.RefreshTools(context.Background())
+			read <- err
+		}()
+		synctest.Wait()
+
+		m.stall.Store(nil)
+		m.addTool("late")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		close(st.open)
+		require.NoError(t, <-read)
+		assert.Contains(t, toolNames(t, u), "late")
+	})
+}
+
+// A clock that has not moved since the read cannot say how old the list is.
+func TestAListReadNoTimeAgoIsReadAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		toolNames(t, u)
+		assert.EqualValues(t, 2, m.lists.Load())
+	})
+}
+
+func TestDrainingCloseRefusesACallStillWaitingForASlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.spec.MaxInflight = 1
+		p := newMemPool(t, Options{DrainOnClose: true})
+		u := acquire(t, p, m)
+		running := callAsync(u, nil)
+		synctest.Wait()
+		queued := callAsync(u, nil)
+		synctest.Wait()
+
+		closed := closeAsync(p, time.Minute)
+		synctest.Wait()
+		require.Len(t, queued, 1, "refused while the first call still runs")
+		require.ErrorIs(t, <-queued, ErrPoolClosed)
+		close(m.release)
+		require.NoError(t, <-running)
+		require.NoError(t, (<-closed).err)
+	})
+}
+
+// reads counts the tool lists read in an hour with a use every 15 seconds.
+func reads(t *testing.T, m *memServer, u *Upstream) int64 {
+	t.Helper()
+	before := m.lists.Load()
+	for range 240 {
+		time.Sleep(15 * time.Second)
+		toolNames(t, u)
+	}
+	return m.lists.Load() - before
+}
+
+func TestListsReadInAnHour(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stateless, noStream, cut bool
+		least, most              int64
+	}{
+		"stream in place":       {least: 6, most: 6},
+		"no stream, 405":        {noStream: true, least: 6, most: 6},
+		"2026-07-28 stream cut": {stateless: true, cut: true, least: 55, most: 61},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMemServer(t, "a", tc.stateless)
+				m.noStream.Store(tc.noStream)
+				u := acquire(t, newMemPool(t, Options{Fresh: 10 * time.Minute}), m)
+				time.Sleep(time.Minute)
+				if tc.cut {
+					m.drop()
+					synctest.Wait()
+				}
+				got := reads(t, m, u)
+				assert.GreaterOrEqual(t, got, tc.least)
+				assert.LessOrEqual(t, got, tc.most)
+			})
+		})
+	}
+}
+
+// A loss is read about at once, not after the minute.
+func TestALossCountsAsANotice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a", true)
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		time.Sleep(time.Second)
+		m.drop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		toolNames(t, u)
+		assert.EqualValues(t, 2, m.lists.Load())
+		time.Sleep(unheardFresh - time.Second)
+		toolNames(t, u)
+		assert.EqualValues(t, 2, m.lists.Load())
+		time.Sleep(time.Second)
+		toolNames(t, u)
+		assert.EqualValues(t, 3, m.lists.Load())
+	})
+}
+
+func TestAnOlderReadThatFinishesLastIsNotKept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{}), m)
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
+		older := make(chan error, 1)
+		go func() {
+			_, err := u.RefreshTools(context.Background())
+			older <- err
+		}()
+		synctest.Wait()
+
+		m.stall.Store(nil)
+		m.addTool("late")
+		_, err := u.RefreshTools(t.Context())
+		require.NoError(t, err)
+		close(st.open)
+		require.NoError(t, <-older)
+		assert.Contains(t, names(u.Tools()), "late")
+	})
+}
+
+func TestRetryNowTriesAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.status.Store(http.StatusInternalServerError)
+		p := newMemPool(t, Options{RetryMax: time.Hour})
+		p.RetryNow("a") // nothing to end
+		for range 5 {
+			_, err := p.Acquire(t.Context(), "", "", m.spec)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrBackingOff)
+			p.RetryNow("a")
+		}
+		_, err := p.Acquire(t.Context(), "", "", m.spec)
+		require.Error(t, err)
+		assert.Greater(t, time.Until(p.NextTry("a")), 10*time.Second, "the count of failures is kept")
+		m.status.Store(0)
+		p.RetryNow("a")
+		acquire(t, p, m)
+	})
+}
+
+func TestAFailedSecondReadIsNotRememberedAsEmpty(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.empty.Store(1)
+		m.failAgain.Store(true)
+		first := newMemPool(t, Options{})
+		acquire(t, first, m)
+		require.NoError(t, first.Close(t.Context()))
+
+		m.failAgain.Store(false)
+		m.empty.Store(1)
+		assert.Contains(t, toolNames(t, acquire(t, newMemPool(t, Options{}), m)), "echo")
 	})
 }
 

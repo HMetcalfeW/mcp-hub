@@ -260,11 +260,12 @@ func introspectUpstream(
 		return upstreamSnapshot{}, "list tools", err
 	}
 	if len(tools) == 0 && offersTools(sessionCapabilities(session)) && !knownEmpty(ctx) {
-		tools, err = listToolsAgain(ctx, session, serverName, timeout, logger)
+		var answered bool
+		tools, answered, err = listToolsAgain(ctx, session, serverName, timeout, logger)
 		if err != nil {
 			return upstreamSnapshot{}, "list tools", err
 		}
-		if len(tools) == 0 {
+		if answered && len(tools) == 0 {
 			rememberEmpty(ctx)
 		}
 	}
@@ -290,28 +291,29 @@ func introspectUpstream(
 }
 
 // listToolsAgain covers a server that lists nothing while it is still starting.
-// A second read that fails leaves the empty list; only a done ctx is an error.
+// A second read that fails leaves the empty list, unanswered; only a done ctx is
+// an error.
 func listToolsAgain(
 	ctx context.Context,
 	session *mcp.ClientSession,
 	serverName string,
 	timeout time.Duration,
 	logger *slog.Logger,
-) ([]*mcp.Tool, error) {
+) (tools []*mcp.Tool, answered bool, err error) {
 	select {
 	case <-time.After(emptyListWait):
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
-	tools, err := listTools(ctx, session, timeout)
+	tools, err = listTools(ctx, session, timeout)
 	if err != nil {
 		if logger != nil {
 			logger.Warn("upstream listed no tools and the second read failed",
 				"func", "pool.listToolsAgain", "server", serverName, "error", err)
 		}
-		return []*mcp.Tool{}, ctx.Err()
+		return []*mcp.Tool{}, false, ctx.Err()
 	}
-	return tools, nil
+	return tools, true, nil
 }
 
 // emptyServers holds the servers that were still empty after a second read, so

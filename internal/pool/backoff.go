@@ -44,6 +44,16 @@ func (p *Pool) backoffClock() time.Time {
 	return p.opts.now().Round(0)
 }
 
+// RetryNow ends the pause before the next connect to the shared server, for a
+// person who asks for another try. A failure then waits as long as it would have.
+func (p *Pool) RetryNow(serverName string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b := p.backoffs[serverName]; b != nil {
+		b.wait = 0
+	}
+}
+
 // NextTry is when Acquire will connect to the shared server again, or the zero
 // time when it is not waiting.
 func (p *Pool) NextTry(serverName string) time.Time {
