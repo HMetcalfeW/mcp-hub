@@ -74,8 +74,9 @@ func all(want string) map[string]string {
 	return map[string]string{doorHub: want, doorMeta: want, doorHTTP: want, doorPassthrough: want}
 }
 
-func but(want map[string]string, door, other string) map[string]string {
-	want[door] = other
+// passing changes what passthrough is expected to do.
+func passing(want map[string]string, other string) map[string]string {
+	want[doorPassthrough] = other
 	return want
 }
 
@@ -90,13 +91,13 @@ const (
 
 var rows = []row{
 	{name: "an ordinary read", line: "ok sent",
-		want:    but(all("1 ok read:allow"), doorPassthrough, "1 ok -"),
+		want:    passing(all("1 ok read:allow"), "1 ok -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "a write that needs approval", line: "refused", passLine: "ok sent", tool: "write",
-		want:    but(all("0 needs_approval write:ask"), doorPassthrough, "1 ok -"),
+		want:    passing(all("0 needs_approval write:ask"), "1 ok -"),
 		differs: map[string]string{doorPassthrough: noCheck}},
 	{name: "refused by policy", line: "refused", passLine: "ok sent", tool: "banned",
-		want:    but(all("0 refused read:deny"), doorPassthrough, "1 ok -"),
+		want:    passing(all("0 refused read:deny"), "1 ok -"),
 		differs: map[string]string{doorPassthrough: noCheck}},
 	{name: "the caller names the wrong tier", line: "refused", passLine: "ok sent", wrongTier: true,
 		// hub.Call and passthrough take no tier.
@@ -113,35 +114,35 @@ var rows = []row{
 			doorHTTP: "1 invalid_args read:allow", doorPassthrough: "1 protocol:invalid_args -"},
 		differs: map[string]string{doorPassthrough: "the server's error reaches the client as it is"}},
 	{name: "arguments the schema does not list", line: "ok sent", args: `{"n":1,"extra":"` + secret + `"}`,
-		want:    but(all("1 ok+note read:allow"), doorPassthrough, "1 ok -"),
+		want:    passing(all("1 ok+note read:allow"), "1 ok -"),
 		differs: map[string]string{doorPassthrough: "passthrough says nothing about unlisted arguments"}},
 	{name: "a definition that changed", line: "ok sent", change: true,
 		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "1 ok read:allow",
 			doorHTTP: "1 ok read:allow", doorPassthrough: "1 ok -"},
 		differs: map[string]string{doorMeta: noNotice, doorHTTP: noNotice, doorPassthrough: noCheck}},
 	{name: "signed out (401)", line: "sign_in_required sign_in 401", fault: fault{status: http.StatusUnauthorized},
-		want:    but(all("1 sign_in read:allow"), doorPassthrough, "1 sign_in -"),
+		want:    passing(all("1 sign_in read:allow"), "1 sign_in -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "403", line: "failed forbidden 403", fault: fault{status: http.StatusForbidden},
-		want:    but(all("1 forbidden read:allow"), doorPassthrough, "1 forbidden -"),
+		want:    passing(all("1 forbidden read:allow"), "1 forbidden -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "403 insufficient_scope", line: "sign_in_required sign_in 403", fault: fault{status: http.StatusForbidden, scope: true},
-		want:    but(all("1 sign_in read:allow"), doorPassthrough, "1 sign_in -"),
+		want:    passing(all("1 sign_in read:allow"), "1 sign_in -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "429 with Retry-After", line: "failed http 429 sent", fault: fault{status: http.StatusTooManyRequests},
-		want:    but(all("1 failed read:allow"), doorPassthrough, "1 protocol:failed -"),
+		want:    passing(all("1 failed read:allow"), "1 protocol:failed -"),
 		differs: map[string]string{doorPassthrough: "a protocol error, not a tool error"}},
 	{name: "502", line: "failed http 502 sent", fault: fault{status: http.StatusBadGateway},
-		want:    but(all("1 failed read:allow"), doorPassthrough, "1 protocol:failed -"),
+		want:    passing(all("1 failed read:allow"), "1 protocol:failed -"),
 		differs: map[string]string{doorPassthrough: "a protocol error, not a tool error"}},
 	{name: "a name that does not resolve", line: "unavailable dns", passLine: "refused", server: "dns",
-		want:    but(all("0 unreachable -"), doorPassthrough, "0 unknown -"),
+		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a refused connection", line: "unavailable refused", passLine: "refused", server: "refused",
-		want:    but(all("0 unreachable -"), doorPassthrough, "0 unknown -"),
+		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a certificate that is not trusted", line: "unavailable tls", passLine: "refused", server: "certificate",
-		want:    but(all("0 unreachable -"), doorPassthrough, "0 unknown -"),
+		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a session lost", line: "failed http 404", fault: fault{status: http.StatusNotFound, once: true},
 		want: map[string]string{doorHub: "2 ok read:allow", doorMeta: "1 session_lost read:allow",
@@ -152,10 +153,10 @@ var rows = []row{
 			doorHTTP: "1 caller_gave_up read:allow", doorPassthrough: "1 caller_gave_up -"},
 		differs: map[string]string{doorMeta: noLimit, doorHTTP: noLimit, doorPassthrough: noLimit}},
 	{name: "a cancelled caller", line: "cancelled sent", fault: fault{hang: true}, cancel: true,
-		want:    but(all("1 caller_gave_up read:allow"), doorPassthrough, "1 caller_gave_up -"),
+		want:    passing(all("1 caller_gave_up read:allow"), "1 caller_gave_up -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "the server's own tool error", line: "tool_error sent", fault: fault{toolError: true},
-		want:    but(all("1 tool_error read:allow"), doorPassthrough, "1 tool_error -"),
+		want:    passing(all("1 tool_error read:allow"), "1 tool_error -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "a large answer", line: "ok sent", fault: fault{size: 200 << 10},
 		want: map[string]string{doorHub: "1 ok read:allow", doorMeta: "1 ok+cut read:allow",
@@ -168,7 +169,7 @@ var rows = []row{
 		differs: map[string]string{doorMeta: "the daemon reads any size", doorHTTP: "the daemon reads any size",
 			doorPassthrough: "passthrough reads and passes on any size"}},
 	{name: "two callers at once, one slot", line: "ok sent", twice: true,
-		want:    but(all("2 ok read:allow"), doorPassthrough, "2 ok -"),
+		want:    passing(all("2 ok read:allow"), "2 ok -"),
 		differs: map[string]string{doorPassthrough: noPolicy}},
 }
 
@@ -206,7 +207,7 @@ func run(t *testing.T, r row, door string) string {
 	case "dns":
 		url = "https://no-such-host.invalid/mcp"
 	case "refused":
-		l, err := net.Listen("tcp", "127.0.0.1:0")
+		l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 		require.NoError(t, err)
 		url = "http://" + l.Addr().String() + "/mcp"
 		require.NoError(t, l.Close())
@@ -424,12 +425,11 @@ func (d *hubDoor) awaitChange(t *testing.T, id string) {
 
 // said is the class of an answer that came as a result.
 func said(res *mcp.CallToolResult) string {
-	text := ""
+	var all strings.Builder
 	for _, c := range res.Content {
-		if t, ok := c.(*mcp.TextContent); ok {
-			text += t.Text
-		}
+		all.WriteString(textOf(c))
 	}
+	text := all.String()
 	if !res.IsError {
 		if len(text) > 100 && len(text) < 100<<10 {
 			return "ok+cut"
@@ -480,7 +480,8 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	t.Cleanup(func() {
 		stop()
 		select {
-		case <-done:
+		case err := <-done:
+			assert.NoError(t, err)
 		case <-time.After(20 * time.Second):
 			t.Error("the daemon did not stop")
 		}
@@ -553,7 +554,7 @@ func (d *daemonDoor) call(ctx context.Context, id, args string, wrongTier bool) 
 			return "protocol:" + class(err.Error())
 		}
 		saw := said(res)
-		if strings.HasPrefix(saw, "ok") && len(res.Content) > 1 && strings.Contains(text(res.Content[len(res.Content)-1]), "extra") {
+		if strings.HasPrefix(saw, "ok") && len(res.Content) > 1 && strings.Contains(textOf(res.Content[len(res.Content)-1]), "extra") {
 			saw = "ok+note"
 		}
 		return saw
@@ -578,7 +579,7 @@ func isInvalidParams(err error) bool {
 	return errors.As(err, &rpc) && rpc.Code == jsonrpc.CodeInvalidParams
 }
 
-func text(c mcp.Content) string {
+func textOf(c mcp.Content) string {
 	if t, ok := c.(*mcp.TextContent); ok {
 		return t.Text
 	}

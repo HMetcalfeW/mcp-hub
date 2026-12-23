@@ -43,7 +43,7 @@ func (t *Trace) record(resp *http.Response, err error) {
 			cert *tls.CertificateVerificationError
 		)
 		// Neither a failed dial nor a refused certificate lets the request leave.
-		if !(errors.As(err, &op) && op.Op == "dial") && !errors.As(err, &cert) {
+		if unsent := errors.As(err, &op) && op.Op == "dial" || errors.As(err, &cert); !unsent {
 			t.posted = true
 		}
 		return

@@ -58,8 +58,8 @@ func (c *cappedFile) Write(p []byte) (int, error) {
 
 // cut keeps the file as it is when it cannot be copied.
 func (c *cappedFile) cut() {
-	//nolint:gosec // G304: path is the daemon's own log
 	old, err := os.ReadFile(c.path)
+	//nolint:gosec // G703: the path is the daemon's own log
 	if err != nil || os.WriteFile(c.path+".1", old, 0o600) != nil {
 		return
 	}
