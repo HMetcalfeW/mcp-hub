@@ -30,13 +30,8 @@ const (
 	PolicyAsk   = servercfg.PolicyAsk
 	PolicyDeny  = servercfg.PolicyDeny
 
-	DefaultPolicyWrite            = servercfg.DefaultPolicyWrite
-	DefaultPolicyDestructive      = servercfg.DefaultPolicyDestructive
-	DefaultPolicySampling         = servercfg.DefaultPolicySampling
-	DefaultMaxOutputBytes         = servercfg.DefaultMaxOutputBytes
-	DefaultMaxErrorBytes          = servercfg.DefaultMaxErrorBytes
-	DefaultResultCacheTTL         = servercfg.DefaultResultCacheTTL
-	DefaultResultCacheTTLDuration = servercfg.DefaultResultCacheTTLDuration
+	DefaultPolicySampling = servercfg.DefaultPolicySampling
+	DefaultMaxOutputBytes = servercfg.DefaultMaxOutputBytes
 )
 
 const (
@@ -57,8 +52,6 @@ const (
 
 // The errors are the same values as in servercfg, so errors.Is matches either.
 var (
-	ErrNotFound      = servercfg.ErrNotFound
-	ErrAlreadyExists = servercfg.ErrAlreadyExists
 	ErrInvalidConfig = servercfg.ErrInvalidConfig
 	ErrInvalidServer = servercfg.ErrInvalidServer
 	ErrInvalidPolicy = servercfg.ErrInvalidPolicy
@@ -72,8 +65,6 @@ var (
 	// ErrInvalidTrustStore reports a malformed or invalid trust store.
 	ErrInvalidTrustStore = errors.New("invalid trust store")
 )
-
-var sha256HexPattern = servercfg.SHA256Hex
 
 type (
 	// DaemonConfig is servercfg.DaemonConfig, methods included.
@@ -95,12 +86,6 @@ func DefaultPolicy() PolicyConfig { return servercfg.DefaultPolicy() }
 
 // Default calls servercfg.Default.
 func Default() *Config { return servercfg.Default() }
-
-// ValidateDaemon calls servercfg.ValidateDaemon.
-func ValidateDaemon(d DaemonConfig) error { return servercfg.ValidateDaemon(d) }
-
-// ValidatePolicy calls servercfg.ValidatePolicy.
-func ValidatePolicy(p PolicyConfig) error { return servercfg.ValidatePolicy(p) }
 
 // ValidateServerName calls servercfg.ValidateServerName.
 func ValidateServerName(name string) error { return servercfg.ValidateServerName(name) }

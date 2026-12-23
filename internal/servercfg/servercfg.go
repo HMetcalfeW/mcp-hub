@@ -76,16 +76,18 @@ var (
 
 var (
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
-	// SHA256Hex matches a SHA-256 digest written in hex.
-	SHA256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	sha256HexPattern  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
+
+// IsSHA256Hex reports whether s is a SHA-256 digest written in hex.
+func IsSHA256Hex(s string) bool { return sha256HexPattern.MatchString(s) }
 
 // DaemonConfig configures optional daemon runtime listeners.
 type DaemonConfig struct {
 	Listen string `toml:"listen,omitempty"`
 }
 
-// Config is the root mcp-hub configuration decoded from config.toml.
+// Config is the root mcp-hub configuration.
 type Config struct {
 	Daemon  DaemonConfig            `toml:"daemon,omitempty"`
 	Policy  PolicyConfig            `toml:"policy"`
@@ -520,7 +522,7 @@ func validateReadOnlyOverrides(overrides []ReadOnlyOverride) error {
 		if strings.Contains(ov.Tool, "__") {
 			return fmt.Errorf("%w: read_only_overrides tool %q must not contain \"__\"", ErrInvalidServer, ov.Tool)
 		}
-		if !SHA256Hex.MatchString(ov.DefinitionHash) {
+		if !IsSHA256Hex(ov.DefinitionHash) {
 			return fmt.Errorf("%w: read_only_overrides tool %q definition_hash must be 64 hex characters", ErrInvalidServer, ov.Tool)
 		}
 		if _, dup := seen[ov.Tool]; dup {
@@ -645,26 +647,6 @@ func (c *Config) RemoveServer(name string) error {
 	}
 	delete(c.Servers, name)
 	return nil
-}
-
-// ShadowsRepoServer reports whether name collides with a global server definition
-// or any global policy rule ([policy.servers.<name>] or [policy.tools] "<name>__*").
-func (c *Config) ShadowsRepoServer(name string) bool {
-	if c == nil || name == "" {
-		return false
-	}
-	if _, exists := c.Servers[name]; exists {
-		return true
-	}
-	if _, exists := c.Policy.Servers[name]; exists {
-		return true
-	}
-	for key := range c.Policy.Tools {
-		if srv, _, ok := strings.Cut(key, "__"); ok && srv == name {
-			return true
-		}
-	}
-	return false
 }
 
 // SortedServerNames returns all configured server names in lexicographical order.
