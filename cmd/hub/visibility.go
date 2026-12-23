@@ -86,7 +86,7 @@ func writeToolsList(w io.Writer, resp *daemon.ToolsListResponse) error {
 				by = "hidden by " + tool.HiddenBy
 			}
 			// A server chooses its tool names, so they are quoted where odd.
-			fmt.Fprintf(tw, "  %s\t%s\tabout %d tokens\t%s\n", printableName(tool.Name), tool.Tier, tool.Tokens, by)
+			writef(tw, "  %s\t%s\tabout %d tokens\t%s\n", printableName(tool.Name), tool.Tier, tool.Tokens, by)
 		}
 		if err := tw.Flush(); err != nil {
 			return err

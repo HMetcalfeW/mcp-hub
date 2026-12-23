@@ -66,7 +66,7 @@ func TestHiddenToolsAreNeitherFoundNorCalled(t *testing.T) {
 	// Another spelling is another name, which the server does not have.
 	_, err = h.Call(ctx, hub.CallRequest{ID: "fake__DELETE_REPO"})
 	require.ErrorIs(t, err, hub.ErrUnknownTool)
-	assert.NotErrorIs(t, err, hub.ErrHiddenTool)
+	require.NotErrorIs(t, err, hub.ErrHiddenTool)
 
 	only := server
 	only.OnlyTools = []string{"get_*", "delete_repo"}

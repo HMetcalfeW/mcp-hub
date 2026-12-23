@@ -34,7 +34,7 @@ func visibilityDaemon(t *testing.T, srv config.ServerConfig) (*Daemon, func(chan
 		})
 		require.NoError(t, err)
 		rec := httptest.NewRecorder()
-		d.handleReload(rec, httptest.NewRequest(http.MethodPost, "/v1/reload", nil))
+		d.handleReload(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/reload", nil))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	}
 }

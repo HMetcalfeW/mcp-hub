@@ -191,8 +191,8 @@ func TestChangedFollowsTheGeneration(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- h.Close(ctx) }()
 	select {
-	case <-closed:
-		t.Fatal("Close returned while Changed ran")
+	case err := <-closed:
+		t.Fatal("Close returned while Changed ran", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 	close(release)
