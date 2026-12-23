@@ -119,6 +119,9 @@ func TestOneCallerCannotVoidAnothersApprovals(t *testing.T) {
 	theirs := Subject{Caller: "theirs", Tool: "srv__tool", Tier: TierWrite}
 	waiting, err := c.Mint(mine)
 	require.NoError(t, err)
+	spent, err := c.Mint(mine)
+	require.NoError(t, err)
+	require.NoError(t, c.Redeem(spent, mine))
 
 	for range 5 {
 		now = now.Add(time.Second)
@@ -127,6 +130,7 @@ func TestOneCallerCannotVoidAnothersApprovals(t *testing.T) {
 		require.NoError(t, c.Redeem(state, theirs))
 	}
 	require.NoError(t, c.Redeem(waiting, mine))
+	require.ErrorContains(t, c.Redeem(spent, mine), "already used", "nor make room by forgetting what another used")
 }
 
 func TestStateCannotBeGivenALaterExpiry(t *testing.T) {

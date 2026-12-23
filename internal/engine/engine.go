@@ -25,6 +25,9 @@ type Target struct {
 	// Strict and Overrides are the server's classification settings.
 	Strict    bool
 	Overrides []servercfg.ReadOnlyOverride
+	// TrustAnnotations believes what the server's annotations say in a tool's
+	// favour, read-only above all. A claim of harm is always believed.
+	TrustAnnotations bool
 }
 
 // Host is the part of a call that belongs to the program: its tool lists, its
@@ -252,9 +255,17 @@ func (c *call) resolve(ctx context.Context) error {
 }
 
 func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
-	class, err := catalog.Classify(def, c.Tool.Strict, c.Tool.Overrides)
+	class, err := classify(c.Tool, def)
 	if err == nil {
 		c.tier, c.hash = class.Tier, class.Hash
+	}
+	return class, err
+}
+
+func classify(t Target, def *mcp.Tool) (catalog.Classification, error) {
+	class, err := catalog.Classify(def, t.Strict, t.Overrides)
+	if err == nil && !t.TrustAnnotations {
+		class = class.Distrust(def.Name, t.Strict)
 	}
 	return class, err
 }
@@ -393,9 +404,9 @@ func correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *js
 		))
 	}
 
-	tier, _, _, _, err := catalog.ClassifyTool(live, t.Strict, t.Overrides)
-	if err != nil {
-		tier = guard.TierWrite
+	tier := guard.TierWrite
+	if class, err := classify(t, live); err == nil {
+		tier = class.Tier
 	}
 
 	var b strings.Builder

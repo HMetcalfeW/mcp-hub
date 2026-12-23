@@ -212,6 +212,8 @@ func (d *Daemon) callTarget(
 		Name:      toolName,
 		Strict:    view.cfg.Policy.EffectiveStrictDestructive(srvName),
 		Overrides: srvCfg.ReadOnlyOverrides,
+		// The daemon's servers are the ones its user configured and trusts.
+		TrustAnnotations: true,
 	}, nil
 }
 
