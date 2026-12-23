@@ -10,11 +10,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -123,6 +125,26 @@ func runMockServer(mode string, extra []string) int {
 		return runCrashMockServer(extra)
 	case "hang-tools":
 		return runHangToolsMockServer(extra)
+	case "sleep":
+		time.Sleep(30 * time.Second)
+		return 0
+	case "ignore-term":
+		signal.Ignore(syscall.SIGTERM)
+		if err := os.WriteFile(parseMockFlags(extra)["--ready"], nil, 0o600); err != nil {
+			return 1
+		}
+		time.Sleep(30 * time.Second)
+		return 0
+	case "tree":
+		child := exec.CommandContext(context.Background(), os.Args[0], mockServerFlag, "sleep")
+		if err := child.Start(); err != nil {
+			return 1
+		}
+		if err := appendLineFile(parseMockFlags(extra)["--pid-file"], strconv.Itoa(child.Process.Pid)); err != nil {
+			return 1
+		}
+		time.Sleep(30 * time.Second)
+		return 0
 	case "hang-handshake":
 		time.Sleep(30 * time.Second)
 		return 1
@@ -373,7 +395,7 @@ func runFailHandshakeMockServer() int {
 
 func runGrandchildMockServer(extra []string) int {
 	flags := parseMockFlags(extra)
-	child := exec.CommandContext(context.Background(), "sleep", "30")
+	child := exec.CommandContext(context.Background(), os.Args[0], mockServerFlag, "sleep")
 	if flags["--inherit-stdout"] == "true" {
 		child.Stdout = os.Stdout
 	}
@@ -443,7 +465,7 @@ func runCrashMockServer(extra []string) int {
 func runHangToolsMockServer(extra []string) int {
 	flags := parseMockFlags(extra)
 	if pidFile := flags["--pid-file"]; pidFile != "" {
-		child := exec.CommandContext(context.Background(), "sleep", "30")
+		child := exec.CommandContext(context.Background(), os.Args[0], mockServerFlag, "sleep")
 		if err := child.Start(); err == nil {
 			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 		}

@@ -3,17 +3,21 @@ package pool
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
-	"os/exec"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestUpstreamSpecNormalized(t *testing.T) {
@@ -281,26 +285,31 @@ func TestKillProcessGroup(t *testing.T) {
 		killProcessGroup(-1, 50*time.Millisecond, logger)
 	})
 
-	t.Run("terminates group on SIGTERM", func(t *testing.T) {
-		cmd := exec.CommandContext(context.Background(), "sleep", "30")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		require.NoError(t, cmd.Start())
-		pgid := cmd.Process.Pid
-		t.Cleanup(func() {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			_ = cmd.Wait()
-		})
+	t.Run("stops the server", func(t *testing.T) {
+		pid, done := startHelperServer(t, "sleep")
+		require.NoError(t, closeSessionAndGroup(nil, pid, 500*time.Millisecond, logger, nil))
+		waitExit(t, done)
+		assert.True(t, testutil.ProcessGone(pid))
+	})
 
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
+	t.Run("stops the processes the server started", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		pid, done := startHelperServer(t, "tree", "--pid-file", pidFile)
+		var child int
+		require.Eventually(t, func() bool {
+			raw, err := os.ReadFile(pidFile)
+			if err != nil || !strings.HasSuffix(string(raw), "\n") {
+				return false
+			}
+			child, err = strconv.Atoi(strings.TrimSpace(string(raw)))
+			return err == nil
+		}, 10*time.Second, 20*time.Millisecond)
+		t.Cleanup(func() { testutil.KillProcess(child) })
+		require.True(t, testutil.ProcessAlive(child))
 
-		err := closeSessionAndGroup(nil, pgid, 500*time.Millisecond, logger, nil)
-		require.NoError(t, err)
-		<-done
-		assert.ErrorIs(t, syscall.Kill(-pgid, 0), syscall.ESRCH)
+		killProcessGroup(pid, 500*time.Millisecond, logger)
+		waitExit(t, done)
+		require.Eventually(t, func() bool { return testutil.ProcessGone(child) }, 5*time.Second, 20*time.Millisecond)
 	})
 
 	t.Run("custom killGroup hook invoked once when session is nil", func(t *testing.T) {
@@ -312,29 +321,49 @@ func TestKillProcessGroup(t *testing.T) {
 		assert.Equal(t, int32(1), calls.Load())
 	})
 
-	t.Run("escalates to SIGKILL when SIGTERM is trapped", func(t *testing.T) {
-		cmd := exec.CommandContext(context.Background(), "sh", "-c", `trap "" TERM; exec sleep 30`)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		require.NoError(t, cmd.Start())
-		pgid := cmd.Process.Pid
-		t.Cleanup(func() {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			_ = cmd.Wait()
-		})
+	t.Run("forces a server that ignores SIGTERM", func(t *testing.T) {
+		ready := filepath.Join(t.TempDir(), "ready")
+		pid, done := startHelperServer(t, "ignore-term", "--ready", ready)
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(ready)
+			return err == nil
+		}, 10*time.Second, 10*time.Millisecond)
 
-		// Wait briefly for sh to install the TERM trap.
-		time.Sleep(50 * time.Millisecond)
-
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-
-		killProcessGroup(pgid, 100*time.Millisecond, logger)
-		<-done
-		assert.ErrorIs(t, syscall.Kill(-pgid, 0), syscall.ESRCH)
+		killProcessGroup(pid, 100*time.Millisecond, logger)
+		waitExit(t, done)
+		assert.True(t, testutil.ProcessGone(pid))
 	})
+}
+
+// waitExit fails a stop that leaves the helper to run out its own 30 s.
+func waitExit(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server still running 5s after the stop")
+	}
+}
+
+// startHelperServer starts the test binary in the given mock mode the way the
+// pool starts a server. done closes once the process has been reaped.
+func startHelperServer(t *testing.T, mode string, extraArgs ...string) (pid int, done <-chan struct{}) {
+	t.Helper()
+	cmd := newCommand(mockSpec(t, "helper", ScopeShared, mode, extraArgs...), "", nil, io.Discard)
+	_, err := newStdioTransport(cmd, time.Second).Connect(context.Background())
+	require.NoError(t, err)
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	pid = cmd.Process.Pid
+	t.Cleanup(func() {
+		killProcessGroup(pid, 100*time.Millisecond, slog.New(slog.DiscardHandler))
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+	return pid, exited
 }
 
 func connectTestUpstream(t *testing.T, spec UpstreamSpec) *Upstream {
@@ -350,7 +379,7 @@ func connectTestUpstream(t *testing.T, spec UpstreamSpec) *Upstream {
 	t.Cleanup(func() {
 		_ = u.Close()
 		if pgid > 0 {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			testutil.KillProcess(pgid)
 		}
 	})
 	return u
@@ -463,7 +492,7 @@ func TestUpstreamKillProcessGroupOnce(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				_ = syscall.Kill(u.pgid, syscall.SIGKILL)
+				testutil.KillProcess(u.pgid)
 			}()
 			closeErrCh := make(chan error, 1)
 			go func() {

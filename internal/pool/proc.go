@@ -8,9 +8,9 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -55,7 +55,7 @@ func buildEnv(spec UpstreamSpec, lookup func(string) (string, bool)) []string {
 	env := make([]string, 0, len(baselineEnvKeys)+len(spec.Env))
 	seen := make(map[string]struct{}, len(baselineEnvKeys)+len(spec.Env))
 
-	for _, key := range baselineEnvKeys {
+	for _, key := range append(slices.Clip(baselineEnvKeys), platformEnvKeys...) {
 		if val, ok := lookup(key); ok {
 			env = append(env, key+"="+val)
 			seen[key] = struct{}{}
@@ -76,8 +76,8 @@ func buildEnv(spec UpstreamSpec, lookup func(string) (string, bool)) []string {
 	return env
 }
 
-// newCommand prepares an exec.Cmd in its own process group so teardown can
-// terminate grandchildren via -pgid.
+// newCommand prepares an exec.Cmd in its own process group (Unix) or for its own
+// job object (Windows) so teardown can terminate grandchildren.
 func newCommand(
 	spec UpstreamSpec,
 	cwd string,
@@ -86,7 +86,7 @@ func newCommand(
 ) *exec.Cmd {
 	//nolint:gosec // G204: command and args come from configured upstream spec
 	cmd := exec.CommandContext(context.Background(), spec.Command, spec.Args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessAttr(cmd)
 	if spec.Scope == ScopeSession && cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -185,62 +185,6 @@ func (c *stderrCollector) Tail() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return strings.TrimSpace(string(c.ring))
-}
-
-// killProcessGroup sends SIGTERM to -pgid, polls until all processes exit or
-// terminateDuration elapses, and escalates to SIGKILL if any survive.
-func killProcessGroup(pgid int, terminateDuration time.Duration, logger *slog.Logger) {
-	// Never signal pgid <= 0, which would target the caller's own process group.
-	if pgid <= 0 {
-		return
-	}
-	if terminateDuration <= 0 {
-		terminateDuration = defaultTerminateDuration
-	}
-	err := syscall.Kill(-pgid, syscall.SIGTERM)
-	if errors.Is(err, syscall.ESRCH) {
-		return
-	}
-	if err != nil {
-		logger.Debug("failed to SIGTERM upstream process group",
-			"func", "pool.killProcessGroup",
-			"pgid", pgid,
-			"error", err,
-		)
-	}
-	if waitGroupExit(pgid, terminateDuration) {
-		return
-	}
-	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		logger.Warn("failed to SIGKILL upstream process group",
-			"func", "pool.killProcessGroup",
-			"pgid", pgid,
-			"error", err,
-		)
-		return
-	}
-	_ = waitGroupExit(pgid, sigkillWaitDuration)
-}
-
-func waitGroupExit(pgid int, timeout time.Duration) bool {
-	if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
-		return true
-	}
-	ticker := time.NewTicker(pgidPollInterval)
-	defer ticker.Stop()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-
-	for {
-		select {
-		case <-deadline.C:
-			return errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
-		case <-ticker.C:
-			if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
-				return true
-			}
-		}
-	}
 }
 
 func closeSessionAndGroup(

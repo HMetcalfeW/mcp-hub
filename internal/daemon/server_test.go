@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -109,11 +108,11 @@ func TestDaemonRunPermissionsAndConflicts(t *testing.T) {
 
 		dirInfo, err := os.Stat(runtimeDir)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o700, dirInfo)
 
 		sockInfo, err := os.Stat(sockPath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), sockInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o600, sockInfo)
 
 		// Second daemon targeting the same runtimeDir fails immediately with ErrAlreadyRunning.
 		d2, err := New(Options{
@@ -460,7 +459,7 @@ func TestHTTPReloadEvictsChangedAndRemovedSharedServers(t *testing.T) {
 	// Evicted shared servers exited; unchanged shared server remained alive with same PID.
 	waitForProcessGone(t, drop1.PID)
 	waitForProcessGone(t, change1.PID)
-	require.NoError(t, syscall.Kill(keep1.PID, 0))
+	require.True(t, testutil.ProcessAlive(keep1.PID))
 
 	// New session sees same PID for "keep", new PID + new tag for "change", and "added".
 	sess2 := dialTestMCPClient(t, DialMCPOptions{
@@ -772,7 +771,7 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	require.NoError(t, <-reloadDone)
 	waitForProcessGone(t, slowV1.PID)
 	waitForProcessGone(t, targetV1.PID)
-	require.NoError(t, syscall.Kill(targetV2DuringReload.PID, 0), "F10 must preserve newly started v2 shared upstream")
+	require.True(t, testutil.ProcessAlive(targetV2DuringReload.PID), "F10 must preserve newly started v2 shared upstream")
 
 	sess3 := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "1.0.0"})
 	targetV2AfterReload := decodeRichPayload(t, mustCallTool(ctx, t, sess3, "b_target__valid_tool"))
@@ -1721,7 +1720,7 @@ command = "/bin/echo"
 	require.NoError(t, err)
 	assert.NotEmpty(t, reloadTamper.EvictedShared)
 	waitForProcessGone(t, payloadA.PID)
-	require.NoError(t, syscall.Kill(payloadB.PID, 0), "Repo B shared upstream must stay alive when Repo A is tampered")
+	require.True(t, testutil.ProcessAlive(payloadB.PID), "Repo B shared upstream must stay alive when Repo A is tampered")
 
 	// 8. Re-trust modified Repo A with v2 spec, spawn it, then modify & re-trust to v3 -> reload evicts v2.
 	_ = writeRepoConfig(t, repoA, map[string]config.ServerConfig{
@@ -2227,7 +2226,7 @@ func TestDiscardUntrustedUpstreamPreservesNewerAndClosesOtherSessions(t *testing
 		})
 		payloadB := decodeRichPayload(t, mustCallTool(ctx, t, sessB, "repo_sess__valid_tool"))
 		assert.Equal(t, "sess-v1", payloadB.Tag)
-		require.NoError(t, syscall.Kill(payloadB.PID, 0))
+		require.True(t, testutil.ProcessAlive(payloadB.PID))
 
 		// Session A acquires the same repo server while trusted, then repo is untrusted
 		// and Session A triggers discardUntrustedUpstream without a reload.
@@ -3111,7 +3110,7 @@ func TestGlobalPolicyShadowsLiveRepoServerOnReload(t *testing.T) {
 			// isRepoServerHashCurrent returns false for shadowed server, true for unrelated repo server.
 			assert.False(t, d.isRepoServerHashCurrent(loadedRepo.Path, tc.shadowedServer, shadowHash))
 			assert.True(t, d.isRepoServerHashCurrent(loadedRepo.Path, tc.keptServer, keepHash))
-			require.NoError(t, syscall.Kill(keepPID, 0), "unrelated repo server must stay alive")
+			require.True(t, testutil.ProcessAlive(keepPID), "unrelated repo server must stay alive")
 
 			// Shadowed server no longer appears in GET /v1/servers and cannot be called.
 			srvs, err := client.ServersForCwd(ctx, "", repoDir)
@@ -3210,7 +3209,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		d.discardUntrustedUpstream(viewV1, "repo_shr", srvShr, poolKey, specShr, uV1)
 
 		assert.True(t, uV1.Healthy(), "unchanged shared upstream must remain healthy")
-		require.NoError(t, syscall.Kill(payload1.PID, 0))
+		require.True(t, testutil.ProcessAlive(payload1.PID))
 		assert.Equal(t, payload1.PID, callRichToolDirect(ctx, t, uV1).PID)
 
 		d.repoMu.Lock()
@@ -3307,7 +3306,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		d.discardUntrustedUpstream(viewV1, "repo_sess", srvSess, poolKey, specSess, uA)
 
 		assert.True(t, uB.Healthy(), "healthy v2 session upstream must stay alive")
-		require.NoError(t, syscall.Kill(payloadB.PID, 0))
+		require.True(t, testutil.ProcessAlive(payloadB.PID))
 		assert.Equal(t, payloadB.PID, callRichToolDirect(ctx, t, uB).PID)
 
 		d.repoMu.Lock()

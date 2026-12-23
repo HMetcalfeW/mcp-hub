@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func assertNoTempFiles(t *testing.T, dir string) {
@@ -184,15 +185,15 @@ func TestSaveAndRoundTrip(t *testing.T) {
 
 		dirInfo, err := os.Stat(cacheDir)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o700, dirInfo)
 
 		fileInfo, err := os.Stat(path)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o600, fileInfo)
 
 		lockInfo, err := os.Stat(path + ".lock")
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), lockInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o600, lockInfo)
 
 		assertNoTempFiles(t, cacheDir)
 

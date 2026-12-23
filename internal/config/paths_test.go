@@ -19,7 +19,7 @@ func TestConfigPath(t *testing.T) {
 
 		got, err := ConfigPath()
 		require.NoError(t, err)
-		assert.Equal(t, "/custom/config.toml", got)
+		assert.Equal(t, filepath.FromSlash("/custom/config.toml"), got)
 	})
 
 	t.Run("XDG_CONFIG_HOME used when MCP_HUB_CONFIG unset", func(t *testing.T) {
@@ -39,6 +39,10 @@ func TestConfigPath(t *testing.T) {
 
 		got, err := ConfigPath()
 		require.NoError(t, err)
+		if runtime.GOOS == "windows" {
+			assert.Equal(t, filepath.Join(os.Getenv("APPDATA"), "mcp-hub", "config.toml"), got)
+			return
+		}
 		assert.Equal(t, filepath.Join(home, ".config", "mcp-hub", "config.toml"), got)
 	})
 }
@@ -46,6 +50,7 @@ func TestConfigPath(t *testing.T) {
 func TestResolveConfigPathError(t *testing.T) {
 	homeErr := errors.New("no home")
 	_, err := resolveConfigPath(
+		"linux",
 		func(string) string { return "" },
 		func() (string, error) { return "", homeErr },
 	)
@@ -59,7 +64,7 @@ func TestRuntimeDir(t *testing.T) {
 
 		got, err := RuntimeDir()
 		require.NoError(t, err)
-		assert.Equal(t, "/tmp/custom-hub", got)
+		assert.Equal(t, filepath.FromSlash("/tmp/custom-hub"), got)
 	})
 
 	t.Run("XDG_RUNTIME_DIR used when MCP_HUB_RUNTIME_DIR unset", func(t *testing.T) {
@@ -82,6 +87,10 @@ func TestRuntimeDir(t *testing.T) {
 			home, homeErr := os.UserHomeDir()
 			require.NoError(t, homeErr)
 			assert.Equal(t, filepath.Join(home, "Library", "Caches", "mcp-hub"), got)
+			return
+		}
+		if runtime.GOOS == "windows" {
+			assert.Equal(t, filepath.Join(os.Getenv("LOCALAPPDATA"), "mcp-hub", "run"), got)
 			return
 		}
 		assert.Equal(t, filepath.Join(os.TempDir(), "mcp-hub-"+strconv.Itoa(os.Getuid())), got)
@@ -109,7 +118,7 @@ func TestResolveRuntimeDirPlatforms(t *testing.T) {
 			home:   "/Users/alice",
 			tmpDir: "/tmp",
 			uid:    501,
-			want:   "/override/rt",
+			want:   filepath.FromSlash("/override/rt"),
 		},
 		{
 			name:   "XDG_RUNTIME_DIR wins over linux fallback",
@@ -183,7 +192,7 @@ func TestCacheDir(t *testing.T) {
 
 		got, err := CacheDir()
 		require.NoError(t, err)
-		assert.Equal(t, "/tmp/custom-cache", got)
+		assert.Equal(t, filepath.FromSlash("/tmp/custom-cache"), got)
 	})
 
 	t.Run("XDG_CACHE_HOME used when MCP_HUB_CACHE_DIR unset", func(t *testing.T) {
@@ -208,6 +217,10 @@ func TestCacheDir(t *testing.T) {
 			assert.Equal(t, filepath.Join(home, "Library", "Caches", "mcp-hub"), got)
 			return
 		}
+		if runtime.GOOS == "windows" {
+			assert.Equal(t, filepath.Join(os.Getenv("LOCALAPPDATA"), "mcp-hub", "cache"), got)
+			return
+		}
 		assert.Equal(t, filepath.Join(home, ".cache", "mcp-hub"), got)
 	})
 }
@@ -229,7 +242,7 @@ func TestResolveCacheDirPlatforms(t *testing.T) {
 			goos: "darwin",
 			env:  map[string]string{EnvCacheDir: "/override/cache/../hub", "XDG_CACHE_HOME": "/xdg/cache"},
 			home: "/Users/alice",
-			want: "/override/hub",
+			want: filepath.FromSlash("/override/hub"),
 		},
 		{
 			name: "XDG_CACHE_HOME wins over linux fallback",
@@ -297,7 +310,7 @@ func TestAuthDir(t *testing.T) {
 
 		got, err := AuthDir()
 		require.NoError(t, err)
-		assert.Equal(t, "/tmp/custom-auth", got)
+		assert.Equal(t, filepath.FromSlash("/tmp/custom-auth"), got)
 	})
 
 	t.Run("XDG_DATA_HOME used when MCP_HUB_AUTH_DIR unset", func(t *testing.T) {
@@ -322,6 +335,10 @@ func TestAuthDir(t *testing.T) {
 			assert.Equal(t, filepath.Join(home, "Library", "Application Support", "mcp-hub"), got)
 			return
 		}
+		if runtime.GOOS == "windows" {
+			assert.Equal(t, filepath.Join(os.Getenv("LOCALAPPDATA"), "mcp-hub", "data"), got)
+			return
+		}
 		assert.Equal(t, filepath.Join(home, ".local", "share", "mcp-hub"), got)
 	})
 }
@@ -343,7 +360,7 @@ func TestResolveAuthDirPlatforms(t *testing.T) {
 			goos: "darwin",
 			env:  map[string]string{EnvAuthDir: "/override/auth/../hub", "XDG_DATA_HOME": "/xdg/data"},
 			home: "/Users/alice",
-			want: "/override/hub",
+			want: filepath.FromSlash("/override/hub"),
 		},
 		{
 			name: "XDG_DATA_HOME wins over linux fallback",
@@ -424,9 +441,66 @@ func TestTokensAndTrustedPaths(t *testing.T) {
 	t.Run("resolveDefaultTrustedPath propagates home error", func(t *testing.T) {
 		homeErr := errors.New("no home")
 		_, err := resolveDefaultTrustedPath(
+			"linux",
 			func(string) string { return "" },
 			func() (string, error) { return "", homeErr },
 		)
 		assert.ErrorIs(t, err, homeErr)
+	})
+}
+
+func TestResolveWindowsDirs(t *testing.T) {
+	env := map[string]string{"APPDATA": "/appdata/roaming", "LOCALAPPDATA": "/appdata/local"}
+	for name, tc := range map[string]struct {
+		env                          map[string]string
+		config, runtime, cache, auth string
+	}{
+		"application data variables": {
+			env:     env,
+			config:  "/appdata/roaming/mcp-hub/config.toml",
+			runtime: "/appdata/local/mcp-hub/run",
+			cache:   "/appdata/local/mcp-hub/cache",
+			auth:    "/appdata/local/mcp-hub/data",
+		},
+		"profile fallback": {
+			env:     map[string]string{},
+			config:  "/profile/AppData/Roaming/mcp-hub/config.toml",
+			runtime: "/profile/AppData/Local/mcp-hub/run",
+			cache:   "/profile/AppData/Local/mcp-hub/cache",
+			auth:    "/profile/AppData/Local/mcp-hub/data",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			getenv := func(k string) string { return tc.env[k] }
+			home := func() (string, error) { return "/profile", nil }
+
+			got, err := resolveConfigPath("windows", getenv, home)
+			require.NoError(t, err)
+			assert.Equal(t, filepath.FromSlash(tc.config), got)
+			got, err = resolveRuntimeDir("windows", getenv, home, os.TempDir, os.Getuid)
+			require.NoError(t, err)
+			assert.Equal(t, filepath.FromSlash(tc.runtime), got)
+			got, err = resolveCacheDir("windows", getenv, home)
+			require.NoError(t, err)
+			assert.Equal(t, filepath.FromSlash(tc.cache), got)
+			got, err = resolveAuthDir("windows", getenv, home)
+			require.NoError(t, err)
+			assert.Equal(t, filepath.FromSlash(tc.auth), got)
+		})
+	}
+
+	t.Run("home error", func(t *testing.T) {
+		homeErr := errors.New("no home")
+		getenv := func(string) string { return "" }
+		home := func() (string, error) { return "", homeErr }
+		for _, resolve := range []func() (string, error){
+			func() (string, error) { return resolveConfigPath("windows", getenv, home) },
+			func() (string, error) { return resolveRuntimeDir("windows", getenv, home, os.TempDir, os.Getuid) },
+			func() (string, error) { return resolveCacheDir("windows", getenv, home) },
+			func() (string, error) { return resolveAuthDir("windows", getenv, home) },
+		} {
+			_, err := resolve()
+			assert.ErrorIs(t, err, homeErr)
+		}
 	})
 }

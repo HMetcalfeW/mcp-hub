@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func writeRawFile(t *testing.T, path, content string) {
@@ -357,11 +360,11 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 
 	dirInfo, err := os.Stat(parentDir)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o700, dirInfo)
 
 	fileInfo, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o600, fileInfo)
 	assertNoTempFiles(t, parentDir)
 
 	loaded, err := Load(path)
@@ -543,6 +546,9 @@ func TestSaveNegative(t *testing.T) {
 	})
 
 	t.Run("read-only parent directory fails temp creation", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows directory mode bits do not restrict writes")
+		}
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses directory write permissions")
 		}

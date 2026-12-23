@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -38,6 +37,8 @@ import (
 const (
 	mockUpstreamFlag = "--mock-daemon-upstream"
 	testSpawnEnv     = "MCP_HUB_DAEMON_TEST_SPAWN"
+	// testSpawnDirPrefix marks the line naming the spawned daemon's directory.
+	testSpawnDirPrefix = "test daemon directory: "
 )
 
 func TestMain(m *testing.M) {
@@ -52,6 +53,9 @@ func TestMain(m *testing.M) {
 
 func runTestSpawnedDaemon() int {
 	fmt.Fprintln(os.Stderr, "test detached daemon starting")
+	if wd, err := os.Getwd(); err == nil {
+		fmt.Fprintln(os.Stderr, testSpawnDirPrefix+wd)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -391,23 +395,8 @@ func dialTestMCPClient(t *testing.T, opts DialMCPOptions) *mcp.ClientSession {
 func waitForProcessGone(t *testing.T, pid int) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+		return testutil.ProcessGone(pid)
 	}, 4*time.Second, 25*time.Millisecond, "expected process %d to exit", pid)
-}
-
-func reapOrWaitProcessGone(t *testing.T, pid int) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		var ws syscall.WaitStatus
-		wpid, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
-		if wpid == pid {
-			return true
-		}
-		if errors.Is(err, syscall.ECHILD) {
-			return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-		}
-		return false
-	}, 4*time.Second, 25*time.Millisecond, "expected child process %d to exit", pid)
 }
 
 func TestNormalizeInputSchema(t *testing.T) {
@@ -775,7 +764,10 @@ func TestPassthroughEndToEnd(t *testing.T) {
 	require.NotNil(t, sessCall.StructuredContent)
 
 	sessPayload := decodeRichPayload(t, sessCall)
-	assert.Equal(t, resolvedCwd, sessPayload.Cwd)
+	// Windows may report the same folder under its short (8.3) name.
+	gotCwd, err := filepath.EvalSymlinks(sessPayload.Cwd)
+	require.NoError(t, err)
+	assert.Equal(t, resolvedCwd, gotCwd)
 	assert.Equal(t, "sess", sessPayload.Tag)
 	assert.Equal(t, "allowed-val", sessPayload.Env["TEST_HUB_ALLOWED"])
 	assert.NotContains(t, sessPayload.Env, "TEST_HUB_SECRET")
@@ -833,7 +825,7 @@ func TestPassthroughEndToEnd(t *testing.T) {
 	// Closing session 1 must tear down session-scoped upstream while keeping shared upstream alive.
 	require.NoError(t, session1.Close())
 	waitForProcessGone(t, sessPayload.PID)
-	require.NoError(t, syscall.Kill(shrPayload1.PID, 0), "shared upstream must remain alive after client disconnect")
+	require.True(t, testutil.ProcessAlive(shrPayload1.PID), "shared upstream must remain alive after client disconnect")
 
 	// Session 2 with profile="special" exposes prof__* too, reuses shared PID, and spawns fresh sess PID.
 	session2 := dialTestMCPClient(t, DialMCPOptions{
@@ -1418,7 +1410,7 @@ func TestUntrustReloadTerminatesSessionScopeRepoUpstreams(t *testing.T) {
 
 	waitForProcessGone(t, ptRepoPayload.PID)
 	waitForProcessGone(t, metaRepoPayload.PID)
-	require.NoError(t, syscall.Kill(ptGlobalPayload.PID, 0), "global session upstream must survive repo untrust")
+	require.True(t, testutil.ProcessAlive(ptGlobalPayload.PID), "global session upstream must survive repo untrust")
 
 	// Subsequent calls on BOTH still-connected sessions must fail closed without respawning repo_sess.
 	ptAfter := mustCallTool(ctx, t, ptSess, "repo_sess__valid_tool")

@@ -6,13 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func evalPath(t *testing.T, p string) string {
@@ -139,7 +141,7 @@ func TestFindRepoConfig(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(sub, RepoConfigFileName), 0o700))
 
 		link := filepath.Join(t.TempDir(), "sub-link")
-		require.NoError(t, os.Symlink(sub, link))
+		testutil.Symlink(t, sub, link)
 
 		got, found, err := FindRepoConfig(link)
 		require.NoError(t, err)
@@ -226,7 +228,7 @@ url = "http://127.0.0.1:8080/mcp"
 		writeRawFile(t, realCfg, content)
 
 		linkDir := filepath.Join(t.TempDir(), "link-repo")
-		require.NoError(t, os.Symlink(realDir, linkDir))
+		testutil.Symlink(t, realDir, linkDir)
 
 		repo, err := LoadRepoConfig(filepath.Join(linkDir, RepoConfigFileName))
 		require.NoError(t, err)
@@ -401,7 +403,7 @@ read_only_overrides = []
 				dir := t.TempDir()
 				writeRawFile(t, filepath.Join(dir, "sibling.toml"), "[servers.x]\ncommand = \"echo\"\n")
 				link := filepath.Join(dir, RepoConfigFileName)
-				require.NoError(t, os.Symlink("sibling.toml", link))
+				testutil.Symlink(t, "sibling.toml", link)
 				return link
 			},
 			wantErrIs: []error{ErrInvalidConfig},
@@ -413,7 +415,7 @@ read_only_overrides = []
 				outside := filepath.Join(t.TempDir(), "outside.toml")
 				writeRawFile(t, outside, "[servers.x]\ncommand = \"echo\"\n")
 				link := filepath.Join(t.TempDir(), RepoConfigFileName)
-				require.NoError(t, os.Symlink(outside, link))
+				testutil.Symlink(t, outside, link)
 				return link
 			},
 			wantErrIs: []error{ErrInvalidConfig},
@@ -424,7 +426,7 @@ read_only_overrides = []
 				t.Helper()
 				dir := t.TempDir()
 				link := filepath.Join(dir, RepoConfigFileName)
-				require.NoError(t, os.Symlink(filepath.Join(dir, "missing.toml"), link))
+				testutil.Symlink(t, filepath.Join(dir, "missing.toml"), link)
 				return link
 			},
 			wantErrIs: []error{ErrInvalidConfig},
@@ -446,7 +448,7 @@ read_only_overrides = []
 			setup: func(t *testing.T) string {
 				t.Helper()
 				p := filepath.Join(t.TempDir(), RepoConfigFileName)
-				require.NoError(t, syscall.Mkfifo(p, 0o600))
+				makeFIFO(t, p)
 				return p
 			},
 			wantErrIs: []error{ErrInvalidConfig},
@@ -500,7 +502,7 @@ func TestTrustStoreLifecycle(t *testing.T) {
 		var nilStore *TrustStore
 		assert.Empty(t, nilStore.Path())
 		assert.Empty(t, NewTrustStore("   ").Path())
-		assert.Equal(t, "/tmp/trusted.json", NewTrustStore("/tmp/a/../trusted.json").Path())
+		assert.Equal(t, filepath.FromSlash("/tmp/trusted.json"), NewTrustStore("/tmp/a/../trusted.json").Path())
 	})
 
 	t.Run("trust, check, list, symlink resolution, permissions, and untrust", func(t *testing.T) {
@@ -518,7 +520,7 @@ func TestTrustStoreLifecycle(t *testing.T) {
 		writeRawFile(t, repoCfg, "[servers.a]\ncommand = \"echo\"\n")
 
 		linkDir := filepath.Join(t.TempDir(), "repo-link")
-		require.NoError(t, os.Symlink(realDir, linkDir))
+		testutil.Symlink(t, realDir, linkDir)
 		linkCfg := filepath.Join(linkDir, RepoConfigFileName)
 
 		status, existing, err := store.CheckTrust(repoCfg, testHashLower)
@@ -537,11 +539,11 @@ func TestTrustStoreLifecycle(t *testing.T) {
 		// Verify 0700 dir, 0600 file permissions, and zero leftover temp files.
 		dirInfo, err := os.Stat(storeDir)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o700, dirInfo)
 
 		fileInfo, err := os.Stat(storePath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o600, fileInfo)
 		assertNoTempFiles(t, storeDir)
 
 		// CheckTrust matches via real path (case-insensitive hash) and symlink path.
@@ -615,6 +617,9 @@ func TestTrustStoreLifecycle(t *testing.T) {
 		})
 
 		t.Run("read-only parent directory", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows directory mode bits do not restrict writes")
+			}
 			if os.Geteuid() == 0 {
 				t.Skip("root bypasses directory write permissions")
 			}
@@ -747,8 +752,14 @@ func TestTrustStoreNegative(t *testing.T) {
 		_, err := blockedStore.Trust(filepath.Join(t.TempDir(), RepoConfigFileName), testHashLower)
 		require.Error(t, err)
 
-		_, err = blockedStore.Untrust(filepath.Join(t.TempDir(), RepoConfigFileName))
-		require.Error(t, err)
+		removed, err := blockedStore.Untrust(filepath.Join(t.TempDir(), RepoConfigFileName))
+		assert.False(t, removed)
+		if runtime.GOOS == "windows" {
+			// A path below a file reads as not found there: nothing to remove.
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
 
 		// Target path is an existing directory: Trust fails and saveUnlocked cleans up temp file on rename error.
 		dirTarget := filepath.Join(t.TempDir(), "trusted.json")
@@ -942,7 +953,7 @@ url = "http://localhost:9000/mcp"
 		untrustedRepo := t.TempDir()
 		require.NoError(t, os.Mkdir(filepath.Join(untrustedRepo, ".git"), 0o700))
 		symlinkCfgPath := filepath.Join(untrustedRepo, RepoConfigFileName)
-		require.NoError(t, os.Symlink(trustedCfgPath, symlinkCfgPath))
+		testutil.Symlink(t, trustedCfgPath, symlinkCfgPath)
 
 		// FindRepoConfig, LoadRepoConfig, ResolveRepoConfig, Trust, and CheckTrust all reject the symlink.
 		foundPath, found, err := FindRepoConfig(untrustedRepo)

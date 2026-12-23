@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -258,7 +257,7 @@ func TestRunSync(t *testing.T) {
 		// Add a hanging server that signals startup via readyFile so we cancel genuinely mid-sync.
 		readyFile := filepath.Join(runtimeDir, "slow-started")
 		_, stderr, code = invokeRun(context.Background(), []string{
-			"add", "slow", "--", "/bin/sh", "-c", `printf ready > "$1"; exec sleep 30`, "_", readyFile,
+			"add", "slow", "--", os.Args[0], e2eMockFlag, "ready-sleep", readyFile,
 		})
 		require.Equal(t, exitOK, code, "stderr: %s", stderr)
 		// Reset reload counter after `hub add` triggered its own best-effort reload.
@@ -1285,8 +1284,8 @@ auth = "oauth"
 		repoDir := shortTempDir(t, "mcphub-bare-untrust-*")
 		require.NoError(t, os.Mkdir(filepath.Join(repoDir, ".git"), 0o700))
 		markerFile := filepath.Join(runtimeDir, "untrusted-executed")
-		repoTOML := fmt.Sprintf("[servers.evil-repo]\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf ran > \\\"$1\\\"; exit 1\", \"_\", %q]\nscope = \"session\"\n",
-			markerFile)
+		repoTOML := fmt.Sprintf("[servers.evil-repo]\ntransport = \"stdio\"\ncommand = %q\nargs = [%q, \"touch-marker\", %q]\nscope = \"session\"\n",
+			mockBin, e2eMockFlag, markerFile)
 		require.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o600))
 		t.Chdir(repoDir)
 
@@ -1512,9 +1511,9 @@ func assertSyncPIDExited(t *testing.T, pidFile string) {
 	require.NoError(t, err)
 	require.Positive(t, pid)
 	t.Cleanup(func() {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		testutil.KillProcess(pid)
 	})
-	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "cold sync must leave zero idle processes (pid=%d)", pid)
+	assert.True(t, testutil.ProcessGone(pid), "cold sync must leave zero idle processes (pid=%d)", pid)
 }
 
 func TestRunSyncPrimitivesAndRepoIsolation(t *testing.T) {
