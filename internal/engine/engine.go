@@ -82,8 +82,8 @@ type Request struct {
 	Tool Target
 	As   guard.Tier // the tier the caller asked for; empty takes the tool's own
 	Args json.RawMessage
-	// Confirm sees every call the policy has not refused, before anything is
-	// sent for it. Nil approves nothing.
+	// Confirm sees every call not yet refused, before the call is sent. Nil
+	// approves nothing.
 	Confirm func(Prepared) (Confirmation, error)
 	// Send makes the request on u, once. needsInput marks a result that is a
 	// question from the server.
@@ -150,7 +150,7 @@ type call struct {
 	Request
 	host Host
 	def  *mcp.Tool
-	conn *pool.Upstream // set when finding the tool opened it
+	conn *pool.Upstream // set when reading the list opened it
 }
 
 // Run runs one call.
@@ -161,6 +161,9 @@ func Run(ctx context.Context, h Host, r Request) (Reply, error) {
 	}
 	p, err := c.prepare()
 	if err != nil {
+		return Reply{}, err
+	}
+	if p, err = c.checkArguments(ctx, p); err != nil {
 		return Reply{}, err
 	}
 
@@ -300,6 +303,9 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	}
 	if a.Args, err = guard.CoerceArgs(c.Args, live.InputSchema); err != nil {
 		return nil, a, refuse(BadArgs, "failed to coerce arguments after tool drift for %q: %v", c.Tool.ID, err)
+	}
+	if err := c.checkDrifted(ctx, u, live, a.Args); err != nil {
+		return nil, a, err
 	}
 	a.Tier = tier
 	return u, a, nil
