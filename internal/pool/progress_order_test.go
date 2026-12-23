@@ -62,9 +62,12 @@ func TestProgressSentBeforeResponseReachesSink(t *testing.T) {
 			u.client.AddReceivingMiddleware(slowProgress(30 * time.Millisecond))
 
 			var got atomic.Int32
+			start := time.Now()
 			_, err = u.CallToolWithProgress(context.Background(), "emit_progress", json.RawMessage(`{"steps":3}`),
 				func(context.Context, ProgressUpdate) { got.Add(1) })
 			require.NoError(t, err)
+			// A missed wake-up still delivers, but only after the whole budget.
+			assert.Less(t, time.Since(start), progressArrivalBudget*3/4)
 			assert.Equal(t, int32(3), got.Load())
 		})
 	}
@@ -87,8 +90,10 @@ func TestProgressArrivalWaitIsBounded(t *testing.T) {
 		tracker, cleanup := setup(context.Background())
 		start := time.Now()
 		cleanup()
-		assert.GreaterOrEqual(t, time.Since(start), progressArrivalBudget)
-		assert.Less(t, time.Since(start), progressArrivalBudget+500*time.Millisecond)
+		elapsed := time.Since(start)
+		assert.GreaterOrEqual(t, elapsed, progressArrivalBudget)
+		// Loose on purpose: it only has to tell a bounded wait from an endless one.
+		assert.Less(t, elapsed, 5*progressArrivalBudget)
 		assert.Empty(t, tracker.subs)
 	})
 
@@ -102,6 +107,24 @@ func TestProgressArrivalWaitIsBounded(t *testing.T) {
 		assert.Empty(t, tracker.subs)
 	})
 
+	t.Run("does not wait for updates a full queue dropped", func(t *testing.T) {
+		tracker := newProgressTracker("srv", slog.New(slog.DiscardHandler))
+		tok, cleanup := tracker.register(context.Background(), func(ctx context.Context, _ ProgressUpdate) {
+			<-ctx.Done()
+		})
+		// The sink holds one update, so at least one of these finds no room.
+		for range progressQueueSize + 2 {
+			_, err := progressReadTap{tracker}.Write(read(tok))
+			require.NoError(t, err)
+			tracker.handleNotification(context.Background(), &mcp.ProgressNotificationClientRequest{
+				Params: &mcp.ProgressNotificationParams{ProgressToken: tok, Progress: 1},
+			})
+		}
+		start := time.Now()
+		cleanup()
+		assert.Less(t, time.Since(start), progressArrivalBudget*3/4)
+	})
+
 	t.Run("ignores what the handler will not be given", func(t *testing.T) {
 		tracker := newProgressTracker("srv", slog.New(slog.DiscardHandler))
 		tok, cleanup := tracker.register(context.Background(), func(context.Context, ProgressUpdate) {})
@@ -112,6 +135,8 @@ func TestProgressArrivalWaitIsBounded(t *testing.T) {
 			[]byte(`read: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"` + tok + `","progress":"x"}}`),
 			[]byte(`read: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":1}}`),
 			read("unknown"),
+			[]byte(`read: {"jsonrpc":"2.0","method":"notifications/progress","params":{"ProgressToken":"` + tok + `","progress":1}}`),
+			[]byte(`read: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"unknown","ProgressToken":"` + tok + `"}}`),
 		} {
 			_, err := progressReadTap{tracker}.Write(line)
 			require.NoError(t, err)

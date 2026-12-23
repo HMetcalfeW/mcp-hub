@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -117,13 +118,31 @@ func (t *progressTracker) noteRead(data []byte) {
 	if err != nil || !ok || req.IsCall() || req.Method != methodProgress {
 		return
 	}
-	var params mcp.ProgressNotificationParams
-	if json.Unmarshal(req.Params, &params) != nil {
+	params, ok := decodeProgressParams(req.Params)
+	if !ok {
 		return
 	}
 	if sub := t.lookup(params.ProgressToken); sub != nil {
 		sub.read.Add(1)
 	}
+}
+
+// decodeProgressParams matches keys by exact case, as go-sdk does. encoding/json
+// alone would count a "ProgressToken" that the handler never sees.
+func decodeProgressParams(raw []byte) (params mcp.ProgressNotificationParams, ok bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return params, false
+	}
+	maps.DeleteFunc(fields, func(key string, _ json.RawMessage) bool {
+		switch key {
+		case "_meta", "progressToken", "progress", "total", "message":
+			return false
+		}
+		return true
+	})
+	exact, err := json.Marshal(fields)
+	return params, err == nil && json.Unmarshal(exact, &params) == nil
 }
 
 func (t *progressTracker) lookup(token any) *progressSub {
