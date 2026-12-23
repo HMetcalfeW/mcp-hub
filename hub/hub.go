@@ -73,7 +73,7 @@ func New(o Options) (*Hub, error) {
 		servers: map[string]*server{},
 		done:    make(chan struct{}),
 	}
-	h.logger = slog.New(&logHandler{log: h.log})
+	h.logger = slog.New(&logHandler{log: h.log, closing: h.isClosed})
 	return h, nil
 }
 

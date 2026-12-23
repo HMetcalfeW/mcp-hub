@@ -38,7 +38,7 @@ func CauseOf(err, wire error, status int) (string, int) {
 	case errors.Is(all, context.DeadlineExceeded), errors.As(all, &timeout) && timeout.Timeout():
 		return "timeout", status
 	case isOp && op.Op == "dial":
-		return "refused", status
+		return "unreachable", status
 	case status >= http.StatusMultipleChoices:
 		return "http", status
 	case status >= http.StatusOK:

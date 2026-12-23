@@ -138,7 +138,7 @@ var rows = []row{
 	{name: "a name that does not resolve", line: "unavailable dns", passLine: "refused", server: "dns",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	{name: "a refused connection", line: "unavailable refused", passLine: "refused", server: "refused",
+	{name: "a refused connection", line: "unavailable unreachable", passLine: "refused", server: "refused",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a certificate that is not trusted", line: "unavailable tls", passLine: "refused", server: "certificate",

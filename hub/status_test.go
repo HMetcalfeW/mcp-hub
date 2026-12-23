@@ -71,7 +71,7 @@ func TestStatusSaysWhyAServerCannotBeUsed(t *testing.T) {
 	}
 	assert.Equal(t, []why{
 		{hub.CauseDNS, 0, "its host name does not resolve"},
-		{hub.CauseRefused, 0, "the connection was refused or could not be made"},
+		{hub.CauseUnreachable, 0, "no connection could be made"},
 		{hub.CauseHTTP, 404, "it answers HTTP 404"},
 		{hub.CauseHTTP, 500, "it answers HTTP 500"},
 		{hub.CauseForbidden, 403, "it refuses access"},
@@ -247,9 +247,9 @@ func (f *failing) RoundTrip(r *http.Request) (*http.Response, error) {
 // a call to it counts as sent.
 func TestListedServerThatGoesAway(t *testing.T) {
 	for cause, fault := range map[hub.Cause]error{
-		hub.CauseRefused: &net.OpError{Op: "dial", Err: io.ErrClosedPipe},
-		hub.CauseDNS:     &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host"}},
-		hub.CauseTLS:     &tls.CertificateVerificationError{Err: io.ErrClosedPipe},
+		hub.CauseUnreachable: &net.OpError{Op: "dial", Err: io.ErrClosedPipe},
+		hub.CauseDNS:         &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host"}},
+		hub.CauseTLS:         &tls.CertificateVerificationError{Err: io.ErrClosedPipe},
 	} {
 		t.Run(string(cause), func(t *testing.T) {
 			server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{named("change", "")}})
@@ -317,4 +317,27 @@ func TestRecordSaysWhy(t *testing.T) {
 	_, err = call(t, h, "fake__a", "")
 	require.Error(t, err)
 	assert.Equal(t, "it writes", rec.last(t).Reason)
+}
+
+func TestRecordNamesAListedToolOfAServerThatIsGone(t *testing.T) {
+	server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{named("change", "")}})
+	wire := &failing{next: server.Transport()}
+	var rec records
+	h := newHub(t, hub.Options{Policy: allow, Observe: rec.observe, Limits: hub.Limits{Fresh: time.Nanosecond}},
+		hub.Server{Name: "fake", URL: server.URL(), Transport: wire})
+	_, err := call(t, h, "fake__change", "")
+	require.NoError(t, err)
+
+	var gone error = &net.OpError{Op: "dial", Err: io.ErrClosedPipe}
+	wire.err.Store(&gone)
+	// Until the connection has been found lost, and then as a server that is down.
+	for range 3 {
+		nextTick()
+		_, err = call(t, h, "fake__change", "")
+		require.ErrorIs(t, err, hub.ErrUnavailable)
+		assert.Equal(t, "change", rec.last(t).Tool)
+	}
+	_, err = call(t, h, "fake__never", "")
+	require.Error(t, err)
+	assert.Empty(t, rec.last(t).Tool, "none that the hub knows")
 }

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // Level is a log level, with the numbers of the standard library's slog.
@@ -36,8 +38,9 @@ func (h *Hub) log(level Level, msg string, kv ...any) {
 // text. Lines of go-sdk are dropped whole: their messages can quote an address
 // or a server. An attribute goes on only when its key and kind are known.
 type logHandler struct {
-	log   LogFunc
-	attrs []slog.Attr
+	log     LogFunc
+	closing func() bool // the hub is closing; nil is never
+	attrs   []slog.Attr
 }
 
 var logKeys = map[string]slog.Kind{
@@ -64,6 +67,7 @@ func (l *logHandler) Handle(_ context.Context, r slog.Record) error {
 	var (
 		kv       []any
 		ours     bool
+		stream   bool // the line about a lost stream
 		withheld int
 	)
 	for _, a := range attrs {
@@ -71,6 +75,7 @@ func (l *logHandler) Handle(_ context.Context, r slog.Record) error {
 		switch kind, known := logKeys[a.Key]; {
 		case a.Key == "func":
 			ours = v.Kind() == slog.KindString && strings.HasPrefix(v.String(), "pool.")
+			stream = ours && v.String() == pool.StreamLostFunc
 		case a.Key == "reason" && v.Kind() == slog.KindString:
 			kv = append(kv, a.Key, plainReason(v.String()))
 		case known && kind == v.Kind():
@@ -79,7 +84,8 @@ func (l *logHandler) Handle(_ context.Context, r slog.Record) error {
 			withheld++
 		}
 	}
-	if !ours {
+	// A hub that closes ends the streams itself.
+	if !ours || (stream && l.closing != nil && l.closing()) {
 		return nil
 	}
 	if withheld > 0 {
@@ -89,9 +95,12 @@ func (l *logHandler) Handle(_ context.Context, r slog.Record) error {
 	return nil
 }
 
-// plainReason keeps of the pool's reason only an HTTP status: the rest can
-// quote a server or a token source.
+// plainReason keeps the pool's own words, and of any other reason only an HTTP
+// status: the rest can quote a server or a token source.
 func plainReason(reason string) string {
+	if reason == pool.ReasonStreamKeepsClosing || reason == pool.ReasonListenEnded {
+		return reason
+	}
 	var code int
 	if _, err := fmt.Sscanf(reason, "HTTP %d", &code); err == nil {
 		return "HTTP " + strconv.Itoa(code)
@@ -100,7 +109,9 @@ func plainReason(reason string) string {
 }
 
 func (l *logHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &logHandler{log: l.log, attrs: append(l.attrs[:len(l.attrs):len(l.attrs)], attrs...)}
+	with := *l
+	with.attrs = append(with.attrs[:len(with.attrs):len(with.attrs)], attrs...)
+	return &with
 }
 
 func (l *logHandler) WithGroup(string) slog.Handler { return l }

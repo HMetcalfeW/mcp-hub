@@ -91,6 +91,10 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 		return nil, failed(s.cfg.Name, err.Error(), "correct the arguments", ErrInvalidArgs)
 	}
 	c.record.ArgsBytes, c.given = int64(len(args)), args
+	// Named also when the server then cannot be reached.
+	if entries, _ := s.list(); entries[name] != nil {
+		c.record.Tool = name
+	}
 	e, ld, err := h.find(ctx, s, name)
 	if err != nil {
 		return nil, err

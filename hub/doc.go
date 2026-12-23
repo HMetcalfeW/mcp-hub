@@ -25,6 +25,23 @@
 //     it: a refused token, or a lost session.
 //  9. Observe gets one CallRecord, whatever happened.
 //
+// # Sign-in
+//
+// The package signs nobody in. A Server's TokenSource is asked for a token for
+// every request, which goes out as a bearer token to the server's own origin
+// only. A server that refuses it, with 401 or with 403 for insufficient_scope,
+// is told to Rejected; when that returns nil and the next token differs, the
+// request is sent once more. Otherwise the call fails with ErrSignInRequired,
+// the server's State is sign_in_required at once, and the program signs the
+// person in its own way. A TokenSource whose error wraps ErrUnavailable says to
+// try later instead.
+//
+// # Search
+//
+// Search returns the best 20 matches, or SearchRequest.Limit of them. With a
+// negative Limit, -1 for one, it returns every match, and with an empty Query
+// that is every tool.
+//
 // # Errors
 //
 // Test with errors.Is and errors.As. An error's text names the server, what went
@@ -45,8 +62,9 @@
 //	ErrInvalidServer   SetServers was given a server it cannot use
 //	ErrClosed          the hub is closed
 //
-// ServerError is in every error that concerns one server and gives its Cause and
-// HTTP status. CallError is a call that failed after it was allowed; its Sent
+// ServerError is in every error that concerns one server and gives its HTTP
+// status and its Cause: dns, unreachable, tls, timeout, network, http, protocol,
+// too_large, sign_in, forbidden or closed. CallError is a call that failed after it was allowed; its Sent
 // says whether the server may have run it. A tool that ran and reports failure
 // is no error: its result has IsError set.
 //
