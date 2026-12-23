@@ -590,3 +590,34 @@ func TestNoStreamMissesNothing(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, listed, "such a server is not listed again before each use")
 }
+
+func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
+	var lists atomic.Int32
+	f := startStreamFixture(t, answer(http.StatusBadGateway))
+	f.server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/list" {
+				lists.Add(1)
+			}
+			return next(ctx, method, req)
+		}
+	})
+	every := unheardFresh
+	t.Cleanup(func() { unheardFresh = every })
+	relist := func() bool {
+		listed, err := f.up.RefreshMissed(t.Context())
+		require.NoError(t, err)
+		return listed
+	}
+	require.Eventually(t, f.up.EventStreamLost, 5*time.Second, 10*time.Millisecond)
+
+	assert.True(t, relist(), "the loss counts at once")
+	for range 5 {
+		assert.False(t, relist())
+	}
+	assert.Equal(t, int32(1), lists.Load())
+
+	unheardFresh = 10 * time.Millisecond
+	time.Sleep(2 * unheardFresh)
+	assert.True(t, relist(), "and again once the time has passed")
+}

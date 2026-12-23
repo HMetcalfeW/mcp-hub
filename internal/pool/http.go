@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -49,6 +50,10 @@ type httpStatusObserver struct {
 	noStream     atomic.Bool
 	streamOpened atomic.Uint64
 	listed       atomic.Uint64
+	// Guarded by mu: when the lists were last read again, and whether the
+	// stream was lost then.
+	listedAt   time.Time
+	listedLost bool
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc

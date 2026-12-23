@@ -81,17 +81,29 @@ func (u *Upstream) EventStreamLost() bool {
 	return o != nil && (o.streamLost.Load() || o.streamOver.Load())
 }
 
+// unheardFresh is how often the lists are read again while the stream stays lost.
+var unheardFresh = time.Minute
+
 // RefreshMissed reads the lists again when a change to them may have gone
-// unnoticed: the standalone stream is not being received now, or was opened again
-// after a gap. It reports whether it did. After an error they are as out of date
-// as before, and the next use tries again.
+// unnoticed: the standalone stream was opened again after a gap, or was lost
+// since the last read, or has stayed lost for unheardFresh. It reports whether it
+// did. After an error they are as out of date as before, and the next use tries
+// again.
 func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
 	o := u.httpObserver
 	if o == nil || o.noStream.Load() {
 		return false, nil
 	}
+	// Lost is read first: a stream that returns counts its gap before it stops
+	// reading as lost.
+	lost, now := u.EventStreamLost(), time.Now().Round(0)
 	opened := o.streamOpened.Load()
-	if !u.EventStreamLost() && opened == o.listed.Load() {
+	o.mu.Lock()
+	// No time or negative time passed is a clock that cannot be trusted.
+	age := now.Sub(o.listedAt)
+	old := opened != o.listed.Load() || lost && (!o.listedLost || age <= 0 || age >= unheardFresh)
+	o.mu.Unlock()
+	if !old {
 		return false, nil
 	}
 	if _, err := u.RefreshTools(ctx); err != nil {
@@ -106,7 +118,10 @@ func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
 	if _, err := u.RefreshPrompts(ctx); err != nil {
 		return false, err
 	}
+	o.mu.Lock()
 	o.listed.Store(opened)
+	o.listedAt, o.listedLost = now, lost
+	o.mu.Unlock()
 	return true, nil
 }
 
