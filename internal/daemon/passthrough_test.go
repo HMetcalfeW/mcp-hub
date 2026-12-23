@@ -37,6 +37,8 @@ import (
 const (
 	mockUpstreamFlag = "--mock-daemon-upstream"
 	testSpawnEnv     = "MCP_HUB_DAEMON_TEST_SPAWN"
+	// testSpawnDirPrefix marks the line naming the spawned daemon's directory.
+	testSpawnDirPrefix = "test daemon directory: "
 )
 
 func TestMain(m *testing.M) {
@@ -51,6 +53,9 @@ func TestMain(m *testing.M) {
 
 func runTestSpawnedDaemon() int {
 	fmt.Fprintln(os.Stderr, "test detached daemon starting")
+	if wd, err := os.Getwd(); err == nil {
+		fmt.Fprintln(os.Stderr, testSpawnDirPrefix+wd)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

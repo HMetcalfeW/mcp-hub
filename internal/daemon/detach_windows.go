@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
@@ -30,9 +31,13 @@ func startDetached(newCmd func() *exec.Cmd) (*exec.Cmd, error) {
 	return cmd, cmd.Start()
 }
 
-// daemonPlacement starts the daemon in its runtime folder: Windows will not delete
-// a process's working directory, which would otherwise pin the first caller's
-// project (and shared servers inherit it). Every path is resolved and made
+// daemonWorkDirName is the runtime subfolder the daemon runs in. It stays empty.
+const daemonWorkDirName = "cwd"
+
+// daemonPlacement starts the daemon in an empty subfolder of its runtime folder:
+// Windows will not delete a process's working directory, which would otherwise pin
+// the first caller's project. Shared servers inherit it, so it must not be the
+// runtime folder itself, which holds http.token. Every path is resolved and made
 // absolute here, while relative ones still mean what the caller meant.
 func daemonPlacement(p spawnPaths) (string, spawnPaths, error) {
 	for _, item := range []struct {
@@ -57,5 +62,9 @@ func daemonPlacement(p spawnPaths) (string, spawnPaths, error) {
 		}
 		*item.path = absolute
 	}
-	return p.runtime, p, nil
+	workDir := filepath.Join(p.runtime, daemonWorkDirName)
+	if err := atomicfile.EnsurePrivateDir(workDir); err != nil {
+		return "", p, fmt.Errorf("prepare daemon working directory: %w", err)
+	}
+	return workDir, p, nil
 }

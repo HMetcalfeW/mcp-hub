@@ -23,7 +23,8 @@ func TestDaemonPlacement(t *testing.T) {
 	// The working directory may be spelled with a short name, so build from it.
 	wd, err := filepath.Abs(".")
 	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(wd, "run"), dir)
+	assert.Equal(t, filepath.Join(wd, "run", daemonWorkDirName), dir)
+	assert.DirExists(t, dir)
 	assert.Equal(t, spawnPaths{
 		runtime: filepath.Join(wd, "run"),
 		config:  filepath.Join(wd, "config.toml"),

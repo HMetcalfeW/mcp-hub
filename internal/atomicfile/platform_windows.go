@@ -88,8 +88,21 @@ func accessListInPlace(dir string, want *windows.SECURITY_DESCRIPTOR) bool {
 	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
 		return false
 	}
-	entries := func(sddl string) string { return sddl[max(strings.IndexByte(sddl, '('), 0):] }
-	return entries(have.String()) == entries(want.String())
+	return sameEntries(have.String(), want.String())
+}
+
+// sameEntries compares the entries of two SDDL strings. A failed conversion gives
+// an empty string, so finding none on a side never counts as a match.
+func sameEntries(have, want string) bool {
+	entries := func(sddl string) string {
+		i := strings.IndexByte(sddl, '(')
+		if i < 0 {
+			return ""
+		}
+		return sddl[i:]
+	}
+	found := entries(have)
+	return found != "" && found == entries(want)
 }
 
 // privateDescriptor admits only user, SYSTEM and Administrators.

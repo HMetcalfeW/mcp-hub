@@ -65,3 +65,13 @@ func TestAccessListInPlace(t *testing.T) {
 	require.NoError(t, RestrictDir(dir))
 	assert.True(t, accessListInPlace(dir, want), "after RestrictDir: %s", securityOf(t, dir))
 }
+
+func TestSameEntries(t *testing.T) {
+	t.Parallel()
+	const list = "(A;OICI;FA;;;SY)"
+	assert.True(t, sameEntries("D:PAI"+list, "D:P"+list))
+	assert.False(t, sameEntries("D:P(A;OICI;FA;;;WD)", "D:P"+list))
+	assert.False(t, sameEntries("", ""), "two failed conversions")
+	assert.False(t, sameEntries("D:P", "D:P"), "no entries")
+	assert.False(t, sameEntries("", "D:P"+list))
+}
