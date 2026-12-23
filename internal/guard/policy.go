@@ -187,7 +187,7 @@ type ConfirmOutcome struct {
 type ConfirmerOptions struct {
 	SecretKey []byte        // optional 32-byte HMAC key; crypto/rand if empty
 	TTL       time.Duration // default 5m
-	MaxNonces int           // default 4096
+	MaxNonces int           // used states remembered for each caller, default 4096
 	Now       func() time.Time
 }
 
@@ -199,7 +199,18 @@ type Confirmer struct {
 	now       func() time.Time
 
 	mu       sync.Mutex
-	consumed map[string]time.Time
+	consumed map[string]spentNonce
+	// A state that expires no later than a nonce dropped from consumed cannot
+	// be told from a used one, and is refused: passed is the latest dropped for
+	// having expired, evicted the latest dropped to make room, by caller.
+	passed  time.Time
+	evicted map[string]time.Time
+	latest  time.Time // the latest of all of those
+}
+
+type spentNonce struct {
+	caller string
+	exp    time.Time
 }
 
 // NewConfirmer constructs a Confirmer with random HMAC key fallback and safe defaults.
@@ -225,27 +236,37 @@ func NewConfirmer(opts ConfirmerOptions) *Confirmer {
 		ttl:       ttl,
 		maxNonces: maxNonces,
 		now:       now,
-		consumed:  make(map[string]time.Time),
+		consumed:  make(map[string]spentNonce),
+		evicted:   make(map[string]time.Time),
 	}
 }
 
-// Mint returns a one-use state that approves this one call: the tier, the tool
-// and the exact arguments.
-func (c *Confirmer) Mint(tier Tier, toolID string, args json.RawMessage) (string, error) {
-	_, argsHash, err := canonicalArgsDigest(args)
+// Subject is the call an approval belongs to. An approval fits no other.
+type Subject struct {
+	Caller string // who was asked
+	Tool   string
+	Hash   string // of the tool's definition
+	Tier   Tier
+	Args   json.RawMessage
+}
+
+// Mint returns a state that approves s once, until it expires. It is signed
+// with a key made with the Confirmer, so no other process accepts it.
+func (c *Confirmer) Mint(s Subject) (string, error) {
+	_, argsHash, err := canonicalArgsDigest(s.Args)
 	if err != nil {
 		return "", err
 	}
-	return c.mintToken(tier, toolID, argsHash), nil
+	return c.mintToken(s, argsHash), nil
 }
 
-// Redeem checks that state was minted for this call and uses it up.
-func (c *Confirmer) Redeem(state string, tier Tier, toolID string, args json.RawMessage) error {
-	_, argsHash, err := canonicalArgsDigest(args)
+// Redeem checks that state was minted for s and uses it up.
+func (c *Confirmer) Redeem(state string, s Subject) error {
+	_, argsHash, err := canonicalArgsDigest(s.Args)
 	if err != nil {
 		return err
 	}
-	return c.verifyAndConsumeToken(state, tier, toolID, argsHash)
+	return c.verifyAndConsumeToken(state, s, argsHash)
 }
 
 // SupportsFormElicitation reports whether the calling MCP client advertises form elicitation.
@@ -263,11 +284,11 @@ func SupportsFormElicitation(req *mcp.CallToolRequest) bool {
 
 // CheckOrPrompt either emits an MRTR form-elicitation request (round 1) or verifies the
 // HMAC-signed RequestState and user response (round 2).
-func (c *Confirmer) CheckOrPrompt(req *mcp.CallToolRequest, tier Tier, toolID string, coercedArgs json.RawMessage) ConfirmOutcome {
+func (c *Confirmer) CheckOrPrompt(req *mcp.CallToolRequest, s Subject) ConfirmOutcome {
 	if req == nil || req.Params == nil {
 		return deniedOutcome("confirmation failed: missing call tool request")
 	}
-	canonicalArgs, argsHash, err := canonicalArgsDigest(coercedArgs)
+	canonicalArgs, argsHash, err := canonicalArgsDigest(s.Args)
 	if err != nil {
 		return deniedOutcome("confirmation failed: invalid JSON arguments: " + err.Error())
 	}
@@ -275,12 +296,13 @@ func (c *Confirmer) CheckOrPrompt(req *mcp.CallToolRequest, tier Tier, toolID st
 	hasState := req.Params.RequestState != ""
 	hasResponses := len(req.Params.InputResponses) > 0
 	if !hasState && !hasResponses {
-		return c.promptRound1(req, tier, toolID, canonicalArgs, argsHash)
+		return c.promptRound1(req, s, canonicalArgs, argsHash)
 	}
-	return c.verifyRound2(req, tier, toolID, argsHash)
+	return c.verifyRound2(req, s, argsHash)
 }
 
-func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, tier Tier, toolID string, canonicalArgs []byte, argsHash string) ConfirmOutcome {
+func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, s Subject, canonicalArgs []byte, argsHash string) ConfirmOutcome {
+	tier, toolID := s.Tier, s.Tool
 	if !SupportsFormElicitation(req) {
 		return deniedOutcome(fmt.Sprintf(
 			"tool %q (%s) requires confirmation via MCP form elicitation, which this client does not support; to override, set %q = \"allow\" under [policy.tools] in config.toml",
@@ -288,7 +310,7 @@ func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, tier Tier, toolID str
 		))
 	}
 
-	token := c.mintToken(tier, toolID, argsHash)
+	token := c.mintToken(s, argsHash)
 	params := &mcp.ElicitParams{
 		Mode:    "form",
 		Message: buildConfirmMessage(tier, toolID, canonicalArgs),
@@ -317,11 +339,12 @@ func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, tier Tier, toolID str
 	}
 }
 
-func (c *Confirmer) verifyRound2(req *mcp.CallToolRequest, tier Tier, toolID, argsHash string) ConfirmOutcome {
+func (c *Confirmer) verifyRound2(req *mcp.CallToolRequest, s Subject, argsHash string) ConfirmOutcome {
+	tier, toolID := s.Tier, s.Tool
 	if req.Params.RequestState == "" || len(req.Params.InputResponses) == 0 {
 		return deniedOutcome("confirmation failed: incomplete confirmation response")
 	}
-	if err := c.verifyAndConsumeToken(req.Params.RequestState, tier, toolID, argsHash); err != nil {
+	if err := c.verifyAndConsumeToken(req.Params.RequestState, s, argsHash); err != nil {
 		return deniedOutcome("confirmation failed: " + err.Error())
 	}
 
@@ -343,14 +366,16 @@ func (c *Confirmer) verifyRound2(req *mcp.CallToolRequest, tier Tier, toolID, ar
 	return ConfirmOutcome{Status: ConfirmApproved}
 }
 
-func (c *Confirmer) mintToken(tier Tier, toolID, argsHash string) string {
+func (c *Confirmer) mintToken(s Subject, argsHash string) string {
 	expStr := strconv.FormatInt(c.now().Add(c.ttl).Unix(), 10)
 	nonce := hex.EncodeToString(mustRandomBytes(confirmNonceBytes))
-	sig := hex.EncodeToString(c.computeMAC(tier, toolID, argsHash, expStr, nonce))
+	c.mu.Lock()
+	sig := hex.EncodeToString(computeMAC(c.keyLocked(), s, argsHash, expStr, nonce))
+	c.mu.Unlock()
 	return confirmTokenVersion + "." + expStr + "." + nonce + "." + sig
 }
 
-func (c *Confirmer) verifyAndConsumeToken(token string, tier Tier, toolID, argsHash string) error {
+func (c *Confirmer) verifyAndConsumeToken(token string, s Subject, argsHash string) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 4 || parts[0] != confirmTokenVersion {
 		return errors.New("malformed request state")
@@ -372,60 +397,110 @@ func (c *Confirmer) verifyAndConsumeToken(token string, tier Tier, toolID, argsH
 	if err != nil || len(sigBytes) != sha256.Size {
 		return errors.New("invalid request state signature")
 	}
-	expectedMAC := c.computeMAC(tier, toolID, argsHash, expStr, nonce)
+	// One lock from the key to the nonce: a new key in between would empty the
+	// used set after a used state's signature had passed.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	expectedMAC := computeMAC(c.keyLocked(), s, argsHash, expStr, nonce)
 	if !hmac.Equal(sigBytes, expectedMAC) {
-		return errors.New("request state signature mismatch")
+		return errors.New("this approval does not fit this call: it was given to another session, " +
+			"for other arguments, for another definition of the tool, or before a restart; call again to be asked again")
 	}
 
 	now := c.now()
 	exp := time.Unix(expUnix, 0)
-	if !now.Before(exp) {
+	// A state never expires more than a lifetime from now, unless the clock was
+	// set back since it was made.
+	if !now.Before(exp) || exp.After(now.Add(c.ttl)) {
 		return errors.New("confirmation request expired")
 	}
-	return c.consumeNonce(nonce, now, exp)
+	return c.consumeNonceLocked(s.Caller, nonce, now, exp)
 }
 
-func (c *Confirmer) consumeNonce(nonce string, now, exp time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for n, nExp := range c.consumed {
-		// Mirror verifyAndConsumeToken's !now.Before(exp) expiry boundary so an
-		// unexpired nonce can never be pruned and replayed within the same second.
-		if !now.Before(nExp) {
-			delete(c.consumed, n)
-		}
-	}
+func (c *Confirmer) consumeNonceLocked(caller, nonce string, now, exp time.Time) error {
+	c.forgetExpiredLocked(now)
 	if _, exists := c.consumed[nonce]; exists {
 		return errors.New("confirmation request already used")
 	}
-	if len(c.consumed) >= c.maxNonces {
-		c.evictOldestNonceLocked()
+	if !exp.After(c.passed) || !exp.After(c.evicted[caller]) {
+		return errors.New("confirmation request can no longer be checked for reuse; call again to be asked again")
 	}
-	c.consumed[nonce] = exp
+	c.makeRoomLocked(caller)
+	c.consumed[nonce] = spentNonce{caller: caller, exp: exp}
 	return nil
 }
 
-func (c *Confirmer) evictOldestNonceLocked() {
-	var oldestKey string
-	var oldestExp time.Time
-	first := true
-	for k, exp := range c.consumed {
-		if first || exp.Before(oldestExp) {
-			oldestKey = k
-			oldestExp = exp
-			first = false
+func (c *Confirmer) forgetExpiredLocked(now time.Time) {
+	// The same !now.Before(exp) boundary as verifyAndConsumeToken, so an
+	// unexpired nonce can never be dropped and replayed within the same second.
+	for n, spent := range c.consumed {
+		if !now.Before(spent.exp) {
+			delete(c.consumed, n)
+			c.passLocked(spent.exp)
 		}
 	}
-	if !first {
-		delete(c.consumed, oldestKey)
+	for caller, exp := range c.evicted {
+		if !now.Before(exp) {
+			delete(c.evicted, caller)
+			c.passLocked(exp)
+		}
 	}
 }
 
-func (c *Confirmer) computeMAC(tier Tier, toolID, argsHash, expStr, nonce string) []byte {
-	payload := strings.Join([]string{confirmTokenVersion, string(tier), toolID, argsHash, expStr, nonce}, "|")
-	mac := hmac.New(sha256.New, c.secretKey)
-	_, _ = mac.Write([]byte(payload))
+func (c *Confirmer) passLocked(exp time.Time) {
+	if exp.After(c.passed) {
+		c.passed = exp
+	}
+	if exp.After(c.latest) {
+		c.latest = exp
+	}
+}
+
+// makeRoomLocked drops the caller's oldest nonce when the caller has as many as
+// are kept, so that one caller never voids another's states.
+func (c *Confirmer) makeRoomLocked(caller string) {
+	var oldest string
+	var oldestExp time.Time
+	n := 0
+	for nonce, spent := range c.consumed {
+		if spent.caller != caller {
+			continue
+		}
+		if n == 0 || spent.exp.Before(oldestExp) {
+			oldest, oldestExp = nonce, spent.exp
+		}
+		n++
+	}
+	if n < c.maxNonces {
+		return
+	}
+	delete(c.consumed, oldest)
+	if oldestExp.After(c.evicted[caller]) {
+		c.evicted[caller] = oldestExp
+	}
+	if oldestExp.After(c.latest) {
+		c.latest = oldestExp
+	}
+}
+
+// keyLocked is the signing key. A dropped nonce expiring more than a lifetime from
+// now means the clock was set back, and would have every new state refused
+// until it caught up. A new key voids all states instead, used or not.
+func (c *Confirmer) keyLocked() []byte {
+	if c.latest.After(c.now().Add(c.ttl)) {
+		c.secretKey = mustRandomBytes(confirmKeyBytes)
+		clear(c.consumed)
+		clear(c.evicted)
+		c.passed, c.latest = time.Time{}, time.Time{}
+	}
+	return c.secretKey
+}
+
+func computeMAC(key []byte, s Subject, argsHash, expStr, nonce string) []byte {
+	// Encoded as a list, so no field can run into the next. Strings always encode.
+	payload, _ := json.Marshal([]string{confirmTokenVersion, s.Caller, string(s.Tier), s.Tool, s.Hash, argsHash, expStr, nonce})
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(payload)
 	return mac.Sum(nil)
 }
 
@@ -447,6 +522,9 @@ func canonicalArgsDigest(raw json.RawMessage) ([]byte, string, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, "", errors.New("trailing data after JSON value")
 	}
+	if err := CheckRepeatedKeys(trimmed); err != nil {
+		return nil, "", err
+	}
 
 	canonical, err := json.Marshal(v)
 	if err != nil {
@@ -454,6 +532,47 @@ func canonicalArgsDigest(raw json.RawMessage) ([]byte, string, error) {
 	}
 	sum := sha256.Sum256(canonical)
 	return canonical, hex.EncodeToString(sum[:]), nil
+}
+
+// CheckRepeatedKeys reports a key given twice in one object, at any depth. A
+// person shown such arguments may read another value than the server does. raw
+// must be valid JSON or empty.
+func CheckRepeatedKeys(raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return checkValueKeys(dec)
+}
+
+func checkValueKeys(dec *json.Decoder) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	open, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	seen := map[json.Token]bool{}
+	for dec.More() {
+		if open == '{' {
+			key, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if seen[key] {
+				return fmt.Errorf("repeated key %q", key)
+			}
+			seen[key] = true
+		}
+		if err := checkValueKeys(dec); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 func buildConfirmMessage(tier Tier, toolID string, canonicalArgs []byte) string {

@@ -42,6 +42,7 @@ type mrtrCallMeta struct {
 	serverName string
 	targetKey  string
 	argsHash   string
+	defHash    string // of the tool's definition, held to it only when confirmed
 }
 
 type mrtrProtocolError struct {
@@ -164,10 +165,26 @@ func (b *mrtrBroker) verifyTokenForConfirmBypass(token string, meta mrtrCallMeta
 	}
 	b.pruneExpiredLocked(b.now())
 	entry, ok := b.pending[stateID]
-	if !ok || entry.meta != meta {
+	if !ok || !entry.sameCall(meta) {
 		return false, errors.New("MRTR continuation not found or already used")
 	}
+	if entry.outdated(meta) {
+		b.dropLocked(stateID, entry)
+		return false, errors.New("the tool's definition changed since it was confirmed; call again to be asked again")
+	}
 	return entry.hubConfirmed, nil
+}
+
+// sameCall reports whether meta names the call that e continues.
+func (e *mrtrPendingEntry) sameCall(meta mrtrCallMeta) bool {
+	meta.defHash = e.meta.defHash
+	return e.meta == meta
+}
+
+// outdated reports whether e carries an approval of another definition. A call
+// nobody confirmed is not tied to the definition it started under.
+func (e *mrtrPendingEntry) outdated(meta mrtrCallMeta) bool {
+	return e.hubConfirmed && e.meta.defHash != meta.defHash
 }
 
 func (b *mrtrBroker) abortByToken(token string) {
@@ -181,13 +198,17 @@ func (b *mrtrBroker) abortByToken(token string) {
 	b.mu.Lock()
 	entry, ok := b.pending[stateID]
 	if ok && hmac.Equal(sigBytes, b.computeMAC(entry.meta, expStr, stateID)) {
-		delete(b.pending, stateID)
-		if entry.call != nil {
-			b.removeActiveSuspendedLocked(entry.call)
-			b.terminateSuspendedLocked(entry.call, context.Canceled)
-		}
+		b.dropLocked(stateID, entry)
 	}
 	b.mu.Unlock()
+}
+
+func (b *mrtrBroker) dropLocked(stateID string, entry *mrtrPendingEntry) {
+	delete(b.pending, stateID)
+	if entry.call != nil {
+		b.removeActiveSuspendedLocked(entry.call)
+		b.terminateSuspendedLocked(entry.call, context.Canceled)
+	}
 }
 
 func (b *mrtrBroker) consumeToken(token string, meta mrtrCallMeta) (*mrtrPendingEntry, *mrtrStep, error) {
@@ -213,7 +234,7 @@ func (b *mrtrBroker) consumeToken(token string, meta mrtrCallMeta) (*mrtrPending
 	}
 	delete(b.pending, stateID)
 
-	if !now.Before(entry.expiresAt) || entry.meta != meta {
+	if !now.Before(entry.expiresAt) || !entry.sameCall(meta) || entry.outdated(meta) {
 		if entry.call != nil {
 			b.removeActiveSuspendedLocked(entry.call)
 			b.terminateSuspendedLocked(entry.call, errors.New("MRTR continuation expired"))

@@ -25,6 +25,9 @@ type Target struct {
 	// Strict and Overrides are the server's classification settings.
 	Strict    bool
 	Overrides []servercfg.ReadOnlyOverride
+	// TrustAnnotations believes what the server's annotations say in a tool's
+	// favour, read-only above all. A claim of harm is always believed.
+	TrustAnnotations bool
 }
 
 // Host is the part of a call that belongs to the program: its tool lists, its
@@ -39,8 +42,9 @@ type Host interface {
 	Recheck(t Target, u *pool.Upstream) error
 	// Listed records a tool list and returns t's definition in it, or nil.
 	Listed(t Target, u *pool.Upstream, tools []*mcp.Tool) *mcp.Tool
-	// Decide is the policy. as is the tier the caller asked for, or empty.
-	Decide(t Target, tier, as guard.Tier) guard.Decision
+	// Decide is the policy. It runs before anything is sent for the call, and
+	// again if the definition changed after that.
+	Decide(ctx context.Context, c Candidate) guard.Decision
 	// ListFailed records a failed tools/list and returns the error to report.
 	ListFailed(ctx context.Context, t Target, err error) error
 	// CallError cleans up a failed call's error. A relayed error goes to the
@@ -53,6 +57,17 @@ type Host interface {
 	StaleOverride(t Target, tier guard.Tier)
 	Drifted(t Target, oldHash, newHash string)
 	RefreshFailed(t Target, err error)
+}
+
+// Candidate is a call the policy is asked about.
+type Candidate struct {
+	Tool       Target
+	Definition *mcp.Tool
+	Hash       string // of Definition
+	Tier       guard.Tier
+	TierSource catalog.TierSource
+	As         guard.Tier      // the tier the caller asked for, else Tier
+	Args       json.RawMessage // repaired: as they would be sent
 }
 
 // Prepared is a call the policy has not refused.
@@ -74,6 +89,7 @@ type Confirmation struct {
 type Allowed struct {
 	Tier     guard.Tier
 	Args     json.RawMessage
+	Hash     string // of the definition the call is sent under
 	Approved bool
 }
 
@@ -116,6 +132,10 @@ const (
 type Refusal struct {
 	Kind   Kind
 	Reason string
+	// Tier and Hash are those of the last definition classified, and empty when
+	// none was.
+	Tier guard.Tier
+	Hash string
 }
 
 func (r *Refusal) Error() string { return r.Reason }
@@ -151,24 +171,31 @@ type call struct {
 	host Host
 	def  *mcp.Tool
 	conn *pool.Upstream // set when finding the tool opened it
+
+	tier guard.Tier // of the last definition classified
+	hash string
 }
 
 // Run runs one call.
-func Run(ctx context.Context, h Host, r Request) (Reply, error) {
+func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 	c := &call{Request: r, host: h}
+	defer func() {
+		var refusal *Refusal
+		if errors.As(runErr, &refusal) {
+			refusal.Tier, refusal.Hash = c.tier, c.hash
+		}
+	}()
 	if err := c.resolve(ctx); err != nil {
 		return Reply{}, err
 	}
-	p, err := c.prepare()
+	p, err := c.prepare(ctx)
 	if err != nil {
 		return Reply{}, err
 	}
 
 	var conf Confirmation
-	if c.Confirm != nil {
-		if conf, err = c.Confirm(p); err != nil {
-			return Reply{}, err
-		}
+	if conf, err = c.confirm(p); err != nil {
+		return Reply{}, err
 	}
 	if conf.Reply != nil {
 		return Reply{Result: conf.Reply, Tier: p.Tier}, nil
@@ -182,6 +209,26 @@ func Run(ctx context.Context, h Host, r Request) (Reply, error) {
 		return Reply{}, err
 	}
 	return c.send(ctx, u, a)
+}
+
+// confirm asks for the person's part. A call that needs an approval, or carries
+// one, must not repeat a key in its arguments.
+func (c *call) confirm(p Prepared) (conf Confirmation, err error) {
+	needs := p.Decision.Action == guard.ActionAsk
+	if !needs && c.Confirm != nil {
+		if conf, err = c.Confirm(p); err != nil {
+			return conf, err
+		}
+	}
+	if needs || conf.Approved {
+		if err := guard.CheckRepeatedKeys(p.Args); err != nil {
+			return Confirmation{}, refuse(BadArgs, "arguments for %q cannot be approved: %v", c.Tool.ID, err)
+		}
+	}
+	if needs && c.Confirm != nil {
+		return c.Confirm(p)
+	}
+	return conf, nil
 }
 
 // resolve asks the server for its tools once when the definition is not known.
@@ -207,17 +254,31 @@ func (c *call) resolve(ctx context.Context) error {
 	return nil
 }
 
-func (c *call) classify(def *mcp.Tool) (tier guard.Tier, hash string, stale bool, err error) {
-	tier, hash, _, stale, err = catalog.ClassifyTool(def, c.Tool.Strict, c.Tool.Overrides)
-	return tier, hash, stale, err
+func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
+	class, err := classify(c.Tool, def)
+	if err == nil {
+		c.tier, c.hash = class.Tier, class.Hash
+	}
+	return class, err
 }
 
-func (c *call) decide(tier guard.Tier) guard.Decision {
+func classify(t Target, def *mcp.Tool) (catalog.Classification, error) {
+	class, err := catalog.Classify(def, t.Strict, t.Overrides)
+	if err == nil && !t.TrustAnnotations {
+		class = class.Distrust(def.Name, t.Strict)
+	}
+	return class, err
+}
+
+func (c *call) decide(ctx context.Context, def *mcp.Tool, class catalog.Classification, args json.RawMessage) guard.Decision {
 	as := c.As
 	if as == "" {
-		as = tier
+		as = class.Tier
 	}
-	return c.host.Decide(c.Tool, tier, as)
+	return c.host.Decide(ctx, Candidate{
+		Tool: c.Tool, Definition: def, Hash: class.Hash,
+		Tier: class.Tier, TierSource: class.Source, As: as, Args: args,
+	})
 }
 
 // permits reports whether a decision lets the call go on. Anything that is
@@ -226,32 +287,32 @@ func permits(d guard.Decision) bool {
 	return !d.TierMismatch && (d.Action == guard.ActionAllow || d.Action == guard.ActionAsk)
 }
 
-func (c *call) prepare() (Prepared, error) {
-	tier, hash, stale, err := c.classify(c.def)
+func (c *call) prepare(ctx context.Context) (Prepared, error) {
+	class, err := c.classify(c.def)
 	if err != nil {
 		return Prepared{}, refuse(Internal, "failed to classify tool %q: %v", c.Tool.ID, err)
 	}
-	if stale {
-		c.host.StaleOverride(c.Tool, tier)
+	if class.Stale {
+		c.host.StaleOverride(c.Tool, class.Tier)
 	}
-	dec := c.decide(tier)
+	args, err := guard.CoerceArgs(c.Args, c.def.InputSchema)
+	if err != nil {
+		return Prepared{}, refuse(BadArgs, "failed to coerce arguments for %q: %v", c.Tool.ID, err)
+	}
+	dec := c.decide(ctx, c.def, class, args)
 	if dec.TierMismatch {
 		return Prepared{}, &Refusal{Kind: TierMismatch, Reason: dec.Reason}
 	}
 	if !permits(dec) {
 		return Prepared{}, &Refusal{Kind: Denied, Reason: dec.Reason}
 	}
-	args, err := guard.CoerceArgs(c.Args, c.def.InputSchema)
-	if err != nil {
-		return Prepared{}, refuse(BadArgs, "failed to coerce arguments for %q: %v", c.Tool.ID, err)
-	}
-	return Prepared{Tier: tier, Decision: dec, Args: args, Hash: hash}, nil
+	return Prepared{Tier: class.Tier, Decision: dec, Args: args, Hash: class.Hash}, nil
 }
 
 // open connects and compares the definition the server lists on that
 // connection with the one the policy saw.
 func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstream, Allowed, error) {
-	a := Allowed{Tier: p.Tier, Args: p.Args, Approved: approved}
+	a := Allowed{Tier: p.Tier, Args: p.Args, Hash: p.Hash, Approved: approved}
 	u := c.conn
 	if u == nil {
 		var err error
@@ -280,14 +341,17 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	// an approval, and cannot be approved within this call.
 	c.host.Drifted(c.Tool, p.Hash, hash)
 	c.host.Listed(c.Tool, u, tools)
-	tier, _, stale, err := c.classify(live)
+	class, err := c.classify(live)
 	if err != nil {
 		return nil, a, refuse(Internal, "failed to re-classify live tool %q: %v", c.Tool.ID, err)
 	}
-	dec := c.decide(tier)
+	if a.Args, err = guard.CoerceArgs(c.Args, live.InputSchema); err != nil {
+		return nil, a, refuse(BadArgs, "failed to coerce arguments after tool drift for %q: %v", c.Tool.ID, err)
+	}
+	dec := c.decide(ctx, live, class, a.Args)
 	if dec.TierMismatch {
 		prefix := "tool definition changed on upstream"
-		if stale {
+		if class.Stale {
 			prefix = "tool definition changed on upstream and invalidated pinned read_only_override"
 		}
 		return nil, a, refuse(TierMismatch, "%s: %s", prefix, dec.Reason)
@@ -298,10 +362,7 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	if dec.Action == guard.ActionAsk || approved {
 		return nil, a, refuse(Changed, "tool %q definition changed on upstream; inspect updated schema and retry", c.Tool.ID)
 	}
-	if a.Args, err = guard.CoerceArgs(c.Args, live.InputSchema); err != nil {
-		return nil, a, refuse(BadArgs, "failed to coerce arguments after tool drift for %q: %v", c.Tool.ID, err)
-	}
-	a.Tier = tier
+	a.Tier, a.Hash = class.Tier, class.Hash
 	return u, a, nil
 }
 
@@ -316,14 +377,14 @@ func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, er
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
-		return Reply{Result: Correct(ctx, c.host, c.Tool, u, rpcErr), Tier: a.Tier}, nil
+		return Reply{Result: correct(ctx, c.host, c.Tool, u, rpcErr), Tier: a.Tier}, nil
 	}
 	return Reply{}, &Failure{Stage: StageCall, Err: err}
 }
 
-// Correct answers a call the server rejected as invalid params: it reads the
+// correct answers a call the server rejected as invalid params: it reads the
 // tool list again and describes the tool as it is now. It sends no call.
-func Correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *jsonrpc.Error) *mcp.CallToolResult {
+func correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *jsonrpc.Error) *mcp.CallToolResult {
 	tools, err := u.RefreshTools(ctx)
 	if err != nil {
 		err = h.ListFailed(ctx, t, err)
@@ -343,9 +404,9 @@ func Correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *js
 		))
 	}
 
-	tier, _, _, _, err := catalog.ClassifyTool(live, t.Strict, t.Overrides)
-	if err != nil {
-		tier = guard.TierWrite
+	tier := guard.TierWrite
+	if class, err := classify(t, live); err == nil {
+		tier = class.Tier
 	}
 
 	var b strings.Builder

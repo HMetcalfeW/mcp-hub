@@ -3130,6 +3130,13 @@ func boolPtr(v bool) *bool {
 
 func newTestDaemonDirect(t *testing.T, opts Options) *Daemon {
 	t.Helper()
+	// Each daemon has its own folders, never the default ones.
+	if opts.CacheDir == "" {
+		opts.CacheDir = filepath.Join(opts.RuntimeDir, "cache")
+	}
+	if opts.AuthDir == "" {
+		opts.AuthDir = filepath.Join(opts.RuntimeDir, "auth")
+	}
 	d, err := New(opts)
 	require.NoError(t, err)
 	t.Cleanup(func() {
