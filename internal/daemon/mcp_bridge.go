@@ -344,6 +344,11 @@ func (d *Daemon) metaListSources(
 		poolKey := poolServerKey(view, name)
 		wantSpec := serverConfigToSpec(poolKey, srvCfg)
 		if live := d.subHub.liveUpstream(poolKey, sess.sessionID, wantSpec); live != nil {
+			// A list that cannot be read again is shown as it was.
+			if err := d.relistMissed(ctx, view, name, srvCfg, live); err != nil {
+				d.logger.Debug("showing lists that may be out of date",
+					"func", "daemon.metaListSources", "server", name, "error", redactServerError(err, srvCfg.URL))
+			}
 			liveByServer[name] = live
 			continue
 		}

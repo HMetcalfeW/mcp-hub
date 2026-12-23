@@ -42,8 +42,11 @@ type httpStatusObserver struct {
 	streamLost   atomic.Bool
 	streamOver   atomic.Bool
 	streamWarned atomic.Bool
-	marks        *listMarks
-	served       atomic.Bool // the standalone stream was received at least once
+
+	// noStream is set for a server that has no standalone stream. streamOpened
+	// counts the streams opened after a gap.
+	noStream     atomic.Bool
+	streamOpened atomic.Uint64
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
@@ -450,7 +453,6 @@ func connectStreamableHTTP(
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
 	observer.neutralHints = opts.neutralHints
-	observer.marks = opts.marks
 	observer.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, observer)
 
@@ -478,7 +480,7 @@ func connectStreamableHTTP(
 		base:     innerRT,
 		observer: observer,
 		logger:   opts.logger,
-		maxEvent: int(max(mcp.DefaultMaxEventSize, spec.ResponseBytes)),
+		maxEvent: int(max(int64(streamEventLimit), spec.ResponseBytes)),
 		count:    opts.countPanic,
 	}
 	if delegateOAuth {

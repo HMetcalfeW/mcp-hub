@@ -71,7 +71,8 @@ func (h *panicHook) set(fn func() int) {
 // adopt connects a new upstream to the settings and goroutines of its connection.
 func (u *Upstream) adopt(opts resolvedOptions) {
 	u.fresh, u.now, u.marks = opts.fresh, opts.now, opts.marks
-	u.listedAt = u.clock().Round(0)
+	u.toolsRead = listMark{at: u.clock().Round(0)}
+	u.allRead = u.toolsRead
 	if count := opts.countPanic; count != nil {
 		u.countPanic = func() int { return count(u.spec.Name) }
 	}

@@ -36,6 +36,7 @@ type memServer struct {
 	empty      atomic.Int64 // tools/list answers that are still empty
 	hidden     atomic.Bool  // hide "late" from tools/list
 	noStream   atomic.Bool  // answer the event stream with 405
+	badStream  atomic.Bool  // answer the event stream with 502
 	notify     atomic.Bool  // report a change during every tools/list
 	failAgain  atomic.Bool  // fail every tools/list but the first
 
@@ -156,6 +157,10 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 	listener := &memListener{conns: make(chan net.Conn), done: make(chan struct{})}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.requests.Add(1)
+		if m.badStream.Load() && r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		if m.noStream.Load() && r.Method == http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -593,9 +598,16 @@ func TestALostListenStreamIsNotTrusted(t *testing.T) {
 
 // A server does not repeat what it sent while the stream was away.
 func TestAChangeMadeWhileTheStreamWasAwayIsRead(t *testing.T) {
+	for _, fresh := range []time.Duration{0, time.Hour} {
+		testChangeInAGap(t, fresh)
+	}
+}
+
+func testChangeInAGap(t *testing.T, fresh time.Duration) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
-		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		u := acquire(t, newMemPool(t, Options{Fresh: fresh}), m)
 		time.Sleep(time.Minute)
 		require.False(t, u.EventStreamLost())
 
@@ -717,6 +729,32 @@ func TestListsReadInAnHour(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Without Fresh too: a stream that stays broken is not a read before every use.
+func TestABrokenStreamIsReadOnceAMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.badStream.Store(true)
+		u := acquire(t, newMemPool(t, Options{}), m)
+		time.Sleep(time.Minute)
+		require.True(t, u.EventStreamLost())
+
+		var full int
+		for range 240 {
+			read, err := u.RefreshMissed(t.Context())
+			require.NoError(t, err)
+			if read {
+				full++
+			}
+			time.Sleep(15 * time.Second)
+		}
+		assert.GreaterOrEqual(t, full, 55)
+		assert.LessOrEqual(t, full, 61)
+		got := reads(t, m, u)
+		assert.GreaterOrEqual(t, got, int64(55))
+		assert.LessOrEqual(t, got, int64(61))
+	})
 }
 
 // A loss is read about at once, not after the minute.
