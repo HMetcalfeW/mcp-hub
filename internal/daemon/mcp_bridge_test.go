@@ -2589,8 +2589,12 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 			return len(d.pool.Status()) == 0
 		}, 5*time.Second, 20*time.Millisecond)
 
-		_, err := cs1.ReadResource(ctx, &mcp.ReadResourceParams{URI: hubURI})
-		require.NoError(t, err)
+		// The read waits for the resubscribe, so it runs beside the steps below.
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := cs1.ReadResource(ctx, &mcp.ReadResourceParams{URI: hubURI})
+			readErr <- err
+		}()
 
 		// Wait until background resubscribe owns entry.inFlight, then remove last subscriber!
 		require.Eventually(t, func() bool {
@@ -2601,6 +2605,7 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 		}, 3*time.Second, 5*time.Millisecond)
 
 		d.subHub.unsubscribe("del-1", "alpha", "file:///README.md", true)
+		require.NoError(t, <-readErr)
 
 		// finishResubscribe must detect len(entry.sessions)==0 and execute orphan Unsubscribe.
 		lines := waitForCounterLines(t, wireLog, 3)
@@ -2626,7 +2631,7 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 		d.subHub.mu.Lock()
 		d.subHub.upstreamSubs[subKey] = errEntry
 		d.subHub.mu.Unlock()
-		err = d.subHub.finishSubscribe("del-1", "alpha", subKey, errEntry, ref.upstream, true, context.Canceled)
+		err := d.subHub.finishSubscribe("del-1", "alpha", subKey, errEntry, ref.upstream, true, context.Canceled)
 		require.ErrorIs(t, err, context.Canceled)
 		d.subHub.mu.Lock()
 		assert.Nil(t, d.subHub.upstreamSubs[subKey])
