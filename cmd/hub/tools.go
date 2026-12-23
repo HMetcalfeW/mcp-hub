@@ -401,7 +401,7 @@ func writeSchemaNotFoundError(stderr io.Writer, toolID string, servers []catalog
 			return
 		}
 	}
-	writef(stderr, "error: tool %q not found\n", toolID)
+	writef(stderr, "error: tool %q not found; 'hub tools' lists every tool, the hidden ones too\n", toolID)
 }
 
 func findMatchingServerSummary(toolID string, servers []catalog.ServerSummary) (catalog.ServerSummary, bool) {

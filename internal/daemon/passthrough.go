@@ -210,12 +210,8 @@ func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 	}
 }
 
-// sessionListAge is how old a server's list may be and still be what a starting
-// session is offered.
-const sessionListAge = time.Second
-
-// relistForSession reads an older list again, for a server that changes its
-// tools and does not say so. A read that fails leaves the list held.
+// relistForSession gives a starting session a list read now, if the one held
+// is older. A read that fails leaves the list held.
 func (d *Daemon) relistForSession(
 	ctx context.Context,
 	view effectiveView,
@@ -223,22 +219,20 @@ func (d *Daemon) relistForSession(
 	cfg config.ServerConfig,
 	u *pool.Upstream,
 ) {
-	if time.Since(u.Listed()) < sessionListAge {
-		return
-	}
 	ctx, cancel := context.WithTimeout(ctx, relistWait)
 	defer cancel()
-	tools, err := u.RefreshTools(ctx)
+	read, err := u.RefreshForSession(ctx)
 	if err != nil {
 		d.logger.Info("offering a list that may be out of date",
 			"func", "daemon.relistForSession",
 			"server", serverName,
 			"error", redactServerError(err, cfg.URL),
 		)
-		return
 	}
-	d.updateServerCatalogSnapshot(view, serverName, cfg, u, tools)
-	d.offerListed(u)
+	if read {
+		d.updateServerCatalogSnapshot(view, serverName, cfg, u, u.Tools())
+		d.offerListed(u)
+	}
 }
 
 func (d *Daemon) acquireSessionUpstreams(

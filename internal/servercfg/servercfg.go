@@ -85,8 +85,6 @@ func IsSHA256Hex(s string) bool { return sha256HexPattern.MatchString(s) }
 // DaemonConfig configures optional daemon runtime listeners.
 type DaemonConfig struct {
 	Listen string `toml:"listen,omitempty"`
-	// Advertise is what the meta-mode manifest says of each server's tools.
-	Advertise string `toml:"advertise,omitempty"`
 }
 
 // Config is the root mcp-hub configuration.
@@ -165,12 +163,6 @@ func Default() *Config {
 
 // ValidateDaemon validates optional daemon runtime settings.
 func ValidateDaemon(d DaemonConfig) error {
-	switch d.Advertise {
-	case "", AdvertiseNames, AdvertiseCounts:
-	default:
-		return fmt.Errorf("%w: daemon.advertise %q must be %q or %q",
-			ErrInvalidConfig, d.Advertise, AdvertiseNames, AdvertiseCounts)
-	}
 	if strings.TrimSpace(d.Listen) == "" {
 		return nil
 	}

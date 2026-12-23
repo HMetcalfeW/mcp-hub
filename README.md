@@ -269,7 +269,7 @@ only_tools = ["get_*", "search_*"]   # only these
 hide_tools = ["get_secret_*"]        # all but these; wins over only_tools
 ```
 
-A pattern is a tool name, in which `*` stands for any run of characters. Nothing else is special and letter case counts, so a server that renames `delete_repo` to `Delete_Repo` gets past `hide_tools = ["delete_*"]`; `only_tools` lets no new name through. A hidden tool is not listed, searched or advertised, and cannot be called: meta mode and `hub call` answer with the setting that hides it (`/v1/tools/call` answers `403` with `"code": "tool_hidden"`), and a passthrough session does not know it. Resources and prompts are not affected. A repository's `.mcp-hub.toml` sets these for its own servers only and cannot change yours.
+A pattern is a tool name, in which `*` stands for any run of characters. Nothing else is special and letter case counts, so a server that renames `delete_repo` to `Delete_Repo` gets past `hide_tools = ["delete_*"]`; `only_tools` lets no new name through. A hidden tool is not listed, searched or advertised, and cannot be called: meta mode and `hub call` answer with the setting that hides it (`/v1/tools/call` answers `403` with `"code": "tool_hidden"`), and a passthrough session does not know it. Resources and prompts are not affected. An older version of `hub` refuses to start while `hide_tools` or `only_tools` is set, and names the key. A repository's `.mcp-hub.toml` sets these for its own servers only and cannot change yours.
 
 ```bash
 hub tools                        # every tool: tier, and what hides it
@@ -278,9 +278,9 @@ hub tools hide github 'delete_*'
 hub tools show github 'delete_*'
 ```
 
-`POST /v1/tools/list` gives each missing tool or server a `reason` with a `code` (`hidden` or `unusable` for a tool, or the server's status: `untrusted`, `auth_required`, `error`, `unindexed`). A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
+A passthrough session is offered the tools of the servers that work when it starts: a server that recovers later reaches new sessions, not open ones. `POST /v1/tools/list` gives each missing tool or server a `reason` with a `code` (`hidden` or `unusable` for a tool, or the server's status: `untrusted`, `auth_required`, `error`, `unindexed`). A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
 
-In meta mode the instructions name each server's tools when the whole line stays within 2,000 characters, and say that the names come from the servers; a longer line gives the counts alone. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions. `advertise = "counts"` under `[daemon]` lists the numbers only.
+In meta mode the instructions name each server's tools when the whole line stays within 2,000 characters, and say that the names come from the servers; a longer line gives the counts alone. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions.
 
 ## Meta-Mode (`hub stdio --mode meta`)
 
@@ -308,7 +308,6 @@ Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable 
 # Optional loopback-only Streamable HTTP /mcp listener (omitted/empty = disabled)
 [daemon]
 listen = "127.0.0.1:8787"
-advertise = "names"   # "names" (default) or "counts": what the meta-mode manifest says of each server
 
 [policy]
 default_write = "allow"

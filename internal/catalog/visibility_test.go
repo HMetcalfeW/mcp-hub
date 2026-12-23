@@ -72,10 +72,7 @@ func TestManifestCounts(t *testing.T) {
 	// Whatever order the catalog holds them in.
 	slices.Reverse(cat.Servers["a"].Tools)
 	assert.Equal(t, "y", cat.Servers["a"].Tools[0].Name)
-	cfg.Daemon.Advertise = servercfg.AdvertiseNames
-	assert.Equal(t, "Servers: a[2]: x, y; b[1]: z", FormatManifest(cat, cfg, ""))
-	cfg.Daemon.Advertise = servercfg.AdvertiseCounts
-	assert.Equal(t, "Servers: a[2], b[1]", FormatManifest(cat, cfg, ""))
+	assert.Equal(t, "Servers: a[2], b[1]", FormatCountsWithUntrusted(cat, cfg, nil, ""))
 }
 
 func numbered(prefix string, n int) []string {

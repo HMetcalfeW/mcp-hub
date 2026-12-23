@@ -146,9 +146,6 @@ type Refusal struct {
 
 func (r *Refusal) Error() string { return r.Reason }
 
-// Is reports a hidden tool as servercfg.ErrToolHidden.
-func (r *Refusal) Is(target error) bool { return r.Kind == Hidden && target == servercfg.ErrToolHidden }
-
 // Check refuses a tool that the server's settings remove. Run asks it first; a
 // program that sends a call by another way, or answers for a tool without
 // calling Run, asks it itself.

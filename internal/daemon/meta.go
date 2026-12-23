@@ -22,7 +22,6 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
-	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 const (
@@ -98,17 +97,11 @@ const namesNote = "The words after a server's count are names of its tools, give
 // the counts alone for the description of discover_tools: names are sent once.
 func metaManifest(cat *catalog.Catalog, view effectiveView, profile string) (instructions, counts string) {
 	named := catalog.FormatManifestWithUntrusted(cat, view.cfg, view.untrustedServers, profile)
-	counts = catalog.FormatManifestWithUntrusted(cat, countsOnly(view.cfg), view.untrustedServers, profile)
+	counts = catalog.FormatCountsWithUntrusted(cat, view.cfg, view.untrustedServers, profile)
 	if named == counts {
 		return named, counts
 	}
 	return namesNote + named, counts
-}
-
-func countsOnly(cfg *config.Config) *config.Config {
-	out := *cfg
-	out.Daemon.Advertise = servercfg.AdvertiseCounts
-	return &out
 }
 
 func (d *Daemon) runMetaSession(

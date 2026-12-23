@@ -8,6 +8,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // ToolsListRequest asks what each server's tools are and why any is missing.
@@ -79,6 +80,8 @@ func (d *Daemon) listTools(ctx context.Context, req ToolsListRequest) ToolsListR
 	untrusted := matchingServerNames(&config.Config{Servers: view.untrustedServers}, req.Profile)
 	all := slices.Concat(names, untrusted)
 	slices.Sort(all)
+	byName := aggregatePoolStatuses(d.pool.Status())
+	lastErrors, authErrors := d.serverErrorsSnapshot()
 
 	out := ToolsListResponse{Servers: []ServerTools{}}
 	for _, name := range slices.Compact(all) {
@@ -92,9 +95,25 @@ func (d *Daemon) listTools(ctx context.Context, req ToolsListRequest) ToolsListR
 			})
 			continue
 		}
-		out.Servers = append(out.Servers, listServerTools(view.cfg, cat, name))
+		st := listServerTools(view.cfg, cat, name)
+		// The catalog knows nothing of a server that stopped working since.
+		st.apply(serverStatus(view, cat, name, "", byName, lastErrors, authErrors))
+		out.Servers = append(out.Servers, st)
 	}
 	return out
+}
+
+// apply takes over that a server cannot be used now, as `hub ls` says it.
+func (st *ServerTools) apply(now ServerStatus) {
+	switch now.State {
+	case StateAuthRequired:
+		st.Status = catalog.StatusAuthRequired
+	case pool.StateError:
+		st.Status = catalog.StatusError
+	default:
+		return
+	}
+	st.Reason = &Reason{Code: st.Status, Detail: now.LastError}
 }
 
 func listServerTools(cfg *config.Config, cat *catalog.Catalog, name string) ServerTools {

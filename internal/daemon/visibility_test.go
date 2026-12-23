@@ -20,6 +20,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // The rich mock upstream lists these.
@@ -579,7 +580,7 @@ func TestANewSessionReadsTheListOfAServerThatNeverAnnounces(t *testing.T) {
 	require.Equal(t, []string{"get"}, names("one"))
 
 	grown.Store(true)
-	time.Sleep(sessionListAge + 100*time.Millisecond)
+	time.Sleep(pool.SessionListAge + 100*time.Millisecond)
 	assert.Equal(t, []string{"get", "later"}, names("two"))
 	assert.True(t, catalogHas(d, "later"))
 }
@@ -625,4 +626,47 @@ func TestToolsListMarksANameListedTwice(t *testing.T) {
 	assert.Nil(t, got[0].Reason)
 	require.NotNil(t, got[1].Reason)
 	assert.Equal(t, ReasonUnusable, got[1].Reason.Code)
+}
+
+func TestToolsListSaysWhenAnIndexedServerStoppedWorking(t *testing.T) {
+	t.Parallel()
+	for state, broken := range map[string]int{catalog.StatusError: http.StatusInternalServerError, catalog.StatusAuthRequired: http.StatusUnauthorized} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+			addTool(up, "get")
+			var answer atomic.Int32
+			mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if status := answer.Load(); status != 0 {
+					w.WriteHeader(int(status))
+					return
+				}
+				mcpHandler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+			dir := shortTempDir(t)
+			cfg := config.Default()
+			cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: config.ScopeShared}
+			d := newTestDaemonDirect(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			got := d.listTools(ctx, ToolsListRequest{}).Servers[0]
+			require.Equal(t, catalog.StatusIndexed, got.Status)
+			require.Nil(t, got.Reason)
+
+			// A session that starts now is offered none of its tools.
+			answer.Store(int32(broken))
+			require.NoError(t, d.pool.EvictShared(ctx, "up"))
+			require.Empty(t, d.acquireSessionUpstreams(ctx, "s", d.resolveEffectiveView(""), passthroughParams{}))
+
+			got = d.listTools(ctx, ToolsListRequest{}).Servers[0]
+			assert.Equal(t, state, got.Status)
+			require.NotNil(t, got.Reason)
+			assert.Equal(t, state, got.Reason.Code)
+			assert.NotEmpty(t, got.Reason.Detail)
+			assert.Len(t, got.Tools, 1, "what it had is still shown")
+		})
+	}
 }

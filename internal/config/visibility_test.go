@@ -14,12 +14,11 @@ func TestToolSettingsAreReadAndKept(t *testing.T) {
 	write := func(body string) {
 		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 	}
-	write("[daemon]\nadvertise = \"counts\"\n[servers.srv]\ncommand = \"x\"\nonly_tools = [\"get_*\"]\nhide_tools = [\"get_secret\"]\n")
+	write("[servers.srv]\ncommand = \"x\"\nonly_tools = [\"get_*\"]\nhide_tools = [\"get_secret\"]\n")
 	_, err := Update(path, func(*Config) error { return nil })
 	require.NoError(t, err)
 	cfg, err := Load(path)
 	require.NoError(t, err)
-	assert.Equal(t, "counts", cfg.Daemon.Advertise)
 	assert.Equal(t, []string{"get_*"}, cfg.Servers["srv"].OnlyTools)
 	assert.Equal(t, []string{"get_secret"}, cfg.Servers["srv"].HideTools)
 

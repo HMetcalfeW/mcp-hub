@@ -59,9 +59,6 @@ func TestToolSettingsAreChecked(t *testing.T) {
 		require.ErrorContains(t, server(ToolFilter{Hide: []string{bad}}), "hide_tools pattern")
 		require.ErrorContains(t, server(ToolFilter{Only: []string{bad}}), "only_tools pattern")
 	}
-	require.NoError(t, ValidateDaemon(DaemonConfig{Advertise: AdvertiseCounts}))
-	require.NoError(t, ValidateDaemon(DaemonConfig{Advertise: AdvertiseNames}))
-	require.ErrorContains(t, ValidateDaemon(DaemonConfig{Advertise: "all"}), "daemon.advertise")
 }
 
 func TestCloneKeepsToolSettingsApart(t *testing.T) {

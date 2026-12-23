@@ -99,3 +99,20 @@ func (u *Upstream) clock() time.Time {
 	}
 	return u.now()
 }
+
+// SessionListAge is how old a tool list may be and still be what a client that
+// starts is given without another read.
+const SessionListAge = time.Second
+
+// RefreshForSession reads the tool list again unless it was read within
+// SessionListAge, with or without Fresh: a server may change its tools and not
+// say so. It reports whether it read.
+func (u *Upstream) RefreshForSession(ctx context.Context) (bool, error) {
+	if age := u.clock().Round(0).Sub(u.Listed()); age >= 0 && age < SessionListAge {
+		return false, nil
+	}
+	if _, err := u.RefreshTools(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}

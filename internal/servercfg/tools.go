@@ -1,20 +1,10 @@
 package servercfg
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 )
-
-// The values of [daemon].advertise. Empty is AdvertiseNames.
-const (
-	AdvertiseNames  = "names"
-	AdvertiseCounts = "counts"
-)
-
-// ErrToolHidden reports a tool that only_tools or hide_tools removes.
-var ErrToolHidden = errors.New("tool is hidden")
 
 // ToolFilter is which of one server's tools may be seen and called. A pattern
 // is a name, in which "*" stands for any run of characters. Nothing else is

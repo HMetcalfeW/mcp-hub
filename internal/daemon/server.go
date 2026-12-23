@@ -843,20 +843,7 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 		if view.isRepoServer(name) {
 			source = sourceRepo
 		}
-		poolKey := poolServerKey(view, name)
-		poolSt := byName[poolKey]
-		poolSt.lastError = sanitizeRepoKeyMessage(poolSt.lastError, poolKey, name)
-		catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
-		status := buildServerStatus(
-			name,
-			source,
-			srvCfg,
-			poolSt,
-			sanitizeRepoKeyMessage(lastErrors[poolKey], poolKey, name),
-			authErrors[poolKey],
-			catStatus,
-			catEntry,
-		)
+		status := serverStatus(view, cat, name, source, byName, lastErrors, authErrors)
 		status.Unmatched = catalog.UnmatchedPatterns(cat, name, srvCfg)
 		servers = append(servers, status)
 	}
@@ -873,6 +860,32 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	writeJSON(w, http.StatusOK, ServersResponse{Servers: servers})
+}
+
+// serverStatus is what is known now of a server of the view.
+func serverStatus(
+	view effectiveView,
+	cat *catalog.Catalog,
+	name, source string,
+	byName map[string]aggregatedPoolStatus,
+	lastErrors map[string]string,
+	authErrors map[string]bool,
+) ServerStatus {
+	srvCfg := view.cfg.Servers[name]
+	poolKey := poolServerKey(view, name)
+	poolSt := byName[poolKey]
+	poolSt.lastError = sanitizeRepoKeyMessage(poolSt.lastError, poolKey, name)
+	catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
+	return buildServerStatus(
+		name,
+		source,
+		srvCfg,
+		poolSt,
+		sanitizeRepoKeyMessage(lastErrors[poolKey], poolKey, name),
+		authErrors[poolKey],
+		catStatus,
+		catEntry,
+	)
 }
 
 func (d *Daemon) handleToolsDiscover(w http.ResponseWriter, r *http.Request) {

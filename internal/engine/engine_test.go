@@ -535,7 +535,6 @@ func TestHiddenToolIsRefusedBeforeAnything(t *testing.T) {
 			}
 			_, err := Run(t.Context(), h, r)
 			requireRefused(t, err, Hidden)
-			require.ErrorIs(t, err, servercfg.ErrToolHidden)
 			require.ErrorContains(t, err, setting)
 			require.ErrorContains(t, err, `server "srv"`)
 			assert.Zero(t, h.connects)
@@ -545,5 +544,4 @@ func TestHiddenToolIsRefusedBeforeAnything(t *testing.T) {
 		})
 	}
 	require.NoError(t, Check(Target{Name: "change"}))
-	assert.NotErrorIs(t, refuse(Denied, "no"), servercfg.ErrToolHidden)
 }

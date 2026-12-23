@@ -32,13 +32,33 @@ func FormatManifest(cat *Catalog, cfg *servercfg.Config, profile string) string 
 // manifest listing all profile-active configured servers plus profile-matching
 // untrusted repo servers with [N], [auth_required], [error], [unindexed], or
 // [untrusted] tags. An indexed server's tool names follow its count when the
-// line holds them all and [daemon].advertise is not "counts". If a server name appears in both cfg and
-// untrusted, cfg wins.
+// line holds them all. If a server name appears in both cfg and untrusted, cfg
+// wins.
 func FormatManifestWithUntrusted(
 	cat *Catalog,
 	cfg *servercfg.Config,
 	untrusted map[string]servercfg.ServerConfig,
 	profile string,
+) string {
+	return formatManifest(cat, cfg, untrusted, profile, true)
+}
+
+// FormatCountsWithUntrusted is FormatManifestWithUntrusted without tool names.
+func FormatCountsWithUntrusted(
+	cat *Catalog,
+	cfg *servercfg.Config,
+	untrusted map[string]servercfg.ServerConfig,
+	profile string,
+) string {
+	return formatManifest(cat, cfg, untrusted, profile, false)
+}
+
+func formatManifest(
+	cat *Catalog,
+	cfg *servercfg.Config,
+	untrusted map[string]servercfg.ServerConfig,
+	profile string,
+	withNames bool,
 ) string {
 	activeNames, activeMap := activeServersForProfile(cfg, profile)
 	untrustedNames, _ := untrustedServersForProfile(cfg, untrusted, profile)
@@ -55,7 +75,7 @@ func FormatManifestWithUntrusted(
 		counts[i], named[i] = head, head+names
 		anyNames = anyNames || names != ""
 	}
-	if anyNames && (cfg == nil || cfg.Daemon.Advertise != servercfg.AdvertiseCounts) {
+	if anyNames && withNames {
 		// Names are separated by commas, so the servers are not.
 		if line := manifestPrefix + strings.Join(named, "; "); len(line) <= maxManifestLen {
 			return line
