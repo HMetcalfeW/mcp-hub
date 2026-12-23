@@ -61,6 +61,7 @@ type Prepared struct {
 	Decision guard.Decision
 	Args     json.RawMessage
 	Hash     string // of the definition the policy saw
+	Unlisted Unlisted
 }
 
 // Confirmation is a person's part in a call. The zero value approves nothing.
@@ -82,8 +83,8 @@ type Request struct {
 	Tool Target
 	As   guard.Tier // the tier the caller asked for; empty takes the tool's own
 	Args json.RawMessage
-	// Confirm sees every call not yet refused, before the call is sent. Nil
-	// approves nothing.
+	// Confirm sees every call the policy has not refused, before anything is
+	// sent for it. Nil approves nothing.
 	Confirm func(Prepared) (Confirmation, error)
 	// Send makes the request on u, once. needsInput marks a result that is a
 	// question from the server.
@@ -96,6 +97,7 @@ type Reply struct {
 	Tier       guard.Tier
 	FromServer bool // Result is the server's answer to the call
 	NeedsInput bool
+	Unlisted   Unlisted // of the call the server answered
 }
 
 // Kind is why a call was refused.
@@ -150,7 +152,7 @@ type call struct {
 	Request
 	host Host
 	def  *mcp.Tool
-	conn *pool.Upstream // set when reading the list opened it
+	conn *pool.Upstream // set when finding the tool opened it
 }
 
 // Run runs one call.
@@ -163,9 +165,7 @@ func Run(ctx context.Context, h Host, r Request) (Reply, error) {
 	if err != nil {
 		return Reply{}, err
 	}
-	if p, err = c.checkArguments(ctx, p); err != nil {
-		return Reply{}, err
-	}
+	p.Unlisted = unlisted(c.Tool.ID, c.def, p.Args)
 
 	var conf Confirmation
 	if c.Confirm != nil {
@@ -304,17 +304,15 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	if a.Args, err = guard.CoerceArgs(c.Args, live.InputSchema); err != nil {
 		return nil, a, refuse(BadArgs, "failed to coerce arguments after tool drift for %q: %v", c.Tool.ID, err)
 	}
-	if err := c.checkDrifted(ctx, u, live, a.Args); err != nil {
-		return nil, a, err
-	}
 	a.Tier = tier
 	return u, a, nil
 }
 
 func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, error) {
+	note := unlisted(c.Tool.ID, find(u.Tools(), c.Tool.Name), a.Args)
 	res, needsInput, err := c.Send(ctx, u, a)
 	if err == nil {
-		return Reply{Result: res, Tier: a.Tier, FromServer: true, NeedsInput: needsInput}, nil
+		return Reply{Result: res, Tier: a.Tier, FromServer: true, NeedsInput: needsInput, Unlisted: note}, nil
 	}
 	relay, err := c.host.CallError(c.Tool, err)
 	if relay {

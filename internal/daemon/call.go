@@ -64,6 +64,7 @@ func (d *Daemon) execMetaToolCall(
 			confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
 				req, sessionID, calledTier, p.Decision, target.ID, p.Args, mrtrMeta, reqState, inResp,
 			)
+			noteInPrompt(confirmRes, p.Unlisted.Note)
 			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
@@ -96,7 +97,31 @@ func (d *Daemon) execMetaToolCall(
 		return toolErrorResult(failed.msg), nil
 	}
 	guarded, _ := d.guardReply(view, target, reply, in.MaxBytes)
+	noteInResult(guarded, reply)
 	return guarded, nil
+}
+
+// noteInPrompt shows the person asked to approve a call what engine.Unlisted says.
+func noteInPrompt(res *mcp.CallToolResult, note string) {
+	if res == nil || note == "" {
+		return
+	}
+	for _, request := range res.InputRequests {
+		if prompt, ok := request.(*mcp.ElicitParams); ok {
+			prompt.Message += "\n" + note
+		}
+	}
+}
+
+// noteInResult adds the note after the server's own content. It stays out of a
+// question from the server, and of a result that has only structured content,
+// where a client may read that because there is no content.
+func noteInResult(res *mcp.CallToolResult, reply engine.Reply) {
+	note := reply.Unlisted.Note
+	if note == "" || reply.NeedsInput || (len(res.Content) == 0 && res.StructuredContent != nil) {
+		return
+	}
+	res.Content = append(slices.Clip(res.Content), &mcp.TextContent{Text: note})
 }
 
 // guardReply bounds what the server answered. Other answers are the hub's own

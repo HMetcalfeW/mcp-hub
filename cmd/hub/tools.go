@@ -830,6 +830,9 @@ func runCallToolInvoke(
 		writef(streams.stderr, "error: write tool call output: %v\n", err)
 		return exitError
 	}
+	if resp.ArgumentNote != "" {
+		writef(streams.stderr, "%s\n", resp.ArgumentNote)
+	}
 	if resp.ResultID != "" {
 		nextOffset := extractOverflowOffset(resp.ResultID, resp.Content)
 		writef(streams.stderr, "[overflow cached as result_id=%s; inspect with: hub call --result-id %s --select '<jq>' | --offset %d]\n",

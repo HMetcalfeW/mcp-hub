@@ -161,6 +161,10 @@ type ToolCallResponse struct {
 	Content           []any  `json:"content,omitempty"`
 	StructuredContent any    `json:"structured_content,omitempty"`
 	ResultID          string `json:"result_id,omitempty"`
+	// UnlistedArguments are names the call used that the tool's schema does not
+	// list, and ArgumentNote says so in words. Content holds only the server's.
+	UnlistedArguments []string `json:"unlisted_arguments,omitempty"`
+	ArgumentNote      string   `json:"argument_note,omitempty"`
 }
 
 // ErrorResponse is returned on HTTP 4xx/5xx API errors.
