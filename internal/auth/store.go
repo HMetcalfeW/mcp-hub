@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -31,7 +32,12 @@ type TokenRecord struct {
 	AuthStyle    oauth2.AuthStyle `json:"auth_style,omitempty"`
 	Scopes       []string         `json:"scopes,omitempty"`
 	Resource     string           `json:"resource,omitempty"`
-	UpdatedAt    time.Time        `json:"updated_at"`
+	// Issuer, RevocationURL and DynamicClient are omitted when unset. An older
+	// version of this program drops them when it rewrites the record.
+	Issuer        string    `json:"issuer,omitempty"`
+	RevocationURL string    `json:"revocation_url,omitempty"`
+	DynamicClient bool      `json:"dynamic_client,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // OAuth2Config reconstructs an oauth2.Config suitable for token refresh from the stored metadata.
@@ -81,7 +87,8 @@ type tokenStoreFile struct {
 // .lock file. Unix protects it with mode 0600; Windows ignores modes, so the
 // parent directory carries a per-user access control list instead.
 type FileStore struct {
-	path string
+	path   string
+	states sync.Map // stateKey to *credentialState
 }
 
 var (
@@ -234,6 +241,28 @@ func (s *FileStore) Delete(server string) error {
 		return nil
 	}
 	if _, ok := envelope.Tokens[server]; !ok {
+		return nil
+	}
+	delete(envelope.Tokens, server)
+	return s.writeEnvelope(envelope)
+}
+
+// deleteIfMatch is Delete for a record still dated updatedAt.
+func (s *FileStore) deleteIfMatch(server string, updatedAt time.Time) error {
+	if err := s.validatePath(); err != nil {
+		return err
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	envelope, _, err := s.readFile()
+	if err != nil {
+		return err
+	}
+	if existing, ok := envelope.Tokens[server]; !ok || !existing.UpdatedAt.Equal(updatedAt) {
 		return nil
 	}
 	delete(envelope.Tokens, server)

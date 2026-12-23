@@ -155,6 +155,14 @@ func Logout(store Store, server string) error {
 	if server == "" {
 		return errors.New("server name is required")
 	}
+	// Wait out a refresh in flight. Sign-out still happens when the wait fails.
+	if locker, ok := store.(keyLocker); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), lockWait)
+		defer cancel()
+		if unlock, err := locker.lockKey(ctx, server); err == nil {
+			defer unlock()
+		}
+	}
 	return store.Delete(server)
 }
 
