@@ -19,8 +19,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%w: config path is required", ErrInvalidConfig)
 	}
 
-	//nolint:gosec // G304: path is the configured mcp-hub config file path
-	data, err := os.ReadFile(path)
+	data, err := atomicfile.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Default(), nil

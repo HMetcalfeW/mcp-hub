@@ -20,6 +20,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestAcquireDaemonLock(t *testing.T) {
@@ -38,12 +39,12 @@ func TestAcquireDaemonLock(t *testing.T) {
 
 		dirInfo, err := os.Stat(runtimeDir)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o700, dirInfo)
 
 		lockPath := config.LockPath(runtimeDir)
 		fileInfo, err := os.Stat(lockPath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o600, fileInfo)
 
 		pidBytes, err := os.ReadFile(lockPath)
 		require.NoError(t, err)
@@ -462,7 +463,7 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, health)
 		t.Cleanup(func() {
-			_ = syscall.Kill(health.PID, syscall.SIGTERM)
+			testutil.TerminatePID(health.PID)
 			reapOrWaitProcessGone(t, health.PID)
 		})
 
@@ -472,7 +473,7 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		logPath := config.LogPath(runtimeDir)
 		info, err := os.Stat(logPath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		testutil.AssertMode(t, 0o600, info)
 
 		logBytes, err := os.ReadFile(logPath)
 		require.NoError(t, err)
@@ -504,7 +505,7 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, health)
 		t.Cleanup(func() {
-			_ = syscall.Kill(health.PID, syscall.SIGTERM)
+			testutil.TerminatePID(health.PID)
 			reapOrWaitProcessGone(t, health.PID)
 		})
 
@@ -563,7 +564,7 @@ func TestDefaultSpawnFunc(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, health)
 		t.Cleanup(func() {
-			_ = syscall.Kill(health.PID, syscall.SIGTERM)
+			testutil.TerminatePID(health.PID)
 			reapOrWaitProcessGone(t, health.PID)
 		})
 

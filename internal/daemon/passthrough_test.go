@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -391,23 +390,8 @@ func dialTestMCPClient(t *testing.T, opts DialMCPOptions) *mcp.ClientSession {
 func waitForProcessGone(t *testing.T, pid int) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+		return testutil.ProcessGone(pid)
 	}, 4*time.Second, 25*time.Millisecond, "expected process %d to exit", pid)
-}
-
-func reapOrWaitProcessGone(t *testing.T, pid int) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		var ws syscall.WaitStatus
-		wpid, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
-		if wpid == pid {
-			return true
-		}
-		if errors.Is(err, syscall.ECHILD) {
-			return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
-		}
-		return false
-	}, 4*time.Second, 25*time.Millisecond, "expected child process %d to exit", pid)
 }
 
 func TestNormalizeInputSchema(t *testing.T) {
@@ -833,7 +817,7 @@ func TestPassthroughEndToEnd(t *testing.T) {
 	// Closing session 1 must tear down session-scoped upstream while keeping shared upstream alive.
 	require.NoError(t, session1.Close())
 	waitForProcessGone(t, sessPayload.PID)
-	require.NoError(t, syscall.Kill(shrPayload1.PID, 0), "shared upstream must remain alive after client disconnect")
+	require.True(t, testutil.ProcessAlive(shrPayload1.PID), "shared upstream must remain alive after client disconnect")
 
 	// Session 2 with profile="special" exposes prof__* too, reuses shared PID, and spawns fresh sess PID.
 	session2 := dialTestMCPClient(t, DialMCPOptions{
@@ -1422,7 +1406,7 @@ func TestUntrustReloadTerminatesSessionScopeRepoUpstreams(t *testing.T) {
 
 	waitForProcessGone(t, ptRepoPayload.PID)
 	waitForProcessGone(t, metaRepoPayload.PID)
-	require.NoError(t, syscall.Kill(ptGlobalPayload.PID, 0), "global session upstream must survive repo untrust")
+	require.True(t, testutil.ProcessAlive(ptGlobalPayload.PID), "global session upstream must survive repo untrust")
 
 	// Subsequent calls on BOTH still-connected sessions must fail closed without respawning repo_sess.
 	ptAfter := mustCallTool(ctx, t, ptSess, "repo_sess__valid_tool")

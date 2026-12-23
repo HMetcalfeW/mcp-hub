@@ -232,10 +232,7 @@ func connectOnce(
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
 	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	transport := &mcp.CommandTransport{
-		Command:           cmd,
-		TerminateDuration: opts.terminateDuration,
-	}
+	transport := newStdioTransport(cmd, opts.terminateDuration)
 
 	session, err = client.Connect(ctx, transport, sessionOpts)
 	if cmd.Process != nil {

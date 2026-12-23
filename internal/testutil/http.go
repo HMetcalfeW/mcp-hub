@@ -6,27 +6,11 @@ package testutil
 import (
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync/atomic"
-	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/stretchr/testify/require"
 )
-
-// ShortTempDir creates a short temporary directory under /tmp so macOS Unix
-// domain socket paths never exceed the 104-byte sun_path limit, and registers
-// removal with tb.Cleanup.
-func ShortTempDir(tb testing.TB, prefix string) string {
-	tb.Helper()
-	dir, err := os.MkdirTemp("/tmp", prefix)
-	require.NoError(tb, err)
-	tb.Cleanup(func() {
-		_ = os.RemoveAll(dir)
-	})
-	return dir
-}
 
 // RoundTripFunc adapts a function to http.RoundTripper.
 type RoundTripFunc func(*http.Request) (*http.Response, error)

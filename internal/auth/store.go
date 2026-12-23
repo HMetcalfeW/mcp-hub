@@ -77,7 +77,9 @@ type tokenStoreFile struct {
 	Tokens  map[string]TokenRecord `json:"tokens"`
 }
 
-// FileStore is a 0600 JSON-backed Store synchronized via exclusive flock on a sibling .lock file.
+// FileStore is a JSON-backed Store synchronized via an exclusive lock on a sibling
+// .lock file. Unix protects it with mode 0600; Windows ignores modes, so the
+// parent directory carries a per-user access control list instead.
 type FileStore struct {
 	path string
 }
@@ -276,7 +278,7 @@ func (s *FileStore) validatePath() error {
 }
 
 func (s *FileStore) readFile() (*tokenStoreFile, bool, error) {
-	data, err := os.ReadFile(s.path)
+	data, err := atomicfile.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &tokenStoreFile{

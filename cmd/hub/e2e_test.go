@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -79,6 +78,15 @@ func runE2EMockMCP(mode string, extra []string) int {
 		return runM6BMockServer(extra)
 	case "slow-init":
 		return runSlowInitMockServer(extra)
+	case "ready-sleep":
+		if err := os.WriteFile(extra[0], []byte("ready"), 0o600); err != nil {
+			return 1
+		}
+		time.Sleep(30 * time.Second)
+		return 0
+	case "touch-marker":
+		_ = os.WriteFile(extra[0], []byte("ran"), 0o600)
+		return 1
 	case "multiline-err":
 		_, _ = fmt.Fprint(os.Stderr, "boot error line 1\n\tindented line 2\r\n\tline 3\n")
 		return 1
@@ -909,7 +917,7 @@ func runSlowInitMockServer(extra []string) int {
 func buildHubBinary(t *testing.T, version string) string {
 	t.Helper()
 	buildDir := shortTempDir(t, "mcphub-e2e-*")
-	binPath := filepath.Join(buildDir, "hub")
+	binPath := filepath.Join(buildDir, testutil.ExeName("hub"))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -943,23 +951,17 @@ func stopDaemonInDir(t *testing.T, runtimeDir string) {
 		return
 	}
 
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
-			return
-		}
-		t.Logf("failed to SIGTERM daemon pid %d: %v", pid, err)
-		return
-	}
+	testutil.TerminatePID(pid)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		if testutil.ProcessGone(pid) {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	testutil.KillProcess(pid)
 	t.Errorf("daemon pid %d did not exit cleanly after SIGTERM", pid)
 }
 
@@ -1094,7 +1096,7 @@ func decodeEchoResult(t *testing.T, res *mcp.CallToolResult) e2eEchoPayload {
 func waitForPIDExit(t *testing.T, pid int) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+		return testutil.ProcessGone(pid)
 	}, 5*time.Second, 25*time.Millisecond, "expected process %d to terminate", pid)
 }
 
@@ -1168,12 +1170,12 @@ func TestE2E(t *testing.T) {
 
 		dirInfo, err := os.Stat(h.runtimeDir)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o700, dirInfo)
 
 		sockPath := config.SocketPath(h.runtimeDir)
 		sockInfo, err := os.Stat(sockPath)
 		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o600), sockInfo.Mode().Perm())
+		testutil.AssertMode(t, 0o600, sockInfo)
 
 		health, err := daemon.NewClient(sockPath).Health(context.Background())
 		require.NoError(t, err)
@@ -1556,10 +1558,10 @@ func runE2EM2SyncAndF9(t *testing.T, hubBin, mockBin string) {
 
 	cacheDirInfo, err := os.Stat(h.cacheDir)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), cacheDirInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o700, cacheDirInfo)
 	catInfo, err := os.Stat(config.CatalogPath(h.cacheDir))
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), catInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o600, catInfo)
 
 	// Full sync with broken server returns exit 1 while persisting healthy m2 and rendering single-line table.
 	stdout, _, code = h.runHub(t, "sync")
@@ -2361,7 +2363,7 @@ func runE2EM3OAuthLifecycle(t *testing.T, hubBin string) {
 	tokensPath := config.TokensPath(h.authDir)
 	tokInfo, err := os.Stat(tokensPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), tokInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o600, tokInfo)
 
 	// Step 3: Post-login sync + calls succeed.
 	_, stderr, code = h.runHub(t, "sync", "oauth-srv", "--json")
@@ -2678,7 +2680,7 @@ scope = "session"
 	// MUST NOT bypass trust or inherit repoDir's trust pin.
 	symlinkRepo := shortTempDir(t, "mcphub-m3-symlink-*")
 	require.NoError(t, os.Mkdir(filepath.Join(symlinkRepo, ".git"), 0o700))
-	require.NoError(t, os.Symlink(repoCfgPath, filepath.Join(symlinkRepo, config.RepoConfigFileName)))
+	testutil.Symlink(t, repoCfgPath, filepath.Join(symlinkRepo, config.RepoConfigFileName))
 
 	_, symTrustErr, symTrustCode := h.runHubInDirWithEnv(t, symlinkRepo, nil, "trust")
 	assert.Equal(t, 1, symTrustCode)
@@ -2789,7 +2791,7 @@ func runE2EM3F7EarlyDisconnect(t *testing.T, hubBin, mockBin string) {
 	// F7 early-disconnect watcher cancels acquireCtx immediately; the real daemon's
 	// default 3s TerminateDuration + -pgid teardown must kill the 10s hung upstream well before 10s.
 	require.Eventually(t, func() bool {
-		return errors.Is(syscall.Kill(slowPID, 0), syscall.ESRCH)
+		return testutil.ProcessGone(slowPID)
 	}, 5*time.Second, 25*time.Millisecond, "slow upstream pid %d was not terminated promptly after early client disconnect", slowPID)
 	assert.Less(t, time.Since(disconnectAt), 5500*time.Millisecond)
 }
@@ -2805,7 +2807,7 @@ func runE2EM4CLIToolsAndImport(t *testing.T, hubBin, mockBin string) {
 
 	homeDir := shortTempDir(t, "mcphub-m4-home-*")
 	workDir := shortTempDir(t, "mcphub-m4-work-*")
-	baseEnv := []string{"HOME=" + homeDir}
+	baseEnv := testutil.HomeEnv(homeDir)
 
 	sentinels := []string{
 		"E2E_ENV_SECRET_401",
@@ -3047,7 +3049,7 @@ func readE2EHTTPToken(t *testing.T, tokenPath string) string {
 	t.Helper()
 	info, err := os.Stat(tokenPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	testutil.AssertMode(t, 0o600, info)
 
 	raw, err := os.ReadFile(tokenPath)
 	require.NoError(t, err)
@@ -3085,10 +3087,13 @@ func startE2EListenDaemon(
 	stopDaemon = func() error {
 		stopOnce.Do(func() {
 			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
+				_ = testutil.StopProcess(cmd.Process)
 			}
 			select {
 			case stopErr = <-waitCh:
+				if !testutil.CanStopGracefully {
+					stopErr = nil // the exit status is our own termination
+				}
 			case <-time.After(5 * time.Second):
 				if cmd.Process != nil {
 					_ = cmd.Process.Kill()
@@ -3194,10 +3199,8 @@ func runE2EM5LoopbackHTTP(t *testing.T, hubBin, mockBin string) {
 
 	// Clean SIGTERM shutdown removes both http.token and api.sock and never leaks token.
 	require.NoError(t, stopDaemon())
-	_, tokStatErr := os.Stat(health.HTTPTokenPath)
-	require.ErrorIs(t, tokStatErr, os.ErrNotExist)
-	_, sockStatErr := os.Stat(config.SocketPath(h.runtimeDir))
-	require.ErrorIs(t, sockStatErr, os.ErrNotExist)
+	testutil.RequireRemovedOnStop(t, health.HTTPTokenPath)
+	testutil.RequireRemovedOnStop(t, config.SocketPath(h.runtimeDir))
 	assert.NotContains(t, stderrBuf.String(), token)
 	assert.NotContains(t, stdoutBuf.String(), token)
 }
@@ -3798,10 +3801,8 @@ func runE2EM6ALoopbackHTTP(t *testing.T, hubBin, mockBin string) {
 			}
 
 			require.NoError(t, stopDaemon())
-			_, tokStatErr := os.Stat(health.HTTPTokenPath)
-			require.ErrorIs(t, tokStatErr, os.ErrNotExist)
-			_, sockStatErr := os.Stat(config.SocketPath(env.h.runtimeDir))
-			require.ErrorIs(t, sockStatErr, os.ErrNotExist)
+			testutil.RequireRemovedOnStop(t, health.HTTPTokenPath)
+			testutil.RequireRemovedOnStop(t, config.SocketPath(env.h.runtimeDir))
 			assert.NotContains(t, stderrBuf.String(), token)
 			assert.NotContains(t, stdoutBuf.String(), token)
 		})
@@ -5213,10 +5214,8 @@ func runE2EM6BLoopbackHTTP(t *testing.T, hubBin, mockBin string) {
 
 			require.NoError(t, stopDaemon())
 			assert.NotEmpty(t, waitForAllPIDsExit(t, env.pidShared), "shared-srv must exit on daemon shutdown")
-			_, tokStatErr := os.Stat(health.HTTPTokenPath)
-			require.ErrorIs(t, tokStatErr, os.ErrNotExist)
-			_, sockStatErr := os.Stat(config.SocketPath(env.h.runtimeDir))
-			require.ErrorIs(t, sockStatErr, os.ErrNotExist)
+			testutil.RequireRemovedOnStop(t, health.HTTPTokenPath)
+			testutil.RequireRemovedOnStop(t, config.SocketPath(env.h.runtimeDir))
 			assert.NotContains(t, stderrBuf.String(), token)
 			assert.NotContains(t, stdoutBuf.String(), token)
 		})

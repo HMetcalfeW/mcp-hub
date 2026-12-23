@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -346,9 +345,9 @@ func assertPIDExited(t *testing.T, pidFile string) {
 	require.NoError(t, err)
 	require.Positive(t, pid)
 	t.Cleanup(func() {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		testutil.KillProcess(pid)
 	})
-	assert.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "cold sync must leave zero idle upstream processes (pid=%d)", pid)
+	assert.True(t, testutil.ProcessGone(pid), "cold sync must leave zero idle upstream processes (pid=%d)", pid)
 }
 
 func TestSyncServer(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestRunImport(t *testing.T) {
@@ -25,7 +26,7 @@ func TestRunImport(t *testing.T) {
 
 		homeDir := shortTempDir(t, "mcphub-imp-home-*")
 		workDir := shortTempDir(t, "mcphub-imp-work-*")
-		t.Setenv("HOME", homeDir)
+		testutil.SetHome(t, homeDir)
 		t.Chdir(workDir)
 
 		var reloadCalls atomic.Int32
@@ -430,7 +431,7 @@ env_vars = ["eyJhbGciOiJIUzI1NiJ9.SENTINEL_CODEX_ENVVARS_1014"]
 		_, cfgPath := setupIsolatedEnv(t)
 		homeDir := shortTempDir(t, "mcphub-empty-home-*")
 		workDir := shortTempDir(t, "mcphub-empty-work-*")
-		t.Setenv("HOME", homeDir)
+		testutil.SetHome(t, homeDir)
 		t.Chdir(workDir)
 
 		// Empty scan reports no source configs found.

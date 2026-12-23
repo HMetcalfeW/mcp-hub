@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +25,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func runMetaMockUpstream(extra []string) int {
@@ -1873,7 +1873,7 @@ func TestDiscardUntrustedUpstreamTransientRetrustTracking(t *testing.T) {
 		waitForProcessGone(t, discardedPayload.PID)
 
 		assert.True(t, uOther.Healthy(), "other healthy session upstream must stay alive")
-		require.NoError(t, syscall.Kill(otherPayload.PID, 0))
+		require.True(t, testutil.ProcessAlive(otherPayload.PID))
 		d.repoMu.Lock()
 		_, otherTracked := d.repoSessions[view.repoPath]["sess-other"][poolKey]
 		d.repoMu.Unlock()

@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 type lockedBuffer struct {
@@ -115,7 +115,7 @@ func readHTTPTokenFile(t *testing.T, tokenPath string) string {
 	t.Helper()
 	info, err := os.Stat(tokenPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	testutil.AssertMode(t, 0o600, info)
 
 	raw, err := os.ReadFile(tokenPath)
 	require.NoError(t, err)
@@ -1631,7 +1631,7 @@ func TestLoopbackHTTPPassthroughAndSessionCleanup(t *testing.T) {
 		require.NoError(t, sess1.Close())
 		waitForProcessGone(t, sessPayload.PID)
 		waitForProcessGone(t, repoPayload.PID)
-		require.NoError(t, syscall.Kill(shrPayload.PID, 0), "shared upstream must remain running after DELETE /mcp")
+		require.True(t, testutil.ProcessAlive(shrPayload.PID), "shared upstream must remain running after DELETE /mcp")
 
 		// 2. Header-driven X-Hub-Mode: passthrough + X-Hub-Profile: ops.
 		sess2 := connectLoopbackMCPClient(t, baseEndpoint, token, map[string]string{

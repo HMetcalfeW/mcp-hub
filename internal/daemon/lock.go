@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
@@ -25,7 +26,7 @@ const (
 	minRespawnGrace     = 250 * time.Millisecond
 )
 
-// Lock holds an exclusive POSIX flock on hubd.lock for the lifetime of a daemon.
+// Lock holds an exclusive advisory lock on hubd.lock for the lifetime of a daemon.
 type Lock struct {
 	file *os.File
 	fd   int
@@ -61,14 +62,14 @@ func AcquireDaemonLock(runtimeDir string) (*Lock, error) {
 }
 
 func lockAndRecordPID(f *os.File, fd int, lockPath string) error {
-	if err := flockNonBlocking(fd); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+	if err := atomicfile.TryLockFD(fd); err != nil {
+		if atomicfile.IsLockBusy(err) {
 			return ErrAlreadyRunning
 		}
 		return fmt.Errorf("lock daemon lock %q: %w", lockPath, err)
 	}
 	if err := writeLockPID(f); err != nil {
-		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = atomicfile.UnlockFD(fd)
 		return fmt.Errorf("write daemon pid to %q: %w", lockPath, err)
 	}
 	return nil
@@ -100,7 +101,7 @@ func (l *Lock) Release() error {
 		return nil
 	}
 	l.releaseOnce.Do(func() {
-		unlockErr := syscall.Flock(l.fd, syscall.LOCK_UN)
+		unlockErr := atomicfile.UnlockFD(l.fd)
 		closeErr := l.file.Close()
 		l.releaseErr = errors.Join(unlockErr, closeErr)
 	})
@@ -293,8 +294,8 @@ func isUnreachableSocketErr(err error) bool {
 }
 
 // DefaultSpawnFunc returns a SpawnFunc that launches the current executable as
-// a detached "<exe> daemon" process with Setsid, /dev/null stdin/stdout, and
-// hubd.log (0600) stderr.
+// a detached "<exe> daemon" process (Setsid on Unix, a hidden console of its own
+// on Windows), null stdin/stdout, and hubd.log (0600) stderr.
 func DefaultSpawnFunc(runtimeDir string) func(ctx context.Context) error {
 	return spawnDaemonFunc(runtimeDir, "", "", "")
 }
@@ -330,14 +331,6 @@ func spawnDaemonFunc(runtimeDir, configPath, cacheDir, authDir string) func(ctx 
 			return fmt.Errorf("chmod daemon log %q: %w", logPath, err)
 		}
 
-		// Use context.Background so canceling the caller context does not terminate the detached daemon.
-		//nolint:gosec // G204: exe is the current trusted hub binary resolved via os.Executable
-		cmd := exec.CommandContext(context.Background(), exe, "daemon")
-		cmd.Stdin = devNull
-		cmd.Stdout = devNull
-		cmd.Stderr = logFile
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-
 		env := os.Environ()
 		env = setEnvVar(env, config.EnvRuntimeDir, runtimeDir)
 		if configPath != "" {
@@ -349,9 +342,17 @@ func spawnDaemonFunc(runtimeDir, configPath, cacheDir, authDir string) func(ctx 
 		if authDir != "" {
 			env = setEnvVar(env, config.EnvAuthDir, authDir)
 		}
-		cmd.Env = env
 
-		if err := cmd.Start(); err != nil {
+		cmd, err := startDetached(func() *exec.Cmd {
+			// context.Background: canceling the caller must not terminate the detached daemon.
+			cmd := exec.CommandContext(context.Background(), exe, "daemon")
+			cmd.Stdin = devNull
+			cmd.Stdout = devNull
+			cmd.Stderr = logFile
+			cmd.Env = env
+			return cmd
+		})
+		if err != nil {
 			return fmt.Errorf("start daemon process: %w", err)
 		}
 		return cmd.Process.Release()
@@ -365,21 +366,11 @@ func ensureRuntimeDir(runtimeDir string) error {
 	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
 		return fmt.Errorf("create runtime directory %q: %w", runtimeDir, err)
 	}
-	// Explicitly enforce 0700 even if the directory already existed or umask differed.
-	//nolint:gosec // G302: runtimeDir is a directory and requires 0700 (owner rwx) to create and traverse api.sock
-	if err := os.Chmod(runtimeDir, 0o700); err != nil {
+	// Enforced even if the directory already existed or umask differed.
+	if err := atomicfile.RestrictDir(runtimeDir); err != nil {
 		return fmt.Errorf("chmod runtime directory %q: %w", runtimeDir, err)
 	}
 	return nil
-}
-
-func flockNonBlocking(fd int) error {
-	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
 }
 
 func writeLockPID(f *os.File) error {

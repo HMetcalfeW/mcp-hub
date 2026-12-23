@@ -10,9 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -58,7 +58,9 @@ func resolveSmokeHubBinary(t *testing.T) string {
 		info, err := os.Stat(absBin)
 		require.NoError(t, err, "HUB_BIN %q must exist", absBin)
 		require.True(t, info.Mode().IsRegular(), "HUB_BIN %q must be a regular file", absBin)
-		require.NotZero(t, info.Mode()&0o111, "HUB_BIN %q must be executable", absBin)
+		if runtime.GOOS != "windows" { // no execute bit there
+			require.NotZero(t, info.Mode()&0o111, "HUB_BIN %q must be executable", absBin)
+		}
 		return absBin
 	}
 	return buildHubBinary(t, smokeVersion)
@@ -90,6 +92,7 @@ func (h *smokeHarness) env(extra ...string) []string {
 	env := make([]string, 0, len(os.Environ())+9+len(extra))
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, "HOME=") ||
+			strings.HasPrefix(entry, "USERPROFILE=") ||
 			strings.HasPrefix(entry, "XDG_") ||
 			strings.HasPrefix(entry, config.EnvConfigPath+"=") ||
 			strings.HasPrefix(entry, config.EnvRuntimeDir+"=") ||
@@ -101,8 +104,8 @@ func (h *smokeHarness) env(extra ...string) []string {
 		}
 		env = append(env, entry)
 	}
+	env = append(env, testutil.HomeEnv(h.homeDir)...)
 	env = append(env,
-		"HOME="+h.homeDir,
 		"XDG_CONFIG_HOME="+filepath.Join(h.homeDir, ".config"),
 		"XDG_CACHE_HOME="+h.cacheDir,
 		"XDG_DATA_HOME="+h.authDir,
@@ -220,13 +223,15 @@ func makeGracefulStop(cmd *exec.Cmd, done <-chan struct{}, waitErr *error) func(
 			default:
 			}
 			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
+				_ = testutil.StopProcess(cmd.Process)
 			}
 			timer := time.NewTimer(10 * time.Second)
 			defer timer.Stop()
 			select {
 			case <-done:
-				stopErr = *waitErr
+				if testutil.CanStopGracefully { // else the exit status is our own termination
+					stopErr = *waitErr
+				}
 			case <-timer.C:
 				if cmd.Process != nil {
 					_ = cmd.Process.Kill()
@@ -390,7 +395,7 @@ func runSmokeImportAndLs(t *testing.T, h *smokeHarness, httpEndpoint string) {
 
 	info, err := os.Stat(h.cfgPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	testutil.AssertMode(t, 0o600, info)
 
 	rawCfg, err := os.ReadFile(h.cfgPath)
 	require.NoError(t, err)
@@ -466,7 +471,7 @@ func runSmokeSync(t *testing.T, h *smokeHarness) {
 	catPath := config.CatalogPath(h.cacheDir)
 	info, err := os.Stat(catPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	testutil.AssertMode(t, 0o600, info)
 
 	rawCat, err := os.ReadFile(catPath)
 	require.NoError(t, err)
@@ -509,7 +514,7 @@ func runSmokeDiscoverSchemaCall(t *testing.T, h *smokeHarness) {
 
 	sockInfo, err := os.Stat(sockPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), sockInfo.Mode().Perm())
+	testutil.AssertMode(t, 0o600, sockInfo)
 
 	discJSON, discJSONErr, discJSONCode := h.runHub(t, authEnv, "discover", "list", "--json")
 	require.Equal(t, exitOK, discJSONCode, "stderr: %s", discJSONErr)
@@ -604,11 +609,10 @@ func stopAutoStartedSmokeDaemon(t *testing.T, runtimeDir string) {
 	assert.Equal(t, "ok", health.Status)
 	require.Positive(t, health.PID)
 
-	require.NoError(t, syscall.Kill(health.PID, syscall.SIGTERM))
+	testutil.TerminatePID(health.PID)
 	waitForPIDExit(t, health.PID)
 
-	_, statErr := os.Stat(sockPath)
-	require.ErrorIs(t, statErr, os.ErrNotExist)
+	testutil.RequireRemovedOnStop(t, sockPath)
 }
 
 func runSmokeLoopbackHTTPDaemon(t *testing.T, h *smokeHarness) {
@@ -637,10 +641,8 @@ func runSmokeLoopbackHTTPDaemon(t *testing.T, h *smokeHarness) {
 
 	require.NoError(t, stopDaemon())
 
-	_, sockErr := os.Stat(config.SocketPath(h.runtimeDir))
-	require.ErrorIs(t, sockErr, os.ErrNotExist)
-	_, tokErr := os.Stat(health.HTTPTokenPath)
-	require.ErrorIs(t, tokErr, os.ErrNotExist)
+	testutil.RequireRemovedOnStop(t, config.SocketPath(h.runtimeDir))
+	testutil.RequireRemovedOnStop(t, health.HTTPTokenPath)
 	assert.NotContains(t, stderrBuf.String(), token)
 	assert.NotContains(t, stdoutBuf.String(), token)
 	assertNoSmokeSecrets(t, stderrBuf.String()+stdoutBuf.String())

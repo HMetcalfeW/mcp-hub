@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,11 @@ func TestHTTPHelpers(t *testing.T) {
 		var dir string
 		t.Run("sub", func(t *testing.T) {
 			dir = testutil.ShortTempDir(t, "tu-*")
-			assert.True(t, strings.HasPrefix(dir, "/tmp/tu-"))
+			root := "/tmp"
+			if runtime.GOOS == "windows" {
+				root = os.TempDir()
+			}
+			assert.True(t, strings.HasPrefix(dir, filepath.Join(root, "tu-")))
 			assert.Less(t, len(dir), 60)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "p"), []byte("ok"), 0o600))
 		})

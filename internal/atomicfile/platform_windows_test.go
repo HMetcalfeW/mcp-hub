@@ -1,0 +1,52 @@
+package atomicfile
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
+)
+
+// securityOf returns path's access control list in SDDL form.
+func securityOf(t *testing.T, path string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	return sd.String()
+}
+
+func TestPrivateDirAccessList(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "private")
+	require.NoError(t, EnsurePrivateDir(dir))
+
+	require.NoError(t, EnsurePrivateDir(dir), "a second call finds the list in place")
+
+	sddl := securityOf(t, dir)
+	assert.True(t, strings.HasPrefix(sddl, "D:P"), "inheritance must be off: %s", sddl)
+	assert.Equal(t, 3, strings.Count(sddl, "("), "user, SYSTEM and Administrators only: %s", sddl)
+	for _, broad := range []string{";;;WD)", ";;;BU)", ";;;AU)"} {
+		assert.NotContains(t, sddl, broad)
+	}
+
+	file := filepath.Join(dir, "tokens.json")
+	require.NoError(t, WriteFile(file, []byte("secret")))
+	sddl = securityOf(t, file)
+	assert.Equal(t, 3, strings.Count(sddl, "("), "files inherit the directory's list: %s", sddl)
+}
+
+func TestReplaceHeldFileGivesUp(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, WriteFile(path, []byte("old")))
+	reader, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+
+	require.ErrorContains(t, WriteFile(path, []byte("new")), "rename")
+	assertNoTempFiles(t, filepath.Dir(path))
+}
