@@ -88,9 +88,9 @@ func TestWriteFile(t *testing.T) {
 			t.Parallel()
 			path := filepath.Join(t.TempDir(), tc.rel)
 			if tc.initial != nil {
-				require.NoError(t, WriteFile(path, tc.initial))
+				require.NoError(t, WriteFile(path, tc.initial, nil))
 			}
-			require.NoError(t, WriteFile(path, tc.payload))
+			require.NoError(t, WriteFile(path, tc.payload, nil))
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)
 			assert.Equal(t, tc.payload, got)
@@ -117,7 +117,7 @@ func TestLock(t *testing.T) {
 				require.NoError(t, os.WriteFile(p+".lock", nil, 0o644))
 				require.NoError(t, os.Chmod(p+".lock", 0o644))
 			}
-			u, err := Lock(p)
+			u, err := Lock(p, nil)
 			require.NoError(t, err)
 			t.Cleanup(u)
 			if !tc.preLock {
@@ -129,10 +129,10 @@ func TestLock(t *testing.T) {
 	t.Run("idempotent unlock preserves subsequent holder", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(t.TempDir(), "state.json")
-		u1, err := Lock(path)
+		u1, err := Lock(path, nil)
 		require.NoError(t, err)
 		u1()
-		u2, err := Lock(path)
+		u2, err := Lock(path, nil)
 		require.NoError(t, err)
 		t.Cleanup(u2)
 		u1() // Repeat unlock must not release u2's flock.
@@ -173,10 +173,10 @@ func TestErrors(t *testing.T) {
 			case "dir":
 				err = EnsurePrivateDir(p)
 			case "write":
-				err = WriteFile(p, []byte("payload"))
+				err = WriteFile(p, []byte("payload"), nil)
 			case "lock":
 				var u func()
-				u, err = Lock(p)
+				u, err = Lock(p, nil)
 				assert.Nil(t, u)
 			}
 			require.ErrorContains(t, err, tc.wantErr)
@@ -194,13 +194,13 @@ func TestLockConcurrency(t *testing.T) {
 	t.Parallel()
 	const workers, iters = 12, 6
 	path := filepath.Join(t.TempDir(), "counter.dat")
-	require.NoError(t, WriteFile(path, nil))
+	require.NoError(t, WriteFile(path, nil, nil))
 	var wg sync.WaitGroup
 	var inCrit atomic.Int32
 	var overlapped atomic.Bool
 	errs := make(chan error, workers)
 	step := func() error {
-		unlock, err := Lock(path)
+		unlock, err := Lock(path, nil)
 		if err != nil {
 			return err
 		}
@@ -213,7 +213,7 @@ func TestLockConcurrency(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return WriteFile(path, append(data, 'x'))
+		return WriteFile(path, append(data, 'x'), nil)
 	}
 	for range workers {
 		wg.Go(func() {
@@ -248,15 +248,15 @@ func TestInternalErrorPaths(t *testing.T) {
 	require.ErrorContains(t, writeAndSyncTemp(f, []byte("x")), "chmod temp file")
 	_, err = lockOpenFile(f, p)
 	require.ErrorContains(t, err, "chmod lock")
-	releaseLock(f, -1, p) // -1 avoids touching any live fd.
+	releaseLock(f, -1, p, nil) // -1 avoids touching any live fd.
 	ro, err := os.Open(p)
 	require.NoError(t, err)
 	require.ErrorContains(t, writeAndSyncTemp(ro, []byte("y")), "write temp file")
-	removeTempFile(filepath.Join(dir, "missing"))
+	removeTempFile(filepath.Join(dir, "missing"), nil)
 	nonEmpty := filepath.Join(dir, "nonempty")
 	require.NoError(t, os.Mkdir(nonEmpty, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(nonEmpty, "c"), []byte("x"), 0o600))
-	removeTempFile(nonEmpty)
+	removeTempFile(nonEmpty, nil)
 	assert.DirExists(t, nonEmpty)
 	fd, err := validateFD(42, "test.lock")
 	require.NoError(t, err)

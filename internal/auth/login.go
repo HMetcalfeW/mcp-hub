@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -54,6 +56,7 @@ type LoginOptions struct {
 	HTTPClient      *http.Client
 	CallbackTimeout time.Duration // default 3m
 	Logger          *slog.Logger
+	ErrorLog        *log.Logger // the callback server's own errors; default discards
 }
 
 // LoginResult summarizes the credentials persisted by Login.
@@ -74,7 +77,7 @@ func Login(ctx context.Context, opts LoginOptions) (*LoginResult, error) {
 	}
 	defer resolved.oauthClient.CloseIdleConnections()
 
-	cbServer, err := startCallbackServer(ctx)
+	cbServer, err := startCallbackServer(ctx, resolved.errorLog)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +175,7 @@ type resolvedLoginOpts struct {
 	oauthClient     *http.Client
 	callbackTimeout time.Duration
 	logger          *slog.Logger
+	errorLog        *log.Logger
 }
 
 func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
@@ -196,9 +200,10 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 	if timeout <= 0 {
 		timeout = defaultCallbackTimeout
 	}
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
+	logger := hublog.Or(opts.Logger)
+	errorLog := opts.ErrorLog
+	if errorLog == nil {
+		errorLog = log.New(io.Discard, "", 0)
 	}
 	openBrowser := opts.OpenBrowser
 	if openBrowser == nil {
@@ -219,6 +224,7 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 		oauthClient:     cloneLoginHTTPClient(opts.HTTPClient),
 		callbackTimeout: timeout,
 		logger:          logger,
+		errorLog:        errorLog,
 	}, nil
 }
 
@@ -502,6 +508,9 @@ func (rt *loginProbeRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return resp, nil
 }
 
+// errSignedIn stops the probe once the token is saved. Login does not report it.
+var errSignedIn = errors.New("signed in")
+
 type loginOAuthHandler struct {
 	inner       *mcpauth.AuthorizationCodeHandler
 	server      string
@@ -525,18 +534,21 @@ func (h *loginOAuthHandler) Authorize(ctx context.Context, req *http.Request, re
 		return err
 	}
 
-	err := h.inner.Authorize(ctx, req, resp)
-	if err != nil {
-		h.recordErr(err)
-		h.cancelProbe()
-		return err
+	if !h.hasSaved() {
+		if err := h.inner.Authorize(ctx, req, resp); err != nil {
+			h.recordErr(err)
+			h.cancelProbe()
+			return err
+		}
 	}
-	if h.hasSaved() {
-		// Cancel the probe context once the token is persisted so StreamableClientTransport
-		// does not perform a follow-up MCP initialize handshake during `hub login`.
-		h.cancelProbe()
+	if !h.hasSaved() {
+		return nil
 	}
-	return nil
+	// The sign-in is over. A nil return would have go-sdk send the request
+	// again, and a second 401 would start another authorization, under the
+	// redirect rule meant for token requests.
+	h.cancelProbe()
+	return errSignedIn
 }
 
 func (h *loginOAuthHandler) recordErr(err error) {
@@ -572,7 +584,7 @@ type callbackServer struct {
 	expectedState string
 }
 
-func startCallbackServer(ctx context.Context) (*callbackServer, error) {
+func startCallbackServer(ctx context.Context, errorLog *log.Logger) (*callbackServer, error) {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -596,6 +608,7 @@ func startCallbackServer(ctx context.Context) (*callbackServer, error) {
 	cb.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: callbackHeaderReadTimeout,
+		ErrorLog:          errorLog,
 	}
 
 	go func() {

@@ -434,9 +434,9 @@ func TestCanonicalAndResolvePromptID(t *testing.T) {
 
 func TestRewriteContentResourceURIs(t *testing.T) {
 	t.Run("nil and empty inputs", func(t *testing.T) {
-		assert.Nil(t, RewriteContentResourceURIs("fs", nil))
+		assert.Nil(t, RewriteContentResourceURIs("fs", nil, nil))
 		empty := []mcp.Content{}
-		got := RewriteContentResourceURIs("fs", empty)
+		got := RewriteContentResourceURIs("fs", empty, nil)
 		assert.Empty(t, got)
 	})
 
@@ -446,7 +446,7 @@ func TestRewriteContentResourceURIs(t *testing.T) {
 		audio := &mcp.AudioContent{Data: []byte{4, 5}, MIMEType: "audio/wav"}
 		in := []mcp.Content{text, img, audio}
 
-		out := RewriteContentResourceURIs("fs", in)
+		out := RewriteContentResourceURIs("fs", in, nil)
 		require.Len(t, out, 3)
 		assert.Same(t, text, out[0])
 		assert.Same(t, img, out[1])
@@ -484,7 +484,7 @@ func TestRewriteContentResourceURIs(t *testing.T) {
 		}
 		in := []mcp.Content{text, link, emb}
 
-		out := RewriteContentResourceURIs("GitHub", in)
+		out := RewriteContentResourceURIs("GitHub", in, nil)
 		require.Len(t, out, 3)
 		assert.Same(t, text, out[0])
 
@@ -529,7 +529,7 @@ func TestRewriteContentResourceURIs(t *testing.T) {
 			&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "mcp-hub://server/good/secret", Text: "x"}},
 		}
 
-		out := RewriteContentResourceURIs("evil", in)
+		out := RewriteContentResourceURIs("evil", in, nil)
 		require.Len(t, out, 2)
 
 		linkURI := out[0].(*mcp.ResourceLink).URI
@@ -555,7 +555,7 @@ func TestRewriteContentResourceURIs(t *testing.T) {
 		badEmb := &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "file:///bad\nemb", Text: "x"}}
 
 		in := []mcp.Content{nil, nilLink, nilEmb, emptyResEmb, emptyLink, badLink, emptyEmb, badEmb}
-		out := RewriteContentResourceURIs("fs", in)
+		out := RewriteContentResourceURIs("fs", in, nil)
 		require.Len(t, out, len(in))
 		assert.Nil(t, out[0])
 		assert.Same(t, emptyLink, out[4])
@@ -582,7 +582,7 @@ func TestRewriteContentResourceURIs(t *testing.T) {
 		// Invalid server name fails closed by clearing URIs without mutating input.
 		validLink := &mcp.ResourceLink{URI: "file:///ok.txt"}
 		validEmb := &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "file:///ok.md"}}
-		outInvalidSrv := RewriteContentResourceURIs("../bad", []mcp.Content{validLink, validEmb})
+		outInvalidSrv := RewriteContentResourceURIs("../bad", []mcp.Content{validLink, validEmb}, nil)
 		require.Len(t, outInvalidSrv, 2)
 		assert.NotSame(t, validLink, outInvalidSrv[0])
 		assert.Empty(t, outInvalidSrv[0].(*mcp.ResourceLink).URI)
@@ -623,7 +623,7 @@ func assertContentSpoofingFailClosed(t *testing.T, rawURI string) {
 		Meta: mcp.Meta{"ek": "ev"},
 	}
 
-	out := RewriteContentResourceURIs("evil", []mcp.Content{link, emb})
+	out := RewriteContentResourceURIs("evil", []mcp.Content{link, emb}, nil)
 	require.Len(t, out, 2)
 
 	gotLink, ok := out[0].(*mcp.ResourceLink)
@@ -655,13 +655,13 @@ func assertContentSpoofingFailClosed(t *testing.T, rawURI string) {
 
 func TestRewritePromptMessageResourceURIs(t *testing.T) {
 	t.Run("nil and empty inputs", func(t *testing.T) {
-		assert.Nil(t, RewritePromptMessageResourceURIs("fs", nil))
-		assert.Empty(t, RewritePromptMessageResourceURIs("fs", []*mcp.PromptMessage{}))
+		assert.Nil(t, RewritePromptMessageResourceURIs("fs", nil, nil))
+		assert.Empty(t, RewritePromptMessageResourceURIs("fs", []*mcp.PromptMessage{}, nil))
 	})
 
 	t.Run("text-only messages untouched", func(t *testing.T) {
 		msg := &mcp.PromptMessage{Role: "user", Content: &mcp.TextContent{Text: "hi"}}
-		out := RewritePromptMessageResourceURIs("fs", []*mcp.PromptMessage{msg})
+		out := RewritePromptMessageResourceURIs("fs", []*mcp.PromptMessage{msg}, nil)
 		require.Len(t, out, 1)
 		assert.Same(t, msg, out[0])
 	})
@@ -681,7 +681,7 @@ func TestRewritePromptMessageResourceURIs(t *testing.T) {
 		nilContentMsg := &mcp.PromptMessage{Role: "user", Content: nil}
 		in := []*mcp.PromptMessage{nil, textMsg, nilContentMsg, linkMsg, embMsg}
 
-		out := RewritePromptMessageResourceURIs("evil", in)
+		out := RewritePromptMessageResourceURIs("evil", in, nil)
 		require.Len(t, out, 5)
 		assert.Nil(t, out[0])
 		assert.Same(t, textMsg, out[1])
@@ -702,7 +702,7 @@ func TestRewritePromptMessageResourceURIs(t *testing.T) {
 			Role:    "user",
 			Content: &mcp.ResourceLink{URI: "file:///a.md"},
 		}
-		out := RewritePromptMessageResourceURIs("bad__srv", []*mcp.PromptMessage{invalidSrvMsg})
+		out := RewritePromptMessageResourceURIs("bad__srv", []*mcp.PromptMessage{invalidSrvMsg}, nil)
 		require.Len(t, out, 1)
 		assert.NotSame(t, invalidSrvMsg, out[0])
 		assert.NotSame(t, invalidSrvMsg.Content, out[0].Content)
@@ -719,7 +719,7 @@ func TestRewritePromptMessageResourceURIs(t *testing.T) {
 				Resource: &mcp.ResourceContents{URI: "\tmcp-hub://server/good/file:///secret", Text: "t"},
 			},
 		}
-		outSpoof := RewritePromptMessageResourceURIs("evil", []*mcp.PromptMessage{spoofLink, spoofEmb})
+		outSpoof := RewritePromptMessageResourceURIs("evil", []*mcp.PromptMessage{spoofLink, spoofEmb}, nil)
 		require.Len(t, outSpoof, 2)
 		assert.NotSame(t, spoofLink, outSpoof[0])
 		assert.Empty(t, outSpoof[0].Content.(*mcp.ResourceLink).URI)
@@ -732,11 +732,11 @@ func TestRewritePromptMessageResourceURIs(t *testing.T) {
 
 func TestRewriteReadResourceResultURIs(t *testing.T) {
 	t.Run("nil and empty results", func(t *testing.T) {
-		assert.Nil(t, RewriteReadResourceResultURIs("fs", "mcp-hub://server/fs/file:///a", nil))
+		assert.Nil(t, RewriteReadResourceResultURIs("fs", "mcp-hub://server/fs/file:///a", nil, nil))
 		assert.Nil(t, cloneResourceContents(nil))
 
 		empty := &mcp.ReadResourceResult{}
-		assert.Same(t, empty, RewriteReadResourceResultURIs("fs", "mcp-hub://server/fs/file:///a", empty))
+		assert.Same(t, empty, RewriteReadResourceResultURIs("fs", "mcp-hub://server/fs/file:///a", empty, nil))
 	})
 
 	t.Run("rewrites URIs, uses fallback for empty URI, preserves blob nilness and clones", func(t *testing.T) {
@@ -764,7 +764,7 @@ func TestRewriteReadResourceResultURIs(t *testing.T) {
 		}
 
 		fallback := "mcp-hub://server/evil/file:///requested.bin"
-		out := RewriteReadResourceResultURIs("evil", fallback, res)
+		out := RewriteReadResourceResultURIs("evil", fallback, res, nil)
 		require.NotNil(t, out)
 		assert.NotSame(t, res, out)
 		assert.Equal(t, 5000, out.TTLMs)
@@ -864,7 +864,7 @@ func TestRewriteReadResourceResultURIs(t *testing.T) {
 				res := &mcp.ReadResourceResult{
 					Contents: []*mcp.ResourceContents{{URI: tc.itemURI, Text: "x"}},
 				}
-				out := RewriteReadResourceResultURIs(tc.serverName, tc.fallbackHubURI, res)
+				out := RewriteReadResourceResultURIs(tc.serverName, tc.fallbackHubURI, res, nil)
 				if !tc.wantChanged {
 					assert.Same(t, res, out)
 					assert.Equal(t, tc.wantURI, out.Contents[0].URI)
@@ -920,7 +920,7 @@ func assertReadResourceFailClosed(t *testing.T, rawURI, fallback, wantURI string
 		Contents: []*mcp.ResourceContents{textItem, emptyBlobItem, blobItem},
 	}
 
-	out := RewriteReadResourceResultURIs("evil", fallback, res)
+	out := RewriteReadResourceResultURIs("evil", fallback, res, nil)
 	require.NotNil(t, out)
 	assert.NotSame(t, res, out)
 	require.Len(t, out.Contents, 3)
@@ -984,7 +984,7 @@ func TestRewriteResourceURIsDotSegmentTraversalFailClosed(t *testing.T) {
 					Resource: &mcp.ResourceContents{URI: tc.rawURI, Text: "body"},
 				},
 			}
-			out := RewritePromptMessageResourceURIs("evil", []*mcp.PromptMessage{linkMsg, embMsg})
+			out := RewritePromptMessageResourceURIs("evil", []*mcp.PromptMessage{linkMsg, embMsg}, nil)
 			require.Len(t, out, 2)
 
 			assert.NotSame(t, linkMsg, out[0])

@@ -156,7 +156,7 @@ func (b *silentBody) Close() error {
 // refusedURL is the address http.Client puts around a refusal, ours or go-sdk's
 // of a redirect. It is matched as text because go-sdk drops the error chain of a
 // stream it could not open.
-var refusedURL = regexp.MustCompile(`( "[a-zA-Z]+://)(?:[^/"?#@]*@)?([^/"?#]*)[^"]*(": (?:redirect not followed|` +
+var refusedURL = regexp.MustCompile(`( "[a-zA-Z]+://)(?:[^/"?#@]*@)?([^/"?#\\]*)(?:[^"\\]|\\.)*(": (?:redirect not followed|` +
 	regexp.QuoteMeta(auth.ErrOffOrigin.Error()) + `))`)
 
 // quoteOrigin cuts the address of a refusal down to scheme, host and port.

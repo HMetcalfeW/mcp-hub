@@ -170,7 +170,7 @@ func TestSaveAndRoundTrip(t *testing.T) {
 			},
 		}
 		toolA := &mcp.Tool{Name: "a_tool", Description: "First tool"}
-		entry := BuildServerEntry("github", srv, []*mcp.Tool{toolB, toolA}, time.Date(2026, 7, 1, 8, 30, 0, 0, time.UTC))
+		entry := BuildServerEntry("github", srv, []*mcp.Tool{toolB, toolA}, time.Date(2026, 7, 1, 8, 30, 0, 0, time.UTC), nil)
 
 		cat := NewCatalog()
 		cat.Servers["github"] = entry

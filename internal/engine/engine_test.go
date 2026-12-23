@@ -1,0 +1,362 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"sync/atomic"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+)
+
+const toolID = "srv__change"
+
+// host is a program with one server. known is the definition it holds from
+// before; the server may list another by the time a connection opens.
+type host struct {
+	server *mcp.Server
+	url    string
+	pool   *pool.Pool
+	known  *mcp.Tool
+	decide func(tier, as guard.Tier) guard.Decision
+
+	connects, rechecks, drifts int
+	recheck, connect           error
+	relay                      bool
+	calls                      atomic.Int32
+}
+
+func definition(argType string, readOnly bool) *mcp.Tool {
+	return &mcp.Tool{
+		Name:        "change",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"n": map[string]any{"type": argType}}},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: readOnly, DestructiveHint: new(false)},
+	}
+}
+
+func action(a guard.Action) func(_, _ guard.Tier) guard.Decision {
+	return func(_, _ guard.Tier) guard.Decision { return guard.Decision{Action: a, Reason: "because " + string(a)} }
+}
+
+func newHost(t *testing.T) *host {
+	t.Helper()
+	h := &host{
+		server: mcp.NewServer(&mcp.Implementation{Name: "srv", Version: "1"}, nil),
+		known:  definition("object", false),
+		decide: action(guard.ActionAllow),
+		pool:   pool.New(pool.Options{}),
+	}
+	h.serve(h.known)
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return h.server }, nil))
+	h.url = ts.URL
+	t.Cleanup(func() {
+		_ = h.pool.Close(context.Background())
+		ts.Close()
+	})
+	return h
+}
+
+func (h *host) serve(def *mcp.Tool) {
+	h.server.AddTool(def, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		h.calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
+	})
+}
+
+func (h *host) Cached(context.Context, Target) (*mcp.Tool, error) { return h.known, nil }
+
+func (h *host) Connect(ctx context.Context, t Target) (*pool.Upstream, error) {
+	h.connects++
+	if h.connect != nil {
+		return nil, h.connect
+	}
+	return h.pool.Acquire(ctx, "", "", pool.UpstreamSpec{Name: t.Server, Transport: pool.TransportHTTP, URL: h.url})
+}
+
+func (h *host) Recheck(Target, *pool.Upstream) error {
+	h.rechecks++
+	return h.recheck
+}
+
+func (h *host) Listed(t Target, _ *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
+	return find(tools, t.Name)
+}
+func (h *host) Decide(_ Target, tier, as guard.Tier) guard.Decision     { return h.decide(tier, as) }
+func (h *host) ListFailed(_ context.Context, _ Target, err error) error { return err }
+func (h *host) CallError(_ Target, err error) (bool, error)             { return h.relay, err }
+func (h *host) Redact(Target, error) string                             { return "redacted" }
+func (h *host) StaleOverride(Target, guard.Tier)                        {}
+func (h *host) Drifted(Target, string, string)                          { h.drifts++ }
+func (h *host) RefreshFailed(Target, error)                             {}
+
+func request() Request {
+	return Request{
+		Tool: Target{ID: toolID, Server: "srv", Name: "change"},
+		Args: json.RawMessage(`{"n":"{\"a\":1}"}`),
+		Send: func(ctx context.Context, u *pool.Upstream, a Allowed) (*mcp.CallToolResult, bool, error) {
+			res, err := u.CallTool(ctx, "change", a.Args)
+			return res, false, err
+		},
+	}
+}
+
+func approve(Prepared) (Confirmation, error) { return Confirmation{Approved: true}, nil }
+
+func requireRefused(t *testing.T, err error, kind Kind) {
+	t.Helper()
+	var refusal *Refusal
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, kind, refusal.Kind, refusal.Reason)
+}
+
+func TestRefusedCallOpensNoConnection(t *testing.T) {
+	cases := map[string]struct {
+		decision guard.Decision
+		confirm  func(Prepared) (Confirmation, error)
+		want     Kind
+	}{
+		"denied":            {decision: guard.Decision{Action: guard.ActionDeny}, confirm: approve, want: Denied},
+		"zero decision":     {confirm: approve, want: Denied},
+		"unknown action":    {decision: guard.Decision{Action: "maybe"}, confirm: approve, want: Denied},
+		"tier mismatch":     {decision: guard.Decision{Action: guard.ActionAllow, TierMismatch: true}, want: TierMismatch},
+		"ask, no asker":     {decision: guard.Decision{Action: guard.ActionAsk}, want: Unconfirmed},
+		"ask, not approved": {decision: guard.Decision{Action: guard.ActionAsk}, confirm: func(Prepared) (Confirmation, error) { return Confirmation{}, nil }, want: Unconfirmed},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.decide = func(_, _ guard.Tier) guard.Decision { return tc.decision }
+			r := request()
+			r.Confirm = tc.confirm
+			_, err := Run(t.Context(), h, r)
+			requireRefused(t, err, tc.want)
+			assert.Zero(t, h.connects)
+			assert.Zero(t, h.calls.Load())
+		})
+	}
+}
+
+func TestConfirmationThatAnswersSendsNothing(t *testing.T) {
+	for _, a := range []guard.Action{guard.ActionAsk, guard.ActionAllow} {
+		h := newHost(t)
+		h.decide = action(a)
+		question := &mcp.CallToolResult{RequestState: "state"}
+		r := request()
+		r.Confirm = func(Prepared) (Confirmation, error) { return Confirmation{Approved: true, Reply: question}, nil }
+		reply, err := Run(t.Context(), h, r)
+		require.NoError(t, err)
+		assert.Same(t, question, reply.Result)
+		assert.False(t, reply.FromServer)
+
+		broken := errors.New("broken")
+		r.Confirm = func(Prepared) (Confirmation, error) { return Confirmation{Approved: true}, broken }
+		_, err = Run(t.Context(), h, r)
+		require.ErrorIs(t, err, broken)
+		assert.Zero(t, h.connects)
+	}
+}
+
+func TestApprovalIsForOneCall(t *testing.T) {
+	h := newHost(t)
+	h.decide = action(guard.ActionAsk)
+	confirmer := guard.NewConfirmer(guard.ConfirmerOptions{})
+	// The person saw and approved a=1.
+	state, err := confirmer.Mint(guard.TierWrite, toolID, json.RawMessage(`{"n":{"a":1}}`))
+	require.NoError(t, err)
+	run := func(args string) error {
+		r := request()
+		r.Args = json.RawMessage(args)
+		r.Confirm = func(p Prepared) (Confirmation, error) {
+			err := confirmer.Redeem(state, p.Tier, r.Tool.ID, p.Args)
+			return Confirmation{Approved: err == nil}, nil
+		}
+		_, err := Run(t.Context(), h, r)
+		return err
+	}
+
+	requireRefused(t, run(`{"n":{"a":2}}`), Unconfirmed)
+	assert.Zero(t, h.calls.Load())
+	require.NoError(t, run(`{"n":"{\"a\":1}"}`))
+	requireRefused(t, run(`{"n":{"a":1}}`), Unconfirmed)
+	assert.EqualValues(t, 1, h.calls.Load())
+}
+
+func TestDefinitionChangedBeforeTheCall(t *testing.T) {
+	// The server renames nothing: it now takes n as a string.
+	changed := definition("string", false)
+	byHash := func(first, then guard.Action) func(h *host) {
+		return func(h *host) {
+			seen := 0
+			h.decide = func(tier, as guard.Tier) guard.Decision {
+				seen++
+				if seen == 1 {
+					return action(first)(tier, as)
+				}
+				return action(then)(tier, as)
+			}
+		}
+	}
+	cases := map[string]struct {
+		setup   func(h *host)
+		live    *mcp.Tool
+		as      guard.Tier
+		approve bool
+		want    Kind // zero: the call runs
+	}{
+		"allowed before and after": {setup: byHash(guard.ActionAllow, guard.ActionAllow), live: changed},
+		"approval is void":         {setup: byHash(guard.ActionAsk, guard.ActionAllow), live: changed, approve: true, want: Changed},
+		"now asks":                 {setup: byHash(guard.ActionAllow, guard.ActionAsk), live: changed, want: Changed},
+		"approved while allowed":   {setup: byHash(guard.ActionAllow, guard.ActionAllow), live: changed, approve: true, want: Changed},
+		"now denied":               {setup: byHash(guard.ActionAllow, guard.ActionDeny), live: changed, want: Denied},
+		"now undecided":            {setup: byHash(guard.ActionAllow, ""), live: changed, want: Denied},
+		"now another tier": {
+			setup: func(h *host) {
+				h.known = definition("object", true)
+				h.decide = func(tier, as guard.Tier) guard.Decision {
+					return guard.Policy{}.Evaluate(toolID, "srv", tier, as)
+				}
+			},
+			live: changed, as: guard.TierRead, want: TierMismatch,
+		},
+		"gone": {live: &mcp.Tool{Name: "other", InputSchema: map[string]any{"type": "object"}}, want: NotFound},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			if tc.setup != nil {
+				tc.setup(h)
+			}
+			r := request()
+			r.As = tc.as
+			var sent json.RawMessage
+			send := r.Send
+			r.Send = func(ctx context.Context, u *pool.Upstream, a Allowed) (*mcp.CallToolResult, bool, error) {
+				sent = a.Args
+				return send(ctx, u, a)
+			}
+			// The server changes after the policy and the person have answered.
+			r.Confirm = func(Prepared) (Confirmation, error) {
+				h.server.RemoveTools("change")
+				h.serve(tc.live)
+				return Confirmation{Approved: tc.approve}, nil
+			}
+			_, err := Run(t.Context(), h, r)
+			if tc.want == 0 {
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"n":"{\"a\":1}"}`, string(sent), "arguments are coerced again for the new schema")
+				assert.Equal(t, 1, h.drifts)
+				assert.EqualValues(t, 1, h.calls.Load())
+				return
+			}
+			requireRefused(t, err, tc.want)
+			assert.Zero(t, h.calls.Load())
+		})
+	}
+}
+
+func TestUnknownToolIsFoundByListing(t *testing.T) {
+	h := newHost(t)
+	h.known = nil
+	reply, err := Run(t.Context(), h, request())
+	require.NoError(t, err)
+	assert.True(t, reply.FromServer)
+	assert.Equal(t, guard.TierWrite, reply.Tier)
+	assert.Equal(t, 1, h.connects, "the connection that listed the tool makes the call")
+	assert.Equal(t, 1, h.rechecks)
+
+	h.recheck = errors.New("no longer trusted")
+	_, err = Run(t.Context(), h, request())
+	require.ErrorIs(t, err, h.recheck)
+	assert.EqualValues(t, 1, h.calls.Load())
+
+	r := request()
+	r.Tool.Name = "missing"
+	_, err = Run(t.Context(), h, r)
+	requireRefused(t, err, NotFound)
+}
+
+func TestFailuresSayWhichRequestFailed(t *testing.T) {
+	h := newHost(t)
+	h.connect = errors.New("unreachable")
+	for _, known := range []*mcp.Tool{h.known, nil} {
+		h.known = known
+		_, err := Run(t.Context(), h, request())
+		var failure *Failure
+		require.ErrorAs(t, err, &failure)
+		assert.Equal(t, StageConnect, failure.Stage)
+		require.ErrorIs(t, err, h.connect)
+	}
+}
+
+func TestRejectedArguments(t *testing.T) {
+	h := newHost(t)
+	rejected := &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
+	r := request()
+	sends := 0
+	r.Send = func(context.Context, *pool.Upstream, Allowed) (*mcp.CallToolResult, bool, error) {
+		sends++
+		return nil, false, rejected
+	}
+
+	reply, err := Run(t.Context(), h, r)
+	require.NoError(t, err)
+	assert.False(t, reply.FromServer)
+	assert.True(t, reply.Result.IsError)
+	text := reply.Result.Content[0].(*mcp.TextContent).Text
+	assert.Contains(t, text, "bad n")
+	assert.Contains(t, text, "Refreshed input_schema")
+	assert.Equal(t, 1, sends, "a rejected call is not sent again")
+
+	// A relayed error is the caller's to read, whatever its code.
+	h.relay = true
+	_, err = Run(t.Context(), h, r)
+	assert.Same(t, rejected, err)
+}
+
+func TestNoTOMLOrJQDependency(t *testing.T) {
+	out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", ".").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "internal/engine")
+	assert.NotContains(t, string(out), "toml")
+	assert.NotContains(t, string(out), "gojq")
+}
+
+func TestCorrectionWhenTheToolCannotBeDescribed(t *testing.T) {
+	h := newHost(t)
+	u, err := h.Connect(t.Context(), request().Tool)
+	require.NoError(t, err)
+	rejected := &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
+	describe := func(name string) string {
+		res := Correct(t.Context(), h, Target{ID: toolID, Server: "srv", Name: name}, u, rejected)
+		assert.True(t, res.IsError)
+		return res.Content[0].(*mcp.TextContent).Text
+	}
+
+	assert.Contains(t, describe("missing"), "no longer advertised")
+	require.NoError(t, u.Close())
+	assert.Contains(t, describe("change"), "tool schema refresh also failed: redacted")
+}
+
+func TestSendFailure(t *testing.T) {
+	h := newHost(t)
+	r := request()
+	broken := errors.New("broken")
+	r.Send = func(context.Context, *pool.Upstream, Allowed) (*mcp.CallToolResult, bool, error) {
+		return nil, false, broken
+	}
+	_, err := Run(t.Context(), h, r)
+	var failure *Failure
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, StageCall, failure.Stage)
+	require.ErrorIs(t, err, broken)
+}
