@@ -187,7 +187,7 @@ type ConfirmOutcome struct {
 type ConfirmerOptions struct {
 	SecretKey []byte        // optional 32-byte HMAC key; crypto/rand if empty
 	TTL       time.Duration // default 5m
-	MaxNonces int           // default 4096
+	MaxNonces int           // used states remembered for each caller, default 4096
 	Now       func() time.Time
 }
 
@@ -199,10 +199,18 @@ type Confirmer struct {
 	now       func() time.Time
 
 	mu       sync.Mutex
-	consumed map[string]time.Time // used nonces, to their expiry
-	// forgot is the latest expiry among the nonces dropped from consumed. A
-	// state expiring no later cannot be told from a used one, and is refused.
-	forgot time.Time
+	consumed map[string]spentNonce
+	// A state that expires no later than a nonce dropped from consumed cannot
+	// be told from a used one, and is refused: passed is the latest dropped for
+	// having expired, evicted the latest dropped to make room, by caller.
+	passed  time.Time
+	evicted map[string]time.Time
+	latest  time.Time // the latest of all of those
+}
+
+type spentNonce struct {
+	caller string
+	exp    time.Time
 }
 
 // NewConfirmer constructs a Confirmer with random HMAC key fallback and safe defaults.
@@ -228,7 +236,8 @@ func NewConfirmer(opts ConfirmerOptions) *Confirmer {
 		ttl:       ttl,
 		maxNonces: maxNonces,
 		now:       now,
-		consumed:  make(map[string]time.Time),
+		consumed:  make(map[string]spentNonce),
+		evicted:   make(map[string]time.Time),
 	}
 }
 
@@ -397,60 +406,97 @@ func (c *Confirmer) verifyAndConsumeToken(token string, s Subject, argsHash stri
 	if !now.Before(exp) {
 		return errors.New("confirmation request expired")
 	}
-	return c.consumeNonce(nonce, now, exp)
+	return c.consumeNonce(s.Caller, nonce, now, exp)
 }
 
-func (c *Confirmer) consumeNonce(nonce string, now, exp time.Time) error {
+func (c *Confirmer) consumeNonce(caller, nonce string, now, exp time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	for n, nExp := range c.consumed {
-		// Mirror verifyAndConsumeToken's !now.Before(exp) expiry boundary so an
-		// unexpired nonce can never be pruned and replayed within the same second.
-		if !now.Before(nExp) {
-			c.forgetLocked(n, nExp)
-		}
-	}
+	c.forgetExpiredLocked(now)
 	if _, exists := c.consumed[nonce]; exists {
 		return errors.New("confirmation request already used")
 	}
-	if !exp.After(c.forgot) {
+	if !exp.After(c.passed) || !exp.After(c.evicted[caller]) {
 		return errors.New("confirmation request can no longer be checked for reuse; call again to be asked again")
 	}
-	if len(c.consumed) >= c.maxNonces {
-		c.evictOldestNonceLocked()
-	}
-	c.consumed[nonce] = exp
+	c.makeRoomLocked(caller)
+	c.consumed[nonce] = spentNonce{caller: caller, exp: exp}
 	return nil
 }
 
-func (c *Confirmer) forgetLocked(nonce string, exp time.Time) {
-	delete(c.consumed, nonce)
-	if exp.After(c.forgot) {
-		c.forgot = exp
+func (c *Confirmer) forgetExpiredLocked(now time.Time) {
+	// The same !now.Before(exp) boundary as verifyAndConsumeToken, so an
+	// unexpired nonce can never be dropped and replayed within the same second.
+	for n, spent := range c.consumed {
+		if !now.Before(spent.exp) {
+			delete(c.consumed, n)
+			c.passLocked(spent.exp)
+		}
+	}
+	for caller, exp := range c.evicted {
+		if !now.Before(exp) {
+			delete(c.evicted, caller)
+			c.passLocked(exp)
+		}
 	}
 }
 
-func (c *Confirmer) evictOldestNonceLocked() {
-	var oldestKey string
+func (c *Confirmer) passLocked(exp time.Time) {
+	if exp.After(c.passed) {
+		c.passed = exp
+	}
+	if exp.After(c.latest) {
+		c.latest = exp
+	}
+}
+
+// makeRoomLocked drops the caller's oldest nonce when the caller has as many as
+// are kept, so that one caller never voids another's states.
+func (c *Confirmer) makeRoomLocked(caller string) {
+	var oldest string
 	var oldestExp time.Time
-	first := true
-	for k, exp := range c.consumed {
-		if first || exp.Before(oldestExp) {
-			oldestKey = k
-			oldestExp = exp
-			first = false
+	n := 0
+	for nonce, spent := range c.consumed {
+		if spent.caller != caller {
+			continue
 		}
+		if n == 0 || spent.exp.Before(oldestExp) {
+			oldest, oldestExp = nonce, spent.exp
+		}
+		n++
 	}
-	if !first {
-		c.forgetLocked(oldestKey, oldestExp)
+	if n < c.maxNonces {
+		return
 	}
+	delete(c.consumed, oldest)
+	if oldestExp.After(c.evicted[caller]) {
+		c.evicted[caller] = oldestExp
+	}
+	if oldestExp.After(c.latest) {
+		c.latest = oldestExp
+	}
+}
+
+// key is the signing key. A dropped nonce expiring more than a lifetime from
+// now means the clock was set back, and would have every new state refused
+// until it caught up. A new key voids all states instead, used or not.
+func (c *Confirmer) key() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.latest.After(c.now().Add(c.ttl)) {
+		c.secretKey = mustRandomBytes(confirmKeyBytes)
+		clear(c.consumed)
+		clear(c.evicted)
+		c.passed, c.latest = time.Time{}, time.Time{}
+	}
+	return c.secretKey
 }
 
 func (c *Confirmer) computeMAC(s Subject, argsHash, expStr, nonce string) []byte {
 	// Encoded as a list, so no field can run into the next. Strings always encode.
 	payload, _ := json.Marshal([]string{confirmTokenVersion, s.Caller, string(s.Tier), s.Tool, s.Hash, argsHash, expStr, nonce})
-	mac := hmac.New(sha256.New, c.secretKey)
+	mac := hmac.New(sha256.New, c.key())
 	_, _ = mac.Write(payload)
 	return mac.Sum(nil)
 }
@@ -473,6 +519,9 @@ func canonicalArgsDigest(raw json.RawMessage) ([]byte, string, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, "", errors.New("trailing data after JSON value")
 	}
+	if err := CheckRepeatedKeys(trimmed); err != nil {
+		return nil, "", err
+	}
 
 	canonical, err := json.Marshal(v)
 	if err != nil {
@@ -480,6 +529,47 @@ func canonicalArgsDigest(raw json.RawMessage) ([]byte, string, error) {
 	}
 	sum := sha256.Sum256(canonical)
 	return canonical, hex.EncodeToString(sum[:]), nil
+}
+
+// CheckRepeatedKeys reports a key given twice in one object, at any depth. A
+// person shown such arguments may read another value than the server does. raw
+// must be valid JSON or empty.
+func CheckRepeatedKeys(raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return checkValueKeys(dec)
+}
+
+func checkValueKeys(dec *json.Decoder) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	open, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	seen := map[json.Token]bool{}
+	for dec.More() {
+		if open == '{' {
+			key, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if seen[key] {
+				return fmt.Errorf("repeated key %q", key)
+			}
+			seen[key] = true
+		}
+		if err := checkValueKeys(dec); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 func buildConfirmMessage(tier Tier, toolID string, canonicalArgs []byte) string {
