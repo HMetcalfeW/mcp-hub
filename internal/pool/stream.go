@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"mime"
 	"net/http"
 	"net/url"
@@ -22,8 +23,10 @@ import (
 
 // Timings of the standalone stream. Tests shorten them.
 var (
-	streamRetryBase   = time.Second      // the wait after the first failure
-	streamRetryMax    = time.Minute      // the longest wait
+	streamRetryBase   = time.Second // the wait after the first failure
+	streamRetryMax    = time.Minute // the longest wait of its own, before the spread
+	streamServerMax   = time.Hour   // the longest wait a server can ask for
+	streamEventLimit  = mcp.DefaultMaxEventSize
 	streamStableAfter = 5 * time.Second  // a stream this old did not fail
 	streamOpenWait    = 3 * time.Second  // how long Connect waits for the first answer
 	streamHeaderWait  = 30 * time.Second // how long one attempt may go unanswered
@@ -76,6 +79,35 @@ func isStandaloneStream(req *http.Request) bool {
 func (u *Upstream) EventStreamLost() bool {
 	o := u.httpObserver
 	return o != nil && (o.streamLost.Load() || o.streamOver.Load())
+}
+
+// RefreshMissed reads the lists again when a change to them may have gone
+// unnoticed: the standalone stream is not being received now, or was opened again
+// after a gap. It reports whether it did. After an error they are as out of date
+// as before, and the next use tries again.
+func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
+	o := u.httpObserver
+	if o == nil || o.noStream.Load() {
+		return false, nil
+	}
+	opened := o.streamOpened.Load()
+	if !u.EventStreamLost() && opened == o.listed.Load() {
+		return false, nil
+	}
+	if _, err := u.RefreshTools(ctx); err != nil {
+		return false, err
+	}
+	if _, err := u.RefreshResources(ctx); err != nil {
+		return false, err
+	}
+	if _, err := u.RefreshResourceTemplates(ctx); err != nil {
+		return false, err
+	}
+	if _, err := u.RefreshPrompts(ctx); err != nil {
+		return false, err
+	}
+	o.listed.Store(opened)
+	return true, nil
 }
 
 // warnStreamLost logs the loss once a session.
@@ -152,19 +184,25 @@ func (b *filledBody) Close() error {
 	return b.PipeReader.Close()
 }
 
-type timings struct{ base, max, stable, header time.Duration }
+type timings struct{ base, max, server, stable, header, open time.Duration }
 
 func streamTimings() timings {
-	return timings{streamRetryBase, streamRetryMax, streamStableAfter, streamHeaderWait}
+	return timings{streamRetryBase, streamRetryMax, streamServerMax, streamStableAfter, streamHeaderWait, streamOpenWait}
 }
 
-// wait grows with each failure in a row, and is no shorter than the server asked.
+// wait grows with each failure in a row and, as in go-sdk, is spread over up to
+// twice that, so that clients cut off together do not return together. It is no
+// shorter than the server asked.
 func (t timings) wait(failures int, asked time.Duration) time.Duration {
 	d := t.base
 	for i := 1; i < failures && d < t.max; i++ {
 		d *= 2
 	}
-	return min(max(d, asked), t.max)
+	d = min(d, t.max)
+	if d > 0 {
+		d += rand.N(d) //nolint:gosec // spreading reconnects needs no secure source
+	}
+	return max(d, min(asked, t.server))
 }
 
 // fill copies the server's streams into out until the connection closes, the
@@ -194,6 +232,7 @@ func (g *standaloneStreamGuard) fill(
 			}
 		}
 		attemptCtx, cancel := context.WithCancel(ctx)
+		asking := time.Now()
 		resp, status, reason := g.open(attemptCtx, cancel, client, req, lastID, t.header)
 		if ctx.Err() != nil {
 			cancel()
@@ -201,6 +240,11 @@ func (g *standaloneStreamGuard) fill(
 		}
 		if resp != nil {
 			opened = true
+			// What the server sent before this stream was there is not on it. This
+			// is counted before the stream stops reading as lost.
+			if attempt > 0 || time.Since(asking) >= t.open {
+				g.observer.streamOpened.Add(1)
+			}
 			// After failures the stream has to prove itself before it counts.
 			proven := time.AfterFunc(t.stable, func() { g.observer.streamLost.Store(false) })
 			if failures == 0 {
@@ -210,11 +254,22 @@ func (g *standaloneStreamGuard) fill(
 				first <- status
 			}
 			start := time.Now()
-			progress := g.copyEvents(out, resp.Body, &lastID, &asked)
+			progress, tooLarge := g.copyEvents(out, resp.Body, &lastID, &asked)
 			proven.Stop()
 			_ = resp.Body.Close()
 			cancel()
 			g.observer.streamLost.Store(true)
+			if tooLarge {
+				// The server would send it again, and be asked for it for ever.
+				g.observer.streamOver.Store(true)
+				g.logger.Warn("closed the event stream: an event is over the size limit",
+					"func", "pool.standaloneStreamGuard.fill",
+					"server", g.observer.server,
+					"limit", g.maxEvent,
+				)
+				<-ctx.Done()
+				return
+			}
 			if progress || time.Since(start) >= t.stable {
 				failures = 0
 				continue
@@ -229,11 +284,15 @@ func (g *standaloneStreamGuard) fill(
 			return
 		}
 		g.observer.streamLost.Store(true)
-		// A server that answers 405 at first says it has no stream, which is no fault.
-		none := status == http.StatusMethodNotAllowed && attempt == 0
-		level := slog.LevelWarn
+		// Like go-sdk, ask a server that never served a stream once, when its
+		// answer says it has none.
+		none := !opened && saysNoStream(status)
 		if none {
-			level = slog.LevelDebug
+			g.observer.noStream.Store(true)
+		}
+		level := slog.LevelWarn
+		if status == http.StatusMethodNotAllowed && none {
+			level = slog.LevelDebug // the protocol's own way to say so
 		}
 		g.observer.warnStreamLost(g.logger, reason, level)
 		if attempt == 0 {
@@ -246,6 +305,16 @@ func (g *standaloneStreamGuard) fill(
 		}
 		failures++
 	}
+}
+
+// saysNoStream reports an answer that asking again would not change. A success
+// that is no event stream is one of them.
+func saysNoStream(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	}
+	return status >= 200 && status < 300
 }
 
 // open makes one attempt. It returns the response when it is an event stream, and
@@ -299,26 +368,31 @@ func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 }
 
 // copyEvents copies whole events from in to out, so that a stream cut inside one
-// does not run into the next. It reports whether an event had a new ID.
-func (g *standaloneStreamGuard) copyEvents(out io.Writer, in io.Reader, lastID *string, asked *time.Duration) bool {
+// does not run into the next. It reports whether an event had a new ID, and
+// whether one was over the size limit.
+func (g *standaloneStreamGuard) copyEvents(
+	out io.Writer,
+	in io.Reader,
+	lastID *string,
+	asked *time.Duration,
+) (progress, tooLarge bool) {
 	var (
-		event    bytes.Buffer
-		line     int // where the current line starts in event
-		id       string
-		progress bool
+		event bytes.Buffer
+		line  int // where the current line starts in event
+		id    string
 	)
 	reader := bufio.NewReader(in)
 	for {
 		part, err := reader.ReadSlice('\n')
 		event.Write(part)
 		if event.Len() > g.maxEvent {
-			return progress
+			return progress, true
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if err != nil {
-			return progress
+			return progress, false
 		}
 		text := strings.TrimRight(string(event.Bytes()[line:]), "\r\n")
 		line = event.Len()
@@ -336,7 +410,7 @@ func (g *standaloneStreamGuard) copyEvents(out io.Writer, in io.Reader, lastID *
 			continue
 		}
 		if _, err := out.Write(event.Bytes()); err != nil {
-			return progress
+			return progress, false
 		}
 		if id != "" && id != *lastID {
 			*lastID, progress = id, true

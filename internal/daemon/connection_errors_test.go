@@ -23,10 +23,17 @@ import (
 // pickyServer has two tools. It answers a call of "refused" with status, and
 // every request with 401 while rejectToken is set.
 type pickyServer struct {
-	url         string
-	mcp         *mcp.Server
+	url string
+	mcp *mcp.Server
+	// stop ends the streams that are open.
+	stop        func()
 	status      atomic.Int32
 	rejectToken atomic.Bool
+	// offline refuses every request and ends the streams that are open; failList
+	// refuses tools/list.
+	offline  atomic.Bool
+	failList atomic.Bool
+	gets     atomic.Int32
 }
 
 func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
@@ -56,6 +63,25 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 	p := &pickyServer{mcp: server}
 	p.status.Store(http.StatusForbidden)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p.offline.Load() {
+			if r.Method == http.MethodGet {
+				p.gets.Add(1)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.Method == http.MethodGet {
+			p.gets.Add(1)
+			r.Header.Del("Last-Event-ID") // no events are kept
+		}
+		if p.failList.Load() && r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte(`"method":"tools/list"`)) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
 		if p.rejectToken.Load() {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -75,6 +101,7 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 		ts.Close()
 	})
 	p.url = ts.URL
+	p.stop = ts.CloseClientConnections
 	return p
 }
 
@@ -317,4 +344,67 @@ func TestRefusedResourceReadInTheBridge(t *testing.T) {
 	require.ErrorContains(t, err, "403 Forbidden")
 	assert.NotContains(t, err.Error(), "authentication required")
 	assert.False(t, mustCallTool(ctx, t, session, "picky__ping").IsError)
+}
+
+// What a server changed while its event stream was away was never announced, so
+// it is listed again before the next use.
+func TestListsAreReadAgainAfterAGapInTheStream(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode      string
+		listFirst bool
+	}{
+		"call first":             {mode: ModeMeta},
+		"listing first":          {mode: ModeMeta, listFirst: true},
+		"call first passthrough": {mode: ModePassthrough},
+	} {
+		mode := tc.mode
+		t.Run(name, func(t *testing.T) {
+			srv := startPickyServer(t, false)
+			client := startPickyDaemon(t, srv)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: client.socketPath, Mode: mode})
+			call := func() error {
+				_, err := client.CallTool(ctx, ToolCallRequest{ID: "picky__ping"})
+				return err
+			}
+			resources := func() int {
+				list, err := session.ListResources(ctx, nil)
+				require.NoError(t, err)
+				return len(list.Resources)
+			}
+			require.NoError(t, call())
+			require.Equal(t, 1, resources())
+			require.Eventually(t, func() bool { return srv.gets.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+
+			srv.offline.Store(true)
+			before := srv.gets.Load()
+			srv.stop()
+			// Until the stream has been found gone and refused.
+			require.Eventually(t, func() bool { return srv.gets.Load() > before }, 10*time.Second, 10*time.Millisecond)
+			destructive := true
+			addPong(srv.mcp, "ping", &mcp.ToolAnnotations{DestructiveHint: &destructive})
+			srv.mcp.AddResource(&mcp.Resource{URI: "test://new", Name: "new"},
+				func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+					return &mcp.ReadResourceResult{}, nil
+				})
+			srv.offline.Store(false)
+
+			if tc.listFirst {
+				assert.Equal(t, 2, resources())
+			}
+			// A call does not run on the old list, also when the new one fails.
+			srv.failList.Store(!tc.listFirst)
+			if mode == ModePassthrough {
+				// The session's own connection, before anything else lists again.
+				assert.True(t, mustCallTool(ctx, t, session, "picky__ping").IsError)
+			}
+			require.Error(t, call())
+			srv.failList.Store(false)
+			err := call()
+			require.Error(t, err, "the default policy denies a destructive tool")
+			assert.Contains(t, err.Error(), "denied")
+			assert.Equal(t, 2, resources())
+		})
+	}
 }

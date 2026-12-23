@@ -503,6 +503,9 @@ func (d *Daemon) acquireUpstream(
 
 	// An upstream that was already connected says nothing about a rejected token.
 	d.clearNonAuthError(poolKey)
+	if err := d.relistMissed(ctx, view, srvName, srvCfg, u); err != nil {
+		return nil, err
+	}
 	ownerSessionID := ""
 	if u.Scope() == pool.ScopeSession {
 		ownerSessionID = sessionID
@@ -514,6 +517,29 @@ func (d *Daemon) acquireUpstream(
 	}
 	d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u)
 	return u, nil
+}
+
+// relistMissed reads u's lists again where a change may have gone unnoticed, so
+// that nothing is decided on the old ones.
+func (d *Daemon) relistMissed(
+	ctx context.Context,
+	view effectiveView,
+	srvName string,
+	srvCfg config.ServerConfig,
+	u *pool.Upstream,
+) error {
+	listed, err := u.RefreshMissed(ctx)
+	if err != nil {
+		err = sanitizeRepoKeyError(err, poolServerKey(view, srvName), srvName)
+		if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
+			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
+		}
+		return fmt.Errorf("list again after a gap in the event stream: %w", err)
+	}
+	if listed {
+		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+	}
+	return nil
 }
 
 type activeRepoSpec struct {

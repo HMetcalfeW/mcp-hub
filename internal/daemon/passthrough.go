@@ -314,6 +314,12 @@ func (d *Daemon) resolvePassthroughUpstream(
 	handle.mu.Unlock()
 
 	if cur != nil && cur.Healthy() && specMatches {
+		if err := d.relistMissed(callCtx, view, handle.serverName, srvCfg, cur); err != nil {
+			if callCtx.Err() != nil {
+				return view, srvCfg, nil, "", callCtx.Err()
+			}
+			return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), nil
+		}
 		return view, srvCfg, cur, "", nil
 	}
 
