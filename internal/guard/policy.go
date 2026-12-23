@@ -369,7 +369,9 @@ func (c *Confirmer) verifyRound2(req *mcp.CallToolRequest, s Subject, argsHash s
 func (c *Confirmer) mintToken(s Subject, argsHash string) string {
 	expStr := strconv.FormatInt(c.now().Add(c.ttl).Unix(), 10)
 	nonce := hex.EncodeToString(mustRandomBytes(confirmNonceBytes))
-	sig := hex.EncodeToString(c.computeMAC(s, argsHash, expStr, nonce))
+	c.mu.Lock()
+	sig := hex.EncodeToString(computeMAC(c.keyLocked(), s, argsHash, expStr, nonce))
+	c.mu.Unlock()
 	return confirmTokenVersion + "." + expStr + "." + nonce + "." + sig
 }
 
@@ -395,7 +397,11 @@ func (c *Confirmer) verifyAndConsumeToken(token string, s Subject, argsHash stri
 	if err != nil || len(sigBytes) != sha256.Size {
 		return errors.New("invalid request state signature")
 	}
-	expectedMAC := c.computeMAC(s, argsHash, expStr, nonce)
+	// One lock from the key to the nonce: a new key in between would empty the
+	// used set after a used state's signature had passed.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	expectedMAC := computeMAC(c.keyLocked(), s, argsHash, expStr, nonce)
 	if !hmac.Equal(sigBytes, expectedMAC) {
 		return errors.New("this approval does not fit this call: it was given to another session, " +
 			"for other arguments, for another definition of the tool, or before a restart; call again to be asked again")
@@ -403,16 +409,15 @@ func (c *Confirmer) verifyAndConsumeToken(token string, s Subject, argsHash stri
 
 	now := c.now()
 	exp := time.Unix(expUnix, 0)
-	if !now.Before(exp) {
+	// A state never expires more than a lifetime from now, unless the clock was
+	// set back since it was made.
+	if !now.Before(exp) || exp.After(now.Add(c.ttl)) {
 		return errors.New("confirmation request expired")
 	}
-	return c.consumeNonce(s.Caller, nonce, now, exp)
+	return c.consumeNonceLocked(s.Caller, nonce, now, exp)
 }
 
-func (c *Confirmer) consumeNonce(caller, nonce string, now, exp time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+func (c *Confirmer) consumeNonceLocked(caller, nonce string, now, exp time.Time) error {
 	c.forgetExpiredLocked(now)
 	if _, exists := c.consumed[nonce]; exists {
 		return errors.New("confirmation request already used")
@@ -478,12 +483,10 @@ func (c *Confirmer) makeRoomLocked(caller string) {
 	}
 }
 
-// key is the signing key. A dropped nonce expiring more than a lifetime from
+// keyLocked is the signing key. A dropped nonce expiring more than a lifetime from
 // now means the clock was set back, and would have every new state refused
 // until it caught up. A new key voids all states instead, used or not.
-func (c *Confirmer) key() []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Confirmer) keyLocked() []byte {
 	if c.latest.After(c.now().Add(c.ttl)) {
 		c.secretKey = mustRandomBytes(confirmKeyBytes)
 		clear(c.consumed)
@@ -493,10 +496,10 @@ func (c *Confirmer) key() []byte {
 	return c.secretKey
 }
 
-func (c *Confirmer) computeMAC(s Subject, argsHash, expStr, nonce string) []byte {
+func computeMAC(key []byte, s Subject, argsHash, expStr, nonce string) []byte {
 	// Encoded as a list, so no field can run into the next. Strings always encode.
 	payload, _ := json.Marshal([]string{confirmTokenVersion, s.Caller, string(s.Tier), s.Tool, s.Hash, argsHash, expStr, nonce})
-	mac := hmac.New(sha256.New, c.key())
+	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write(payload)
 	return mac.Sum(nil)
 }
