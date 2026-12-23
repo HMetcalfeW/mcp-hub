@@ -61,6 +61,8 @@ type staticConfigPayload struct {
 	Auth      string   `json:"auth,omitempty"`
 	AuthEnv   string   `json:"auth_env,omitempty"`
 	Env       []string `json:"env"`
+	// The capabilities a server is indexed with depend on it.
+	EventStream bool `json:"event_stream,omitempty"`
 }
 
 // StaticConfigHash returns a deterministic SHA-256 hex digest of the static
@@ -99,6 +101,8 @@ func StaticConfigHash(srv servercfg.ServerConfig) string {
 		Auth:      authMode,
 		AuthEnv:   authEnv,
 		Env:       envNames,
+
+		EventStream: srv.EventStream,
 	}
 	// staticConfigPayload contains only strings and string slices, so Marshal cannot fail.
 	raw, _ := json.Marshal(payload)

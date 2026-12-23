@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -285,6 +286,8 @@ type httpConnectResult struct {
 	session   *mcp.ClientSession
 	observer  *httpStatusObserver
 	closeIdle func()
+	// streamOff is set for a Streamable HTTP session without the standalone stream.
+	streamOff bool
 }
 
 func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts resolvedOptions) (*Upstream, error) {
@@ -315,6 +318,9 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 		}
 		return nil, fmt.Errorf("%s for upstream %s: %w", stage, spec.Name, err)
 	}
+	if res.streamOff {
+		dropStreamCapabilities(snap.capabilities, res.session, spec.Name, opts.logger)
+	}
 
 	u := &Upstream{
 		spec:              spec,
@@ -339,6 +345,22 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 	}
 	u.healthy.Store(true)
 	return u, nil
+}
+
+// dropStreamCapabilities withdraws resource subscriptions where their updates
+// could only arrive on the standalone stream, so that a subscription is refused
+// and not silently left without updates.
+func dropStreamCapabilities(caps *mcp.ServerCapabilities, session *mcp.ClientSession, server string, logger *slog.Logger) {
+	init := session.InitializeResult()
+	if caps == nil || caps.Resources == nil || !caps.Resources.Subscribe ||
+		init == nil || init.ProtocolVersion >= sep2575ProtocolVersion {
+		return
+	}
+	caps.Resources.Subscribe = false
+	logger.Info("resource subscriptions are off; set event_stream to receive their updates",
+		"func", "pool.dropStreamCapabilities",
+		"server", server,
+	)
 }
 
 func connectHTTPSession(
@@ -447,6 +469,8 @@ func connectStreamableHTTP(
 		OAuthHandler: oauthHandler,
 		MaxRetries:   streamableMaxRetries,
 		MaxEventSize: sdkMaxEventSize(spec),
+
+		DisableStandaloneSSE: !spec.EventStream,
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
@@ -464,6 +488,7 @@ func connectStreamableHTTP(
 		session:   session,
 		observer:  observer,
 		closeIdle: baseCloseIdle,
+		streamOff: !spec.EventStream,
 	}, observer, nil
 }
 

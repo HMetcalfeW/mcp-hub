@@ -79,6 +79,12 @@ type UpstreamSpec struct {
 	// ResponseBytes limits one HTTP response, or one event of an event stream
 	// (http only). <= 0 is no limit beyond go-sdk's own.
 	ResponseBytes int64
+	// EventStream opens the standalone event stream of a Streamable HTTP server
+	// on protocol versions before 2026-07-28 (http only). It carries what the
+	// server sends outside a call: list changes, resource updates, log messages
+	// and requests. A server that cannot hold it open loses its whole session,
+	// so it is off unless asked for.
+	EventStream bool
 }
 
 // Normalized returns a copy of s with default transport, scope, auth (for HTTP),
@@ -232,6 +238,7 @@ func (s UpstreamSpec) Equal(other UpstreamSpec) bool {
 		a.Scope == b.Scope &&
 		a.MaxInflight == b.MaxInflight &&
 		a.ResponseBytes == b.ResponseBytes &&
+		a.EventStream == b.EventStream &&
 		sameRoundTripper(a.RoundTripper, b.RoundTripper) &&
 		slices.Equal(a.Args, b.Args) &&
 		slices.Equal(a.Env, b.Env)

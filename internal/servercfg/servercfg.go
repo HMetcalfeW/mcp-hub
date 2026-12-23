@@ -136,6 +136,9 @@ type ServerConfig struct {
 	Env               []string           `toml:"env,omitempty"`
 	MaxInflight       int                `toml:"max_inflight,omitempty"`
 	ReadOnlyOverrides []ReadOnlyOverride `toml:"read_only_overrides,omitempty"`
+	// EventStream keeps open the stream on which an HTTP server sends messages
+	// of its own, on protocol versions before 2026-07-28.
+	EventStream bool `toml:"event_stream,omitempty"`
 }
 
 // DefaultPolicy returns a PolicyConfig populated with default policy actions,

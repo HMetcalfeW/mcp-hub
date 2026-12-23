@@ -925,6 +925,9 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 			Transport: config.TransportHTTP,
 			URL:       ts.URL,
 			Scope:     config.ScopeShared,
+
+			// Without it, subscriptions are not offered.
+			EventStream: true,
 		}
 		opts := fastPoolOpts()
 		opts.HTTPClient = ts.Client()

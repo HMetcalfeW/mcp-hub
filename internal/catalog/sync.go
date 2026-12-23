@@ -323,6 +323,7 @@ func serverToUpstreamSpec(name string, srv servercfg.ServerConfig) pool.Upstream
 		Scope:       srv.Scope,
 		Env:         slices.Clone(srv.Env),
 		MaxInflight: srv.MaxInflight,
+		EventStream: srv.EventStream,
 	}
 }
 

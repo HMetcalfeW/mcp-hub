@@ -615,5 +615,6 @@ func serverConfigToSpec(poolName string, srv config.ServerConfig) pool.UpstreamS
 		Scope:       srv.Scope,
 		Env:         srv.Env,
 		MaxInflight: srv.MaxInflight,
+		EventStream: srv.EventStream,
 	}
 }
