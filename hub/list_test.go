@@ -112,6 +112,7 @@ func TestListSaysWhyAServerHasNoTools(t *testing.T) {
 	held := listOne(t, h, "fake")
 	require.Len(t, held.Tools, 1)
 	down.off.Store(true)
+	nextTick()
 	after := listOne(t, h, "fake")
 	assert.Equal(t, hub.StateUnavailable, after.Status.State)
 	assert.Equal(t, []string{"fake__get"}, toolIDs(after.Tools))
