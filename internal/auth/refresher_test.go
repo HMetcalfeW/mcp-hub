@@ -464,12 +464,12 @@ func TestRefresherWhatEndsACredential(t *testing.T) {
 
 func TestRefresherKeepsAnEndedTokenToItself(t *testing.T) {
 	t.Parallel()
-	rejected := func() (*http.Response, error) { return tokenAnswer(400, `{"error":"invalid_grant"}`), nil }
+	rejected := func() *http.Response { return tokenAnswer(400, `{"error":"invalid_grant"}`) }
 
 	t.Run("when the delete fails", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			store, issuer := newMemoryStore(expiredCredential()), &memoryIssuer{answer: rejected}
+			store, issuer := newMemoryStore(expiredCredential()), &memoryIssuer{answer: func() (*http.Response, error) { return rejected(), nil }}
 			store.deleteErr = errors.New("read-only")
 			r := testRefresher(store, issuer, io.Discard)
 			for range 2 {
@@ -488,7 +488,7 @@ func TestRefresherKeepsAnEndedTokenToItself(t *testing.T) {
 				newer := expiredCredential()
 				newer.RefreshToken = "refresh-newer"
 				store.set(func() { store.creds[testKey] = newer })
-				return rejected()
+				return rejected(), nil
 			}}
 			_, err := testRefresher(store, issuer, io.Discard).Token(context.Background())
 			require.ErrorIs(t, err, ErrAuthRequired)

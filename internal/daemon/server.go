@@ -442,7 +442,6 @@ func (d *Daemon) closeAllOAuthHandlers() {
 	for _, h := range evicted {
 		h.CloseIdleConnections()
 	}
-	d.flushTokens()
 }
 
 // flushTokens is for the end of the process: it gives a token refresh in flight,
@@ -505,6 +504,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.abortStartup()
 		return err
 	}
+	// Runs after the lock is released, so a daemon that starts meanwhile need not wait for it.
+	defer d.flushTokens()
 	defer d.releaseLock(lock)
 
 	sockPath := config.SocketPath(d.runtimeDir)
