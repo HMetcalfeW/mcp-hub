@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
 	"slices"
@@ -22,6 +23,11 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
+// overread is how many times Limits.Tools are read from a server at most, so
+// that hidden tools do not use up the limit and can be shown again without a
+// new read.
+const overread = 10
+
 // link is the connection to one server and the last tool list read on it. It
 // outlives a SetServers that leaves the connection settings alone.
 type link struct {
@@ -37,8 +43,8 @@ type link struct {
 	filter  servercfg.ToolFilter // of the Server now set
 	loading *load
 	up      *pool.Upstream
-	tools   []*mcp.Tool // those within the limits
-	leftOut int
+	tools   []*mcp.Tool     // those read, each name once
+	tooBig  map[string]bool // of tools, those over the definition size limit
 	listed  time.Time
 	read    uint64 // counts the lists taken
 	failure error  // of the last load
@@ -78,7 +84,7 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 			ListToolsTimeout: limits.List,
 			Fresh:            limits.Fresh,
 			RetryMax:         limits.RetryMax,
-			MaxTools:         limits.Tools,
+			MaxTools:         min(limits.Tools, math.MaxInt/overread) * overread,
 			DrainOnClose:     true,
 			NeutralHints:     true,
 			ToolsOnly:        true,
@@ -117,17 +123,33 @@ func (l *link) setFilter(f servercfg.ToolFilter) bool {
 	return l.regenerate()
 }
 
+// visible returns the tools a program sees. Those not hidden are taken up to
+// Limits.Tools, and leftOut counts those of them whose definition is too large.
+// The caller holds mu.
+func (l *link) visible() (tools []*mcp.Tool, hidden, leftOut int) {
+	for _, t := range l.tools {
+		switch {
+		case l.filter.Hidden(t.Name) != "":
+			hidden++
+		case len(tools)+leftOut >= l.limits.Tools:
+		case l.tooBig[t.Name]:
+			leftOut++
+		default:
+			tools = append(tools, t)
+		}
+	}
+	return tools, hidden, leftOut
+}
+
 // regenerate takes a new generation when the definitions of the tools not
 // hidden are others than before, and reports that. The caller holds mu.
 func (l *link) regenerate() bool {
 	if l.read == 0 {
 		return false
 	}
-	hashes := make([]string, 0, len(l.tools))
-	for _, t := range l.tools {
-		if l.filter.Hidden(t.Name) != "" {
-			continue
-		}
+	tools, _, _ := l.visible()
+	hashes := make([]string, 0, len(tools))
+	for _, t := range tools {
 		if hash, err := catalog.DefinitionHash(t); err == nil {
 			hashes = append(hashes, hash)
 		}
@@ -262,7 +284,7 @@ func (l *link) keep(up *pool.Upstream, tools []*mcp.Tool) bool {
 	if up == l.up && listed.Equal(l.listed) {
 		return false
 	}
-	l.up, l.listed, l.leftOut = up, listed, 0
+	l.up, l.listed, l.tooBig = up, listed, map[string]bool{}
 	l.read++
 	l.tools = make([]*mcp.Tool, 0, len(tools))
 	seen := map[string]bool{}
@@ -271,8 +293,7 @@ func (l *link) keep(up *pool.Upstream, tools []*mcp.Tool) bool {
 			continue
 		}
 		if raw, err := json.Marshal(t); err != nil || len(raw) > l.limits.DefinitionBytes {
-			l.leftOut++
-			continue
+			l.tooBig[t.Name] = true
 		}
 		seen[t.Name] = true
 		l.tools = append(l.tools, t)
@@ -284,12 +305,8 @@ func (l *link) status() ServerStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	s := ServerStatus{Name: l.name, State: StateIdle, Listed: l.listed}
-	for _, t := range l.tools {
-		if l.filter.Hidden(t.Name) != "" {
-			s.Hidden++
-		}
-	}
-	s.Tools = len(l.tools) - s.Hidden
+	tools, hidden, leftOut := l.visible()
+	s.Tools, s.Hidden = len(tools), hidden
 	switch {
 	case l.failure != nil:
 		s.State, s.Reason = describe(l.failure)
@@ -297,8 +314,8 @@ func (l *link) status() ServerStatus {
 	case l.up != nil && l.up.Healthy():
 		s.State = StateReady
 	}
-	if l.leftOut > 0 && s.Reason == "" {
-		s.Reason = fmt.Sprintf("%d tools left out: definition over the size limit", l.leftOut)
+	if leftOut > 0 && s.Reason == "" {
+		s.Reason = fmt.Sprintf("%d tools left out: definition over the size limit", leftOut)
 	}
 	return s
 }

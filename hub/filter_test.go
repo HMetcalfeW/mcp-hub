@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,5 +89,52 @@ func TestToolFiltersAreChecked(t *testing.T) {
 	} {
 		s.Name, s.URL = "fake", "https://example.com/mcp"
 		require.ErrorIs(t, h.SetServers([]hub.Server{s}), hub.ErrInvalidServer)
+	}
+}
+
+func TestHiddenToolsDoNotUseUpTheToolLimit(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{
+		calls.tool("a1"), calls.tool("a2"), calls.tool("b1"), calls.tool("b2"), calls.tool("b3"),
+	}})
+	server := hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport(), HideTools: []string{"a*"}}
+	h := newHub(t, hub.Options{Limits: hub.Limits{Tools: 2}}, server)
+
+	got := listOne(t, h, "fake")
+	assert.Equal(t, []string{"fake__b1", "fake__b2"}, toolIDs(got.Tools))
+	assert.Equal(t, 2, got.Status.Tools)
+	assert.Equal(t, 2, got.Status.Hidden)
+
+	// Shown again without a new read, and the limit holds.
+	requests := len(fake.Requests())
+	server.HideTools = nil
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	got = listOne(t, h, "fake")
+	assert.Equal(t, []string{"fake__a1", "fake__a2"}, toolIDs(got.Tools))
+	assert.Zero(t, got.Status.Hidden)
+	_, err := h.Search(context.Background(), hub.SearchRequest{})
+	require.NoError(t, err)
+	assert.Len(t, fake.Requests(), requests)
+}
+
+func TestACallOfAHiddenToolAsksTheServerNothing(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get"), calls.tool("delete")}})
+	h := newHub(t, hub.Options{Limits: hub.Limits{Fresh: time.Nanosecond}},
+		hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport(), HideTools: []string{"delete", "gone"}})
+	ctx := context.Background()
+	for _, listed := range []bool{false, true} {
+		if listed {
+			listOne(t, h, "fake")
+		}
+		before := len(fake.Requests())
+		// One the server has and one it does not.
+		for _, id := range []string{"fake__delete", "fake__gone"} {
+			_, err := h.Call(ctx, hub.CallRequest{ID: id})
+			require.ErrorIs(t, err, hub.ErrHiddenTool)
+			_, err = h.Tool(ctx, id)
+			require.ErrorIs(t, err, hub.ErrHiddenTool)
+		}
+		assert.Len(t, fake.Requests(), before)
 	}
 }

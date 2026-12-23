@@ -86,11 +86,9 @@ func (s *server) listLocked() (map[string]*entry, bool) {
 	l := s.link
 	if s.read != l.read || s.gen != l.gen {
 		s.read, s.gen = l.read, l.gen
-		s.entries = make(map[string]*entry, len(l.tools))
-		for _, def := range l.tools {
-			if l.filter.Hidden(def.Name) != "" {
-				continue
-			}
+		tools, _, _ := l.visible()
+		s.entries = make(map[string]*entry, len(tools))
+		for _, def := range tools {
 			if e := s.classify(def); e != nil {
 				s.entries[def.Name] = e
 			}
