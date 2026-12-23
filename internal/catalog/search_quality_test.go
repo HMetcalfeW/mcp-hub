@@ -9,6 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
@@ -79,7 +80,8 @@ func measureSearch(cat *Catalog, cfg *servercfg.Config) qualityReport {
 }
 
 // TestSearchQuality holds the measured quality of search on the corpus, so that
-// a change in ranking is noticed. Run with -v to see the report.
+// a change in ranking or in the weight of partial words is noticed. Run with -v
+// to see the report.
 func TestSearchQuality(t *testing.T) {
 	cat, cfg := buildQualityCatalog()
 	for _, q := range searchCorpusQueries() {
@@ -97,7 +99,7 @@ func TestSearchQuality(t *testing.T) {
 	t.Logf("found nothing: %q", r.foundNone)
 	t.Logf("found something when nothing is right: %q", r.falseFinds)
 
-	assert.Equal(t, []int{113, 94, 98, 102}, []int{r.answerable, r.first, r.top3, r.top6},
+	assert.Equal(t, []int{113, 97, 101, 106}, []int{r.answerable, r.first, r.top3, r.top6},
 		"answerable, first, in first 3, in first 6")
 	assert.Equal(t, []string{
 		"list pull requests", "merge pull request", "create issue", "send message", "run query",
@@ -109,16 +111,15 @@ func TestSearchQuality(t *testing.T) {
 		"reactions", "forge search", "tracker create", "chat send", "calendar create", "database list",
 		"mail search", "monitoring logs", "files delete", "deploy logs", "clouddocs pricing",
 		"who is on call", "meeting room", "vacation away", "share document link", "mute noisy alarm",
-		"get repo", "show repo", "list dash", "get dash", "list incid", "create incid", "list remind",
-		"create remind", "list deploy", "get deploy", "restart deploy", "search doc", "read doc",
-		"get attach", "list dir", "create dir", "list namesp", "get avail", "list conn", "create chan",
-		"get repos", "show events", "get dashboards", "find contacts", "add reactions", "get quotas",
-		"show releases", "list permissions", "delete pods", "delete events", "add labels",
-		"create reminders", "get traces", "list profile",
+		"get repo", "find regio", "show repo", "list dash", "get dash", "list incid", "create incid",
+		"list remind", "create remind", "list deploy", "get deploy", "restart deploy", "search doc",
+		"read doc", "get attach", "list dir", "create dir", "list perm", "list namesp", "get avail",
+		"list conn", "create chan", "get repos", "show events", "get dashboards", "find contacts",
+		"add reactions", "get quotas", "list attachments", "show releases", "list permissions",
+		"delete pods", "delete events", "add labels", "create reminders", "get traces", "list profile",
 	}, r.firstPlaces, "right tool first")
 	assert.Equal(t, []string{
-		"pr", "env", "code review", "open a bug", "dm someone", "undo bad release", "list repos",
-		"find regio", "list perm", "list attachments", "list price",
+		"pr", "env", "code review", "open a bug", "dm someone", "undo bad release", "list price",
 	}, r.missed, "right tool not in the first 6")
 	assert.Equal(t, []string{
 		"pr", "env",
@@ -141,7 +142,7 @@ func TestSearchPartialWords(t *testing.T) {
 	}
 	tool := func(name, desc string) *mcp.Tool { return qualityTool(name, desc, "") }
 
-	t.Run("three letters start a word, two do not", func(t *testing.T) {
+	t.Run("three letters start a longer word, two do not", func(t *testing.T) {
 		repo := tool("search_repositories", "Find them.")
 		assert.Equal(t, []string{"search_repositories"}, search("rep", repo))
 		assert.Empty(t, search("re", repo))
@@ -155,10 +156,13 @@ func TestSearchPartialWords(t *testing.T) {
 		} {
 			assert.Equal(t, []string{"get_" + word}, search(query, tool("get_"+word, "")), query)
 		}
-		assert.Empty(t, search("is", tool("get_i", "")), "a singular needs three letters")
+		for query, word := range map[string]string{"pr": "prs", "prs": "pr", "id": "ids", "vms": "vm"} {
+			assert.Equal(t, []string{"get_" + word}, search(query, tool("get_"+word, "")), query)
+		}
+		assert.Empty(t, search("is", tool("get_i", "")), "a singular needs two letters")
 	})
 
-	t.Run("a whole word anywhere ranks above a part of a word in the name", func(t *testing.T) {
+	t.Run("for one word, a whole word anywhere ranks above a part of a word in the name", func(t *testing.T) {
 		assert.Equal(t, []string{"zzz", "repository_repositories"},
 			search("repo", tool("repository_repositories", "Repositories."), tool("zzz", "Clone a repo.")))
 	})
@@ -167,6 +171,29 @@ func TestSearchPartialWords(t *testing.T) {
 		assert.Equal(t, []string{"get_zebra", "get_replica", "get_reply", "get_report"},
 			search("rep zeb", tool("get_report", ""), tool("get_reply", ""), tool("get_replica", ""),
 				tool("get_zebra", "")))
+	})
+
+	t.Run("a common verb does not bury the tool named in part", func(t *testing.T) {
+		got := search("list repos", tool("list_things", "List."), tool("list_others", "List."),
+			tool("list_more", "List."), tool("search_repositories", ""))
+		require.Len(t, got, 4)
+		assert.Equal(t, "search_repositories", got[0])
+	})
+
+	t.Run("a word counts once, by its best reading", func(t *testing.T) {
+		// Were the parts added to the whole word, the second tool would lead.
+		assert.Equal(t, []string{"get_page", "get_page_tree"},
+			search("page", tool("get_page", ""), qualityTool("get_page_tree", "", "pages")))
+	})
+
+	t.Run("only the first words of a long query are used", func(t *testing.T) {
+		words := make([]string, maxQueryTerms)
+		for i := range words {
+			words[i] = "w" + strconv.Itoa(i)
+		}
+		last := tool("zebra", "")
+		assert.Empty(t, search(strings.Join(words, " ")+" zebra", last))
+		assert.Equal(t, []string{"zebra"}, search(strings.Join(words[1:], " ")+" zebra", last))
 	})
 
 	t.Run("an exact name keeps its place when none of its words is a query word", func(t *testing.T) {
@@ -200,12 +227,16 @@ func TestSearchHint(t *testing.T) {
 
 	assert.Contains(t, hint(SearchRequest{Query: "zzzz"}), "No tool matched")
 	assert.Contains(t, hint(SearchRequest{Server: "absent"}), "No tools here")
-	assert.Contains(t, hint(SearchRequest{Query: "list"}), "raise limit (max 50)")
-	assert.Contains(t, hint(SearchRequest{}), "More tools matched")
-	assert.NotContains(t, hint(SearchRequest{Limit: 50}), "raise limit")
+	assert.Equal(t, "More tools matched; set server or raise limit (max 50).", hint(SearchRequest{Query: "list"}))
+	assert.Equal(t, "More tools matched; set server or raise limit (max 50).",
+		hint(SearchRequest{Query: "list", Server: "*"}))
+	assert.Equal(t, "More tools matched; raise limit (max 50).", hint(SearchRequest{Server: "chat"}))
+	assert.Equal(t, "More tools matched; set server.", hint(SearchRequest{Limit: 50}))
 	assert.Empty(t, hint(SearchRequest{Query: "merge"}), "everything that matched is shown")
 	assert.Empty(t, hint(SearchRequest{Server: "*"}))
 	assert.Empty(t, hint(SearchRequest{IDs: []string{"chat__send_message"}}))
+	assert.Equal(t, "More tools matched; use more specific words.",
+		searchHint("list", true, maxSearchLimit, maxSearchLimit+1, maxSearchLimit))
 }
 
 // BenchmarkSearch measures one discovery over 1,000 tools.

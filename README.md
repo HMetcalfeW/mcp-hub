@@ -262,7 +262,7 @@ Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable 
 
 | Meta-Tool | Purpose |
 |---|---|
-| `discover_tools` | Identifier-aware BM25 search across tool names, servers, tags, parameter names, and descriptions; parts of words and simple plurals rank below whole words (`query`, `server`, `server="*"`, `ids[]` full schema expansion, `limit`). Lazily cold-syncs `[unindexed]` servers on demand without emitting `tools/list_changed`. |
+| `discover_tools` | Identifier-aware BM25 search across tool names, servers, tags, parameter names, and descriptions; the beginnings of words and simple plurals match too (`query`, `server`, `server="*"`, `ids[]` full schema expansion, `limit`). Lazily cold-syncs `[unindexed]` servers on demand without emitting `tools/list_changed`. |
 | `call_read` | Executes `read`-tier upstream tools by `id`, **or** inspects cached oversized outputs by `result_id` using `select` (`gojq` expression) and/or byte `offset` + `max_bytes` without re-calling upstream. |
 | `call_write` | Executes `write`-tier (non-destructive state-mutating) upstream tools by `id`. |
 | `call_destructive` | Executes `destructive`-tier upstream tools by `id`, subject to `[policy]` and interactive confirmation. |
