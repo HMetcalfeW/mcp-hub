@@ -287,7 +287,7 @@ func TestKillProcessGroup(t *testing.T) {
 
 	t.Run("stops the server", func(t *testing.T) {
 		pid, done := startHelperServer(t, "sleep")
-		require.NoError(t, closeSessionAndGroup(nil, pid, 500*time.Millisecond, logger, nil))
+		require.NoError(t, closeSessionAndGroup(nil, pid, 500*time.Millisecond, logger, nil, nil))
 		waitExit(t, done)
 		assert.True(t, testutil.ProcessGone(pid))
 	})
@@ -314,7 +314,7 @@ func TestKillProcessGroup(t *testing.T) {
 
 	t.Run("custom killGroup hook invoked once when session is nil", func(t *testing.T) {
 		var calls atomic.Int32
-		err := closeSessionAndGroup(nil, 12345, 50*time.Millisecond, logger, func() {
+		err := closeSessionAndGroup(nil, 12345, 50*time.Millisecond, logger, nil, func() {
 			calls.Add(1)
 		})
 		require.NoError(t, err)

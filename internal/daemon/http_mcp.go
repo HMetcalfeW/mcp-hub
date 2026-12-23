@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -36,7 +37,29 @@ type httpSessionSlotKey struct{}
 type httpSessionSlot struct {
 	sessionID string
 	mcpServer *mcp.Server
+	// answered is set once part of the response was written while the client
+	// was still connected.
+	answered atomic.Bool
 }
+
+// answerWriter records in a session slot that the client was sent a response.
+type answerWriter struct {
+	http.ResponseWriter
+	ctx  context.Context
+	slot *httpSessionSlot
+}
+
+func (w answerWriter) Write(p []byte) (int, error) {
+	connected := w.ctx.Err() == nil
+	n, err := w.ResponseWriter.Write(p)
+	if connected && err == nil {
+		w.slot.answered.Store(true)
+	}
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the writer's Flush.
+func (w answerWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // HTTPListenAddr returns the bound loopback TCP address (host:port) when the
 // Streamable HTTP /mcp listener is active, or "" when disabled.
@@ -235,7 +258,7 @@ func (d *Daemon) handleLoopbackMCP(w http.ResponseWriter, r *http.Request) {
 	// leak session-scoped upstreams or leave an untracked ServerSession behind.
 	defer d.finalizeHTTPSession(r.Context(), slot)
 	req := r.WithContext(context.WithValue(r.Context(), httpSessionSlotKey{}, slot))
-	handler.ServeHTTP(w, req)
+	handler.ServeHTTP(answerWriter{ResponseWriter: w, ctx: r.Context(), slot: slot}, req)
 }
 
 func validateLoopbackSecurity(w http.ResponseWriter, r *http.Request, expectedToken []byte) bool {
@@ -410,9 +433,12 @@ func (d *Daemon) finalizeHTTPSession(reqCtx context.Context, slot *httpSessionSl
 		return
 	}
 
-	// If the client disconnected during POST /mcp initialize before receiving
-	// Mcp-Session-Id, close the session immediately instead of registering an orphan.
-	if (reqCtx != nil && reqCtx.Err() != nil) || !d.registerHTTPSession(slot.sessionID, bound) {
+	// A client that disconnected before the initialize response was written
+	// never learned Mcp-Session-Id: close the session instead of registering an
+	// orphan. A disconnect after the write is normal, since the client already
+	// has the ID and may drop the connection before this handler returns.
+	abandoned := reqCtx != nil && reqCtx.Err() != nil && !slot.answered.Load()
+	if abandoned || !d.registerHTTPSession(slot.sessionID, bound) {
 		_ = bound.Close()
 		d.releaseSessionUpstreams(slot.sessionID)
 		return
