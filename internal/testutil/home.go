@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -44,7 +45,7 @@ func RunWithThrowawayHome(run func() int) int {
 func useHome(home string) error {
 	// The go command finds its caches and settings under the home folder, and
 	// some tests run it.
-	out, err := exec.Command("go", "env", "GOENV", "GOCACHE", "GOPATH", "GOMODCACHE").Output()
+	out, err := exec.CommandContext(context.Background(), "go", "env", "GOENV", "GOCACHE", "GOPATH", "GOMODCACHE").Output()
 	if err != nil {
 		return fmt.Errorf("go env: %w", err)
 	}
