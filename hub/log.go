@@ -110,7 +110,7 @@ func plainReason(reason string) string {
 
 func (l *logHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	with := *l
-	with.attrs = append(l.attrs[:len(l.attrs):len(l.attrs)], attrs...)
+	with.attrs = append(with.attrs[:len(with.attrs):len(with.attrs)], attrs...)
 	return &with
 }
 
