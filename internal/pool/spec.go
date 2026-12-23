@@ -4,6 +4,8 @@ package pool
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -52,6 +54,8 @@ var (
 	ErrUpstreamClosed = errors.New("upstream closed")
 	// ErrSessionReset is returned when a stateful upstream HTTP session expires (HTTP 404).
 	ErrSessionReset = errors.New("upstream HTTP session expired")
+	// ErrResponseTooLarge is returned when a server's answer passes UpstreamSpec.ResponseBytes.
+	ErrResponseTooLarge = errors.New("upstream response over the size limit")
 )
 
 // UpstreamSpec describes how to connect to and manage a stdio or HTTP/SSE MCP upstream.
@@ -67,6 +71,14 @@ type UpstreamSpec struct {
 	Scope       string   // "session" (default stdio) or "shared" (default http)
 	Env         []string // allowed env var names (stdio + session only)
 	MaxInflight int      // <= 0 defaults to DefaultMaxInflight (8)
+
+	// RoundTripper carries this server's requests (http only). It is used as it
+	// is and never closed. It must be comparable, so pass a pointer. Nil is a
+	// clone of the pool's transport.
+	RoundTripper http.RoundTripper
+	// ResponseBytes limits one HTTP response, or one event of an event stream
+	// (http only). <= 0 is no limit beyond go-sdk's own.
+	ResponseBytes int64
 }
 
 // Normalized returns a copy of s with default transport, scope, auth (for HTTP),
@@ -164,6 +176,9 @@ func validateHTTPSpec(s UpstreamSpec) error {
 	if scope != ScopeSession && scope != ScopeShared {
 		return fmt.Errorf("%w: unsupported scope %q", ErrInvalidSpec, s.Scope)
 	}
+	if s.RoundTripper != nil && !reflect.ValueOf(s.RoundTripper).Comparable() {
+		return fmt.Errorf("%w: round tripper %T is not comparable; pass a pointer", ErrInvalidSpec, s.RoundTripper)
+	}
 	return validateHTTPAuth(s.Auth, s.AuthEnv)
 }
 
@@ -216,6 +231,16 @@ func (s UpstreamSpec) Equal(other UpstreamSpec) bool {
 		a.AuthEnv == b.AuthEnv &&
 		a.Scope == b.Scope &&
 		a.MaxInflight == b.MaxInflight &&
+		a.ResponseBytes == b.ResponseBytes &&
+		sameRoundTripper(a.RoundTripper, b.RoundTripper) &&
 		slices.Equal(a.Args, b.Args) &&
 		slices.Equal(a.Env, b.Env)
+}
+
+// sameRoundTripper is a == b, without the panic for types that cannot be compared.
+func sameRoundTripper(a, b http.RoundTripper) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return reflect.ValueOf(a).Comparable() && a == b
 }
