@@ -321,20 +321,24 @@ func listToolsAgain(
 // emptyServers holds the servers that were still empty after a second read, so
 // that connecting again soon does not wait again. It is shared by all pools: one
 // program may connect through a short-lived pool first and then through another.
+// An entry lasts emptyRemembered. A server with its own RoundTripper is never
+// held: that value can keep the whole of its owner in memory.
 var emptyServers sync.Map // emptyKey to time.Time
 
 const emptyRemembered = time.Minute
 
 type emptyKey struct {
 	name, url, command string
-	roundTripper       any
 }
 
 type emptyContextKey struct{}
 
 func withEmptyKey(ctx context.Context, spec UpstreamSpec) context.Context {
+	if spec.RoundTripper != nil {
+		return ctx
+	}
 	return context.WithValue(ctx, emptyContextKey{}, emptyKey{
-		name: spec.Name, url: spec.URL, roundTripper: spec.RoundTripper,
+		name: spec.Name, url: spec.URL,
 		command: strings.Join(append([]string{spec.Command}, spec.Args...), "\x00"),
 	})
 }
@@ -345,9 +349,17 @@ func knownEmpty(ctx context.Context) bool {
 }
 
 func rememberEmpty(ctx context.Context) {
-	if key := ctx.Value(emptyContextKey{}); key != nil {
-		emptyServers.Store(key, time.Now())
+	key := ctx.Value(emptyContextKey{})
+	if key == nil {
+		return
 	}
+	emptyServers.Range(func(k, at any) bool {
+		if time.Since(at.(time.Time)) >= emptyRemembered {
+			emptyServers.Delete(k)
+		}
+		return true
+	})
+	emptyServers.Store(key, time.Now())
 }
 
 func offersTools(caps *mcp.ServerCapabilities) bool {
