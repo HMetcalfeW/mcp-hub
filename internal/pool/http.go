@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -27,8 +28,11 @@ type httpStatusObserver struct {
 	authMode string
 	authEnv  string
 
+	neutralHints bool
+
 	connected    atomic.Bool
 	sessionReset atomic.Bool
+	tooLarge     atomic.Bool
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
@@ -107,6 +111,14 @@ func (o *httpStatusObserver) classifyAuthStatus(resp *http.Response) error {
 }
 
 func (o *httpStatusObserver) authHint() string {
+	if o.neutralHints {
+		switch o.authMode {
+		case AuthOAuth:
+			return "sign in to server " + strconv.Quote(o.server)
+		case AuthNone, "":
+			return "server " + strconv.Quote(o.server) + " needs a token"
+		}
+	}
 	switch o.authMode {
 	case AuthBearer:
 		if o.authEnv != "" {
@@ -118,6 +130,16 @@ func (o *httpStatusObserver) authHint() string {
 	default:
 		return fmt.Sprintf("configure auth = \"bearer\" or \"oauth\" for server %q in config.toml", o.server)
 	}
+}
+
+// rehint replaces the hint of an authentication error made elsewhere. It has to
+// run before anything wraps err, which would fix the old text into the message.
+func (o *httpStatusObserver) rehint(err error) error {
+	var authErr *auth.AuthRequiredError
+	if !o.neutralHints || !errors.As(err, &authErr) {
+		return err
+	}
+	return auth.NewAuthRequiredError(authErr.Server, authErr.Endpoint, o.authHint(), authErr.Reason)
 }
 
 type observingRoundTripper struct {
@@ -138,6 +160,7 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
+		err = rt.observer.rehint(err)
 		if rt.observer.isConnecting() {
 			rt.observer.resetStreamableUnsupported()
 		}
@@ -190,6 +213,7 @@ func (h *observingOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSo
 	}
 	ts, err := h.inner.TokenSource(ctx)
 	if err != nil {
+		err = h.observer.rehint(err)
 		if isAuthError(err) {
 			h.observer.recordAuthError(err)
 		}
@@ -202,7 +226,7 @@ func (h *observingOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSo
 }
 
 func (h *observingOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
-	err := h.inner.Authorize(ctx, req, resp)
+	err := h.observer.rehint(h.inner.Authorize(ctx, req, resp))
 	if err != nil && isAuthError(err) {
 		h.observer.recordAuthError(err)
 	}
@@ -221,6 +245,7 @@ func (s *observingTokenSource) Token() (*oauth2.Token, error) {
 		}
 	}
 	tok, err := s.inner.Token()
+	err = s.observer.rehint(err)
 	if err != nil && isAuthError(err) {
 		s.observer.recordAuthError(err)
 	}
@@ -366,7 +391,8 @@ func connectStreamableHTTP(
 	defer cancelProbe()
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
-	baseRT, baseCloseIdle := cloneBaseTransport(opts.httpClient)
+	observer.neutralHints = opts.neutralHints
+	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, observer)
 
 	innerRT := baseRT
 	var oauthHandler mcpauth.OAuthHandler
@@ -398,11 +424,14 @@ func connectStreamableHTTP(
 		HTTPClient:   newStreamingHTTPClient(opts.httpClient, obsRT),
 		OAuthHandler: oauthHandler,
 		MaxRetries:   streamableMaxRetries,
+		MaxEventSize: sdkMaxEventSize(spec),
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	limitResponses(client, spec, observer, false)
 	session, err := client.Connect(probeCtx, tracker.tap(transport), nil)
 	if err != nil {
+		err = observer.markTooLarge(err)
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
@@ -429,7 +458,8 @@ func connectLegacySSE(
 	defer cancelSSE()
 
 	sseObserver := newHTTPStatusObserver(spec, cancelSSE)
-	baseRT, baseCloseIdle := cloneBaseTransport(opts.httpClient)
+	sseObserver.neutralHints = opts.neutralHints
+	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, sseObserver)
 
 	innerRT := baseRT
 	switch spec.Auth {
@@ -456,11 +486,13 @@ func connectLegacySSE(
 		delegateOAuth: false,
 	}
 	transport := &mcp.SSEClientTransport{
-		Endpoint:   spec.URL,
-		HTTPClient: newStreamingHTTPClient(opts.httpClient, obsRT),
+		Endpoint:     spec.URL,
+		HTTPClient:   newStreamingHTTPClient(opts.httpClient, obsRT),
+		MaxEventSize: sdkMaxEventSize(spec),
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	limitResponses(client, spec, sseObserver, true)
 	session, err := client.Connect(sseCtx, tracker.tap(transport), &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
 	})
@@ -468,6 +500,7 @@ func connectLegacySSE(
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
+		err = sseObserver.markTooLarge(err)
 		if authErr := resolveAuthError(sseObserver.AuthErr(), err); authErr != nil {
 			return nil, authErr
 		}
@@ -522,6 +555,23 @@ func chainCloseIdle(fns ...func()) func() {
 			fn()
 		}
 	}
+}
+
+// serverTransport is what carries one server's requests, below the layers that
+// add a token. The second result closes idle connections the pool owns.
+func serverTransport(spec UpstreamSpec, client *http.Client, observer *httpStatusObserver) (http.RoundTripper, func()) {
+	rt := spec.RoundTripper
+	var closeIdle func()
+	if rt == nil {
+		rt, closeIdle = cloneBaseTransport(client)
+	}
+	if spec.ResponseBytes > 0 {
+		rt = &limitedRoundTripper{base: rt, limit: spec.ResponseBytes, observer: observer}
+	}
+	if spec.Auth != AuthNone {
+		rt = auth.NewOriginRoundTripper(spec.Name, spec.URL, rt)
+	}
+	return rt, closeIdle
 }
 
 func cloneBaseTransport(base *http.Client) (http.RoundTripper, func()) {

@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -176,4 +178,58 @@ func (rt *oauthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	}
 
 	return resp, nil
+}
+
+type originRoundTripper struct {
+	server string
+	origin *url.URL // nil refuses everything
+	base   http.RoundTripper
+}
+
+// NewOriginRoundTripper refuses any request that leaves the scheme, host and port
+// of endpoint. Put it below whatever adds a token, so that neither a redirect nor
+// an address the server names can carry the token elsewhere.
+func NewOriginRoundTripper(server, endpoint string, base http.RoundTripper) http.RoundTripper {
+	origin, err := url.Parse(endpoint)
+	if err != nil {
+		origin = nil
+	}
+	return &originRoundTripper{server: server, origin: origin, base: base}
+}
+
+func (rt *originRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.origin == nil || !sameOrigin(rt.origin, req.URL) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, fmt.Errorf("server %q: request refused: it leaves the server's origin", rt.server)
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		lowerASCII(a.Hostname()) == lowerASCII(b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+// lowerASCII leaves other letters alone. Unicode case folding equates some of
+// them with ASCII letters, while DNS takes them for another name.
+func lowerASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
