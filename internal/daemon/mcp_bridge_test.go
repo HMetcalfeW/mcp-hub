@@ -35,19 +35,21 @@ func init() {
 }
 
 type bridgeMockFlags struct {
-	tag           string
-	startCounter  string
-	subCounter    string
-	unsubCounter  string
-	wireLog       string
-	failSubFile   string
-	subDelayMS    int
-	unsubDelayMS  int
-	noSubscribe   bool
-	noCompletions bool
-	legacyOnly    bool
-	badPrompts    bool
-	extraCount    int
+	tag            string
+	startCounter   string
+	subCounter     string
+	unsubCounter   string
+	wireLog        string
+	failSubFile    string
+	hangSubFile    string
+	dieOnceSubFile string
+	subDelayMS     int
+	unsubDelayMS   int
+	noSubscribe    bool
+	noCompletions  bool
+	legacyOnly     bool
+	badPrompts     bool
+	extraCount     int
 }
 
 func parseBridgeMockFlags(args []string) bridgeMockFlags {
@@ -77,6 +79,16 @@ func parseBridgeMockFlags(args []string) bridgeMockFlags {
 		case "--wire-log":
 			if i+1 < len(args) {
 				cfg.wireLog = args[i+1]
+				i++
+			}
+		case "--hang-sub-file":
+			if i+1 < len(args) {
+				cfg.hangSubFile = args[i+1]
+				i++
+			}
+		case "--die-once-sub-file":
+			if i+1 < len(args) {
+				cfg.dieOnceSubFile = args[i+1]
 				i++
 			}
 		case "--fail-sub-file":
@@ -163,6 +175,15 @@ func buildBridgeMockMCPServer(cfg bridgeMockFlags) *mcp.Server {
 		opts.SubscribeHandler = func(_ context.Context, req *mcp.SubscribeRequest) error {
 			if cfg.subDelayMS > 0 {
 				time.Sleep(time.Duration(cfg.subDelayMS) * time.Millisecond)
+			}
+			if cfg.hangSubFile != "" {
+				if _, err := os.Stat(cfg.hangSubFile); err == nil {
+					appendCounterLine(cfg.subCounter, "HANG:"+req.Params.URI)
+					select {}
+				}
+			}
+			if cfg.dieOnceSubFile != "" && os.Remove(cfg.dieOnceSubFile) == nil {
+				os.Exit(1)
 			}
 			if cfg.failSubFile != "" {
 				if _, err := os.Stat(cfg.failSubFile); err == nil {

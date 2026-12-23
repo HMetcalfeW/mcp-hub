@@ -19,6 +19,9 @@ const (
 	upstreamUnsubscribeTimeout = 5 * time.Second
 	upstreamRefreshTimeout     = 10 * time.Second
 	upstreamResubscribeTimeout = 10 * time.Second
+	// defaultResubscribeWait is the longest a caller of a restarted stdio server
+	// is held for its subscriptions. Restoring goes on after it.
+	defaultResubscribeWait     = time.Second
 	maxConcurrentNotifications = 32
 
 	// Sentinel keys used exclusively to trigger go-sdk's internal debounced
@@ -88,7 +91,8 @@ type sessionNotifyTarget struct {
 }
 
 type subscriptionHub struct {
-	d *Daemon
+	resubscribeWait time.Duration // defaultResubscribeWait when zero
+	d               *Daemon
 
 	mu            sync.Mutex
 	closed        bool
@@ -189,6 +193,28 @@ func cloneServerConfigProfiles(srvCfg config.ServerConfig) config.ServerConfig {
 // recordLiveUpstream notes that u serves poolKey. When u replaces an instance
 // that held subscriptions, they are sent to u again, and the returned channel
 // closes once that is done. It is nil when there is nothing to wait for.
+// awaitResubscribe holds a caller of a restarted stdio server until restored
+// closes, ctx ends or the wait runs out, and reports whether restored closed.
+// Its next request would otherwise overtake the subscriptions on the same pipe.
+func (h *subscriptionHub) awaitResubscribe(ctx context.Context, transport string, restored <-chan struct{}) bool {
+	if restored == nil || transport != pool.TransportStdio {
+		return false
+	}
+	wait := h.resubscribeWait
+	if wait <= 0 {
+		wait = defaultResubscribeWait
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-restored:
+		return true
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return false
+}
+
 func (h *subscriptionHub) recordLiveUpstream(
 	poolKey, ownerSessionID, serverName, repoPath string,
 	srvCfg config.ServerConfig,
@@ -338,7 +364,7 @@ func (h *subscriptionHub) finishResubscribe(
 		h.releaseEntryInFlightLocked(key, entry, done)
 		h.mu.Unlock()
 		if !errors.Is(subErr, pool.ErrUpstreamClosed) && h.d.sessionCtx.Err() == nil {
-			h.d.logger.Debug("failed to re-subscribe upstream resource after reconnect",
+			h.d.logger.Warn("failed to re-subscribe upstream resource after reconnect",
 				"func", "daemon.subscriptionHub.finishResubscribe",
 				"server", logicalServerName(key.poolKey),
 				"uri", key.rawURI,

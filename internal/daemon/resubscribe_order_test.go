@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // A request that restarts a server must not return before the server has the
@@ -29,6 +31,7 @@ func TestRestartingRequestReturnsAfterResubscribe(t *testing.T) {
 		"--legacy-only",
 	)
 	d, _ := newDirectBridgeDaemon(t, cfg)
+	d.subHub.resubscribeWait = time.Hour // the bound has its own test
 	cs := connectInMemoryBridgeSession(t, d, ModeMeta, "slow-sub", passthroughParams{}, "2025-11-25", nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -54,4 +57,91 @@ func TestRestartingRequestReturnsAfterResubscribe(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// restartWithMarker subscribes, crashes the server and leaves marker behind, so
+// that the next instance meets it when the subscription is restored.
+func restartWithMarker(t *testing.T, flag string) (d *Daemon, cs *mcp.ClientSession, srvCfg config.ServerConfig, subCounter string) {
+	t.Helper()
+	dir := shortTempDir(t)
+	subCounter = filepath.Join(dir, "subs.log")
+	marker := filepath.Join(dir, "marker")
+
+	cfg := config.Default()
+	cfg.Servers["alpha"] = bridgeMockServerConfig(config.ScopeShared,
+		"--tag", "restart", "--sub-counter", subCounter, flag, marker, "--legacy-only")
+	d, _ = newDirectBridgeDaemon(t, cfg)
+	cs = connectInMemoryBridgeSession(t, d, ModeMeta, "restart", passthroughParams{}, "2025-11-25", nil)
+
+	require.NoError(t, cs.Subscribe(t.Context(), &mcp.SubscribeParams{URI: "mcp-hub://server/alpha/file:///README.md"}))
+	_, _ = cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      metaToolCallRead,
+		Arguments: map[string]any{"id": "alpha__crash_process"},
+	})
+	require.Eventually(t, func() bool { return len(d.pool.Status()) == 0 }, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, os.WriteFile(marker, []byte("x"), 0o600))
+	return d, cs, cfg.Servers["alpha"], subCounter
+}
+
+func TestAcquireDoesNotWaitAfterCancel(t *testing.T) {
+	t.Parallel()
+
+	d, _, srvCfg, subCounter := restartWithMarker(t, "--hang-sub-file")
+	d.subHub.resubscribeWait = time.Hour // only the context can end the wait
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got := make(chan error, 1)
+	go func() {
+		_, err := d.acquireUpstream(ctx, d.resolveEffectiveView(""), "restart", "", "alpha", srvCfg)
+		got <- err
+	}()
+	waitForCounterLines(t, subCounter, 2) // the restored subscription now hangs
+	cancel()
+
+	select {
+	case err := <-got:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled caller was still held for the subscriptions")
+	}
+}
+
+// A session that is starting must not wait: it has made no request yet.
+func TestSessionStartDoesNotWaitForResubscribe(t *testing.T) {
+	t.Parallel()
+
+	d, _, _, _ := restartWithMarker(t, "--hang-sub-file")
+	d.subHub.resubscribeWait = time.Hour
+
+	started := make(chan int, 1)
+	go func() {
+		view := d.resolveEffectiveView("")
+		started <- len(d.acquireSessionUpstreams(context.Background(), "new-session", view, passthroughParams{}))
+	}()
+	select {
+	case n := <-started:
+		assert.Equal(t, 1, n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("session start was held for another session's subscriptions")
+	}
+}
+
+func TestAwaitResubscribeIsForStdioOnly(t *testing.T) {
+	t.Parallel()
+
+	h := &subscriptionHub{resubscribeWait: time.Hour}
+	assert.False(t, h.awaitResubscribe(t.Context(), pool.TransportHTTP, make(chan struct{})))
+
+	h.resubscribeWait = time.Millisecond
+	assert.False(t, h.awaitResubscribe(t.Context(), pool.TransportStdio, make(chan struct{})), "the wait must be bounded")
+}
+
+// A server that the restored subscription ends must not take the request with it.
+func TestReadSurvivesServerThatDiesOnResubscribe(t *testing.T) {
+	t.Parallel()
+
+	_, cs, _, _ := restartWithMarker(t, "--die-once-sub-file")
+	_, err := cs.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "mcp-hub://server/alpha/file:///README.md"})
+	require.NoError(t, err)
 }
