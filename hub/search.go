@@ -57,7 +57,11 @@ type server struct {
 
 	// Guarded by link.mu.
 	read    uint64 // the list entries were made from
+	gen     uint64 // and its generation
 	entries map[string]*entry
+
+	listing    []Tool // List's copies, made at listingGen
+	listingGen uint64
 }
 
 // entry is a listed tool with what one server's settings make of it.
@@ -74,8 +78,14 @@ func (s *server) list() (map[string]*entry, bool) {
 	l := s.link
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if s.read != l.read {
-		s.read = l.read
+	return s.listLocked()
+}
+
+// listLocked is list for a caller that holds link.mu.
+func (s *server) listLocked() (map[string]*entry, bool) {
+	l := s.link
+	if s.read != l.read || s.gen != l.gen {
+		s.read, s.gen = l.read, l.gen
 		s.entries = make(map[string]*entry, len(l.tools))
 		for _, def := range l.tools {
 			if l.filter.Hidden(def.Name) != "" {
@@ -136,7 +146,7 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 	defer end()
 
 	servers := h.inScope(q.Servers)
-	if err := h.await(ctx, servers, q.Wait); err != nil {
+	if err := h.await(ctx, "search", servers, q.Wait); err != nil {
 		return SearchResult{}, err
 	}
 
@@ -175,7 +185,7 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 }
 
 // await reads the lists that need it, waiting at most wait.
-func (h *Hub) await(ctx context.Context, servers []*server, wait time.Duration) error {
+func (h *Hub) await(ctx context.Context, op string, servers []*server, wait time.Duration) error {
 	if wait == 0 {
 		wait = defaultWait
 	}
@@ -191,7 +201,7 @@ func (h *Hub) await(ctx context.Context, servers []*server, wait time.Duration) 
 		case <-timer.C:
 			return nil
 		case <-ctx.Done():
-			return fmt.Errorf("hub: search: %w", ctx.Err())
+			return fmt.Errorf("hub: %s: %w", op, ctx.Err())
 		}
 	}
 	return nil

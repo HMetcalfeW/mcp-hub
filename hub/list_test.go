@@ -1,0 +1,130 @@
+package hub_test
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/hub"
+	"github.com/HMetcalfeW/mcp-hub/hubtest"
+)
+
+func listOne(t *testing.T, h *hub.Hub, name string) hub.ServerTools {
+	t.Helper()
+	res, err := h.List(context.Background(), hub.ListRequest{Servers: []string{name}, Wait: 5 * time.Second})
+	require.NoError(t, err)
+	require.Len(t, res.Servers, 1)
+	return res.Servers[0]
+}
+
+func toolIDs(tools []hub.Tool) []string {
+	out := []string{}
+	for _, t := range tools {
+		out = append(out, t.ID)
+	}
+	return out
+}
+
+// reread has the hub read the list again, as a call of an unknown name does.
+func reread(t *testing.T, h *hub.Hub) {
+	t.Helper()
+	_, err := h.Tool(context.Background(), "fake__no_such_tool")
+	require.ErrorIs(t, err, hub.ErrUnknownTool)
+}
+
+func TestListHasEveryVisibleToolAndAGeneration(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{
+		calls.tool("search"), calls.tool("delete"), calls.tool("get"),
+	}})
+	server := hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport(), HideTools: []string{"delete"}}
+	h := newHub(t, hub.Options{}, server)
+
+	first := listOne(t, h, "fake")
+	assert.Equal(t, []string{"fake__get", "fake__search"}, toolIDs(first.Tools))
+	assert.Equal(t, "get", first.Tools[0].Definition.Name)
+	assert.NotNil(t, first.Tools[0].Definition.InputSchema)
+	assert.Equal(t, hub.StateReady, first.Status.State)
+	assert.Equal(t, 1, first.Status.Hidden)
+	assert.NotZero(t, first.Generation)
+
+	// Nothing moved: the same number and the same copies.
+	reread(t, h)
+	again := listOne(t, h, "fake")
+	assert.Equal(t, first.Generation, again.Generation)
+	assert.Same(t, first.Tools[0].Definition, again.Tools[0].Definition)
+	again.Tools[0] = hub.Tool{}
+	assert.Equal(t, "fake__get", listOne(t, h, "fake").Tools[0].ID)
+
+	// A hidden tool that changes moves nothing.
+	changed := calls.tool("delete")
+	changed.Definition.Description = "other"
+	fake.SetTools(calls.tool("search"), changed, calls.tool("get"))
+	reread(t, h)
+	assert.Equal(t, first.Generation, listOne(t, h, "fake").Generation)
+
+	// A visible definition that changes does.
+	changed = calls.tool("get")
+	changed.Definition.Description = "other"
+	fake.SetTools(calls.tool("search"), changed)
+	reread(t, h)
+	moved := listOne(t, h, "fake")
+	assert.Greater(t, moved.Generation, first.Generation)
+	assert.Equal(t, "other", moved.Tools[0].Definition.Description)
+
+	// So does a filter.
+	server.HideTools = []string{"search"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	filtered := listOne(t, h, "fake")
+	assert.Equal(t, []string{"fake__get"}, toolIDs(filtered.Tools))
+	assert.Greater(t, filtered.Generation, moved.Generation)
+
+	server.HideTools = []string{"*"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	empty := listOne(t, h, "fake")
+	assert.Equal(t, []hub.Tool{}, empty.Tools, "listed, and nothing to see")
+
+	// A server set anew never repeats a number.
+	server.HideTools, server.Limits.Call = nil, time.Minute
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Greater(t, listOne(t, h, "fake").Generation, empty.Generation)
+}
+
+func TestListSaysWhyAServerHasNoTools(t *testing.T) {
+	refusing := hubtest.NewServer(t, hubtest.ServerOptions{Authorize: func(string) bool { return false }})
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get")}})
+	down := &switchable{next: fake.Transport()}
+	h := newHub(t, hub.Options{Limits: hub.Limits{Fresh: time.Nanosecond}},
+		hub.Server{Name: "fake", URL: fake.URL(), Transport: down},
+		hub.Server{Name: "locked", URL: refusing.URL(), Transport: refusing.Transport()})
+
+	locked := listOne(t, h, "locked")
+	assert.Nil(t, locked.Tools)
+	assert.Zero(t, locked.Generation)
+	assert.Equal(t, hub.StateSignInRequired, locked.Status.State)
+
+	held := listOne(t, h, "fake")
+	require.Len(t, held.Tools, 1)
+	down.off.Store(true)
+	after := listOne(t, h, "fake")
+	assert.Equal(t, hub.StateUnavailable, after.Status.State)
+	assert.Equal(t, []string{"fake__get"}, toolIDs(after.Tools))
+	assert.Equal(t, held.Generation, after.Generation)
+	assert.False(t, after.Status.Listed.IsZero())
+
+	all, err := h.List(context.Background(), hub.ListRequest{Wait: -1})
+	require.NoError(t, err)
+	assert.Len(t, all.Servers, 2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = h.List(ctx, hub.ListRequest{})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+var _ http.RoundTripper = (*switchable)(nil)

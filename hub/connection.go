@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
@@ -38,6 +42,10 @@ type link struct {
 	listed  time.Time
 	read    uint64 // counts the lists taken
 	failure error  // of the last load
+
+	gens   *atomic.Uint64 // the hub's
+	gen    uint64         // 0 before a list was read
+	hashes string         // of the tools not hidden, when gen was taken
 }
 
 // load is one connect and tools/list, shared by all who need it.
@@ -60,6 +68,7 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 		name:   s.Name,
 		cfg:    s,
 		limits: limits,
+		gens:   &h.gens,
 		pool: pool.New(pool.Options{
 			ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
 			Logger:           h.logger,
@@ -102,6 +111,28 @@ func (l *link) setFilter(f servercfg.ToolFilter) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.filter = f
+	l.regenerate()
+}
+
+// regenerate takes a new generation when the definitions of the tools not
+// hidden are others than before. The caller holds mu.
+func (l *link) regenerate() {
+	if l.read == 0 {
+		return
+	}
+	hashes := make([]string, 0, len(l.tools))
+	for _, t := range l.tools {
+		if l.filter.Hidden(t.Name) != "" {
+			continue
+		}
+		if hash, err := catalog.DefinitionHash(t); err == nil {
+			hashes = append(hashes, hash)
+		}
+	}
+	slices.Sort(hashes)
+	if joined := strings.Join(hashes, ""); l.gen == 0 || joined != l.hashes {
+		l.hashes, l.gen = joined, l.gens.Add(1)
+	}
 }
 
 // hidden names the setting that hides the tool, or returns "".
@@ -234,6 +265,7 @@ func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
 		seen[t.Name] = true
 		l.tools = append(l.tools, t)
 	}
+	l.regenerate()
 }
 
 func (l *link) status() ServerStatus {

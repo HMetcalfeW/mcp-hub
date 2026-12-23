@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
@@ -52,6 +53,8 @@ type Hub struct {
 
 	ctx    context.Context // ends when Close stops waiting for calls
 	cancel context.CancelFunc
+
+	gens atomic.Uint64 // the generations given out
 
 	mu      sync.Mutex
 	closed  bool
