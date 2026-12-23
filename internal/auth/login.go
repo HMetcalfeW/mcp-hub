@@ -344,9 +344,9 @@ func fetchAuthorizationCode(
 	cbServer.SetExpectedState(oauthState)
 
 	// Discovery and registration are over, and the requests left are token
-	// requests: they follow no redirect, like a refresh. Set any earlier, this
+	// requests: they stay on their origin, like a refresh. Set any earlier, this
 	// would replace the checks go-sdk makes on a discovery redirect.
-	opts.oauthClient.CheckRedirect = noRedirect
+	opts.oauthClient.CheckRedirect = followWithinOrigin
 
 	_, _ = fmt.Fprintf(opts.promptOut, "Open the following URL to authenticate %q:\n%s\n", opts.displayServer, args.URL)
 	if !opts.noBrowser {
@@ -414,12 +414,7 @@ func probeSSELogin(
 	// As on the streamable probe, another origin does not get to say where to
 	// sign in.
 	probe := *opts.oauthClient
-	probe.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if len(via) >= 10 || !sameOrigin(via[0].URL, next.URL) {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}
+	probe.CheckRedirect = followWithinOrigin
 	resp, err := probe.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("probe SSE endpoint %q: %w", redactEndpointURL(opts.endpoint), redactErrorURLs(err, opts.endpoint))
