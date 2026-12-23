@@ -431,8 +431,12 @@ func (rt *refreshResourceRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 	return base.RoundTrip(cloned)
 }
 
+// cloneRefreshHTTPClient makes the client for token requests. It follows no
+// redirect: a 307 or 308 would send the refresh token on to wherever it names.
 func cloneRefreshHTTPClient(base *http.Client) *http.Client {
-	return cloneIsolatedHTTPClient(base, defaultRefreshTimeout, true)
+	cp := cloneIsolatedHTTPClient(base, defaultRefreshTimeout, true)
+	cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return cp
 }
 
 // cloneIsolatedHTTPClient clones any *http.Transport (falling back to a clone
