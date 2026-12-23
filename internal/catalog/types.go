@@ -85,6 +85,9 @@ type ServerEntry struct {
 	Resources         []*mcp.Resource           `json:"resources,omitempty"`
 	ResourceTemplates []*mcp.ResourceTemplate   `json:"resource_templates,omitempty"`
 	Prompts           []*mcp.Prompt             `json:"prompts,omitempty"`
+	// ToolsStale is set when the token was rejected since the tools were listed.
+	// They may be searched for, but are listed again before anything is decided.
+	ToolsStale bool `json:"tools_stale,omitempty"`
 }
 
 // Catalog is the persisted root structure written to catalog.json.

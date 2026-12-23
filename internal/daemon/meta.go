@@ -658,7 +658,7 @@ func (d *Daemon) lookupCachedCatalogTool(
 		}
 	}
 
-	if status == catalog.StatusIndexed && entry != nil {
+	if status == catalog.StatusIndexed && entry != nil && !entry.ToolsStale {
 		if te, found := findCatalogTool(entry.Tools, toolName); found {
 			return &resolvedCatalogTool{
 				srvName:     srvName,
@@ -1150,7 +1150,8 @@ func (d *Daemon) acquireUpstream(
 		}
 	}
 
-	d.clearServerError(poolKey)
+	// An upstream that was already connected says nothing about a rejected token.
+	d.clearNonAuthError(poolKey)
 	ownerSessionID := ""
 	if u.Scope() == pool.ScopeSession {
 		ownerSessionID = sessionID

@@ -355,7 +355,8 @@ func (d *Daemon) commitServerCatalogEntry(
 
 // keepToolsWithoutSignIn returns the entry base already has when entry says only
 // that the server wants a sign-in and base knows its tools. The daemon's error
-// state says the sign-in is needed, so the tools stay searchable.
+// state says the sign-in is needed, so the tools stay searchable. They are marked
+// stale: what a server offers after a rejected token is not assumed.
 func keepToolsWithoutSignIn(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
 	if base == nil || !entry.AuthRequired {
 		return entry
@@ -364,7 +365,9 @@ func keepToolsWithoutSignIn(base *catalog.Catalog, serverName string, entry cata
 	if !ok || prev.StaticConfigHash != entry.StaticConfigHash || prev.AuthRequired || len(prev.Tools) == 0 {
 		return entry
 	}
-	return prev.Clone()
+	kept := prev.Clone()
+	kept.ToolsStale = true
+	return kept
 }
 
 func preserveCatalogPrimitives(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
@@ -490,9 +493,36 @@ func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog
 	}
 	targets := discoverSyncTargets(view.cfg, req.Profile, searchReq)
 	cat := d.ensureServersIndexed(ctx, view, targets, cwd)
+	cat = d.relistStale(ctx, view, cat, req.IDs, cwd)
 	resp := catalog.SearchWithUntrusted(cat, view.cfg, view.untrustedServers, req.Profile, searchReq)
 	d.markSignInNeeded(view, resp.Servers)
 	return resp
+}
+
+// relistStale lists again, before their definitions are shown, the servers named
+// by ids whose tools are stale.
+func (d *Daemon) relistStale(
+	ctx context.Context,
+	view effectiveView,
+	cat *catalog.Catalog,
+	ids []string,
+	cwd string,
+) *catalog.Catalog {
+	if cat == nil || len(ids) == 0 {
+		return cat
+	}
+	names := slices.Sorted(maps.Keys(view.cfg.Servers))
+	listed := map[string]bool{}
+	for _, id := range ids {
+		name, _, _, err := catalog.ResolveToolID(id, names)
+		if err != nil || listed[name] || !cat.Servers[name].ToolsStale {
+			continue
+		}
+		listed[name] = true
+		// A failure leaves the entry stale, and the next call lists again.
+		_ = d.syncServerSingleflightInternal(ctx, view, name, cwd, true)
+	}
+	return d.catalogForView(view)
 }
 
 // manifestCatalog is cat as the server manifest should show it: a server whose
@@ -575,7 +605,8 @@ func needsServerSync(
 	if status == catalog.StatusUnindexed {
 		return true
 	}
-	return requireCapabilities && status == catalog.StatusIndexed && (entry == nil || !entry.CapabilitiesKnown)
+	return requireCapabilities && status == catalog.StatusIndexed &&
+		(entry == nil || !entry.CapabilitiesKnown || entry.ToolsStale)
 }
 
 func (d *Daemon) ensureServersIndexed(

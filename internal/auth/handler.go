@@ -431,13 +431,20 @@ func (rt *refreshResourceRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 	return base.RoundTrip(cloned)
 }
 
-func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+// followWithinOrigin is a CheckRedirect that stays on the scheme, host and port
+// of the first request. A redirect elsewhere is returned as the answer, so a 307
+// or 308 cannot send a token request's secrets on to wherever it names.
+func followWithinOrigin(next *http.Request, via []*http.Request) error {
+	if len(via) >= 10 || !sameOrigin(via[0].URL, next.URL) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
 
-// cloneRefreshHTTPClient makes the client for token requests. It follows no
-// redirect: a 307 or 308 would send the refresh token on to wherever it names.
+// cloneRefreshHTTPClient makes the client for token requests.
 func cloneRefreshHTTPClient(base *http.Client) *http.Client {
 	cp := cloneIsolatedHTTPClient(base, defaultRefreshTimeout, true)
-	cp.CheckRedirect = noRedirect
+	cp.CheckRedirect = followWithinOrigin
 	return cp
 }
 

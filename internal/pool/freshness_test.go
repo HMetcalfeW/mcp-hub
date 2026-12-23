@@ -571,7 +571,7 @@ func TestALostListenStreamIsNotTrusted(t *testing.T) {
 		m.addTool("late")
 		assert.True(t, u.EventStreamLost())
 		assert.Contains(t, toolNames(t, u), "late")
-		assert.Contains(t, logs.String(), "event stream ended")
+		assert.Contains(t, logs.String(), "event stream not received")
 	})
 }
 

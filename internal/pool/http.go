@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -30,12 +31,17 @@ type httpStatusObserver struct {
 	authEnv  string
 
 	neutralHints bool
+	logger       *slog.Logger
 
 	connected    atomic.Bool
 	sessionReset atomic.Bool
 	tooLarge     atomic.Bool
 
-	streamLost atomic.Bool
+	// streamLost is set while the standalone stream is not being received, and
+	// streamOver once it passed the response limit and stays closed.
+	streamLost   atomic.Bool
+	streamOver   atomic.Bool
+	streamWarned atomic.Bool
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
@@ -135,9 +141,19 @@ func (o *httpStatusObserver) authHint() string {
 	}
 }
 
-// errWriteRejected matches jsonrpc2.ErrRejected, which go-sdk does not export:
-// wire errors compare by code. A write failing with it leaves the connection up.
-var errWriteRejected = &jsonrpc.Error{Code: -32005, Message: "rejected by transport"}
+// rejectedCode is the code of jsonrpc2.ErrRejected, which go-sdk does not
+// export: wire errors compare by code. A write failing with it leaves the
+// connection up.
+const rejectedCode = -32005
+
+type keptError struct{ error }
+
+func (e keptError) Unwrap() error { return e.error }
+
+func (keptError) Is(target error) bool {
+	wire, ok := target.(*jsonrpc.Error)
+	return ok && wire.Code == rejectedCode
+}
 
 // keepSession stops a refused request from ending the connection. go-sdk's
 // legacy SSE transport does that for any other write error.
@@ -145,7 +161,7 @@ func (o *httpStatusObserver) keepSession(err error) error {
 	if o.isConnecting() || !errors.Is(err, auth.ErrForbidden) {
 		return err
 	}
-	return fmt.Errorf("%w: %w", err, errWriteRejected)
+	return keptError{err}
 }
 
 // rehint replaces the hint of an authentication error made elsewhere. It has to
@@ -255,6 +271,22 @@ func (h *observingOAuthHandler) Authorize(ctx context.Context, req *http.Request
 		h.observer.recordAuthError(err)
 	}
 	return err
+}
+
+// accessToken reads h's current token without recording a failure, which the
+// standalone stream may have and the session not.
+func accessToken(h mcpauth.OAuthHandler) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		source, err := h.TokenSource(ctx)
+		if err != nil || source == nil {
+			return "", err
+		}
+		token, err := source.Token()
+		if err != nil || token == nil {
+			return "", err
+		}
+		return token.AccessToken, nil
+	}
 }
 
 type observingTokenSource struct {
@@ -416,6 +448,7 @@ func connectStreamableHTTP(
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
 	observer.neutralHints = opts.neutralHints
+	observer.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, observer)
 
 	innerRT := baseRT
@@ -438,8 +471,18 @@ func connectStreamableHTTP(
 		}
 	}
 
+	guard := &standaloneStreamGuard{
+		base:     innerRT,
+		observer: observer,
+		logger:   opts.logger,
+		maxEvent: int(max(mcp.DefaultMaxEventSize, spec.ResponseBytes)),
+		count:    opts.countPanic,
+	}
+	if delegateOAuth {
+		guard.token = accessToken(rawOAuth)
+	}
 	obsRT := &observingRoundTripper{
-		base:          &standaloneStreamGuard{base: innerRT, observer: observer, logger: opts.logger},
+		base:          guard,
 		observer:      observer,
 		delegateOAuth: delegateOAuth,
 	}
@@ -453,7 +496,7 @@ func connectStreamableHTTP(
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, observer, false)
-	client.AddSendingMiddleware(markRequests, observer.watchListen(opts.logger))
+	client.AddSendingMiddleware(markRequests(observer, opts.logger))
 	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
 	if err != nil {
 		err = quoteOrigin(observer.markTooLarge(err))
@@ -484,6 +527,7 @@ func connectLegacySSE(
 
 	sseObserver := newHTTPStatusObserver(spec, cancelSSE)
 	sseObserver.neutralHints = opts.neutralHints
+	sseObserver.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, sseObserver)
 
 	innerRT := baseRT

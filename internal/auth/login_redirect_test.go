@@ -24,6 +24,10 @@ type signInServer struct {
 	to       string // where it redirects
 	sseOnly  bool
 	probeTo  string // where the SSE probe is redirected
+	prmTo    string // where the resource metadata is redirected
+	tls      bool
+	expired  bool // the exchange answers with a token that is already stale
+	client   *http.Client
 
 	mu    sync.Mutex
 	moved []string // what reached the redirect's target on this server
@@ -47,7 +51,23 @@ func (s *signInServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+s.url+`/prm"`)
 		w.WriteHeader(http.StatusUnauthorized)
+	case "/token/", "/moved-token":
+		body, _ := io.ReadAll(r.Body)
+		s.record(r, string(body))
+		writeJSON(http.StatusOK, map[string]any{"access_token": "a", "token_type": "Bearer"})
+	case "/mcp2":
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+s.url+`/prm"`)
+		w.WriteHeader(http.StatusUnauthorized)
 	case "/prm":
+		if s.prmTo != "" {
+			http.Redirect(w, r, s.prmTo, http.StatusTemporaryRedirect)
+			return
+		}
+		fallthrough
+	case "/prm2":
+		if r.URL.Path == "/prm2" {
+			s.record(r, "")
+		}
 		writeJSON(http.StatusOK, map[string]any{"resource": s.url + "/mcp", "authorization_servers": []string{s.url}})
 	case "/.well-known/oauth-authorization-server":
 		writeJSON(http.StatusOK, map[string]any{
@@ -56,6 +76,10 @@ func (s *signInServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"token_endpoint_auth_methods_supported": []string{"client_secret_post"},
 		})
 	case "/token":
+		if s.expired && r.PostFormValue("grant_type") == "authorization_code" {
+			writeJSON(http.StatusOK, map[string]any{"access_token": "a", "token_type": "Bearer", "refresh_token": "r", "expires_in": 1})
+			return
+		}
 		if s.redirect != 0 {
 			http.Redirect(w, r, s.to, s.redirect)
 			return
@@ -63,11 +87,15 @@ func (s *signInServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(http.StatusOK, map[string]any{"access_token": "a", "token_type": "Bearer", "refresh_token": "r"})
 	default:
 		body, _ := io.ReadAll(r.Body)
-		s.mu.Lock()
-		s.moved = append(s.moved, r.Method+" "+r.URL.Path+" "+string(body))
-		s.mu.Unlock()
+		s.record(r, string(body))
 		writeJSON(http.StatusOK, map[string]any{"access_token": "a", "token_type": "Bearer"})
 	}
+}
+
+func (s *signInServer) record(r *http.Request, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.moved = append(s.moved, r.Method+" "+r.URL.Path+" "+body)
 }
 
 func signIn(t *testing.T, s *signInServer) error {
@@ -77,7 +105,7 @@ func signIn(t *testing.T, s *signInServer) error {
 	defer cancel()
 	_, err := Login(ctx, LoginOptions{
 		Server: "srv", Endpoint: s.url + "/mcp", Store: store,
-		ClientID: "client", ClientSecret: "client-secret",
+		ClientID: "client", ClientSecret: "client-secret", HTTPClient: s.client,
 		OpenBrowser: func(ctx context.Context, rawURL string) error {
 			u, err := url.Parse(rawURL)
 			if err != nil {
@@ -100,38 +128,82 @@ func signIn(t *testing.T, s *signInServer) error {
 
 func newSignInServer(t *testing.T, s *signInServer) *signInServer {
 	t.Helper()
-	ts := httptest.NewServer(s)
+	ts := httptest.NewUnstartedServer(s)
+	if s.tls {
+		ts.StartTLS()
+		s.client = ts.Client()
+	} else {
+		ts.Start()
+	}
 	t.Cleanup(ts.Close)
 	s.url = ts.URL
 	return s
 }
 
-func TestCodeExchangeFollowsNoRedirect(t *testing.T) {
+func TestCodeExchangeRedirects(t *testing.T) {
 	for _, sse := range []bool{false, true} {
-		// The setup signs in when the token endpoint does not redirect.
-		require.NoError(t, signIn(t, newSignInServer(t, &signInServer{sseOnly: sse})))
-
 		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-			for _, target := range []string{"another origin", "the same origin"} {
+			for _, target := range []string{"another path", "another port", "https to http", "away and back"} {
 				t.Run(fmt.Sprintf("sse=%v/%d to %s", sse, status, target), func(t *testing.T) {
+					secure := target == "https to http"
 					other := newSignInServer(t, &signInServer{})
-					s := newSignInServer(t, &signInServer{sseOnly: sse, redirect: status, to: "/elsewhere"})
-					if target == "another origin" {
-						s.to = other.url + "/elsewhere"
+					s := newSignInServer(t, &signInServer{sseOnly: sse, tls: secure, redirect: status, to: "/moved-token"})
+					switch target {
+					case "another port", "https to http":
+						s.to = other.url + "/moved-token"
+					case "away and back":
+						back := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							other.record(r, "")
+							http.Redirect(w, r, s.url+"/moved-token", status)
+						}))
+						t.Cleanup(back.Close)
+						s.to = back.URL + "/token"
 					}
+
 					err := signIn(t, s)
+					assert.Empty(t, other.moved)
+					if target == "another path" {
+						require.NoError(t, err)
+						require.Len(t, s.moved, 1)
+						assert.Contains(t, s.moved[0], "code=the-code")
+						assert.Contains(t, s.moved[0], "code_verifier=")
+						return
+					}
 					require.ErrorContains(t, err, "token exchange failed")
 					assert.NotContains(t, err.Error(), "client-secret")
 					assert.Empty(t, s.moved)
-					assert.Empty(t, other.moved)
 				})
 			}
 		}
 	}
 }
 
+// A token that is stale when it arrives is refreshed during sign-in, with the
+// sign-in's own client.
+func TestRefreshDuringSignInStaysOnItsOrigin(t *testing.T) {
+	other := newSignInServer(t, &signInServer{})
+	s := newSignInServer(t, &signInServer{expired: true, redirect: http.StatusTemporaryRedirect})
+	s.to = other.url + "/moved-token"
+	_ = signIn(t, s)
+	assert.Empty(t, other.moved)
+}
+
 func TestSSEProbeStaysOnItsOrigin(t *testing.T) {
 	other := newSignInServer(t, &signInServer{sseOnly: true})
 	s := newSignInServer(t, &signInServer{sseOnly: true, probeTo: other.url + "/mcp"})
 	require.ErrorContains(t, signIn(t, s), "returned HTTP 307 during OAuth discovery")
+
+	require.NoError(t, signIn(t, newSignInServer(t, &signInServer{sseOnly: true, probeTo: "/mcp2"})))
+}
+
+// go-sdk refuses a discovery redirect into a loopback address. The rule for
+// token requests, set before discovery, would take that check's place.
+func TestDiscoveryKeepsGoSDKsRedirectChecks(t *testing.T) {
+	s := newSignInServer(t, &signInServer{prmTo: "/prm2"})
+	_ = signIn(t, s)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, request := range s.moved {
+		assert.NotContains(t, request, "/prm2")
+	}
 }

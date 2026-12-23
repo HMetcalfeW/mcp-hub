@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -90,6 +91,7 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 			assert.Equal(t, tc.challenge != "", handler.asked.Load() > 0)
 			if errors.Is(tc.want, auth.ErrForbidden) {
 				require.NotErrorIs(t, err, auth.ErrAuthRequired)
+				assert.LessOrEqual(t, strings.Count(err.Error(), "rejected by transport"), 1, err.Error())
 				_, err = u.CallTool(context.Background(), "ping_tool", nil)
 				require.NoError(t, err)
 			}

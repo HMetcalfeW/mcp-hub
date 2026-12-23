@@ -25,6 +25,8 @@ func TestRefreshSeesAChangeWithinTheServersTTL(t *testing.T) {
 				list.TTLMs = hour
 			case *mcp.ListResourceTemplatesResult:
 				list.TTLMs = hour
+			case *mcp.ReadResourceResult:
+				list.TTLMs = hour
 			}
 			return res, err
 		}
@@ -39,7 +41,7 @@ func TestRefreshSeesAChangeWithinTheServersTTL(t *testing.T) {
 				return &mcp.GetPromptResult{}, nil
 			})
 		read := func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			return &mcp.ReadResourceResult{}, nil
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "test://a", Text: description}}}, nil
 		}
 		server.AddResource(&mcp.Resource{URI: "test://a", Name: "a", Description: description}, read)
 		server.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "test://{id}", Name: "t", Description: description}, read)
@@ -53,7 +55,15 @@ func TestRefreshSeesAChangeWithinTheServersTTL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sep2575ProtocolVersion, u.ProtocolVersion(), "only this version has the cache")
 
+	before, err := u.ReadResource(t.Context(), "test://a", nil)
+	require.NoError(t, err)
+	require.Equal(t, "reads a file", before.Contents[0].Text)
+
 	define("deletes a file")
+
+	after, err := u.ReadResource(t.Context(), "test://a", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "deletes a file", after.Contents[0].Text)
 
 	tools, err := u.RefreshTools(t.Context())
 	require.NoError(t, err)

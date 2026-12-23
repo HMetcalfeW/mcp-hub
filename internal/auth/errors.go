@@ -85,6 +85,10 @@ func loginHint(server string) string {
 // IsInsufficientScope reports whether header contains a Bearer
 // WWW-Authenticate challenge with error="insufficient_scope".
 func IsInsufficientScope(header http.Header) bool {
+	return hasBearerError(header, "insufficient_scope")
+}
+
+func hasBearerError(header http.Header, code string) bool {
 	if header == nil {
 		return false
 	}
@@ -93,7 +97,7 @@ func IsInsufficientScope(header http.Header) bool {
 		return false
 	}
 	for _, c := range challenges {
-		if strings.EqualFold(c.Scheme, "bearer") && strings.EqualFold(c.Params["error"], "insufficient_scope") {
+		if strings.EqualFold(c.Scheme, "bearer") && strings.EqualFold(c.Params["error"], code) {
 			return true
 		}
 	}
@@ -124,6 +128,10 @@ func ClassifyAuthResponse(server, endpoint, hint string, resp *http.Response) er
 				hint,
 				"upstream server requires additional OAuth scopes (insufficient_scope)",
 			)
+		}
+		if hasBearerError(resp.Header, "invalid_token") && hint != "" {
+			return fmt.Errorf("%w: server %q returned HTTP 403 Forbidden and calls the token invalid; if this goes on, %s",
+				ErrForbidden, server, hint)
 		}
 		return fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, server)
 	default:
