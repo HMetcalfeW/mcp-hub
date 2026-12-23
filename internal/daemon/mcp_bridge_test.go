@@ -1899,7 +1899,7 @@ func TestMCPBridgeHelperEdgeCases(t *testing.T) {
 			Resources:    []*mcp.Resource{{URI: "file:///keep.txt", Name: "keep"}},
 			Prompts:      []*mcp.Prompt{{Name: "p1"}},
 		}
-		d.commitServerCatalogEntry(view, "keep", catalog.BuildServerEntryFromSnapshot("keep", srvCfg, snap, time.Now().UTC()), "", false)
+		d.commitServerCatalogEntry(view, "keep", catalog.BuildServerEntryFromSnapshot("keep", srvCfg, snap, time.Now().UTC(), nil), "", false)
 
 		updated := d.updateServerCatalogTools(view, "keep", srvCfg, []*mcp.Tool{
 			{Name: "t2", InputSchema: map[string]any{"type": "object"}},
@@ -3950,7 +3950,7 @@ func TestMCPBridgePromptValidationAndMetaCompleteFastReject(t *testing.T) {
 			Resources:    []*mcp.Resource{{URI: "file:///repo-keep.txt", Name: "keep"}},
 			Prompts:      []*mcp.Prompt{{Name: "repo_prompt"}},
 		}
-		d.commitServerCatalogEntry(view, "docs", catalog.BuildServerEntryFromSnapshot("docs", repoSrv, snap, time.Now().UTC()), "", false)
+		d.commitServerCatalogEntry(view, "docs", catalog.BuildServerEntryFromSnapshot("docs", repoSrv, snap, time.Now().UTC(), nil), "", false)
 
 		updated := d.updateServerCatalogTools(view, "docs", repoSrv, []*mcp.Tool{
 			{Name: "t2", InputSchema: map[string]any{"type": "object"}},

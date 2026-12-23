@@ -11,6 +11,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
@@ -89,14 +90,15 @@ func ResolvePromptID(id string) (serverName, promptName string, err error) {
 // Only modified resource entries are deep-cloned so upstream structs are never
 // mutated, and non-resource blocks (TextContent, ImageContent, AudioContent)
 // are preserved untouched. Resource URIs that cannot be encoded are cleared
-// (fail-closed) rather than passed through un-namespaced.
-func RewriteContentResourceURIs(serverName string, blocks []mcp.Content) []mcp.Content {
+// (fail-closed) rather than passed through un-namespaced, and log hears of
+// each; nil discards.
+func RewriteContentResourceURIs(serverName string, blocks []mcp.Content, log *slog.Logger) []mcp.Content {
 	if len(blocks) == 0 {
 		return blocks
 	}
 	var out []mcp.Content
 	for i, block := range blocks {
-		rewritten, changed := rewriteContentBlock("catalog.RewriteContentResourceURIs", serverName, block)
+		rewritten, changed := rewriteContentBlock("catalog.RewriteContentResourceURIs", serverName, block, hublog.Or(log))
 		if !changed {
 			continue
 		}
@@ -115,7 +117,7 @@ func RewriteContentResourceURIs(serverName string, blocks []mcp.Content) []mcp.C
 // *mcp.EmbeddedResource URIs inside prompt messages into the hub namespace for
 // serverName without mutating the input slice or message structs. Resource URIs
 // that cannot be encoded are cleared (fail-closed).
-func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessage) []*mcp.PromptMessage {
+func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessage, log *slog.Logger) []*mcp.PromptMessage {
 	if len(msgs) == 0 {
 		return msgs
 	}
@@ -124,7 +126,7 @@ func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessa
 		if msg == nil || msg.Content == nil {
 			continue
 		}
-		rewritten, changed := rewriteContentBlock("catalog.RewritePromptMessageResourceURIs", serverName, msg.Content)
+		rewritten, changed := rewriteContentBlock("catalog.RewritePromptMessageResourceURIs", serverName, msg.Content, hublog.Or(log))
 		if !changed {
 			continue
 		}
@@ -146,14 +148,15 @@ func RewritePromptMessageResourceURIs(serverName string, msgs []*mcp.PromptMessa
 // When an upstream omits ResourceContents.URI or returns a URI that cannot be
 // encoded, fallbackHubURI is used if valid for serverName, or the URI is
 // cleared (fail-closed).
-func RewriteReadResourceResultURIs(serverName, fallbackHubURI string, res *mcp.ReadResourceResult) *mcp.ReadResourceResult {
+func RewriteReadResourceResultURIs(serverName, fallbackHubURI string, res *mcp.ReadResourceResult, log *slog.Logger) *mcp.ReadResourceResult {
 	if res == nil || len(res.Contents) == 0 {
 		return res
 	}
-	validFallback := validateFallbackHubURI(serverName, fallbackHubURI)
+	logger := hublog.Or(log)
+	validFallback := validateFallbackHubURI(serverName, fallbackHubURI, logger)
 	var contents []*mcp.ResourceContents
 	for i, item := range res.Contents {
-		newURI, ok := resolveRewrittenResourceContentsURI(serverName, validFallback, item)
+		newURI, ok := resolveRewrittenResourceContentsURI(serverName, validFallback, item, logger)
 		if !ok {
 			continue
 		}
@@ -249,24 +252,24 @@ func hasControlChar(s string) bool {
 	return strings.IndexFunc(s, unicode.IsControl) >= 0
 }
 
-func rewriteContentBlock(caller, serverName string, block mcp.Content) (mcp.Content, bool) {
+func rewriteContentBlock(caller, serverName string, block mcp.Content, log *slog.Logger) (mcp.Content, bool) {
 	switch b := block.(type) {
 	case *mcp.ResourceLink:
-		return rewriteResourceLink(caller, serverName, b)
+		return rewriteResourceLink(caller, serverName, b, log)
 	case *mcp.EmbeddedResource:
-		return rewriteEmbeddedResource(caller, serverName, b)
+		return rewriteEmbeddedResource(caller, serverName, b, log)
 	default:
 		return block, false
 	}
 }
 
-func rewriteResourceLink(caller, serverName string, link *mcp.ResourceLink) (mcp.Content, bool) {
+func rewriteResourceLink(caller, serverName string, link *mcp.ResourceLink, log *slog.Logger) (mcp.Content, bool) {
 	if link == nil {
 		return link, false
 	}
 	hubURI, err := EncodeResourceURI(serverName, link.URI)
 	if err != nil {
-		slog.Warn("clearing invalid resource link URI",
+		log.Warn("clearing invalid resource link URI",
 			"func", caller,
 			"server", serverName,
 			"err", err,
@@ -285,13 +288,13 @@ func rewriteResourceLink(caller, serverName string, link *mcp.ResourceLink) (mcp
 	return cp, true
 }
 
-func rewriteEmbeddedResource(caller, serverName string, emb *mcp.EmbeddedResource) (mcp.Content, bool) {
+func rewriteEmbeddedResource(caller, serverName string, emb *mcp.EmbeddedResource, log *slog.Logger) (mcp.Content, bool) {
 	if emb == nil || emb.Resource == nil {
 		return emb, false
 	}
 	hubURI, err := EncodeResourceURI(serverName, emb.Resource.URI)
 	if err != nil {
-		slog.Warn("clearing invalid embedded resource URI",
+		log.Warn("clearing invalid embedded resource URI",
 			"func", caller,
 			"server", serverName,
 			"err", err,
@@ -310,13 +313,13 @@ func rewriteEmbeddedResource(caller, serverName string, emb *mcp.EmbeddedResourc
 	return cp, true
 }
 
-func validateFallbackHubURI(serverName, fallbackHubURI string) string {
+func validateFallbackHubURI(serverName, fallbackHubURI string, log *slog.Logger) string {
 	if fallbackHubURI == "" {
 		return ""
 	}
 	fallbackSrv, _, err := DecodeResourceURI(fallbackHubURI)
 	if err != nil || fallbackSrv != serverName {
-		slog.Warn("ignoring invalid fallback hub URI for resource contents",
+		log.Warn("ignoring invalid fallback hub URI for resource contents",
 			"func", "catalog.RewriteReadResourceResultURIs",
 			"server", serverName,
 			"err", err,
@@ -326,7 +329,7 @@ func validateFallbackHubURI(serverName, fallbackHubURI string) string {
 	return fallbackHubURI
 }
 
-func resolveRewrittenResourceContentsURI(serverName, validFallbackHubURI string, item *mcp.ResourceContents) (string, bool) {
+func resolveRewrittenResourceContentsURI(serverName, validFallbackHubURI string, item *mcp.ResourceContents, log *slog.Logger) (string, bool) {
 	if item == nil {
 		return "", false
 	}
@@ -338,7 +341,7 @@ func resolveRewrittenResourceContentsURI(serverName, validFallbackHubURI string,
 	}
 	hubURI, err := EncodeResourceURI(serverName, item.URI)
 	if err != nil {
-		slog.Warn("clearing or falling back invalid read resource contents URI",
+		log.Warn("clearing or falling back invalid read resource contents URI",
 			"func", "catalog.RewriteReadResourceResultURIs",
 			"server", serverName,
 			"err", err,

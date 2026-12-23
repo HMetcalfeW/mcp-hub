@@ -742,7 +742,7 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 			Description: "loaded from catalog.json on reload",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		},
-	}, time.Now().UTC())
+	}, time.Now().UTC(), nil)
 	require.NoError(t, catalog.Save(config.CatalogPath(cacheDir), extCat))
 
 	apiClient := NewClient(sockPath)
@@ -3508,7 +3508,7 @@ func TestReloadCatalogFromDiskClearsRecoveredServerErrors(t *testing.T) {
 			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
 				return catalog.BuildServerEntry("srv", nonOAuthCfg, []*mcp.Tool{
 					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
-				}, recordedAt.Add(time.Millisecond))
+				}, recordedAt.Add(time.Millisecond), nil)
 			},
 			wantState:     stateIdle,
 			wantLastError: "",
@@ -3521,7 +3521,7 @@ func TestReloadCatalogFromDiskClearsRecoveredServerErrors(t *testing.T) {
 			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
 				return catalog.BuildServerEntry("srv", nonOAuthCfg, []*mcp.Tool{
 					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
-				}, recordedAt.Add(-time.Minute))
+				}, recordedAt.Add(-time.Minute), nil)
 			},
 			wantState:     "error",
 			wantLastError: "runtime failure after sync",
@@ -3534,7 +3534,7 @@ func TestReloadCatalogFromDiskClearsRecoveredServerErrors(t *testing.T) {
 			buildEntry: func(_ time.Time) catalog.ServerEntry {
 				return catalog.BuildServerEntry("srv", nonOAuthCfg, []*mcp.Tool{
 					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
-				}, time.Time{})
+				}, time.Time{}, nil)
 			},
 			wantState:     "error",
 			wantLastError: "dial failed",
@@ -3547,7 +3547,7 @@ func TestReloadCatalogFromDiskClearsRecoveredServerErrors(t *testing.T) {
 			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
 				return catalog.BuildServerEntry("srv", srvCfg, []*mcp.Tool{
 					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
-				}, recordedAt.Add(time.Millisecond))
+				}, recordedAt.Add(time.Millisecond), nil)
 			},
 			wantState:     StateAuthRequired,
 			wantLastError: "run hub login srv",
@@ -3576,7 +3576,7 @@ func TestReloadCatalogFromDiskClearsRecoveredServerErrors(t *testing.T) {
 			buildEntry: func(recordedAt time.Time) catalog.ServerEntry {
 				return catalog.BuildServerEntry("srv", otherCfg, []*mcp.Tool{
 					{Name: "ping", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
-				}, recordedAt.Add(time.Millisecond))
+				}, recordedAt.Add(time.Millisecond), nil)
 			},
 			wantState:     "error",
 			wantLastError: "dial failed",
@@ -4201,8 +4201,8 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 
 	viewInitial := d.resolveEffectiveView(repoDir)
 	seeded := catalog.NewCatalog()
-	seeded.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC())
-	seeded.Servers["repo_drop"] = catalog.BuildServerEntry("repo_drop", srvDrop, nil, time.Now().UTC())
+	seeded.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC(), nil)
+	seeded.Servers["repo_drop"] = catalog.BuildServerEntry("repo_drop", srvDrop, nil, time.Now().UTC(), nil)
 	d.catMu.Lock()
 	d.repoCats[viewInitial.repoPath] = seeded
 	d.catMu.Unlock()
@@ -4221,7 +4221,7 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 
 	// Full sync (serverFilter == "") prunes repo_drop while keeping repo_keep.
 	syncedCat := catalog.NewCatalog()
-	syncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC())
+	syncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC(), nil)
 	report := &catalog.SyncReport{
 		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
 	}
@@ -4243,11 +4243,11 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 	})
 	trustRepoConfig(t, trustPath, repoCfgPath)
 	d.catMu.Lock()
-	d.repoCats[viewUpdated.repoPath].Servers["repo_new"] = catalog.BuildServerEntry("repo_new", srvNew, nil, time.Now().UTC())
+	d.repoCats[viewUpdated.repoPath].Servers["repo_new"] = catalog.BuildServerEntry("repo_new", srvNew, nil, time.Now().UTC(), nil)
 	d.catMu.Unlock()
 
 	staleSyncedCat := catalog.NewCatalog()
-	staleSyncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC())
+	staleSyncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC(), nil)
 	staleReport := &catalog.SyncReport{
 		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
 	}

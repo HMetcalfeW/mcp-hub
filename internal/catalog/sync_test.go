@@ -1333,7 +1333,7 @@ func TestBuildServerEntryFromSnapshot(t *testing.T) {
 			},
 		}
 
-		entry := BuildServerEntryFromSnapshot("docs", srv, snap, syncedAt)
+		entry := BuildServerEntryFromSnapshot("docs", srv, snap, syncedAt, nil)
 		assert.Equal(t, "docs", entry.Name)
 		assert.Equal(t, StaticConfigHash(srv), entry.StaticConfigHash)
 		assert.Equal(t, time.UTC, entry.SyncedAt.Location())
@@ -1391,7 +1391,7 @@ func TestBuildServerEntryFromSnapshot(t *testing.T) {
 			Resources:         []*mcp.Resource{nil},
 			ResourceTemplates: []*mcp.ResourceTemplate{nil},
 			Prompts:           []*mcp.Prompt{nil},
-		}, time.Time{})
+		}, time.Time{}, nil)
 		assert.True(t, entry.CapabilitiesKnown)
 		assert.Equal(t, ServerCapabilitiesSummary{}, entry.Capabilities)
 		assert.True(t, entry.SyncedAt.IsZero())
@@ -1401,7 +1401,7 @@ func TestBuildServerEntryFromSnapshot(t *testing.T) {
 		assert.Nil(t, entry.Prompts)
 
 		// Backward-compatible BuildServerEntry keeps CapabilitiesKnown false.
-		legacy := BuildServerEntry("bare", srv, nil, time.Time{})
+		legacy := BuildServerEntry("bare", srv, nil, time.Time{}, nil)
 		assert.False(t, legacy.CapabilitiesKnown)
 		assert.True(t, legacy.SyncedAt.IsZero())
 	})

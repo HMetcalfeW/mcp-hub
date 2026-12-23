@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -65,13 +66,13 @@ func Save(path string, cat *Catalog) error {
 	}
 	data = append(data, '\n')
 
-	unlock, err := atomicfile.Lock(path)
+	unlock, err := atomicfile.Lock(path, slog.Default()) // the catalogue file is the daemon's
 	if err != nil {
 		return fmt.Errorf("lock catalog %q: %w", path, err)
 	}
 	defer unlock()
 
-	if err := atomicfile.WriteFile(path, data); err != nil {
+	if err := atomicfile.WriteFile(path, data, slog.Default()); err != nil {
 		return fmt.Errorf("write catalog %q: %w", path, err)
 	}
 	return nil
