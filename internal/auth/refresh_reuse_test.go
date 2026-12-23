@@ -31,7 +31,10 @@ func (s *overtakenStore) Get(server string) (*TokenRecord, error) {
 }
 
 // A rotating authorization server rejects a refresh token sent twice, and may
-// then revoke the sign-in.
+// then revoke the sign-in. Two things prevent it here: the handler reads under
+// its lock, and a refresh reads the store again under the credential's lock
+// before it sends. Either one alone passes this test, which fails only without
+// both; TestRefresherIgnoresAnOlderRead covers the second.
 func TestOAuthHandlerNeverSendsAUsedRefreshToken(t *testing.T) {
 	t.Parallel()
 

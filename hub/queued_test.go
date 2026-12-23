@@ -135,3 +135,42 @@ func TestLostSessionDoesNotRunAnotherDefinition(t *testing.T) {
 	assert.True(t, lost.Load())
 	assert.Zero(t, ran.Load())
 }
+
+// The server gives notice of a change while a call waits, and the tool it calls
+// is as it was: the call is sent, and the policy is not asked again.
+func TestQueuedCallOfAnUnchangedToolIsSentAfterAChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var ran, asked atomic.Int32
+		slow := hubtest.Tool{Definition: &mcp.Tool{Name: "slow"}, Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			<-release
+			return &mcp.CallToolResult{}, nil
+		}}
+		target := hubtest.Tool{Definition: &mcp.Tool{Name: "change"}, Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			ran.Add(1)
+			return &mcp.CallToolResult{}, nil
+		}}
+		server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{slow, target}})
+		h := newHub(t, hub.Options{Limits: hub.Limits{Inflight: 1}, Policy: func(context.Context, hub.PolicyCall) hub.Verdict {
+			asked.Add(1)
+			return hub.Verdict{Action: hub.Allow}
+		}}, fake(server))
+
+		done := make(chan error, 2)
+		for _, id := range []string{"fake__slow", "fake__change"} {
+			go func() {
+				_, err := h.Call(t.Context(), hub.CallRequest{ID: id})
+				done <- err
+			}()
+			synctest.Wait()
+		}
+		server.SetTools(slow, target, hubtest.Tool{Definition: &mcp.Tool{Name: "new"}})
+		time.Sleep(time.Second) // fake time: the server waits before it sends its notice
+		synctest.Wait()
+		close(release)
+		require.NoError(t, <-done)
+		require.NoError(t, <-done)
+		assert.Equal(t, int32(1), ran.Load())
+		assert.Equal(t, int32(2), asked.Load(), "once for each call")
+	})
+}

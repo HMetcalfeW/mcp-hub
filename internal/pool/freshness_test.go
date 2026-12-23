@@ -721,12 +721,55 @@ func TestAChangeWhileACallWaitsForASlotStopsIt(t *testing.T) {
 		m.addTool("late")
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
+		toolNames(t, u) // another caller reading it again does not help this one
 		close(m.release)
 		require.NoError(t, <-running)
 		require.ErrorIs(t, <-queued, ErrListChanged)
 
 		toolNames(t, u)
 		require.NoError(t, <-callAsync(u, nil), "a list read since is good to call on")
+	})
+}
+
+func TestAChangeAfterTheListWasReadStopsTheCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		time.Sleep(time.Second)
+		toolNames(t, u)
+
+		m.addTool("late")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		_, err := u.CallTool(t.Context(), "echo", nil)
+		require.ErrorIs(t, err, ErrListChanged)
+		require.ErrorContains(t, err, "read the tool again and retry")
+
+		toolNames(t, u)
+		_, err = u.CallTool(t.Context(), "echo", nil)
+		require.NoError(t, err)
+	})
+}
+
+// Without Fresh, as the daemon runs, a stream that was cut and came back fails
+// no call.
+func TestWithoutFreshAGapStopsNoQueuedCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.spec.MaxInflight = 1
+		u := acquire(t, newMemPool(t, Options{}), m)
+		time.Sleep(time.Minute)
+		running := callAsync(u, nil)
+		synctest.Wait()
+		queued := callAsync(u, nil)
+		synctest.Wait()
+
+		// What the stream counts when it comes back. Cutting it here would cut
+		// the running call too.
+		u.httpObserver.streamOpened.Add(1)
+		close(m.release)
+		require.NoError(t, <-running)
+		require.NoError(t, <-queued)
 	})
 }
 
