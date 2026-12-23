@@ -25,9 +25,6 @@ type Target struct {
 	// Strict and Overrides are the server's classification settings.
 	Strict    bool
 	Overrides []servercfg.ReadOnlyOverride
-	// DistrustAnnotations ignores what the server's annotations say in a tool's
-	// favour, read-only above all.
-	DistrustAnnotations bool
 }
 
 // Host is the part of a call that belongs to the program: its tool lists, its
@@ -98,8 +95,8 @@ type Request struct {
 	Tool Target
 	As   guard.Tier // the tier the caller asked for; empty takes the tool's own
 	Args json.RawMessage
-	// Confirm sees every call not yet refused, before the call is sent. Nil
-	// approves nothing.
+	// Confirm sees every call the policy has not refused, before anything is
+	// sent for it. Nil approves nothing.
 	Confirm func(Prepared) (Confirmation, error)
 	// Send makes the request on u, once. needsInput marks a result that is a
 	// question from the server.
@@ -170,7 +167,7 @@ type call struct {
 	Request
 	host Host
 	def  *mcp.Tool
-	conn *pool.Upstream // set when reading the list opened it
+	conn *pool.Upstream // set when finding the tool opened it
 
 	tier guard.Tier // of the last definition classified
 	hash string
@@ -190,9 +187,6 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 	}
 	p, err := c.prepare(ctx)
 	if err != nil {
-		return Reply{}, err
-	}
-	if p, err = c.checkArguments(ctx, p); err != nil {
 		return Reply{}, err
 	}
 
@@ -241,9 +235,6 @@ func (c *call) resolve(ctx context.Context) error {
 
 func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
 	class, err := catalog.Classify(def, c.Tool.Strict, c.Tool.Overrides)
-	if err == nil && c.Tool.DistrustAnnotations {
-		class = class.Distrust(def.Name, c.Tool.Strict)
-	}
 	if err == nil {
 		c.tier, c.hash = class.Tier, class.Hash
 	}
@@ -342,9 +333,6 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	if dec.Action == guard.ActionAsk || approved {
 		return nil, a, refuse(Changed, "tool %q definition changed on upstream; inspect updated schema and retry", c.Tool.ID)
 	}
-	if err := c.checkDrifted(ctx, u, live, a.Args); err != nil {
-		return nil, a, err
-	}
 	a.Tier, a.Hash = class.Tier, class.Hash
 	return u, a, nil
 }
@@ -360,14 +348,14 @@ func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, er
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
-		return Reply{Result: Correct(ctx, c.host, c.Tool, u, rpcErr), Tier: a.Tier}, nil
+		return Reply{Result: correct(ctx, c.host, c.Tool, u, rpcErr), Tier: a.Tier}, nil
 	}
 	return Reply{}, &Failure{Stage: StageCall, Err: err}
 }
 
-// Correct answers a call the server rejected as invalid params: it reads the
+// correct answers a call the server rejected as invalid params: it reads the
 // tool list again and describes the tool as it is now. It sends no call.
-func Correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *jsonrpc.Error) *mcp.CallToolResult {
+func correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *jsonrpc.Error) *mcp.CallToolResult {
 	tools, err := u.RefreshTools(ctx)
 	if err != nil {
 		err = h.ListFailed(ctx, t, err)

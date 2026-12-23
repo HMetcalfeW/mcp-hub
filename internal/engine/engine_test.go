@@ -347,7 +347,7 @@ func TestCorrectionWhenTheToolCannotBeDescribed(t *testing.T) {
 	require.NoError(t, err)
 	rejected := &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
 	describe := func(name string) string {
-		res := Correct(t.Context(), h, Target{ID: toolID, Server: "srv", Name: name}, u, rejected)
+		res := correct(t.Context(), h, Target{ID: toolID, Server: "srv", Name: name}, u, rejected)
 		assert.True(t, res.IsError)
 		return res.Content[0].(*mcp.TextContent).Text
 	}

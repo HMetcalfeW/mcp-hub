@@ -42,6 +42,7 @@ type mrtrCallMeta struct {
 	serverName string
 	targetKey  string
 	argsHash   string
+	defHash    string // of the tool's definition; empty for resources and prompts
 }
 
 type mrtrProtocolError struct {
@@ -103,6 +104,7 @@ func (b *mrtrBroker) computeMAC(meta mrtrCallMeta, expStr, stateID string) []byt
 		meta.serverName,
 		meta.targetKey,
 		meta.argsHash,
+		meta.defHash,
 		expStr,
 		stateID,
 	}, "|")
