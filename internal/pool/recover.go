@@ -67,6 +67,7 @@ func (h *panicHook) set(fn func()) {
 // adopt connects a new upstream to the settings and goroutines of its connection.
 func (u *Upstream) adopt(opts resolvedOptions) {
 	u.fresh, u.now, u.marks = opts.fresh, opts.now, opts.marks
+	u.maxTools = opts.maxTools
 	u.listLock = make(chan struct{}, 1)
 	u.listedAt = u.clock()
 	u.failClosed = make(chan struct{})

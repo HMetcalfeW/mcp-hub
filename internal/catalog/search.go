@@ -510,7 +510,19 @@ func makeSearchDoc(
 	tool *mcp.Tool,
 	serverTagTokens []string,
 ) searchDoc {
-	nameTokens := Tokenize(toolName)
+	return indexDoc(ToolMatch{
+		ID:        canonical,
+		Server:    serverName,
+		Name:      toolName,
+		Tier:      tier,
+		Signature: FormatSignature(canonical, tool, tier),
+		Summary:   summarizeDescription(tool.Description),
+	}, tool, serverTagTokens)
+}
+
+// indexDoc counts the words of each field that match is found by.
+func indexDoc(match ToolMatch, tool *mcp.Tool, serverTagTokens []string) searchDoc {
+	nameTokens := Tokenize(match.Name)
 	paramTokens := extractParamTokens(tool.InputSchema)
 	descTokens := Tokenize(tool.Description)
 	if tool.Title != "" {
@@ -537,14 +549,7 @@ func makeSearchDoc(
 	}
 
 	return searchDoc{
-		match: ToolMatch{
-			ID:        canonical,
-			Server:    serverName,
-			Name:      toolName,
-			Tier:      tier,
-			Signature: FormatSignature(canonical, tool, tier),
-			Summary:   summarizeDescription(tool.Description),
-		},
+		match:          match,
 		nameTF:         nameTF,
 		nameLen:        len(nameTokens),
 		serverTagTF:    serverTagTF,
@@ -654,25 +659,39 @@ type corpusStats struct {
 }
 
 func rankSearchDocs(docs []searchDoc, query string, limit int) ([]ToolMatch, int) {
-	if len(docs) == 0 {
+	scored := scoreSearchDocs(docs, query)
+	if len(scored) == 0 {
 		return nil, 0
+	}
+	total := len(scored)
+	n := min(total, limit)
+	matches := make([]ToolMatch, n)
+	for i := range n {
+		matches[i] = scored[i].match
+	}
+	return matches, total
+}
+
+// scoreSearchDocs returns the docs that query finds, best first. An empty query
+// finds them all, by ID. It reorders docs.
+func scoreSearchDocs(docs []searchDoc, query string) []scoredDoc {
+	if len(docs) == 0 {
+		return nil
 	}
 	if query == "" {
 		slices.SortFunc(docs, func(a, b searchDoc) int {
 			return cmp.Compare(a.match.ID, b.match.ID)
 		})
-		total := len(docs)
-		n := min(total, limit)
-		matches := make([]ToolMatch, n)
-		for i := range n {
-			matches[i] = docs[i].match
+		all := make([]scoredDoc, len(docs))
+		for i := range docs {
+			all[i] = scoredDoc{match: docs[i].match}
 		}
-		return matches, total
+		return all
 	}
 
 	qTerms := uniqueQueryTerms(Tokenize(query))
 	if len(qTerms) == 0 {
-		return nil, 0
+		return nil
 	}
 
 	terms := make([]queryTerm, len(qTerms))
@@ -705,13 +724,7 @@ func rankSearchDocs(docs []searchDoc, query string, limit int) ([]ToolMatch, int
 		return cmp.Compare(a.match.ID, b.match.ID)
 	})
 
-	total := len(scored)
-	n := min(total, limit)
-	matches := make([]ToolMatch, n)
-	for i := range n {
-		matches[i] = scored[i].match
-	}
-	return matches, total
+	return scored
 }
 
 func uniqueQueryTerms(tokens []string) []string {

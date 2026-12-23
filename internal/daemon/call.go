@@ -162,7 +162,7 @@ func (d *Daemon) checkMetaToolConfirmation(
 			}
 			return true, nil, nil
 		}
-		outcome := d.confirmer.CheckOrPrompt(req, calledTier, toolID, coercedArgs)
+		outcome := d.confirmer.CheckOrPrompt(req, guard.Subject{Tier: calledTier, Tool: toolID, Args: coercedArgs})
 		switch outcome.Status {
 		case guard.ConfirmNeedsInput, guard.ConfirmDenied:
 			return false, outcome.Result, nil
@@ -299,8 +299,8 @@ func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool
 	return te.Tool
 }
 
-func (h *daemonHost) Decide(t engine.Target, tier, as guard.Tier) guard.Decision {
-	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(t.ID, t.Server, tier, as)
+func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
+	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
 }
 
 func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error) error {

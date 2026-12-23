@@ -251,18 +251,21 @@ func introspectUpstream(
 	ctx context.Context,
 	session *mcp.ClientSession,
 	serverName string,
-	timeout time.Duration,
-	logger *slog.Logger,
+	opts resolvedOptions,
 ) (upstreamSnapshot, string, error) {
-	tools, err := listTools(ctx, session, timeout)
+	timeout, logger := opts.listToolsTimeout, opts.logger
+	tools, err := listTools(ctx, session, timeout, opts.maxTools)
 	if err != nil {
 		return upstreamSnapshot{}, "list tools", err
 	}
 	if len(tools) == 0 && offersTools(sessionCapabilities(session)) {
-		tools, err = listToolsAgain(ctx, session, serverName, timeout, logger)
+		tools, err = listToolsAgain(ctx, session, serverName, opts)
 		if err != nil {
 			return upstreamSnapshot{}, "list tools", err
 		}
+	}
+	if opts.toolsOnly {
+		return upstreamSnapshot{capabilities: cloneServerCapabilities(sessionCapabilities(session)), tools: tools}, "", nil
 	}
 	resources, err := listResources(ctx, session, serverName, timeout, logger)
 	if err != nil {
@@ -291,17 +294,16 @@ func listToolsAgain(
 	ctx context.Context,
 	session *mcp.ClientSession,
 	serverName string,
-	timeout time.Duration,
-	logger *slog.Logger,
+	opts resolvedOptions,
 ) ([]*mcp.Tool, error) {
 	select {
 	case <-time.After(emptyListWait):
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	tools, err := listTools(ctx, session, timeout)
+	tools, err := listTools(ctx, session, opts.listToolsTimeout, opts.maxTools)
 	if err != nil {
-		if logger != nil {
+		if logger := opts.logger; logger != nil {
 			logger.Warn("upstream listed no tools and the second read failed",
 				"func", "pool.listToolsAgain", "server", serverName, "error", err)
 		}

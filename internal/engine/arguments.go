@@ -138,7 +138,7 @@ func (c *call) checkArguments(ctx context.Context, p Prepared) (Prepared, error)
 		}
 		c.conn, c.def = u, live
 		before := p.Hash
-		if p, err = c.prepare(); err != nil {
+		if p, err = c.prepare(ctx); err != nil {
 			return p, err
 		}
 		if p.Hash != before {
