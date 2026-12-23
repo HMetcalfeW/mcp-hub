@@ -1,0 +1,265 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
+	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
+)
+
+const (
+	approvalTTL = 5 * time.Minute
+	// closeGrace is how long Close waits for what it has cancelled.
+	closeGrace = 6 * time.Second
+)
+
+// Options are plain values.
+type Options struct {
+	Name    string // sent to servers as clientInfo; required
+	Version string // sent with Name; required
+	Policy  Policy // nil is DefaultPolicy
+	// Observe gets one record per call; nil observes nothing. Its context has
+	// the values of the one given to Call and is never cancelled, so return
+	// promptly.
+	Observe func(context.Context, CallRecord)
+	Log     LogFunc // nil discards
+	Limits  Limits  // a zero field takes its default
+}
+
+// Hub holds the servers, their tool lists and their connections. It is safe for
+// concurrent use.
+type Hub struct {
+	opts    Options
+	logger  *slog.Logger
+	confirm *guard.Confirmer
+
+	ctx    context.Context // ends when Close stops waiting for calls
+	cancel context.CancelFunc
+
+	mu       sync.Mutex
+	closed   bool
+	servers  map[string]*server
+	done     chan struct{} // closed once the first Close has its answer
+	closeErr error         // that answer
+
+	ops        tracker // Search, Tool and Call in flight
+	background tracker // goroutines and the program's functions, by kind
+}
+
+// New checks o and returns a hub with no servers. It opens no connection.
+func New(o Options) (*Hub, error) {
+	if strings.TrimSpace(o.Name) == "" || strings.TrimSpace(o.Version) == "" {
+		return nil, errors.New("hub: set Options.Name and Options.Version")
+	}
+	if o.Policy == nil {
+		o.Policy = DefaultPolicy
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &Hub{
+		opts:    o,
+		confirm: guard.NewConfirmer(guard.ConfirmerOptions{TTL: approvalTTL}),
+		ctx:     ctx,
+		cancel:  cancel,
+		servers: map[string]*server{},
+		done:    make(chan struct{}),
+	}
+	h.logger = slog.New(&logHandler{log: h.log, closing: h.isClosed})
+	return h, nil
+}
+
+// SetServers replaces the whole set. A server whose connection settings did not
+// change keeps its connection; Tokens and Transport count as unchanged when ==
+// says so. One invalid server refuses the set and changes nothing.
+func (h *Hub) SetServers(servers []Server) error {
+	if err := validate(servers); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return errClosed()
+	}
+	next := make(map[string]*server, len(servers))
+	for _, s := range servers {
+		s.Tags, s.Accepted = slices.Clone(s.Tags), maps.Clone(s.Accepted)
+		limits := resolveLimits(s.Limits, h.opts.Limits)
+		var l *link
+		if old := h.servers[s.Name]; old != nil && old.link.same(s, limits) {
+			l = old.link
+		} else {
+			l = h.newLink(s, limits)
+		}
+		next[s.Name] = &server{cfg: s, link: l}
+	}
+	for name, old := range h.servers {
+		if now := next[name]; now == nil || now.link != old.link {
+			h.retire(old.link)
+		}
+	}
+	h.servers = next
+	return nil
+}
+
+func validate(servers []Server) error {
+	seen := map[string]bool{}
+	for _, s := range servers {
+		// "a_" and "a" would make the same ID for tools "b" and "_b".
+		if servercfg.ValidateServerName(s.Name) != nil || strings.HasSuffix(s.Name, "_") {
+			return fmt.Errorf("%w: %q is not a name: use at most 64 letters, digits, \".\", \"_\" and \"-\", without \"__\" or a final \"_\"",
+				ErrInvalidServer, s.Name)
+		}
+		// The parser's error can quote the address, and so its secrets.
+		if netutil.ValidateHTTPURL(s.URL) != nil {
+			return fmt.Errorf("%w: server %q: give an https URL, or http to a loopback host, without user name or fragment",
+				ErrInvalidServer, s.Name)
+		}
+		if seen[s.Name] {
+			return fmt.Errorf("%w: server %q is given twice; names must differ", ErrInvalidServer, s.Name)
+		}
+		seen[s.Name] = true
+	}
+	return nil
+}
+
+// retire closes a connection that is no longer used, once its calls have ended.
+func (h *Hub) retire(l *link) {
+	if l.retireUnused() {
+		return
+	}
+	h.spawn("disconnect", func() {
+		if l.close(h.ctx) != nil {
+			h.log(LevelWarn, "a replaced server did not close cleanly", "server", l.name)
+		}
+	})
+}
+
+// spawn runs fn on a labelled goroutine that Close waits for. It is false once
+// the hub has stopped.
+func (h *Hub) spawn(kind string, fn func()) bool {
+	if !h.background.add(kind) {
+		return false
+	}
+	goroutine.Do(h.ctx, func(context.Context) {
+		go func() {
+			defer h.background.done(kind)
+			defer h.recovered(kind)
+			fn()
+		}()
+	})
+	return true
+}
+
+// recovered ends a panic of the program's code or the hub's, and is deferred.
+func (h *Hub) recovered(task string) {
+	if recover() != nil {
+		h.log(LevelError, "recovered from a panic", "task", task)
+	}
+}
+
+// begin counts one operation, and returns a context that also ends when Close
+// stops waiting.
+func (h *Hub) begin(ctx context.Context) (context.Context, func(), error) {
+	if !h.ops.add("call") {
+		return ctx, nil, errClosed()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(h.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		h.ops.done("call")
+	}, nil
+}
+
+func (h *Hub) isClosed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed
+}
+
+func (h *Hub) server(name string) *server {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.servers[name]
+}
+
+// inScope returns the named servers, or all of them for nil, ordered by name.
+func (h *Hub) inScope(names []string) []*server {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*server
+	for _, name := range slices.Sorted(maps.Keys(h.servers)) {
+		if names == nil || slices.Contains(names, name) {
+			out = append(out, h.servers[name])
+		}
+	}
+	return out
+}
+
+// Close refuses new work, lets calls in flight run until ctx ends, then cancels
+// them. It returns once every goroutine the hub started has ended and the last
+// record has been observed. When a function the program supplied does not
+// return, the error names its kind. A later Close waits for the first and
+// returns its error.
+func (h *Hub) Close(ctx context.Context) error {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		select {
+		case <-h.done:
+			return h.closeErr
+		case <-ctx.Done():
+			return fmt.Errorf("hub: waiting for Close: %w", ctx.Err())
+		}
+	}
+	h.closed = true
+	defer close(h.done)
+	servers := h.servers
+	h.mu.Unlock()
+
+	h.ops.stop()
+	select {
+	case <-h.ops.idle():
+	case <-ctx.Done():
+	}
+	h.cancel()
+
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Add(1)
+		goroutine.Do(h.ctx, func(context.Context) {
+			go func() {
+				defer wg.Done()
+				if s.link.close(ctx) != nil {
+					h.log(LevelWarn, "a server did not close cleanly", "server", s.link.name)
+				}
+			}()
+		})
+	}
+	wg.Wait()
+
+	h.background.stop()
+	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeGrace)
+	defer cancel()
+	for _, t := range []*tracker{&h.ops, &h.background} {
+		select {
+		case <-t.idle():
+		case <-grace.Done():
+		}
+	}
+	if stuck := append(h.background.running(), h.ops.running()...); len(stuck) > 0 {
+		h.closeErr = fmt.Errorf("hub: still running after Close: %s; make the program's functions return when their context ends",
+			strings.Join(stuck, ", "))
+	}
+	return h.closeErr
+}

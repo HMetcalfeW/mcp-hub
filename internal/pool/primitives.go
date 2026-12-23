@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -252,22 +253,25 @@ func introspectUpstream(
 	ctx context.Context,
 	session *mcp.ClientSession,
 	serverName string,
-	timeout time.Duration,
-	logger *slog.Logger,
+	opts resolvedOptions,
 ) (upstreamSnapshot, string, error) {
-	tools, err := listTools(ctx, session, timeout)
+	timeout, logger := opts.listToolsTimeout, opts.logger
+	tools, err := listTools(ctx, session, timeout, opts.maxTools)
 	if err != nil {
 		return upstreamSnapshot{}, "list tools", err
 	}
 	if len(tools) == 0 && offersTools(sessionCapabilities(session)) && !knownEmpty(ctx) {
 		var answered bool
-		tools, answered, err = listToolsAgain(ctx, session, serverName, timeout, logger)
+		tools, answered, err = listToolsAgain(ctx, session, serverName, opts)
 		if err != nil {
 			return upstreamSnapshot{}, "list tools", err
 		}
 		if answered && len(tools) == 0 {
 			rememberEmpty(ctx)
 		}
+	}
+	if opts.toolsOnly {
+		return upstreamSnapshot{capabilities: cloneServerCapabilities(sessionCapabilities(session)), tools: tools}, "", nil
 	}
 	resources, err := listResources(ctx, session, serverName, timeout, logger)
 	if err != nil {
@@ -297,17 +301,16 @@ func listToolsAgain(
 	ctx context.Context,
 	session *mcp.ClientSession,
 	serverName string,
-	timeout time.Duration,
-	logger *slog.Logger,
+	opts resolvedOptions,
 ) (tools []*mcp.Tool, answered bool, err error) {
 	select {
 	case <-time.After(emptyListWait):
 	case <-ctx.Done():
 		return nil, false, ctx.Err()
 	}
-	tools, err = listTools(ctx, session, timeout)
+	tools, err = listTools(ctx, session, opts.listToolsTimeout, opts.maxTools)
 	if err != nil {
-		if logger != nil {
+		if logger := opts.logger; logger != nil {
 			logger.Warn("upstream listed no tools and the second read failed",
 				"func", "pool.listToolsAgain", "server", serverName, "error", err)
 		}
@@ -319,20 +322,29 @@ func listToolsAgain(
 // emptyServers holds the servers that were still empty after a second read, so
 // that connecting again soon does not wait again. It is shared by all pools: one
 // program may connect through a short-lived pool first and then through another.
+// An entry lasts emptyRemembered, and holds the address of a RoundTripper, not
+// the value: that can keep the whole of its owner in memory.
 var emptyServers sync.Map // emptyKey to time.Time
 
 const emptyRemembered = time.Minute
 
 type emptyKey struct {
 	name, url, command string
-	roundTripper       any
+	roundTripper       uintptr
 }
 
 type emptyContextKey struct{}
 
 func withEmptyKey(ctx context.Context, spec UpstreamSpec) context.Context {
+	var transport uintptr
+	if v := reflect.ValueOf(spec.RoundTripper); spec.RoundTripper != nil {
+		if k := v.Kind(); k != reflect.Pointer && k != reflect.Func && k != reflect.Map {
+			return ctx // no address to know it by
+		}
+		transport = v.Pointer()
+	}
 	return context.WithValue(ctx, emptyContextKey{}, emptyKey{
-		name: spec.Name, url: spec.URL, roundTripper: spec.RoundTripper,
+		name: spec.Name, url: spec.URL, roundTripper: transport,
 		command: strings.Join(append([]string{spec.Command}, spec.Args...), "\x00"),
 	})
 }
@@ -343,9 +355,17 @@ func knownEmpty(ctx context.Context) bool {
 }
 
 func rememberEmpty(ctx context.Context) {
-	if key := ctx.Value(emptyContextKey{}); key != nil {
-		emptyServers.Store(key, time.Now())
+	key := ctx.Value(emptyContextKey{})
+	if key == nil {
+		return
 	}
+	emptyServers.Range(func(k, at any) bool {
+		if time.Since(at.(time.Time)) >= emptyRemembered {
+			emptyServers.Delete(k)
+		}
+		return true
+	})
+	emptyServers.Store(key, time.Now())
 }
 
 func offersTools(caps *mcp.ServerCapabilities) bool {

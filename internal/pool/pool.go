@@ -47,6 +47,15 @@ type Options struct {
 	// ends, then cancel them, and report what is still running.
 	DrainOnClose bool
 	Now          func() time.Time // default: time.Now
+
+	// ToolsOnly connects without reading resources and prompts.
+	ToolsOnly bool
+	// MaxTools is the most tools taken from one server; the list is read no
+	// further. Zero takes them all.
+	MaxTools int
+	// NoInputRounds returns a server's request for input to the caller as the
+	// result, and sends nothing again.
+	NoInputRounds bool
 }
 
 type resolvedOptions struct {
@@ -70,6 +79,9 @@ type resolvedOptions struct {
 	now                 func() time.Time
 	marks               *listMarks
 	countPanic          func(server string) int
+	toolsOnly           bool
+	maxTools            int
+	noInputRounds       bool
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -124,6 +136,9 @@ func resolveOptions(opts Options) resolvedOptions {
 		oauthHandlerFactory: opts.OAuthHandlerFactory,
 		events:              events,
 		neutralHints:        opts.NeutralHints,
+		toolsOnly:           opts.ToolsOnly,
+		maxTools:            opts.MaxTools,
+		noInputRounds:       opts.NoInputRounds,
 		fresh:               opts.Fresh,
 		retryMax:            opts.RetryMax,
 		drain:               opts.DrainOnClose,

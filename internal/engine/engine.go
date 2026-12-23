@@ -329,9 +329,15 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 		return nil, a, err
 	}
 
-	// Read here, after any approval: a person can take minutes over one.
+	// Read here, after any approval: a person can take minutes over one. For a
+	// caller whose Send has no check of its own this is the only comparison of
+	// the definition that was decided on with the one that will be called.
 	tools, err := u.FreshTools(ctx)
-	if err != nil {
+	switch {
+	case errors.Is(err, pool.ErrListChanged):
+		// A change was reported during every read: what was read last is compared.
+		tools = u.Tools()
+	case err != nil:
 		return nil, a, &Failure{Stage: StageList, Err: c.host.ListFailed(ctx, c.Tool, err)}
 	}
 	live := find(tools, c.Tool.Name)

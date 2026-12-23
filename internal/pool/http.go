@@ -338,7 +338,7 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 	}
 
 	res.observer.markConnected()
-	snap, stage, err := introspectUpstream(ctx, res.session, spec.Name, opts.listToolsTimeout, opts.logger)
+	snap, stage, err := introspectUpstream(ctx, res.session, spec.Name, opts)
 	if err != nil {
 		_ = res.session.Close()
 		bridgeDisp.close()

@@ -57,11 +57,12 @@ type Upstream struct {
 	listedSeq uint64
 	readSeq   atomic.Uint64
 
-	fresh   time.Duration
-	now     func() time.Time
-	marks   *listMarks
-	readMu  sync.Mutex
-	reading *listRead // the read FreshTools callers are waiting for
+	maxTools int
+	fresh    time.Duration
+	now      func() time.Time
+	marks    *listMarks
+	readMu   sync.Mutex
+	reading  *listRead // the read FreshTools callers are waiting for
 
 	gate       *workGate     // nil without DrainOnClose
 	failClosed chan struct{} // closed once fail has closed the session
@@ -158,7 +159,7 @@ func connectStdio(
 		return nil, err
 	}
 
-	snap, stage, err := introspectUpstream(ctx, session, spec.Name, opts.listToolsTimeout, opts.logger)
+	snap, stage, err := introspectUpstream(ctx, session, spec.Name, opts)
 	if err != nil {
 		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger, stderrCol, func() {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
@@ -286,6 +287,9 @@ func newMCPClient(
 	events.configureClientOptions(clientOpts)
 	opts.marks.watch(clientOpts)
 	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
+	if opts.noInputRounds {
+		clientOpts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
+	}
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
 	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {
@@ -305,7 +309,7 @@ func newMCPClient(
 	return client
 }
 
-func listTools(ctx context.Context, session *mcp.ClientSession, timeout time.Duration) ([]*mcp.Tool, error) {
+func listTools(ctx context.Context, session *mcp.ClientSession, timeout time.Duration, limit int) ([]*mcp.Tool, error) {
 	if initRes := session.InitializeResult(); initRes != nil &&
 		initRes.Capabilities != nil &&
 		initRes.Capabilities.Tools == nil {
@@ -321,6 +325,9 @@ func listTools(ctx context.Context, session *mcp.ClientSession, timeout time.Dur
 			return nil, err
 		}
 		tools = append(tools, tool)
+		if len(tools) == limit {
+			break
+		}
 	}
 	return tools, nil
 }
@@ -555,7 +562,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	// Read before listing, so a change reported during the read stays unseen.
 	started := u.listNow()
 	seq := u.readSeq.Add(1)
-	tools, err := listTools(ctx, u.session, u.listToolsTimeout)
+	tools, err := listTools(ctx, u.session, u.listToolsTimeout, u.maxTools)
 	if err != nil {
 		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err)
@@ -604,8 +611,13 @@ func (u *Upstream) CallToolWithOptions(
 		return nil, err
 	}
 	defer release()
-	// Without Fresh the caller does not track changes, and nothing is refused.
-	if u.fresh > 0 && u.changes() != decidedOn {
+	// A caller with its own check judges by the definition. Without one, and
+	// with Fresh, any change stops the call; without Fresh nothing is refused.
+	if opts.Before != nil {
+		if err := opts.Before(); err != nil {
+			return nil, err
+		}
+	} else if u.fresh > 0 && u.changes() != decidedOn {
 		return nil, fmt.Errorf("%w: call to %q not sent; read the tool again and retry", ErrListChanged, toolName)
 	}
 
