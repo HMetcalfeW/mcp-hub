@@ -18,7 +18,7 @@ func TestMain(m *testing.M) { os.Exit(testutil.RunWithThrowawayHome(m.Run)) }
 
 func TestEveryPackageRunsInAThrowawayHome(t *testing.T) {
 	tested, guarded := map[string]bool{}, map[string]bool{}
-	for _, root := range []string{"../../cmd", ".."} {
+	for _, root := range []string{"../../cmd", "../../hub", "../../hubtest", ".."} {
 		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, "_test.go") {
 				return err
