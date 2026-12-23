@@ -43,6 +43,7 @@ const (
 
 // LoginOptions configures the interactive OAuth 2.1 loopback login flow.
 type LoginOptions struct {
+	secretive
 	Server          string
 	TokenKey        string // optional storage key in Store; defaults to Server when empty
 	DisplayServer   string // optional human-facing server name for prompts/errors; defaults to Server
@@ -170,6 +171,7 @@ func Logout(store Store, server string) error {
 }
 
 type resolvedLoginOpts struct {
+	secretive
 	server          string
 	tokenKey        string
 	displayServer   string
@@ -574,6 +576,7 @@ func (h *loginOAuthHandler) authErr() error {
 }
 
 type callbackPayload struct {
+	secretive
 	code  string
 	state string
 	iss   string

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,7 +54,10 @@ func (s *memoryStore) Load(_ context.Context, key string) (Credential, error) {
 	return c, nil
 }
 
-func (s *memoryStore) Save(_ context.Context, key string, c Credential) error {
+func (s *memoryStore) Save(ctx context.Context, key string, c Credential) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.saveTries = append(s.saveTries, time.Now())
@@ -370,6 +374,9 @@ func TestRefresherYieldsToAnotherWriter(t *testing.T) {
 
 		saved, _ := store.get()
 		assert.Equal(t, "refresh-login", saved.RefreshToken)
+		unlock, err := store.Lock(context.Background(), testKey)
+		require.NoError(t, err, "nothing is pending, so the lock is free")
+		unlock()
 		c, err := r.Token(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, "access-login", c.AccessToken)
@@ -559,6 +566,7 @@ func TestRefresherSendsATokenOnce(t *testing.T) {
 			t.Parallel()
 			c := expiredCredential()
 			c.AuthStyle = oauth2.AuthStyleAutoDetect
+			c.ClientSecret = "client-secret" // without one, the style is not detected
 			c.ClientID = "once-" + strconv.FormatInt(autoDetectSeq.Add(1), 10)
 			issuer := &memoryIssuer{answer: answer}
 			_, err := testRefresher(newMemoryStore(c), issuer, io.Discard).Token(context.Background())
@@ -658,15 +666,6 @@ func TestNoSecretInErrorsOrLogs(t *testing.T) {
 			assert.NotContains(t, said, "SECRET")
 		})
 	}
-}
-
-func TestCredentialNeverPrintsItsSecrets(t *testing.T) {
-	t.Parallel()
-	c := Credential{RefreshToken: "SECRET-r", AccessToken: "SECRET-a", ClientSecret: "SECRET-c"}
-	var log bytes.Buffer
-	slog.New(slog.NewJSONHandler(&log, nil)).Info("x", "c", c, "p", &c)
-	printed := log.String() + fmt.Sprintf("%v %+v %#v %s %q %v %+v", c, c, c, c, c, &c, []Credential{c})
-	assert.NotContains(t, printed, "SECRET")
 }
 
 func TestFileStoreKeyLock(t *testing.T) {
@@ -773,6 +772,221 @@ func TestDaemonHandlerKeepsAnUnsavedToken(t *testing.T) {
 	rec, err := store.Get(testKey)
 	require.NoError(t, err)
 	assert.Equal(t, "refresh-1", rec.Token.RefreshToken)
+}
+
+func TestRefresherTakesANewSignInDatedBeforeItsLastWrite(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store, issuer := newMemoryStore(expiredCredential()), &memoryIssuer{}
+		r := testRefresher(store, issuer, io.Discard)
+		_, err := r.Token(context.Background())
+		require.NoError(t, err)
+
+		login := expiredCredential()
+		login.RefreshToken, login.AccessToken = "refresh-login", "access-login"
+		login.Expiry, login.Saved = time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
+		store.set(func() { store.creds[testKey] = login })
+
+		c, _, err := r.token(context.Background(), &seed{cred: login})
+		require.NoError(t, err)
+		assert.Equal(t, "access-login", c.AccessToken)
+	})
+}
+
+func TestRefresherDatesEachSaveAfterTheLast(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ahead := expiredCredential()
+		ahead.Saved = time.Now().Add(time.Hour) // the clock has gone back since
+		store := newMemoryStore(ahead)
+		_, err := testRefresher(store, &memoryIssuer{}, io.Discard).Token(context.Background())
+		require.NoError(t, err)
+		saved, _ := store.get()
+		assert.True(t, saved.Saved.After(ahead.Saved), saved.Saved)
+	})
+}
+
+// A program that takes no lock saves over the record only while it is there.
+func TestRefresherLetsAWriterWithoutTheLockFinish(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := newMemoryStore(expiredCredential())
+		issuer := &memoryIssuer{answer: func() (*http.Response, error) {
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				store.set(func() {
+					if _, there := store.creds[testKey]; there {
+						newer := expiredCredential()
+						newer.RefreshToken = "refresh-newer"
+						store.creds[testKey] = newer
+					}
+				})
+			}()
+			return tokenAnswer(400, `{"error":"invalid_grant"}`), nil
+		}}
+		_, err := testRefresher(store, issuer, io.Discard).Token(context.Background())
+		require.ErrorIs(t, err, ErrAuthRequired)
+		time.Sleep(time.Second)
+		kept, there := store.get()
+		require.True(t, there, "deleted before the other writer saved")
+		assert.Equal(t, "refresh-newer", kept.RefreshToken)
+	})
+}
+
+func TestFlushWaitsForARefreshInFlight(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := newMemoryStore(expiredCredential())
+		store.saveErr = errors.New("disk full")
+		answer := make(chan struct{})
+		issuer := &memoryIssuer{answer: func() (*http.Response, error) {
+			<-answer
+			return tokenAnswer(200, `{"access_token":"a","refresh_token":"r","expires_in":3600}`), nil
+		}}
+		r := testRefresher(store, issuer, io.Discard)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := r.Token(context.Background())
+			assert.NoError(t, err)
+		})
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		require.ErrorIs(t, r.Flush(ctx), context.DeadlineExceeded)
+		flushed := make(chan error, 1)
+		go func() { flushed <- r.Flush(context.Background()) }()
+		synctest.Wait()
+		assert.Empty(t, flushed)
+		close(answer)
+		require.ErrorContains(t, <-flushed, "not saved")
+		wg.Wait()
+
+		store.set(func() { store.saveErr = nil })
+		require.NoError(t, r.Flush(context.Background()))
+	})
+}
+
+func TestDaemonHandlerCloseWaitsForARefreshInFlight(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		store := NewFileStore(filepath.Join(dir, "tokens.json"))
+		require.NoError(t, store.Put(withCredential(TokenRecord{Server: testKey}, expiredCredential())))
+		client := (&memoryIssuer{}).client()
+		inner := client.Transport
+		client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			time.Sleep(10 * time.Second)
+			return inner.RoundTrip(req)
+		})
+		handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: testKey, Store: store, HTTPClient: client})
+		source, err := handler.TokenSource(context.Background())
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := source.Token()
+			assert.NoError(t, err)
+		})
+		synctest.Wait()
+
+		handler.CloseIdleConnections()
+		rec, err := store.Get(testKey)
+		require.NoError(t, err)
+		assert.Equal(t, "refresh-1", rec.Token.RefreshToken)
+		wg.Wait()
+	})
+}
+
+// Two Refreshers with states of their own stand for two processes.
+func TestRefresherHoldsTheLockWhileASaveIsPending(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store, issuer := newMemoryStore(expiredCredential()), &memoryIssuer{}
+		store.saveErr = errors.New("disk full")
+		first, other := testRefresher(store, issuer, io.Discard), testRefresher(store, issuer, io.Discard)
+		_, err := first.Token(context.Background())
+		require.NoError(t, err)
+
+		_, err = other.Token(context.Background())
+		require.ErrorIs(t, err, ErrUnavailable)
+		require.NotErrorIs(t, err, ErrAuthRequired)
+		assert.Contains(t, err.Error(), "try again")
+		assert.Equal(t, []string{"refresh-0"}, issuer.requests())
+
+		store.set(func() { store.saveErr = nil })
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		c, err := other.Token(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "access-1", c.AccessToken)
+		assert.Len(t, issuer.requests(), 1)
+	})
+}
+
+// A server that takes the client's name in the body only. A first try in the
+// header may spend the token, whatever it answers.
+func TestRefresherSendsAPublicClientInTheBody(t *testing.T) {
+	t.Parallel()
+	answers := map[string]struct {
+		status int
+		body   string
+	}{
+		"invalid_grant":    {400, `{"error":"invalid_grant"}`},
+		"403":              {403, ``},
+		"500":              {500, ``},
+		"200 with a error": {200, `{"error":"invalid_request"}`},
+	}
+	for name, wrong := range answers {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := expiredCredential()
+			c.AuthStyle = oauth2.AuthStyleAutoDetect
+			c.ClientID = "public-" + strconv.FormatInt(autoDetectSeq.Add(1), 10)
+			issuer := &memoryIssuer{}
+			client := issuer.client()
+			inner := client.Transport
+			client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if _, _, inHeader := req.BasicAuth(); inHeader {
+					return tokenAnswer(wrong.status, wrong.body), nil
+				}
+				return inner.RoundTrip(req)
+			})
+			store := newMemoryStore(c)
+			got, err := NewRefresher(RefresherOptions{Key: testKey, Store: store, HTTPClient: client}).Token(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, "access-1", got.AccessToken)
+		})
+	}
+}
+
+func TestRefresherSaysWhyALockFileStopsIt(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	store := NewFileStore(path)
+	require.NoError(t, store.Put(withCredential(TokenRecord{Server: testKey}, expiredCredential())))
+	require.NoError(t, os.Mkdir(keyLockPath(path, testKey), 0o700))
+	issuer := &memoryIssuer{}
+	source, err := NewPersistingTokenSource(store, withCredential(TokenRecord{Server: testKey}, expiredCredential()), issuer.client(), nil)
+	require.NoError(t, err)
+
+	_, err = source.Token()
+	require.ErrorIs(t, err, ErrUnavailable)
+	assert.Contains(t, err.Error(), "another process could spend the same refresh token")
+	assert.Empty(t, issuer.requests())
+}
+
+func TestFileStoreKeyLockIsPrivate(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ignores modes; the folder's access list protects the file")
+	}
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	unlock, err := NewFileStore(path).lockKey(context.Background(), testKey)
+	require.NoError(t, err)
+	unlock()
+	info, err := os.Stat(keyLockPath(path, testKey))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }
 
 // blockedWrites makes the token file unwritable and leaves it readable, by

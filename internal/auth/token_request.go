@@ -34,10 +34,16 @@ func requestRefresh(ctx context.Context, client *http.Client, cred Credential) (
 	once.Transport = &spendOnceRoundTripper{base: base}
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, &once)
 
+	style := cred.AuthStyle
+	if style == oauth2.AuthStyleAutoDetect && cred.ClientSecret == "" {
+		// A public client has one way to say who it is. Detecting it would take
+		// a second request, and the first may have spent the token.
+		style = oauth2.AuthStyleInParams
+	}
 	config := &oauth2.Config{
 		ClientID:     cred.ClientID,
 		ClientSecret: cred.ClientSecret,
-		Endpoint:     oauth2.Endpoint{TokenURL: cred.TokenURL, AuthStyle: cred.AuthStyle},
+		Endpoint:     oauth2.Endpoint{TokenURL: cred.TokenURL, AuthStyle: style},
 		Scopes:       slices.Clone(cred.Scopes),
 	}
 	tok, err := config.TokenSource(ctx, &oauth2.Token{RefreshToken: cred.RefreshToken}).Token()
@@ -58,6 +64,7 @@ func requestRefresh(ctx context.Context, client *http.Client, cred Credential) (
 // after any failure, and the server may already have taken the token. A
 // redirect that the client follows is part of the attempt, not another one.
 type spendOnceRoundTripper struct {
+	secretive
 	base http.RoundTripper
 	sent bool
 	resp *http.Response

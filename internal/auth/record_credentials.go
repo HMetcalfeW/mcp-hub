@@ -35,12 +35,13 @@ func (s *FileStore) lockKey(ctx context.Context, key string) (func(), error) {
 	if err := atomicfile.EnsurePrivateDir(filepath.Dir(s.path)); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(key))
-	path := s.path + "." + hex.EncodeToString(sum[:8]) + ".lock"
+	path := keyLockPath(s.path, key)
 	//nolint:gosec // G304: a sibling of the caller-provided store path
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open lock %q: %w", path, err)
+		// The daemon and the commands share the token file, so there is no
+		// going on without the lock.
+		return nil, fmt.Errorf("open lock %q, without which another process could spend the same refresh token: %w", path, err)
 	}
 	fd := int(file.Fd())
 
@@ -63,6 +64,11 @@ func (s *FileStore) lockKey(ctx context.Context, key string) (func(), error) {
 		_ = file.Close()
 		return nil, fmt.Errorf("lock %q: %w", path, err)
 	}
+}
+
+func keyLockPath(store, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return store + "." + hex.EncodeToString(sum[:8]) + ".lock"
 }
 
 type stateKey struct{ key, endpoint, server string }

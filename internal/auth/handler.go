@@ -21,12 +21,14 @@ import (
 const (
 	defaultRefreshTimeout = 15 * time.Second
 	maxRefreshFormBytes   = 1 << 20
-	closeSaveTimeout      = 2 * time.Second
+	// closeSaveTimeout outlasts a refresh that is in flight.
+	closeSaveTimeout = defaultRefreshTimeout + 2*time.Second
 )
 
 // PersistingTokenSource is a Refresher over a token Store, for callers that want
 // an oauth2.TokenSource.
 type PersistingTokenSource struct {
+	secretive
 	refresher  *Refresher
 	httpClient *http.Client
 	offered    seed

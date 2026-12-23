@@ -15,8 +15,11 @@ import (
 
 const (
 	// lockWait outlasts the one token request a holder makes.
-	lockWait       = 2 * defaultRefreshTimeout
-	saveTimeout    = 10 * time.Second
+	lockWait    = 2 * defaultRefreshTimeout
+	saveTimeout = 10 * time.Second
+	// endDelay is how long an ended credential is left in the store. A writer
+	// that takes no lock may be saving the token that replaced it.
+	endDelay       = time.Second
 	firstSaveRetry = time.Second
 	maxSaveRetry   = time.Minute
 )
@@ -27,7 +30,7 @@ type RefresherOptions struct {
 	Endpoint   string
 	Key        string          // the credential's name in Store
 	Store      CredentialStore // nil keeps the credential in memory only
-	HTTPClient *http.Client    // for token requests; no redirect is followed
+	HTTPClient *http.Client    // for token requests; redirects stay on their origin
 	Logger     *slog.Logger    // nil discards
 	// PersistAccessToken also stores the access token, so that a process that
 	// waited for another one's refresh has nothing left to ask for.
@@ -45,6 +48,7 @@ type Refresher struct {
 
 // credentialState is what the Refreshers of one credential share in a process.
 type credentialState struct {
+	secretive
 	turn    chan struct{} // held by the one goroutine using the fields below
 	cred    Credential    // the newest there is
 	stored  Credential    // what the store held when last read or written
@@ -52,6 +56,7 @@ type credentialState struct {
 	dead    [2]string     // refresh tokens of the credential that was ended
 	retry   *time.Timer
 	pause   time.Duration
+	unlock  func() // of the store's lock, while this process has it
 }
 
 func newCredentialState() *credentialState {
@@ -60,6 +65,7 @@ func newCredentialState() *credentialState {
 
 // seed is a credential its owner already read, offered to the state once.
 type seed struct {
+	secretive
 	cred Credential
 	used bool // guarded by the state's turn
 }
@@ -83,14 +89,12 @@ func (r *Refresher) Token(ctx context.Context) (Credential, error) {
 // SavePending reports that the newest refresh token is not in the store yet.
 func (r *Refresher) SavePending() bool { return r.state.pending.Load() }
 
-// Flush tries at once to store a credential that could not be saved. Call it
-// before the process ends: an error means the credential would be lost.
+// Flush waits for a refresh in flight and tries once more to store a credential
+// that could not be saved. Call it before the process ends: an error means the
+// credential would be lost.
 func (r *Refresher) Flush(ctx context.Context) error {
-	if !r.SavePending() {
-		return nil
-	}
 	if err := r.acquire(ctx); err != nil {
-		return err
+		return fmt.Errorf("save OAuth token for server %q: a refresh is still in flight: %w", r.opts.Server, err)
 	}
 	defer r.release()
 	if err := r.savePending(ctx); err != nil {
@@ -115,7 +119,30 @@ func (r *Refresher) acquire(ctx context.Context) error {
 	}
 }
 
-func (r *Refresher) release() { <-r.state.turn }
+// release gives up the turn, and the store's lock unless a save is pending.
+func (r *Refresher) release() {
+	st := r.state
+	if st.unlock != nil && !st.pending.Load() {
+		st.unlock()
+		st.unlock = nil
+	}
+	<-st.turn
+}
+
+// lock takes the store's lock, unless it is still held for a pending save. It is
+// held until the newest refresh token is stored, so that no other process spends
+// the one in the store. The caller holds the turn; release lets go.
+func (r *Refresher) lock(ctx context.Context) error {
+	if r.state.unlock != nil {
+		return nil
+	}
+	unlock, err := r.opts.Store.Lock(ctx, r.opts.Key)
+	if err != nil {
+		return err
+	}
+	r.state.unlock = unlock
+	return nil
+}
 
 // token also returns when the store was written, or zero when it was not.
 func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, time.Time, error) {
@@ -127,10 +154,7 @@ func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, time.
 	st := r.state
 	if offered != nil && !offered.used {
 		offered.used = true
-		// One read before the last write would bring a spent token back.
-		if !offered.cred.Saved.Before(st.stored.Saved) {
-			r.adopt(offered.cred)
-		}
+		r.offer(ctx, offered.cred)
 	}
 	if st.cred.oauth2Token().Valid() {
 		return st.cred.clone(), time.Time{}, nil
@@ -140,6 +164,22 @@ func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, time.
 		return Credential{}, time.Time{}, err
 	}
 	return st.cred.clone(), saved, nil
+}
+
+// offer takes a record that its reader has just seen. One dated before the last
+// write was either read before that write, or written after the clock went back,
+// and only the store can say which.
+func (r *Refresher) offer(ctx context.Context, read Credential) {
+	if read.Saved.Before(r.state.stored.Saved) && r.opts.Store != nil {
+		ctx, cancel := context.WithTimeout(ctx, lockWait)
+		defer cancel()
+		current, err := r.opts.Store.Load(ctx, r.opts.Key)
+		if err != nil {
+			return // the next refresh reads it, or reports why it cannot
+		}
+		read = current
+	}
+	r.adopt(read)
 }
 
 // adopt takes what another writer put in the store. While a save is pending, the
@@ -169,11 +209,15 @@ func (r *Refresher) refresh(ctx context.Context) (time.Time, error) {
 	if r.opts.Store != nil {
 		lockCtx, cancel := context.WithTimeout(ctx, lockWait)
 		defer cancel()
-		unlock, err := r.opts.Store.Lock(lockCtx, r.opts.Key)
-		if err != nil {
-			return time.Time{}, r.storeError("lock", err)
+		if err := r.lock(lockCtx); err != nil {
+			// Refreshing without it could spend a token that another process is
+			// spending, so this is "try again" and not "sign in".
+			op := "lock"
+			if errors.Is(err, context.DeadlineExceeded) {
+				op = "another process is still refreshing or saving, try again: lock"
+			}
+			return time.Time{}, r.storeError(op, errors.Join(ErrUnavailable, err))
 		}
-		defer unlock()
 
 		var saved time.Time
 		if st.pending.Load() {
@@ -249,6 +293,7 @@ func (r *Refresher) end(ctx context.Context) {
 	if r.opts.Store == nil {
 		return
 	}
+	time.Sleep(endDelay)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 
@@ -337,11 +382,9 @@ func (r *Refresher) savePending(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, saveTimeout)
 	defer cancel()
-	unlock, err := r.opts.Store.Lock(ctx, r.opts.Key)
-	if err != nil {
+	if err := r.lock(ctx); err != nil {
 		return err
 	}
-	defer unlock()
 	r.save(ctx)
 	return nil
 }

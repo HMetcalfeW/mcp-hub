@@ -14,6 +14,7 @@ import (
 // Credential is everything that outlives the process for one sign-in. Printing
 // or logging it shows none of its secrets.
 type Credential struct {
+	secretive
 	RefreshToken string // secret
 	ClientSecret string // secret
 	AccessToken  string // secret; empty in the store unless it persists access tokens
@@ -29,13 +30,17 @@ type Credential struct {
 	Saved                   time.Time
 }
 
-const hidden = "auth.Credential{redacted}"
+// secretive is embedded in every type that holds a token, a code or a client
+// secret. fmt and slog then print none of the value's fields.
+type secretive struct{}
+
+const hidden = "{redacted}"
 
 // Format implements fmt.Formatter for every verb.
-func (Credential) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, hidden) }
+func (secretive) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, hidden) }
 
 // LogValue implements slog.LogValuer.
-func (Credential) LogValue() slog.Value { return slog.StringValue(hidden) }
+func (secretive) LogValue() slog.Value { return slog.StringValue(hidden) }
 
 func (c Credential) clone() Credential {
 	c.Scopes = slices.Clone(c.Scopes)
@@ -59,13 +64,22 @@ func sameTokens(stored, last Credential) bool {
 }
 
 // CredentialStore keeps credentials. It must be safe for concurrent use.
+//
+// The context of a call ends the wait: 30 seconds for Lock and the Load after
+// it, 10 seconds for Save and Delete. A store that asks the person before it
+// answers is asked again by every later try: a failed Save is tried again after
+// 1 second, doubling to 1 minute, for as long as the process runs, and a failed
+// Load or Lock at the next request.
 type CredentialStore interface {
 	// Load returns ErrTokenNotFound when there is no credential under key.
 	Load(ctx context.Context, key string) (Credential, error)
 	Save(ctx context.Context, key string, c Credential) error
 	Delete(ctx context.Context, key string) error
 	// Lock excludes every other holder of key, in this process and in any other
-	// that shares the store, until unlock. A holder that dies lets go.
+	// that shares the store, until unlock. A holder that dies lets go. The
+	// context bounds the wait only: the lock is held for as long as a refreshed
+	// token waits to be saved. A store that only one process uses can return a
+	// function that does nothing.
 	Lock(ctx context.Context, key string) (unlock func(), err error)
 }
 

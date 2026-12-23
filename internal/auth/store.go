@@ -23,6 +23,7 @@ const CurrentStoreVersion = 1
 
 // TokenRecord stores the OAuth 2.1 token and client/endpoint metadata for one upstream server.
 type TokenRecord struct {
+	secretive
 	Server       string           `json:"server"`
 	Endpoint     string           `json:"endpoint"`
 	Token        *oauth2.Token    `json:"token"`
@@ -80,6 +81,7 @@ type ConditionalStore interface {
 }
 
 type tokenStoreFile struct {
+	secretive
 	Version int                    `json:"version"`
 	Tokens  map[string]TokenRecord `json:"tokens"`
 }
