@@ -45,6 +45,9 @@ type liveUpstreamRef struct {
 	serverName string
 	repoPath   string
 	srvCfg     config.ServerConfig
+	// resubscribed closes when the subscriptions held before this instance have
+	// been sent to it. It is nil when there were none.
+	resubscribed <-chan struct{}
 }
 
 type upstreamSubEntry struct {
@@ -183,25 +186,29 @@ func cloneServerConfigProfiles(srvCfg config.ServerConfig) config.ServerConfig {
 	return srvCfg
 }
 
+// recordLiveUpstream notes that u serves poolKey. When u replaces an instance
+// that held subscriptions, they are sent to u again, and the returned channel
+// closes once that is done. It is nil when there is nothing to wait for.
 func (h *subscriptionHub) recordLiveUpstream(
 	poolKey, ownerSessionID, serverName, repoPath string,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
-) {
+) <-chan struct{} {
 	if h == nil || poolKey == "" || u == nil {
-		return
+		return nil
 	}
 	key := upstreamInstanceKey{poolKey: poolKey, ownerSessionID: ownerSessionID}
-	var toResub []upstreamSubKey
+	var (
+		toResub      []upstreamSubKey
+		resubscribed <-chan struct{}
+		done         chan struct{}
+	)
 
 	h.mu.Lock()
 	if !h.closed {
 		prev, existed := h.liveUpstreams[key]
-		h.liveUpstreams[key] = liveUpstreamRef{
-			upstream:   u,
-			serverName: serverName,
-			repoPath:   repoPath,
-			srvCfg:     cloneServerConfigProfiles(srvCfg),
+		if existed && prev.upstream == u {
+			resubscribed = prev.resubscribed
 		}
 		// Only trigger resubscription when tracking a new or replaced upstream instance
 		// so repeated acquires of the same pointer cannot cause retry storms.
@@ -209,7 +216,16 @@ func (h *subscriptionHub) recordLiveUpstream(
 			toResub = h.collectResubscribeKeysLocked(poolKey, ownerSessionID, u)
 			if len(toResub) > 0 {
 				h.bgWG.Add(1)
+				done = make(chan struct{})
+				resubscribed = done
 			}
+		}
+		h.liveUpstreams[key] = liveUpstreamRef{
+			upstream:     u,
+			serverName:   serverName,
+			repoPath:     repoPath,
+			srvCfg:       cloneServerConfigProfiles(srvCfg),
+			resubscribed: resubscribed,
 		}
 	}
 	h.mu.Unlock()
@@ -217,9 +233,11 @@ func (h *subscriptionHub) recordLiveUpstream(
 	if len(toResub) > 0 {
 		go func() {
 			defer h.bgWG.Done()
+			defer close(done)
 			h.resubscribeKeys(toResub, u)
 		}()
 	}
+	return resubscribed
 }
 
 func (h *subscriptionHub) collectResubscribeKeysLocked(

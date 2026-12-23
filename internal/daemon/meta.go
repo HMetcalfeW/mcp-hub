@@ -505,7 +505,14 @@ func (d *Daemon) acquireUpstream(
 	if isRepo {
 		repoPath = view.repoPath
 	}
-	d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u)
+	// A caller's next request must not overtake the subscriptions being restored
+	// on a restarted server: its change notification would be lost.
+	if resubscribed := d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u); resubscribed != nil {
+		select {
+		case <-resubscribed:
+		case <-ctx.Done():
+		}
+	}
 	return u, nil
 }
 
