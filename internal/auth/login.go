@@ -26,6 +26,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -74,7 +75,7 @@ func Login(ctx context.Context, opts LoginOptions) (*LoginResult, error) {
 	}
 	defer resolved.oauthClient.CloseIdleConnections()
 
-	cbServer, err := startCallbackServer(ctx)
+	cbServer, err := startCallbackServer(ctx, resolved.logger)
 	if err != nil {
 		return nil, err
 	}
@@ -196,10 +197,7 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 	if timeout <= 0 {
 		timeout = defaultCallbackTimeout
 	}
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger := hublog.Or(opts.Logger)
 	openBrowser := opts.OpenBrowser
 	if openBrowser == nil {
 		openBrowser = openBrowserDefault
@@ -563,7 +561,7 @@ type callbackServer struct {
 	expectedState string
 }
 
-func startCallbackServer(ctx context.Context) (*callbackServer, error) {
+func startCallbackServer(ctx context.Context, logger *slog.Logger) (*callbackServer, error) {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -587,6 +585,7 @@ func startCallbackServer(ctx context.Context) (*callbackServer, error) {
 	cb.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: callbackHeaderReadTimeout,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
 	go func() {
