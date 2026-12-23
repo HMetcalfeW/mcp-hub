@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,4 +157,64 @@ func TestStateRefusesRepeatedKeys(t *testing.T) {
 		_, err := c.Mint(s)
 		require.ErrorContains(t, err, "repeated", args)
 	}
+}
+
+func TestStateDoesNotOutliveItsLifetimeWhenTheClockGoesBack(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	c := NewConfirmer(ConfirmerOptions{Now: func() time.Time { return now }})
+	s := Subject{Tool: "srv__tool", Tier: TierWrite}
+	state, err := c.Mint(s)
+	require.NoError(t, err)
+
+	now = now.Add(-time.Hour)
+	require.ErrorContains(t, c.Redeem(state, s), "expired")
+}
+
+// The key is replaced, and the used set emptied with it, while a replay sits
+// between its signature check and its nonce.
+func TestKeyCannotChangeWhileAStateIsChecked(t *testing.T) {
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var clock atomic.Pointer[time.Time]
+	var reads atomic.Int32
+	var replaying atomic.Bool
+	var meanwhile func()
+	clock.Store(&start)
+	c := NewConfirmer(ConfirmerOptions{MaxNonces: 1, Now: func() time.Time {
+		now := *clock.Load()
+		// A check reads the clock for the key, then for the expiry.
+		if replaying.Load() && reads.Add(1) == 2 {
+			replaying.Store(false)
+			meanwhile()
+		}
+		return now
+	}})
+	s := Subject{Tool: "srv__tool", Tier: TierWrite}
+	spend := func() string {
+		state, err := c.Mint(s)
+		require.NoError(t, err)
+		require.NoError(t, c.Redeem(state, s))
+		return state
+	}
+	spend()
+	later := start.Add(time.Second)
+	clock.Store(&later)
+	used := spend() // drops the first, whose expiry a clock set back puts out of reach
+
+	rotated := make(chan struct{})
+	meanwhile = func() {
+		back := start.Add(-time.Hour)
+		clock.Store(&back)
+		go func() {
+			defer close(rotated)
+			_, err := c.Mint(s)
+			assert.NoError(t, err)
+		}()
+		select {
+		case <-rotated:
+		case <-time.After(200 * time.Millisecond): // it waits for the check to end
+		}
+	}
+	replaying.Store(true)
+	require.Error(t, c.Redeem(used, s))
+	<-rotated
 }
