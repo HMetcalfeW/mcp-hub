@@ -131,7 +131,7 @@ func writeUnmatched(w io.Writer, server string, patterns []string) {
 
 // runToolsEdit changes a server's only_tools and hide_tools settings.
 func runToolsEdit(ctx context.Context, verb string, args []string, streams appIO) int {
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+	if slices.Contains(args, "-h") || slices.Contains(args, "--help") {
 		printToolsUsage(streams.stdout)
 		return exitOK
 	}
