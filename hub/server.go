@@ -16,6 +16,11 @@ type Server struct {
 	Accepted         map[string]string // tool name to the Hash a person accepted as read-only
 	TrustAnnotations bool              // believe what the server says in its tools' favour
 	Limits           Limits            // a non-zero field overrides Options.Limits
+	// OnlyTools and HideTools remove tools: they are not searched or listed, and
+	// a call is ErrHiddenTool. A pattern is a tool name, in which "*" stands for
+	// any run of characters; nothing else is special, and letter case counts.
+	OnlyTools []string // nil is every tool; empty is refused
+	HideTools []string // wins over OnlyTools
 }
 
 // TokenSource supplies one server's access token. It must be safe for
@@ -50,8 +55,9 @@ const (
 type ServerStatus struct {
 	Name    string
 	State   State
-	Reason  string // the hub's own words, never the server's
-	Tools   int
+	Reason  string    // the hub's own words, never the server's
+	Tools   int       // those not hidden
+	Hidden  int       // listed, and removed by OnlyTools or HideTools
 	Listed  time.Time // when the tool list was last read
 	NextTry time.Time // when an unavailable server is tried again
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 // link is the connection to one server and the last tool list read on it. It
@@ -29,6 +30,7 @@ type link struct {
 
 	mu      sync.Mutex
 	used    bool
+	filter  servercfg.ToolFilter // of the Server now set
 	loading *load
 	up      *pool.Upstream
 	tools   []*mcp.Tool // those within the limits
@@ -94,6 +96,19 @@ func sameValue(a, b any) bool {
 		return a == nil && b == nil
 	}
 	return reflect.ValueOf(a).Comparable() && a == b
+}
+
+func (l *link) setFilter(f servercfg.ToolFilter) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.filter = f
+}
+
+// hidden names the setting that hides the tool, or returns "".
+func (l *link) hidden(name string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.filter.Hidden(name)
 }
 
 func (l *link) wasUsed() bool {
@@ -224,7 +239,13 @@ func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
 func (l *link) status() ServerStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := ServerStatus{Name: l.name, State: StateIdle, Tools: len(l.tools), Listed: l.listed}
+	s := ServerStatus{Name: l.name, State: StateIdle, Listed: l.listed}
+	for _, t := range l.tools {
+		if l.filter.Hidden(t.Name) != "" {
+			s.Hidden++
+		}
+	}
+	s.Tools = len(l.tools) - s.Hidden
 	switch {
 	case l.failure != nil:
 		s.State, s.Reason = describe(l.failure)

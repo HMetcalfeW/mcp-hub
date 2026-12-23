@@ -13,6 +13,7 @@ var (
 	ErrClosed         = errors.New("hub: closed")
 	ErrInvalidServer  = errors.New("hub: invalid server")
 	ErrUnknownTool    = errors.New("hub: unknown tool")
+	ErrHiddenTool     = errors.New("hub: hidden tool") // matches ErrUnknownTool too
 	ErrToolChanged    = errors.New("hub: the tool's definition changed")
 	ErrInvalidArgs    = errors.New("hub: invalid arguments")
 	ErrSignInRequired = errors.New("hub: sign-in required")

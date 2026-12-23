@@ -96,6 +96,7 @@ func (h *Hub) SetServers(servers []Server) error {
 	next := make(map[string]*server, len(servers))
 	for _, s := range servers {
 		s.Tags, s.Accepted = slices.Clone(s.Tags), maps.Clone(s.Accepted)
+		s.OnlyTools, s.HideTools = slices.Clone(s.OnlyTools), slices.Clone(s.HideTools)
 		limits := resolveLimits(s.Limits, h.opts.Limits)
 		var l *link
 		if old := h.servers[s.Name]; old != nil && old.link.same(s, limits) {
@@ -103,6 +104,7 @@ func (h *Hub) SetServers(servers []Server) error {
 		} else {
 			l = h.newLink(s, limits)
 		}
+		l.setFilter(s.filter())
 		next[s.Name] = &server{cfg: s, link: l}
 	}
 	for name, old := range h.servers {
@@ -126,12 +128,19 @@ func validate(servers []Server) error {
 			return fmt.Errorf("%w: server %q: give an https URL, or http to a loopback host, without user name or fragment",
 				ErrInvalidServer, s.Name)
 		}
+		if err := servercfg.ValidateToolFilter(s.filter()); err != nil {
+			return fmt.Errorf("%w: server %q: OnlyTools or HideTools: %w", ErrInvalidServer, s.Name, err)
+		}
 		if seen[s.Name] {
 			return fmt.Errorf("%w: server %q is given twice; names must differ", ErrInvalidServer, s.Name)
 		}
 		seen[s.Name] = true
 	}
 	return nil
+}
+
+func (s Server) filter() servercfg.ToolFilter {
+	return servercfg.ToolFilter{Only: s.OnlyTools, Hide: s.HideTools}
 }
 
 // retire closes a connection that is no longer used, once its calls have ended.

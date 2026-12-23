@@ -69,7 +69,7 @@ type entry struct {
 	doc    catalog.Doc
 }
 
-// list returns the server's tools, and false before a list was ever read.
+// list returns the server's tools that are not hidden, and false before a list was ever read.
 func (s *server) list() (map[string]*entry, bool) {
 	l := s.link
 	l.mu.Lock()
@@ -78,6 +78,9 @@ func (s *server) list() (map[string]*entry, bool) {
 		s.read = l.read
 		s.entries = make(map[string]*entry, len(l.tools))
 		for _, def := range l.tools {
+			if l.filter.Hidden(def.Name) != "" {
+				continue
+			}
 			if e := s.classify(def); e != nil {
 				s.entries[def.Name] = e
 			}
@@ -227,6 +230,10 @@ func (h *Hub) resolve(id string) (*server, string, error) {
 // find returns a tool from a list that is current, reading the list once more
 // for a name it does not hold.
 func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, error) {
+	if by := s.link.hidden(name); by != "" {
+		return nil, nil, failed(s.cfg.Name, fmt.Sprintf("tool %q is hidden by the server's filter (%s)", name, by),
+			"change Server.OnlyTools or Server.HideTools to use it", ErrHiddenTool, ErrUnknownTool)
+	}
 	ld := h.load(s.link)
 	select {
 	case <-ld.done:
