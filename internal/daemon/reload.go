@@ -69,6 +69,7 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 	d.evictChangedGlobalOAuthHandlers(oldCfg, newCfg)
 	repoEvicted := d.reconcileReposOnReload(newCfg)
 	oauthEvicted := d.reconcileOAuthOnReload(newCfg)
+	d.offerChangedTools()
 
 	evictedNames := collectEvictedNames(evictions, repoEvicted, oauthEvicted)
 

@@ -492,3 +492,34 @@ func TestServerIsNotBelievedInItsOwnFavour(t *testing.T) {
 		assert.Equal(t, catalog.FromAnnotation, h.seen[1].TierSource, name)
 	}
 }
+
+func TestHiddenToolIsRefusedBeforeAnything(t *testing.T) {
+	cases := map[string]servercfg.ToolFilter{
+		"hide_tools": {Hide: []string{"chan*"}},
+		"only_tools": {Only: []string{"other"}},
+	}
+	for setting, filter := range cases {
+		t.Run(setting, func(t *testing.T) {
+			h := newHost(t)
+			h.known = nil // a tool not yet listed is refused without listing
+			r := request()
+			r.Tool.Filter = filter
+			asked := 0
+			r.Confirm = func(Prepared) (Confirmation, error) {
+				asked++
+				return Confirmation{Approved: true}, nil
+			}
+			_, err := Run(t.Context(), h, r)
+			requireRefused(t, err, Hidden)
+			require.ErrorIs(t, err, servercfg.ErrToolHidden)
+			require.ErrorContains(t, err, setting)
+			require.ErrorContains(t, err, `server "srv"`)
+			assert.Zero(t, h.connects)
+			assert.Zero(t, asked)
+			assert.Empty(t, h.seen)
+			assert.Zero(t, h.calls.Load())
+		})
+	}
+	require.NoError(t, Check(Target{Name: "change"}))
+	assert.NotErrorIs(t, refuse(Denied, "no"), servercfg.ErrToolHidden)
+}

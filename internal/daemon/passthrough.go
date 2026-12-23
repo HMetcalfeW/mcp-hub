@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -41,6 +44,10 @@ type passthroughServerHandle struct {
 	mu       sync.Mutex
 	srvCfg   config.ServerConfig
 	upstream *pool.Upstream
+
+	toolsMu sync.Mutex
+	listed  []*mcp.Tool     // the list read when the session started
+	shown   map[string]bool // names of listed that the client is offered
 }
 
 func (h *passthroughServerHandle) clearIfSame(u *pool.Upstream) {
@@ -91,7 +98,8 @@ func (d *Daemon) buildPassthroughMCPServerForSession(
 	sess := newMCPSessionHandle(sessionID, ModePassthrough, params, upstreams)
 	mcpServer := mcp.NewServer(
 		&mcp.Implementation{Name: "mcp-hub", Version: d.version},
-		d.bridgeServerOptions(sess, "", &mcp.ToolCapabilities{}, getSessionID),
+		// A change of only_tools or hide_tools changes the list of an open session.
+		d.bridgeServerOptions(sess, "", &mcp.ToolCapabilities{ListChanged: true}, getSessionID),
 	)
 	sess.mcpServer = mcpServer
 	d.bridges.ensure(sessionID)
@@ -100,6 +108,7 @@ func (d *Daemon) buildPassthroughMCPServerForSession(
 	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
 	// daemon shutdown cancels callCtx outermost (go-sdk wraps right-to-left).
 	d.attachProtocolBridge(mcpServer, sess)
+	mcpServer.AddReceivingMiddleware(d.refuseHiddenTools(upstreams))
 	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 
 	toolCount := 0
@@ -346,27 +355,110 @@ func (d *Daemon) registerUpstreamTools(
 	handle *passthroughServerHandle,
 	maxErrorBytes func() int,
 ) int {
-	registered := 0
 	handle.mu.Lock()
 	initialTools := handle.upstream.Tools()
 	handle.mu.Unlock()
 
-	for _, orig := range initialTools {
+	handle.toolsMu.Lock()
+	handle.listed, handle.shown = initialTools, map[string]bool{}
+	handle.toolsMu.Unlock()
+	return d.offerTools(mcpServer, handle, maxErrorBytes)
+}
+
+// offerTools makes the session's tools of one server match its only_tools
+// and hide_tools settings, and returns how many it added.
+func (d *Daemon) offerTools(
+	mcpServer *mcp.Server,
+	handle *passthroughServerHandle,
+	maxErrorBytes func() int,
+) int {
+	handle.toolsMu.Lock()
+	defer handle.toolsMu.Unlock()
+
+	// Read under the lock, so that the last of two changes wins.
+	filter, ok := d.handleFilter(handle)
+	if !ok {
+		return 0 // calls to a server that is gone are refused as they are
+	}
+	added := 0
+	offered := maps.Clone(handle.shown)
+	for _, orig := range handle.listed {
 		if orig == nil || orig.Name == "" {
+			continue
+		}
+		name := handle.serverName + "__" + orig.Name
+		if filter.Hidden(orig.Name) != "" {
+			if handle.shown[name] {
+				mcpServer.RemoveTools(name)
+				delete(handle.shown, name)
+			}
+			continue
+		}
+		if offered[name] {
 			continue
 		}
 		proxied := buildProxiedTool(handle.serverName, orig)
 		origName := orig.Name
-		toolID := proxied.Name
 		hasOutputSchema := proxied.OutputSchema != nil
 		handler := func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return d.execPassthroughToolCall(callCtx, req, handle, origName, toolID, hasOutputSchema, maxErrorBytes)
+			return d.execPassthroughToolCall(callCtx, req, handle, origName, name, hasOutputSchema, maxErrorBytes)
 		}
 		if safeAddTool(mcpServer, proxied, handler, d.logger) {
-			registered++
+			handle.shown[name] = true
+			added++
 		}
 	}
-	return registered
+	return added
+}
+
+// handleFilter is the current tool filter of a session's server, and false when
+// the server is no longer configured.
+func (d *Daemon) handleFilter(handle *passthroughServerHandle) (config.ToolFilter, bool) {
+	cfg := d.configSnapshot()
+	if handle.isRepo {
+		cfg = d.resolveEffectiveView(handle.cwd).cfg
+	}
+	srv, ok := cfg.Servers[handle.serverName]
+	return srv.ToolFilter(), ok
+}
+
+// refuseHiddenTools answers a passthrough call to a hidden tool, which the
+// session does not offer, with the setting that hides it. Every passthrough
+// call comes this way, a continuation included.
+func (d *Daemon) refuseHiddenTools(upstreams []*passthroughServerHandle) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			call, ok := req.(*mcp.CallToolRequest)
+			if !ok || call.Params == nil {
+				return next(ctx, method, req)
+			}
+			server, name, ok := strings.Cut(call.Params.Name, "__")
+			i := slices.IndexFunc(upstreams, func(h *passthroughServerHandle) bool { return h.serverName == server })
+			if !ok || i < 0 {
+				return next(ctx, method, req)
+			}
+			filter, _ := d.handleFilter(upstreams[i])
+			err := engine.Check(engine.Target{ID: call.Params.Name, Server: server, Name: name, Filter: filter})
+			if err == nil {
+				return next(ctx, method, req)
+			}
+			if bridge := d.bridges.get(upstreams[i].sessionID); bridge != nil && isMRTRToken(call.Params.RequestState) {
+				bridge.mrtr.abortByToken(call.Params.RequestState)
+			}
+			return toolErrorResult(err.Error()), nil
+		}
+	}
+}
+
+// offerChangedTools applies changed only_tools and hide_tools settings to the open
+// passthrough sessions, which their clients hear of as tools/list_changed.
+func (d *Daemon) offerChangedTools() {
+	maxErrorBytes := func() int { return d.configSnapshot().Policy.MaxErrorBytes }
+	for _, sess := range d.subHub.passthroughSessions() {
+		for _, handle := range sess.passthroughHandles {
+			d.offerTools(sess.mcpServer, handle, maxErrorBytes)
+		}
+	}
 }
 
 func (d *Daemon) execPassthroughToolCall(

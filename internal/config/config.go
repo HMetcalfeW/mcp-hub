@@ -75,6 +75,8 @@ type (
 	ServerPolicy = servercfg.ServerPolicy
 	// PolicyConfig is servercfg.PolicyConfig, methods included.
 	PolicyConfig = servercfg.PolicyConfig
+	// ToolFilter is servercfg.ToolFilter, methods included.
+	ToolFilter = servercfg.ToolFilter
 	// ReadOnlyOverride is servercfg.ReadOnlyOverride, methods included.
 	ReadOnlyOverride = servercfg.ReadOnlyOverride
 	// ServerConfig is servercfg.ServerConfig, methods included.
@@ -98,7 +100,7 @@ func RedactURL(rawURL string) string { return servercfg.RedactURL(rawURL) }
 
 func normalizeConfig(c *Config) *Config {
 	out := &Config{
-		Daemon:  DaemonConfig{Listen: strings.TrimSpace(c.Daemon.Listen)},
+		Daemon:  DaemonConfig{Listen: strings.TrimSpace(c.Daemon.Listen), Advertise: c.Daemon.Advertise},
 		Policy:  c.Policy.Normalized(),
 		Servers: make(map[string]ServerConfig, len(c.Servers)),
 	}

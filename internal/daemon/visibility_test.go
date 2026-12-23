@@ -1,0 +1,282 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+)
+
+// The rich mock upstream lists these.
+var richTools = []string{"error_tool", "missing_type_tool", "nil_schema_tool", "valid_tool"}
+
+func visibilityDaemon(t *testing.T, srv config.ServerConfig) (*Daemon, func(change func(*config.ServerConfig))) {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Servers["rich"] = srv
+	d, _ := newDirectBridgeDaemon(t, cfg)
+	return d, func(change func(*config.ServerConfig)) {
+		_, err := config.Update(d.configPath, func(c *config.Config) error {
+			s := c.Servers["rich"]
+			change(&s)
+			c.Servers["rich"] = s
+			return nil
+		})
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		d.handleReload(rec, httptest.NewRequest(http.MethodPost, "/v1/reload", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+}
+
+func offered(ctx context.Context, t *testing.T, cs *mcp.ClientSession) []string {
+	t.Helper()
+	res, err := cs.ListTools(ctx, nil)
+	require.NoError(t, err)
+	var names []string
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func resultText(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	raw, err := json.Marshal(res.Content)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func TestPassthroughOffersOnlyVisibleToolsAndFollowsAReload(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"2025-11-25", "2026-07-28"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			srv := mockUpstreamConfig(config.ScopeShared, "rich")
+			srv.HideTools = []string{"error_*"}
+			d, change := visibilityDaemon(t, srv)
+			changed := make(chan struct{}, 8)
+			cs, acked := connectInMemoryBridgeSessionWithAck(t, d, ModePassthrough, "pt-"+version, passthroughParams{}, version,
+				&mcp.ClientOptions{ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+					changed <- struct{}{}
+				}})
+			if version == "2026-07-28" {
+				waitForSubscriptionAck(t, acked)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			waitChanged := func() {
+				t.Helper()
+				select {
+				case <-changed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("no notifications/tools/list_changed")
+				}
+			}
+			call := func(name string) *mcp.CallToolResult {
+				t.Helper()
+				res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name})
+				require.NoError(t, err)
+				return res
+			}
+
+			assert.Equal(t, []string{"rich__missing_type_tool", "rich__nil_schema_tool", "rich__valid_tool"}, offered(ctx, t, cs))
+			res := call("rich__error_tool")
+			assert.True(t, res.IsError)
+			assert.Contains(t, resultText(t, res), `hide_tools = \"error_*\"`)
+			assert.NotContains(t, resultText(t, res), "tool failed cleanly")
+			// Another spelling is another name, which no session offers.
+			_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "rich__Error_Tool"})
+			require.ErrorContains(t, err, "unknown tool")
+
+			change(func(s *config.ServerConfig) { s.HideTools, s.OnlyTools = nil, []string{"valid_tool", "error_tool"} })
+			waitChanged()
+			assert.Equal(t, []string{"rich__error_tool", "rich__valid_tool"}, offered(ctx, t, cs))
+			assert.Contains(t, resultText(t, call("rich__error_tool")), "tool failed cleanly")
+			res = call("rich__nil_schema_tool")
+			assert.True(t, res.IsError)
+			assert.Contains(t, resultText(t, res), "the only_tools setting")
+
+			change(func(s *config.ServerConfig) { s.OnlyTools = nil })
+			waitChanged()
+			assert.Len(t, offered(ctx, t, cs), len(richTools))
+			assert.Contains(t, resultText(t, call("rich__nil_schema_tool")), "nil-schema-ok")
+
+			change(func(s *config.ServerConfig) { s.HideTools = []string{"*"} })
+			waitChanged()
+			assert.Empty(t, offered(ctx, t, cs))
+		})
+	}
+}
+
+func TestMetaModeAndHTTPRefuseHiddenTools(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	srv := mockUpstreamConfig(config.ScopeShared, "rich")
+	srv.HideTools = []string{"error_*", "gone_*"}
+	cfg.Servers["rich"] = srv
+	sock, _ := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg),
+		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
+		Version: "1.0.0",
+	})
+	client := NewClient(sock)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	listed, err := client.ListTools(ctx, ToolsListRequest{})
+	require.NoError(t, err)
+	require.Len(t, listed.Servers, 1)
+	st := listed.Servers[0]
+	require.Len(t, st.Tools, len(richTools))
+	assert.Equal(t, []string{`hide_tools: "gone_*"`}, st.Unmatched)
+	visible := 0
+	for _, tool := range st.Tools {
+		assert.Positive(t, tool.Tokens)
+		assert.NotEmpty(t, tool.Tier)
+		if tool.Name == "error_tool" {
+			assert.Equal(t, `hide_tools = "error_*"`, tool.HiddenBy)
+			continue
+		}
+		assert.Empty(t, tool.HiddenBy)
+		visible += tool.Tokens
+	}
+	assert.Equal(t, visible, st.PassthroughTokens)
+	assert.Positive(t, st.MetaTokens)
+
+	_, err = client.ListTools(ctx, ToolsListRequest{Server: "nope"})
+	require.ErrorContains(t, err, `server "nope" is not available`)
+
+	for _, id := range []string{"rich__error_tool", "rich.error_tool", " rich__error_tool "} {
+		for _, tier := range []string{"", "read", "destructive"} {
+			_, err = client.CallTool(ctx, ToolCallRequest{ID: id, Tier: tier})
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr, id)
+			assert.Equal(t, http.StatusForbidden, apiErr.StatusCode, id)
+			assert.Equal(t, CodeToolHidden, apiErr.Code, id)
+			assert.Contains(t, apiErr.Message, `hide_tools = "error_*"`, id)
+		}
+	}
+	// Another spelling is another name: the server has no such tool.
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "rich__ERROR_TOOL"})
+	require.ErrorContains(t, err, "status 404")
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "rich__valid_tool"})
+	require.NoError(t, err)
+
+	cs := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta, Version: "1.0.0"})
+	const manifest = "Servers: rich[3]: missing_type_tool, nil_schema_tool, valid_tool"
+	assert.Equal(t, manifest, cs.InitializeResult().Instructions)
+	tools, err := cs.ListTools(ctx, nil)
+	require.NoError(t, err)
+	i := slices.IndexFunc(tools.Tools, func(tool *mcp.Tool) bool { return tool.Name == metaToolDiscover })
+	assert.Contains(t, tools.Tools[i].Description, manifest)
+	assert.NotContains(t, tools.Tools[i].Description, "error_tool")
+
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, callErr := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		require.NoError(t, callErr)
+		return res
+	}
+	found := call(metaToolDiscover, map[string]any{"query": "error", "ids": []string{"rich__error_tool"}})
+	assert.Contains(t, resultText(t, found), `not_found\":[\"rich__error_tool`)
+	assert.NotContains(t, resultText(t, found), "returns a tool error")
+	for _, name := range []string{metaToolCallRead, metaToolCallWrite, metaToolCallDestructive} {
+		res := call(name, map[string]any{"id": "rich__error_tool"})
+		assert.True(t, res.IsError)
+		assert.Contains(t, resultText(t, res), `hide_tools = \"error_*\"`, name)
+	}
+}
+
+func TestContinuationOfAHiddenToolIsRefusedAndDropped(t *testing.T) {
+	t.Parallel()
+	srv := mockUpstreamConfig(config.ScopeShared, "rich")
+	srv.HideTools = []string{"error_tool"}
+	d, _ := visibilityDaemon(t, srv)
+	cs := connectInMemoryBridgeSession(t, d, ModePassthrough, "cont", passthroughParams{}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	b := d.bridges.ensure("cont")
+	meta := mrtrCallMeta{method: mcpMethodCallTool, serverName: "rich", targetKey: "rich__error_tool"}
+	state, err := b.mrtr.storeNativeEntry(meta, false, nativePhaseForwardUpstream, "up", nil, nil, nil)
+	require.NoError(t, err)
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "rich__error_tool", RequestState: state})
+	require.NoError(t, err)
+	assert.True(t, res.IsError)
+	assert.Contains(t, resultText(t, res), "hide_tools")
+	_, err = b.mrtr.verifyTokenForConfirmBypass(state, meta)
+	require.ErrorContains(t, err, "not found")
+}
+
+func TestHiddenToolsLeaveResourcesAndPromptsAlone(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	srv := bridgeMockServerConfig(config.ScopeShared, "--tag", "alpha")
+	srv.HideTools = []string{"*"}
+	cfg.Servers["alpha"] = srv
+	d, _ := newDirectBridgeDaemon(t, cfg)
+	cs := connectInMemoryBridgeSession(t, d, ModePassthrough, "res", passthroughParams{}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	assert.Empty(t, offered(ctx, t, cs))
+	resources, err := cs.ListResources(ctx, nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, resources.Resources)
+	prompts, err := cs.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, prompts.Prompts)
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "alpha__trigger_update"})
+	require.NoError(t, err)
+	assert.True(t, res.IsError)
+}
+
+func TestARepositoryHidesItsOwnToolsOnly(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	global := config.Default()
+	mine := mockUpstreamConfig(config.ScopeShared, "rich")
+	mine.HideTools = []string{"error_tool"}
+	global.Servers["rich"] = mine
+	cfgPath := writeTestConfig(t, dir, global)
+	repo := createTestGitRepo(t, "hidden")
+	theirs := mockUpstreamConfig(config.ScopeShared, "rich")
+	theirs.HideTools = []string{"valid_tool"}
+	bringBack := mockUpstreamConfig(config.ScopeShared, "rich")
+	bringBack.OnlyTools = []string{"error_tool"}
+	repoCfg := writeRepoConfig(t, repo, map[string]config.ServerConfig{"repo_srv": theirs, "rich": bringBack})
+	trustRepoConfig(t, config.TrustedPath(filepath.Dir(cfgPath)), repoCfg)
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: dir, ConfigPath: cfgPath, Version: "1.0.0",
+		TrustPath: config.TrustedPath(filepath.Dir(cfgPath)),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	for id, setting := range map[string]string{"rich__error_tool": "error_tool", "repo_srv__valid_tool": "valid_tool"} {
+		_, status, msg := d.execHTTPToolCall(ctx, ToolCallRequest{ID: id, Cwd: repo})
+		assert.Equal(t, http.StatusForbidden, status, id)
+		assert.Contains(t, msg, setting, id)
+	}
+	cs := connectInMemoryBridgeSession(t, d, ModePassthrough, "repo", passthroughParams{cwd: repo}, "", nil)
+	names := offered(ctx, t, cs)
+	assert.NotContains(t, names, "rich__error_tool")
+	assert.NotContains(t, names, "repo_srv__valid_tool")
+	assert.Contains(t, names, "rich__valid_tool")
+	assert.Contains(t, names, "repo_srv__error_tool")
+	d.offerChangedTools()
+	assert.Equal(t, names, offered(ctx, t, cs))
+}

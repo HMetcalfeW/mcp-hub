@@ -1089,6 +1089,20 @@ func (h *subscriptionHub) commitRefSnapshotToCatalog(ref liveUpstreamRef) {
 	h.d.updateServerCatalogSnapshot(view, ref.serverName, srvCfg, ref.upstream, tools)
 }
 
+// passthroughSessions returns the open passthrough sessions. What is read of one
+// here does not change after it is registered.
+func (h *subscriptionHub) passthroughSessions() []*mcpSessionHandle {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*mcpSessionHandle
+	for _, sess := range h.sessions {
+		if sess != nil && sess.mcpServer != nil && sess.mode == ModePassthrough {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
 func (h *subscriptionHub) snapshotListChangedTargets(ownerSessionID, serverName string) []sessionNotifyTarget {
 	h.mu.Lock()
 	defer h.mu.Unlock()

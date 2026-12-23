@@ -85,6 +85,8 @@ func IsSHA256Hex(s string) bool { return sha256HexPattern.MatchString(s) }
 // DaemonConfig configures optional daemon runtime listeners.
 type DaemonConfig struct {
 	Listen string `toml:"listen,omitempty"`
+	// Advertise is what the meta-mode manifest says of each server's tools.
+	Advertise string `toml:"advertise,omitempty"`
 }
 
 // Config is the root mcp-hub configuration.
@@ -136,6 +138,8 @@ type ServerConfig struct {
 	Env               []string           `toml:"env,omitempty"`
 	MaxInflight       int                `toml:"max_inflight,omitempty"`
 	ReadOnlyOverrides []ReadOnlyOverride `toml:"read_only_overrides,omitempty"`
+	OnlyTools         []string           `toml:"only_tools,omitempty"` // only these
+	HideTools         []string           `toml:"hide_tools,omitempty"` // all but these
 }
 
 // DefaultPolicy returns a PolicyConfig populated with default policy actions,
@@ -161,6 +165,12 @@ func Default() *Config {
 
 // ValidateDaemon validates optional daemon runtime settings.
 func ValidateDaemon(d DaemonConfig) error {
+	switch d.Advertise {
+	case "", AdvertiseNames, AdvertiseCounts:
+	default:
+		return fmt.Errorf("%w: daemon.advertise %q must be %q or %q",
+			ErrInvalidConfig, d.Advertise, AdvertiseNames, AdvertiseCounts)
+	}
 	if strings.TrimSpace(d.Listen) == "" {
 		return nil
 	}
@@ -391,6 +401,9 @@ func ValidateServer(name string, srv ServerConfig) error {
 	if err := validateNonBlankList("tags", srv.Tags); err != nil {
 		return err
 	}
+	if err := ValidateToolFilter(srv.ToolFilter()); err != nil {
+		return err
+	}
 	return validateReadOnlyOverrides(srv.ReadOnlyOverrides)
 }
 
@@ -556,6 +569,8 @@ func (s ServerConfig) clone() ServerConfig {
 	out.Tags = slices.Clone(s.Tags)
 	out.Env = slices.Clone(s.Env)
 	out.ReadOnlyOverrides = slices.Clone(s.ReadOnlyOverrides)
+	out.OnlyTools = slices.Clone(s.OnlyTools)
+	out.HideTools = slices.Clone(s.HideTools)
 	return out
 }
 

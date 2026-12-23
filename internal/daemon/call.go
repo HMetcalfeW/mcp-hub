@@ -226,6 +226,7 @@ func (d *Daemon) callTarget(
 		Overrides: srvCfg.ReadOnlyOverrides,
 		// The daemon's servers are the ones its user configured and trusts.
 		TrustAnnotations: true,
+		Filter:           srvCfg.ToolFilter(),
 	}, nil
 }
 
@@ -373,7 +374,11 @@ func (h *daemonHost) callFailure(ctx context.Context, t engine.Target, err error
 	)
 	switch {
 	case errors.As(err, &refusal):
-		return &toolCallError{status: refusalStatus(refusal.Kind), msg: refusal.Reason}, nil
+		out := &toolCallError{status: refusalStatus(refusal.Kind), msg: refusal.Reason}
+		if refusal.Kind == engine.Hidden {
+			out.code = CodeToolHidden
+		}
+		return out, nil
 	case errors.As(err, &failure):
 		switch failure.Stage {
 		case engine.StageConnect:

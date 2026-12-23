@@ -627,6 +627,7 @@ func (d *Daemon) newHTTPServer() *http.Server {
 	mux.HandleFunc("/v1/sync", d.handleSync)
 	mux.HandleFunc("/v1/tools/discover", d.handleToolsDiscover)
 	mux.HandleFunc("/v1/tools/call", d.handleToolsCall)
+	mux.HandleFunc("/v1/tools/list", d.handleToolsList)
 	mux.HandleFunc("/v1/results/", d.handleResults)
 	mux.HandleFunc("/v1/mcp", d.handleMCP)
 
@@ -879,7 +880,11 @@ func (d *Daemon) handleToolsCall(w http.ResponseWriter, r *http.Request) {
 
 	resp, status, errMsg := d.execHTTPToolCall(r.Context(), req)
 	if errMsg != "" {
-		writeError(w, status, errMsg)
+		code := ""
+		if resp != nil {
+			code = resp.errorCode
+		}
+		writeJSON(w, status, ErrorResponse{Error: errMsg, Code: code})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

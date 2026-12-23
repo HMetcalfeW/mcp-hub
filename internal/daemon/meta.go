@@ -54,6 +54,7 @@ type metaCallInput struct {
 type toolCallError struct {
 	status int
 	msg    string
+	code   string // ErrorResponse.Code
 }
 
 func (e *toolCallError) Error() string { return e.msg }
@@ -400,7 +401,8 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 			}
 			return nil, http.StatusBadGateway, ctxErr.Error()
 		}
-		return nil, failed.status, failed.msg
+		// A response with an error holds only the error's code.
+		return &ToolCallResponse{errorCode: failed.code}, failed.status, failed.msg
 	}
 	guarded, resultID := d.guardReply(view, target, reply, req.MaxBytes)
 

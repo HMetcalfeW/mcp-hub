@@ -139,7 +139,8 @@ func appendCamelTokens(dst []string, run []rune) []string {
 }
 
 // ServerIndexStatus reports whether name is "indexed", "unindexed", "error",
-// or "auth_required" in cat relative to its live static configuration srv.
+// or "auth_required" in cat relative to its live static configuration srv. The
+// entry holds only the tools that srv does not hide.
 func ServerIndexStatus(cat *Catalog, name string, srv servercfg.ServerConfig) (status string, entry *ServerEntry) {
 	if cat == nil {
 		return StatusUnindexed, nil
@@ -149,6 +150,9 @@ func ServerIndexStatus(cat *Catalog, name string, srv servercfg.ServerConfig) (s
 		return StatusUnindexed, nil
 	}
 	copied := cloneServerEntry(e)
+	if filter := srv.ToolFilter(); filter.Active() {
+		copied.Tools = slices.DeleteFunc(copied.Tools, func(te ToolEntry) bool { return filter.Hidden(te.Name) != "" })
+	}
 	if copied.StaticConfigHash != StaticConfigHash(srv) {
 		return StatusUnindexed, &copied
 	}
@@ -237,59 +241,6 @@ func searchHint(query string, oneServer bool, shown, total, limit int) string {
 		return "More tools matched; use more specific words."
 	}
 	return "More tools matched; " + strings.Join(next, " or ") + "."
-}
-
-// FormatManifest produces a deterministic, compact one-line manifest listing
-// all profile-active configured servers with [N], [auth_required], [error], or
-// [unindexed] tags.
-func FormatManifest(cat *Catalog, cfg *servercfg.Config, profile string) string {
-	return FormatManifestWithUntrusted(cat, cfg, nil, profile)
-}
-
-// FormatManifestWithUntrusted produces a deterministic, compact one-line
-// manifest listing all profile-active configured servers plus profile-matching
-// untrusted repo servers with [N], [auth_required], [error], [unindexed], or
-// [untrusted] tags. If a server name appears in both cfg and untrusted, cfg wins.
-func FormatManifestWithUntrusted(
-	cat *Catalog,
-	cfg *servercfg.Config,
-	untrusted map[string]servercfg.ServerConfig,
-	profile string,
-) string {
-	activeNames, activeMap := activeServersForProfile(cfg, profile)
-	untrustedNames, _ := untrustedServersForProfile(cfg, untrusted, profile)
-	if len(activeNames) == 0 && len(untrustedNames) == 0 {
-		return "Servers: (none)"
-	}
-
-	allNames := make([]string, 0, len(activeNames)+len(untrustedNames))
-	allNames = append(allNames, activeNames...)
-	allNames = append(allNames, untrustedNames...)
-	slices.Sort(allNames)
-
-	parts := make([]string, 0, len(allNames))
-	for _, name := range allNames {
-		parts = append(parts, formatManifestEntry(cat, name, activeMap))
-	}
-	return "Servers: " + strings.Join(parts, ", ")
-}
-
-func formatManifestEntry(cat *Catalog, name string, activeMap map[string]servercfg.ServerConfig) string {
-	srv, ok := activeMap[name]
-	if !ok {
-		return name + "[" + StatusUntrusted + "]"
-	}
-	status, entry := ServerIndexStatus(cat, name, srv)
-	switch status {
-	case StatusIndexed:
-		return name + "[" + strconv.Itoa(len(entry.Tools)) + "]"
-	case StatusAuthRequired:
-		return name + "[" + StatusAuthRequired + "]"
-	case StatusError:
-		return name + "[" + StatusError + "]"
-	default:
-		return name + "[" + StatusUnindexed + "]"
-	}
 }
 
 func activeServersForProfile(cfg *servercfg.Config, profile string) ([]string, map[string]servercfg.ServerConfig) {

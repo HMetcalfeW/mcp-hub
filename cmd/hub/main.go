@@ -58,6 +58,8 @@ func run(ctx context.Context, args []string, streams appIO) int {
 		return runDiscover(ctx, args[1:], streams)
 	case "schema":
 		return runSchema(ctx, args[1:], streams)
+	case "tools":
+		return runTools(ctx, args[1:], streams)
 	case "call":
 		return runCall(ctx, args[1:], streams)
 	case "add":
@@ -148,6 +150,7 @@ Subcommands:
   discover  Search tools and list server catalog status
   schema    Inspect the full schema and annotations of a tool
   call      Invoke a tool or slice a cached oversized result
+  tools     See what each tool costs, and hide or show tools
   add       Register an upstream MCP server in config.toml
   import    Import MCP server definitions from Claude, Cursor, or Codex
   rm        Remove a configured upstream MCP server
