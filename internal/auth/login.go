@@ -349,6 +349,11 @@ func fetchAuthorizationCode(
 	}
 	cbServer.SetExpectedState(oauthState)
 
+	// Discovery and registration are over, and the requests left are token
+	// requests: they stay on their origin, like a refresh. Set any earlier, this
+	// would replace the checks go-sdk makes on a discovery redirect.
+	opts.oauthClient.CheckRedirect = followWithinOrigin
+
 	_, _ = fmt.Fprintf(opts.promptOut, "Open the following URL to authenticate %q:\n%s\n", opts.displayServer, args.URL)
 	if !opts.noBrowser {
 		if err := opts.openBrowser(ctx, args.URL); err != nil {
@@ -412,7 +417,11 @@ func probeSSELogin(
 	}
 	req.Header.Set("Accept", "text/event-stream")
 
-	resp, err := opts.oauthClient.Do(req)
+	// As on the streamable probe, another origin does not get to say where to
+	// sign in.
+	probe := *opts.oauthClient
+	probe.CheckRedirect = followWithinOrigin
+	resp, err := probe.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("probe SSE endpoint %q: %w", redactEndpointURL(opts.endpoint), redactErrorURLs(err, opts.endpoint))
 	}
@@ -499,6 +508,9 @@ func (rt *loginProbeRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return resp, nil
 }
 
+// errSignedIn stops the probe once the token is saved. Login does not report it.
+var errSignedIn = errors.New("signed in")
+
 type loginOAuthHandler struct {
 	inner       *mcpauth.AuthorizationCodeHandler
 	server      string
@@ -522,18 +534,21 @@ func (h *loginOAuthHandler) Authorize(ctx context.Context, req *http.Request, re
 		return err
 	}
 
-	err := h.inner.Authorize(ctx, req, resp)
-	if err != nil {
-		h.recordErr(err)
-		h.cancelProbe()
-		return err
+	if !h.hasSaved() {
+		if err := h.inner.Authorize(ctx, req, resp); err != nil {
+			h.recordErr(err)
+			h.cancelProbe()
+			return err
+		}
 	}
-	if h.hasSaved() {
-		// Cancel the probe context once the token is persisted so StreamableClientTransport
-		// does not perform a follow-up MCP initialize handshake during `hub login`.
-		h.cancelProbe()
+	if !h.hasSaved() {
+		return nil
 	}
-	return nil
+	// The sign-in is over. A nil return would have go-sdk send the request
+	// again, and a second 401 would start another authorization, under the
+	// redirect rule meant for token requests.
+	h.cancelProbe()
+	return errSignedIn
 }
 
 func (h *loginOAuthHandler) recordErr(err error) {
