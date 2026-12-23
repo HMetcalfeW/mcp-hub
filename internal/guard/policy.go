@@ -1,6 +1,6 @@
 // Package guard provides self-contained tool policy evaluation, unified MCP
 // elicitation confirmation, selective top-level JSON argument coercion,
-// multimodal-preserving output guardrails, and bounded TTL result caching.
+// and multimodal-preserving output guardrails.
 package guard
 
 import (
