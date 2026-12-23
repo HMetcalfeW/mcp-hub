@@ -457,6 +457,9 @@ func (d *Daemon) handlePassthroughToolError(
 		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)
 		return toolErrorResult(msg), nil
 	}
+	if errors.Is(err, auth.ErrForbidden) {
+		return toolErrorResult(fmt.Sprintf("server %q refused the call: %s", handle.serverName, redactServerError(err, curSrvCfg.URL))), nil
+	}
 	if errors.Is(err, pool.ErrSessionReset) {
 		handle.clearIfSame(upstream)
 		return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
