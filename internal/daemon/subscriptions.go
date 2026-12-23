@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -19,8 +20,8 @@ const (
 	upstreamUnsubscribeTimeout = 5 * time.Second
 	upstreamRefreshTimeout     = 10 * time.Second
 	upstreamResubscribeTimeout = 10 * time.Second
-	// defaultResubscribeWait is the longest a caller of a restarted stdio server
-	// is held for its subscriptions. Restoring goes on after it.
+	// defaultResubscribeWait is how long after its restart callers of a stdio
+	// server are held for its subscriptions. Restoring goes on after it.
 	defaultResubscribeWait     = time.Second
 	maxConcurrentNotifications = 32
 
@@ -190,31 +191,25 @@ func cloneServerConfigProfiles(srvCfg config.ServerConfig) config.ServerConfig {
 	return srvCfg
 }
 
-// recordLiveUpstream notes that u serves poolKey. When u replaces an instance
-// that held subscriptions, they are sent to u again, and the returned channel
-// closes once that is done. It is nil when there is nothing to wait for.
 // awaitResubscribe holds a caller of a restarted stdio server until restored
-// closes, ctx ends or the wait runs out, and reports whether restored closed.
+// closes or ctx ends, and reports whether restored closed.
 // Its next request would otherwise overtake the subscriptions on the same pipe.
 func (h *subscriptionHub) awaitResubscribe(ctx context.Context, transport string, restored <-chan struct{}) bool {
 	if restored == nil || transport != pool.TransportStdio {
 		return false
 	}
-	wait := h.resubscribeWait
-	if wait <= 0 {
-		wait = defaultResubscribeWait
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
 	select {
 	case <-restored:
 		return true
 	case <-ctx.Done():
-	case <-timer.C:
+		return false
 	}
-	return false
 }
 
+// recordLiveUpstream notes that u serves poolKey. When u replaces an instance
+// that held subscriptions, they are sent to u again, and the returned channel
+// closes once that is done or resubscribeWait has passed since the restart.
+// It is nil when there is nothing to wait for.
 func (h *subscriptionHub) recordLiveUpstream(
 	poolKey, ownerSessionID, serverName, repoPath string,
 	srvCfg config.ServerConfig,
@@ -257,9 +252,13 @@ func (h *subscriptionHub) recordLiveUpstream(
 	h.mu.Unlock()
 
 	if len(toResub) > 0 {
+		release := sync.OnceFunc(func() { close(done) })
+		// One wait for all callers: a server that hangs must not hold each in turn.
+		timer := time.AfterFunc(cmp.Or(h.resubscribeWait, defaultResubscribeWait), release)
 		go func() {
 			defer h.bgWG.Done()
-			defer close(done)
+			defer release()
+			defer timer.Stop()
 			h.resubscribeKeys(toResub, u)
 		}()
 	}

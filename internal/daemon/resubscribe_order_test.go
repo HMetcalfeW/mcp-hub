@@ -130,11 +130,26 @@ func TestSessionStartDoesNotWaitForResubscribe(t *testing.T) {
 func TestAwaitResubscribeIsForStdioOnly(t *testing.T) {
 	t.Parallel()
 
-	h := &subscriptionHub{resubscribeWait: time.Hour}
+	h := &subscriptionHub{}
 	assert.False(t, h.awaitResubscribe(t.Context(), pool.TransportHTTP, make(chan struct{})))
+}
 
-	h.resubscribeWait = time.Millisecond
-	assert.False(t, h.awaitResubscribe(t.Context(), pool.TransportStdio, make(chan struct{})), "the wait must be bounded")
+// The wait counts from the restart: a server that never answers holds its
+// callers once, not one after the other.
+func TestCallersOfAHangingServerWaitOnce(t *testing.T) {
+	t.Parallel()
+
+	d, _, srvCfg, _ := restartWithMarker(t, "--hang-sub-file")
+	d.subHub.resubscribeWait = 500 * time.Millisecond
+
+	start := time.Now()
+	for range 20 {
+		_, err := d.acquireUpstream(t.Context(), d.resolveEffectiveView(""), "restart", "", "alpha", srvCfg)
+		require.NoError(t, err)
+	}
+	took := time.Since(start)
+	assert.GreaterOrEqual(t, took, 500*time.Millisecond, "the restarting call must wait")
+	assert.Less(t, took, 5*time.Second, "20 waits of 500 ms: each call waited again")
 }
 
 // A server that the restored subscription ends must not take the request with it.
