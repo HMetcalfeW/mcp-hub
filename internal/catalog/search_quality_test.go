@@ -97,7 +97,7 @@ func TestSearchQuality(t *testing.T) {
 	t.Logf("found nothing: %q", r.foundNone)
 	t.Logf("found something when nothing is right: %q", r.falseFinds)
 
-	assert.Equal(t, []int{74, 60, 64, 68}, []int{r.answerable, r.first, r.top3, r.top6},
+	assert.Equal(t, []int{113, 94, 98, 102}, []int{r.answerable, r.first, r.top3, r.top6},
 		"answerable, first, in first 3, in first 6")
 	assert.Equal(t, []string{
 		"list pull requests", "merge pull request", "create issue", "send message", "run query",
@@ -109,9 +109,16 @@ func TestSearchQuality(t *testing.T) {
 		"reactions", "forge search", "tracker create", "chat send", "calendar create", "database list",
 		"mail search", "monitoring logs", "files delete", "deploy logs", "clouddocs pricing",
 		"who is on call", "meeting room", "vacation away", "share document link", "mute noisy alarm",
+		"get repo", "show repo", "list dash", "get dash", "list incid", "create incid", "list remind",
+		"create remind", "list deploy", "get deploy", "restart deploy", "search doc", "read doc",
+		"get attach", "list dir", "create dir", "list namesp", "get avail", "list conn", "create chan",
+		"get repos", "show events", "get dashboards", "find contacts", "add reactions", "get quotas",
+		"show releases", "list permissions", "delete pods", "delete events", "add labels",
+		"create reminders", "get traces", "list profile",
 	}, r.firstPlaces, "right tool first")
 	assert.Equal(t, []string{
-		"pr", "env", "code review", "open a bug", "dm someone", "undo bad release",
+		"pr", "env", "code review", "open a bug", "dm someone", "undo bad release", "list repos",
+		"find regio", "list perm", "list attachments", "list price",
 	}, r.missed, "right tool not in the first 6")
 	assert.Equal(t, []string{
 		"pr", "env",
@@ -177,7 +184,7 @@ func TestSearchSummarySkipsHeadings(t *testing.T) {
 	tests := map[string]string{
 		"# find\n\nFind things.":                  "Find things.",
 		"\n## A\r\n\r\n### B\r\nBody\n#\nmore.":   "Body more.",
-		"# Only a heading":                        "# Only a heading",
+		"## Usage":                                "## Usage",
 		"#general is the default.\n#42 too.\nOk.": "#general is the default. #42 too. Ok.",
 		"####### seven marks":                     "####### seven marks",
 		"  \n ":                                   "",
