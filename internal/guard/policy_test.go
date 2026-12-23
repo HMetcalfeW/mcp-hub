@@ -470,7 +470,7 @@ func TestConfirmerRoundTripBothProtocols(t *testing.T) {
 					var captured *mcp.ElicitParams
 
 					cs := connectConfirmServer(t, proto, tc.clientOpts(&captured), func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-						outcome := confirmer.CheckOrPrompt(req, TierDestructive, "db__drop_table", req.Params.Arguments)
+						outcome := confirmer.CheckOrPrompt(req, Subject{Tier: TierDestructive, Tool: "db__drop_table", Args: req.Params.Arguments})
 						switch outcome.Status {
 						case ConfirmNeedsInput:
 							// Verify critical MRTR invariant before returning to SDK.
@@ -536,14 +536,14 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 		})
 
 		req1 := syntheticElicitReq(t, "", nil)
-		out1 := c.CheckOrPrompt(req1, TierWrite, "gh__create_issue", json.RawMessage("{\n  \"z\": 2,\n  \"a\": [1, 2]\n}"))
+		out1 := c.CheckOrPrompt(req1, Subject{Tier: TierWrite, Tool: "gh__create_issue", Args: json.RawMessage("{\n  \"z\": 2,\n  \"a\": [1, 2]\n}")})
 		require.Equal(t, ConfirmNeedsInput, out1.Status)
 		require.NotEmpty(t, out1.Result.RequestState)
 
 		req2 := syntheticElicitReq(t, out1.Result.RequestState, mcp.InputResponseMap{
 			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirm": true}},
 		})
-		out2 := c.CheckOrPrompt(req2, TierWrite, "gh__create_issue", json.RawMessage(`{"a":[1,2],"z":2}`))
+		out2 := c.CheckOrPrompt(req2, Subject{Tier: TierWrite, Tool: "gh__create_issue", Args: json.RawMessage(`{"a":[1,2],"z":2}`)})
 		assert.Equal(t, ConfirmApproved, out2.Status)
 		assert.Nil(t, out2.Result)
 	})
@@ -555,13 +555,13 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 			Now:       func() time.Time { return baseTime },
 		})
 
-		out1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierWrite, "srv__ping", nil)
+		out1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierWrite, Tool: "srv__ping", Args: nil})
 		require.Equal(t, ConfirmNeedsInput, out1.Status)
 
 		req2 := syntheticElicitReq(t, out1.Result.RequestState, mcp.InputResponseMap{
 			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirm": true}},
 		})
-		out2 := c.CheckOrPrompt(req2, TierWrite, "srv__ping", json.RawMessage(`{}`))
+		out2 := c.CheckOrPrompt(req2, Subject{Tier: TierWrite, Tool: "srv__ping", Args: json.RawMessage(`{}`)})
 		assert.Equal(t, ConfirmApproved, out2.Status)
 	})
 
@@ -573,7 +573,7 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 		})
 		bigArgs := json.RawMessage(`{"body":"` + strings.Repeat("é", 400) + `"}`)
 
-		out1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierWrite, "srv__post", bigArgs)
+		out1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierWrite, Tool: "srv__post", Args: bigArgs})
 		require.Equal(t, ConfirmNeedsInput, out1.Status)
 		elicit, ok := out1.Result.InputRequests["confirm"].(*mcp.ElicitParams)
 		require.True(t, ok)
@@ -582,7 +582,7 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 		req2 := syntheticElicitReq(t, out1.Result.RequestState, mcp.InputResponseMap{
 			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirm": true}},
 		})
-		out2 := c.CheckOrPrompt(req2, TierWrite, "srv__post", bigArgs)
+		out2 := c.CheckOrPrompt(req2, Subject{Tier: TierWrite, Tool: "srv__post", Args: bigArgs})
 		assert.Equal(t, ConfirmApproved, out2.Status)
 	})
 
@@ -597,7 +597,7 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 		})
 
 		args := json.RawMessage(`{"id":1}`)
-		out1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args)
+		out1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		require.Equal(t, ConfirmNeedsInput, out1.Status)
 		validToken := out1.Result.RequestState
 
@@ -638,7 +638,7 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 
 		for _, tc := range negCases {
 			t.Run(tc.name, func(t *testing.T) {
-				out := c.CheckOrPrompt(tc.req, tc.tier, tc.toolID, tc.args)
+				out := c.CheckOrPrompt(tc.req, Subject{Tier: tc.tier, Tool: tc.toolID, Args: tc.args})
 				assert.Equal(t, ConfirmDenied, out.Status)
 				require.NotNil(t, out.Result)
 				assert.True(t, out.Result.IsError)
@@ -646,38 +646,38 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 		}
 
 		// Valid token still succeeds (failed tamper attempts did not consume the nonce).
-		okOut := c.CheckOrPrompt(syntheticElicitReq(t, validToken, acceptResp), TierDestructive, "db__drop", args)
+		okOut := c.CheckOrPrompt(syntheticElicitReq(t, validToken, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmApproved, okOut.Status)
 
 		// Replay of the exact same valid token is rejected.
-		replayOut := c.CheckOrPrompt(syntheticElicitReq(t, validToken, acceptResp), TierDestructive, "db__drop", args)
+		replayOut := c.CheckOrPrompt(syntheticElicitReq(t, validToken, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmDenied, replayOut.Status)
 		require.NotNil(t, replayOut.Result)
 		assert.True(t, replayOut.Result.IsError)
 
 		// Missing confirm key or wrong response type.
-		tok2 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
+		tok2 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
 		missKeyOut := c.CheckOrPrompt(syntheticElicitReq(t, tok2, mcp.InputResponseMap{
 			"other": &mcp.ElicitResult{Action: "accept"},
-		}), TierDestructive, "db__drop", args)
+		}), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmDenied, missKeyOut.Status)
 
-		tok3 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
+		tok3 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
 		wrongTypeOut := c.CheckOrPrompt(syntheticElicitReq(t, tok3, mcp.InputResponseMap{
 			"confirm": nil,
-		}), TierDestructive, "db__drop", args)
+		}), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmDenied, wrongTypeOut.Status)
 
-		tok4 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
+		tok4 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
 		nilElicitOut := c.CheckOrPrompt(syntheticElicitReq(t, tok4, mcp.InputResponseMap{
 			"confirm": (*mcp.ElicitResult)(nil),
-		}), TierDestructive, "db__drop", args)
+		}), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmDenied, nilElicitOut.Status)
 
 		// Expired token rejected after TTL passes.
-		tokExp := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
+		tokExp := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
 		now = baseTime.Add(5*time.Minute + time.Second)
-		expOut := c.CheckOrPrompt(syntheticElicitReq(t, tokExp, acceptResp), TierDestructive, "db__drop", args)
+		expOut := c.CheckOrPrompt(syntheticElicitReq(t, tokExp, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmDenied, expOut.Status)
 	})
 
@@ -694,8 +694,8 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirm": true}},
 		}
 
-		tok1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
-		tok2 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
+		tok1 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
+		tok2 := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
 		parts := strings.Split(tok1, ".")
 		require.Len(t, parts, 4)
 		expUnix, err := strconv.ParseInt(parts[1], 10, 64)
@@ -703,10 +703,10 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 
 		// One nanosecond before expiry: first use succeeds, immediate replay is rejected.
 		now = time.Unix(expUnix-1, 999_999_999)
-		first := c.CheckOrPrompt(syntheticElicitReq(t, tok1, acceptResp), TierDestructive, "db__drop", args)
+		first := c.CheckOrPrompt(syntheticElicitReq(t, tok1, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		require.Equal(t, ConfirmApproved, first.Status)
 
-		replayBeforeExp := c.CheckOrPrompt(syntheticElicitReq(t, tok1, acceptResp), TierDestructive, "db__drop", args)
+		replayBeforeExp := c.CheckOrPrompt(syntheticElicitReq(t, tok1, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 		assert.Equal(t, ConfirmDenied, replayBeforeExp.Status)
 		require.NotNil(t, replayBeforeExp.Result)
 		assert.Contains(t, replayBeforeExp.Result.Content[0].(*mcp.TextContent).Text, "already used")
@@ -714,12 +714,12 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 		// Exact expiry second and halfway through the expiry second: both replay and unused token expire.
 		for _, ts := range []time.Time{time.Unix(expUnix, 0), time.Unix(expUnix, 500_000_000)} {
 			now = ts
-			replayAtExp := c.CheckOrPrompt(syntheticElicitReq(t, tok1, acceptResp), TierDestructive, "db__drop", args)
+			replayAtExp := c.CheckOrPrompt(syntheticElicitReq(t, tok1, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 			assert.Equal(t, ConfirmDenied, replayAtExp.Status)
 			require.NotNil(t, replayAtExp.Result)
 			assert.Contains(t, replayAtExp.Result.Content[0].(*mcp.TextContent).Text, "expired")
 
-			unusedAtExp := c.CheckOrPrompt(syntheticElicitReq(t, tok2, acceptResp), TierDestructive, "db__drop", args)
+			unusedAtExp := c.CheckOrPrompt(syntheticElicitReq(t, tok2, acceptResp), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args})
 			assert.Equal(t, ConfirmDenied, unusedAtExp.Status)
 			require.NotNil(t, unusedAtExp.Result)
 			assert.Contains(t, unusedAtExp.Result.Content[0].(*mcp.TextContent).Text, "expired")
@@ -742,8 +742,8 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 
 		for i := range 3 {
 			now = baseTime.Add(time.Duration(i) * time.Second)
-			tok := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierWrite, "s__t", args).Result.RequestState
-			res := c.CheckOrPrompt(syntheticElicitReq(t, tok, acceptResp), TierWrite, "s__t", args)
+			tok := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierWrite, Tool: "s__t", Args: args}).Result.RequestState
+			res := c.CheckOrPrompt(syntheticElicitReq(t, tok, acceptResp), Subject{Tier: TierWrite, Tool: "s__t", Args: args})
 			require.Equal(t, ConfirmApproved, res.Status)
 		}
 		c.mu.Lock()
@@ -752,8 +752,8 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 
 		// Advance past TTL so next consumption prunes expired entries.
 		now = baseTime.Add(5 * time.Minute)
-		tok := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierWrite, "s__t", args).Result.RequestState
-		res := c.CheckOrPrompt(syntheticElicitReq(t, tok, acceptResp), TierWrite, "s__t", args)
+		tok := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierWrite, Tool: "s__t", Args: args}).Result.RequestState
+		res := c.CheckOrPrompt(syntheticElicitReq(t, tok, acceptResp), Subject{Tier: TierWrite, Tool: "s__t", Args: args})
 		require.Equal(t, ConfirmApproved, res.Status)
 		c.mu.Lock()
 		assert.Len(t, c.consumed, 1)
@@ -767,7 +767,7 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 			Now:       func() time.Time { return baseTime },
 		})
 		args := json.RawMessage(`{"id":42}`)
-		tok := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), TierDestructive, "db__drop", args).Result.RequestState
+		tok := c.CheckOrPrompt(syntheticElicitReq(t, "", nil), Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Result.RequestState
 		acceptResp := mcp.InputResponseMap{
 			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirm": true}},
 		}
@@ -782,7 +782,7 @@ func TestConfirmerSecurityAndEdgeCases(t *testing.T) {
 				defer wg.Done()
 				<-start
 				req := syntheticElicitReq(t, tok, acceptResp)
-				if c.CheckOrPrompt(req, TierDestructive, "db__drop", args).Status == ConfirmApproved {
+				if c.CheckOrPrompt(req, Subject{Tier: TierDestructive, Tool: "db__drop", Args: args}).Status == ConfirmApproved {
 					approved.Add(1)
 				}
 			}()

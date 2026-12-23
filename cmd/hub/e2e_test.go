@@ -50,7 +50,7 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == e2eMockFlag {
 		os.Exit(runE2EMockMCP(os.Args[2], os.Args[3:]))
 	}
-	os.Exit(m.Run())
+	os.Exit(testutil.RunWithThrowawayHome(m.Run))
 }
 
 type e2eEchoPayload struct {
