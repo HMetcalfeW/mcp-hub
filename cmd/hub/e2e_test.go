@@ -918,6 +918,13 @@ func newE2EHarness(t *testing.T, hubBin string) *e2eHarness {
 	// Registered after shortTempDir's RemoveAll so LIFO cleanup stops the daemon first.
 	t.Cleanup(func() {
 		stopDaemonInDir(t, runtimeDir)
+		// The daemon's log says why a server was missing from a session, and
+		// goes away with the runtime folder.
+		if t.Failed() {
+			if log, err := os.ReadFile(config.LogPath(runtimeDir)); err == nil {
+				t.Logf("daemon log:\n%s", log)
+			}
+		}
 	})
 	return &e2eHarness{
 		hubBin:     hubBin,
