@@ -116,24 +116,30 @@ func TestManifestAlwaysListsEveryServer(t *testing.T) {
 	assert.NotContains(t, line, "a_tool")
 }
 
-func TestManifestShowsCountsWhereFewNamesWouldFit(t *testing.T) {
+func TestManifestGivesTheRoomLeftToTheSmallServers(t *testing.T) {
 	servers := map[string][]string{"tiny": {"a", "b"}}
 	for i := range 40 {
 		servers[fmt.Sprintf("server%02d", i)] = numbered("add_comment", 25)
 	}
+	// Nine tools need less room than 25.
+	servers["server39"] = numbered("add_comment", 9)
 	cat, cfg := madeUp(t, servers)
 	line := FormatManifest(cat, cfg, "")
-	assert.NotContains(t, line, "add_comment")
-	assert.Equal(t, 40, strings.Count(line, "[25]"))
-	assert.Contains(t, line, "tiny[2]: a, b", "a server whose names all fit still has them")
+	assert.LessOrEqual(t, len(line), maxManifestLen)
+	assert.Equal(t, 40-1, strings.Count(line, "[25]"))
+	assert.Contains(t, line, "tiny[2]: a, b")
 
-	// Where fewer than five of a few servers' names would fit, they go too.
-	for name, shown := range map[int]bool{8: true, 20: false} {
-		servers := map[string][]string{}
-		for i := range name {
-			servers[fmt.Sprintf("server%02d", i)] = numbered("add_comment", 25)
+	named := 0
+	for _, e := range ManifestEntries(cat, cfg, nil, "") {
+		if n := strings.Count(e.Text, "add_comment"); n > 0 {
+			assert.GreaterOrEqual(t, n, minNames, e.Text)
+			named++
 		}
-		cat, cfg := madeUp(t, servers)
-		assert.Equal(t, shown, strings.Contains(FormatManifest(cat, cfg, ""), "add_comment"), name)
+		if e.Server == "server39" {
+			assert.Equal(t, 9, strings.Count(e.Text, "add_comment"), "the smallest goes first: %s", e.Text)
+		}
 	}
+	assert.GreaterOrEqual(t, named, 2)
+	// What is left is too little for five more names of one of them.
+	assert.Greater(t, len(line), maxManifestLen-len(numbered("add_comment", 1)[0])*(minNames+1))
 }

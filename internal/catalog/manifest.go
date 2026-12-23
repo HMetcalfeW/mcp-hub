@@ -112,9 +112,28 @@ func ManifestEntries(
 			}
 		}
 		if tails[i] == "" {
-			budget -= share // or servers as large would get names and others not
+			budget -= share // so that the order alone does not pick who has names
 		} else {
 			budget -= len(tails[i])
+		}
+	}
+
+	// Where many servers each had too small a share, the room left goes to
+	// those that need the least of it.
+	free := maxManifestLen - len(manifestPrefix)
+	for i := range servers {
+		free -= len(servers[i].head) + len("; ") + len(tails[i])
+	}
+	for _, i := range order {
+		if tails[i] != "" {
+			continue
+		}
+		all := len(servers[i].names)
+		for n := all; n >= min(minNames, all); n-- {
+			if t := servers[i].tail(n); len(t) <= free {
+				tails[i], free = t, free-len(t)
+				break
+			}
 		}
 	}
 
