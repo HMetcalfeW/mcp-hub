@@ -1,0 +1,164 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"sync"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
+)
+
+// transport carries one server's requests. The token is added above a guard
+// that keeps it on the server's origin, redirects included.
+func (h *Hub) transport(s Server, base http.RoundTripper) *tokenTransport {
+	return &tokenTransport{h: h, tokens: s.Tokens, next: auth.NewOriginRoundTripper(s.Name, s.URL, base)}
+}
+
+type tokenTransport struct {
+	h      *Hub
+	tokens TokenSource // nil adds nothing
+	next   http.RoundTripper
+}
+
+// attempt is what happened to one tool call's request.
+type attempt struct {
+	mu      sync.Mutex
+	posted  bool // the request may have reached the server
+	status  int  // of the answer to it
+	scope   bool // the status is a 403 for insufficient_scope
+	session bool // the request named a session
+}
+
+type attemptKey struct{}
+
+func (a *attempt) sending() {
+	if a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.posted, a.status = true, 0
+	}
+}
+
+func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var op *net.OpError
+	switch {
+	case err == nil:
+		a.status = resp.StatusCode
+		a.scope = resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header)
+		a.session = req.Header.Get("Mcp-Session-Id") != ""
+	case errors.As(err, &op) && op.Op == "dial":
+		a.posted = false
+	}
+}
+
+func (a *attempt) sessionLost() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.status == http.StatusNotFound && a.session
+}
+
+func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var a *attempt
+	if req.Method == http.MethodPost {
+		a, _ = req.Context().Value(attemptKey{}).(*attempt)
+	}
+	token, err := t.token(req.Context())
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := t.send(req, a, token)
+	if err != nil || t.tokens == nil || !refused(resp) {
+		return resp, err
+	}
+
+	// The server did not run a request whose token it refused.
+	r := Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
+	if err := t.call(func() error { return t.tokens.Rejected(req.Context(), token, r) }); err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			netutil.DrainAndClose(resp.Body, 0)
+			return nil, &tokenError{err}
+		}
+		return resp, nil
+	}
+	next, err := t.token(req.Context())
+	if err != nil || next == token || (req.Body != nil && req.GetBody == nil) {
+		return resp, nil
+	}
+	again := req.Clone(req.Context())
+	if req.GetBody != nil {
+		if again.Body, err = req.GetBody(); err != nil {
+			return resp, nil
+		}
+	}
+	netutil.DrainAndClose(resp.Body, 0)
+	return t.send(again, a, next)
+}
+
+func refused(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusUnauthorized ||
+		(resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header))
+}
+
+func (t *tokenTransport) send(req *http.Request, a *attempt, token string) (*http.Response, error) {
+	if token != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	a.sending()
+	resp, err := t.next.RoundTrip(req)
+	a.answered(req, resp, err)
+	return resp, err
+}
+
+func (t *tokenTransport) token(ctx context.Context) (token string, err error) {
+	if t.tokens == nil {
+		return "", nil
+	}
+	if err := t.call(func() (err error) {
+		token, err = t.tokens.Token(ctx)
+		return err
+	}); err != nil {
+		return "", &tokenError{err}
+	}
+	return token, nil
+}
+
+// call runs a method of the program's TokenSource, turning a panic into an
+// error.
+func (t *tokenTransport) call(fn func() error) (err error) {
+	if t.h.background.add("token source") {
+		defer t.h.background.done("token source")
+	}
+	defer func() {
+		if recover() != nil {
+			t.h.log(LevelError, "recovered from a panic", "task", "token source")
+			err = errors.New("the token source panicked")
+		}
+	}()
+	return fn()
+}
+
+// tokenError is a token that could not be had. Its text leaves out the source's
+// own, which may quote what it should not.
+type tokenError struct{ cause error }
+
+func (e *tokenError) Error() string { return "no access token" }
+
+// Unwrap says whether signing in or waiting will help.
+func (e *tokenError) Unwrap() []error {
+	if errors.Is(e.cause, ErrUnavailable) {
+		return []error{e.cause}
+	}
+	return []error{auth.ErrAuthRequired, e.cause}
+}

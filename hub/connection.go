@@ -1,0 +1,255 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+)
+
+// link is the connection to one server and the last tool list read on it. It
+// outlives a SetServers that leaves the connection settings alone.
+type link struct {
+	name      string
+	cfg       Server
+	limits    Limits
+	pool      *pool.Pool // of this server alone, for its own limits
+	spec      pool.UpstreamSpec
+	closeIdle func()
+
+	mu      sync.Mutex
+	used    bool
+	loading *load
+	up      *pool.Upstream
+	tools   []*mcp.Tool // those within the limits
+	leftOut int
+	listed  time.Time
+	read    uint64 // counts the lists taken
+	failure error  // of the last load
+}
+
+// load is one connect and tools/list, shared by all who need it.
+type load struct {
+	done chan struct{}
+	up   *pool.Upstream
+	err  error
+}
+
+func (h *Hub) newLink(s Server, limits Limits) *link {
+	base, closeIdle := s.Transport, func() {}
+	if base == nil {
+		base = http.DefaultTransport
+		if t, ok := base.(*http.Transport); ok {
+			clone := t.Clone()
+			base, closeIdle = clone, clone.CloseIdleConnections
+		}
+	}
+	return &link{
+		name:   s.Name,
+		cfg:    s,
+		limits: limits,
+		pool: pool.New(pool.Options{
+			ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
+			Logger:           h.logger,
+			ConnectTimeout:   limits.Connect,
+			ListToolsTimeout: limits.List,
+			Fresh:            limits.Fresh,
+			RetryMax:         limits.RetryMax,
+			MaxTools:         limits.Tools,
+			DrainOnClose:     true,
+			NeutralHints:     true,
+			ToolsOnly:        true,
+			NoInputRounds:    true,
+		}),
+		spec: pool.UpstreamSpec{
+			Name:          s.Name,
+			Transport:     pool.TransportHTTP,
+			URL:           s.URL,
+			MaxInflight:   limits.Inflight,
+			ResponseBytes: limits.ResponseBytes,
+			RoundTripper:  h.transport(s, base),
+		},
+		closeIdle: closeIdle,
+	}
+}
+
+func (l *link) same(s Server, limits Limits) bool {
+	return l.cfg.URL == s.URL && l.limits == limits &&
+		sameValue(l.cfg.Tokens, s.Tokens) && sameValue(l.cfg.Transport, s.Transport)
+}
+
+// sameValue is a == b, and false where that would panic.
+func sameValue(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return reflect.ValueOf(a).Comparable() && a == b
+}
+
+func (l *link) wasUsed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.used
+}
+
+func (l *link) close(ctx context.Context) error {
+	err := l.pool.Close(ctx)
+	l.closeIdle()
+	return err
+}
+
+// load connects if needed and reads the tool list again if it is old. It does
+// not wait; concurrent callers get the same load.
+func (h *Hub) load(l *link) *load {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.loading != nil {
+		return l.loading
+	}
+	ld := &load{done: make(chan struct{})}
+	l.loading, l.used = ld, true
+	if !h.spawn("connect", func() { h.runLoad(l, ld) }) {
+		l.loading, ld.err = nil, pool.ErrPoolClosed
+		close(ld.done)
+	}
+	return ld
+}
+
+func (h *Hub) runLoad(l *link, ld *load) {
+	finished := false
+	defer func() {
+		// Only a panic gets here unfinished; the waiters still need an answer.
+		if !finished {
+			h.finishLoad(l, ld, nil, errors.New("internal error"))
+		}
+	}()
+	var (
+		up  *pool.Upstream
+		err error
+	)
+	for range 2 {
+		if up, err = l.pool.Acquire(h.ctx, "", "", l.spec); err != nil {
+			break
+		}
+		var tools []*mcp.Tool
+		if tools, err = up.FreshTools(h.ctx); err == nil {
+			l.take(up, tools)
+			break
+		}
+		if up.Healthy() {
+			break
+		}
+		// The connection was lost. Listing again is safe.
+	}
+	finished = true
+	h.finishLoad(l, ld, up, err)
+}
+
+func (h *Hub) finishLoad(l *link, ld *load, up *pool.Upstream, err error) {
+	l.mu.Lock()
+	changed := (l.failure == nil) != (err == nil)
+	l.loading, l.failure = nil, err
+	ld.up, ld.err = up, err
+	l.mu.Unlock()
+	close(ld.done)
+
+	switch {
+	case !changed || h.ctx.Err() != nil:
+	case err != nil:
+		_, reason := describe(err)
+		h.log(LevelWarn, "server not usable", "server", l.name, "reason", reason)
+	default:
+		h.log(LevelInfo, "server usable again", "server", l.name)
+	}
+}
+
+// connect waits for a load and returns its connection.
+func (h *Hub) connect(ctx context.Context, l *link) (*pool.Upstream, error) {
+	ld := h.load(l)
+	select {
+	case <-ld.done:
+		return ld.up, ld.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// refresh reads the list again whatever its age.
+func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
+	var err error
+	goroutine.Do(ctx, func(ctx context.Context) {
+		var tools []*mcp.Tool
+		if tools, err = up.RefreshTools(ctx); err == nil {
+			l.take(up, tools)
+		}
+	})
+	return err
+}
+
+// take keeps a list read on up, unless it is the one already held.
+func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	listed := up.Listed()
+	if up == l.up && listed.Equal(l.listed) {
+		return
+	}
+	l.up, l.listed, l.leftOut = up, listed, 0
+	l.read++
+	l.tools = make([]*mcp.Tool, 0, len(tools))
+	seen := map[string]bool{}
+	for _, t := range tools {
+		if t == nil || t.Name == "" || seen[t.Name] {
+			continue
+		}
+		if raw, err := json.Marshal(t); err != nil || len(raw) > l.limits.DefinitionBytes {
+			l.leftOut++
+			continue
+		}
+		seen[t.Name] = true
+		l.tools = append(l.tools, t)
+	}
+}
+
+func (l *link) status() ServerStatus {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := ServerStatus{Name: l.name, State: StateIdle, Tools: len(l.tools), Listed: l.listed}
+	switch {
+	case l.failure != nil:
+		s.State, s.Reason = describe(l.failure)
+		s.NextTry = l.pool.NextTry(l.name)
+	case l.up != nil && l.up.Healthy():
+		s.State = StateReady
+	}
+	if l.leftOut > 0 && s.Reason == "" {
+		s.Reason = fmt.Sprintf("%d tools left out: definition over the size limit", l.leftOut)
+	}
+	return s
+}
+
+// describe says what a failed connect or list means, without the server's text.
+func describe(err error) (State, string) {
+	switch {
+	case errors.Is(err, auth.ErrAuthRequired):
+		return StateSignInRequired, "sign-in required"
+	case errors.Is(err, pool.ErrResponseTooLarge):
+		return StateUnavailable, "its answer is over the size limit"
+	case errors.Is(err, auth.ErrForbidden):
+		return StateUnavailable, "it refuses access"
+	case errors.Is(err, context.DeadlineExceeded):
+		return StateUnavailable, "it did not answer in time"
+	default:
+		return StateUnavailable, "it cannot be reached"
+	}
+}
