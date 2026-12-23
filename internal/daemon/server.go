@@ -32,6 +32,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 )
 
 const (
@@ -88,7 +89,7 @@ type Daemon struct {
 	subHub             *subscriptionHub
 	bridges            *sessionBridgeManager
 	bridgePageSize     int
-	resultCache        *guard.ResultCache
+	resultCache        *resultcache.ResultCache
 	confirmer          *guard.Confirmer
 
 	startedAt time.Time
@@ -186,7 +187,7 @@ func New(opts Options) (*Daemon, error) {
 		tokenStore:         tokenStore,
 		trustStore:         trustStore,
 		poolOpts:           poolOpts,
-		resultCache: guard.NewResultCache(guard.ResultCacheOptions{
+		resultCache: resultcache.NewResultCache(resultcache.ResultCacheOptions{
 			TTL: cfg.Policy.ResultCacheTTLDuration(),
 		}),
 		confirmer:          guard.NewConfirmer(guard.ConfirmerOptions{}),
@@ -933,11 +934,11 @@ func parseOptionalIntQuery(r *http.Request, name string) (int, error) {
 
 func mapSliceErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, guard.ErrResultNotFound):
+	case errors.Is(err, resultcache.ErrResultNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, guard.ErrInvalidSlice), errors.Is(err, guard.ErrNotJSON):
+	case errors.Is(err, resultcache.ErrInvalidSlice), errors.Is(err, resultcache.ErrNotJSON):
 		return http.StatusBadRequest
-	case errors.Is(err, guard.ErrSelectTimeout):
+	case errors.Is(err, resultcache.ErrSelectTimeout):
 		return http.StatusGatewayTimeout
 	default:
 		return http.StatusInternalServerError

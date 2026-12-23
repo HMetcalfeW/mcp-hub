@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
-	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 )
 
 const (
@@ -121,7 +121,7 @@ func (c *Client) CallTool(ctx context.Context, req ToolCallRequest) (*ToolCallRe
 }
 
 // GetResult calls GET /v1/results/{id} on the daemon to slice a cached oversized output.
-func (c *Client) GetResult(ctx context.Context, id, selectExpr string, offset, maxBytes int) (*guard.SliceResult, error) {
+func (c *Client) GetResult(ctx context.Context, id, selectExpr string, offset, maxBytes int) (*resultcache.SliceResult, error) {
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {
 		return nil, errors.New("result id is required")
@@ -140,7 +140,7 @@ func (c *Client) GetResult(ctx context.Context, id, selectExpr string, offset, m
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	var resp guard.SliceResult
+	var resp resultcache.SliceResult
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
 		return nil, err
 	}

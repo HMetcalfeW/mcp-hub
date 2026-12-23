@@ -20,6 +20,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 )
 
 type stubDaemonHandlers struct {
@@ -81,7 +82,7 @@ func startToolsStubDaemon(t *testing.T, runtimeDir string, h *stubDaemonHandlers
 			h.lastResult = id
 			h.lastQuery = r.URL.RawQuery
 			h.mu.Unlock()
-			status, payload := http.StatusOK, any(guard.SliceResult{})
+			status, payload := http.StatusOK, any(resultcache.SliceResult{})
 			if h.onResult != nil {
 				status, payload = h.onResult(id, q)
 			}
@@ -546,7 +547,7 @@ func TestRunCall(t *testing.T) {
 				}
 			},
 			onResult: func(id string, q map[string]string) (int, any) {
-				return http.StatusOK, guard.SliceResult{
+				return http.StatusOK, resultcache.SliceResult{
 					ResultID:   id,
 					ToolID:     "srv__overflow",
 					TotalBytes: 4096,
@@ -659,7 +660,7 @@ func TestRunCall(t *testing.T) {
 		})
 		require.Equal(t, exitOK, code, "stderr: %s", stderr)
 		assert.Empty(t, stderr)
-		var sliceResp guard.SliceResult
+		var sliceResp resultcache.SliceResult
 		require.NoError(t, json.Unmarshal([]byte(stdout), &sliceResp))
 		assert.Equal(t, "res_abc123", sliceResp.ResultID)
 		assert.JSONEq(t, `{"item":"sliced"}`, sliceResp.Content)
