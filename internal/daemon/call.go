@@ -2,14 +2,12 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -61,15 +59,16 @@ func (d *Daemon) execMetaToolCall(
 		Args: rawArgs,
 		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
 			mrtrMeta.argsHash = canonicalJSONHash(p.Args)
+			mrtrMeta.defHash = p.Hash
+			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note}
 			confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
-				req, sessionID, calledTier, p.Decision, target.ID, p.Args, mrtrMeta, reqState, inResp,
+				req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
-			noteInPrompt(confirmRes, p.Unlisted.Note)
 			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
 			sent = true
-			mrtrMeta.argsHash = canonicalJSONHash(a.Args)
+			mrtrMeta.argsHash, mrtrMeta.defHash = canonicalJSONHash(a.Args), a.Hash
 			mrtrState, mrtrResp := "", mcp.InputResponseMap(nil)
 			if isMRTRToken(reqState) {
 				mrtrState = reqState
@@ -99,18 +98,6 @@ func (d *Daemon) execMetaToolCall(
 	guarded, _ := d.guardReply(view, target, reply, in.MaxBytes)
 	noteInResult(guarded, reply)
 	return guarded, nil
-}
-
-// noteInPrompt shows the person asked to approve a call what engine.Unlisted says.
-func noteInPrompt(res *mcp.CallToolResult, note string) {
-	if res == nil || note == "" {
-		return
-	}
-	for _, request := range res.InputRequests {
-		if prompt, ok := request.(*mcp.ElicitParams); ok {
-			prompt.Message += "\n" + note
-		}
-	}
 }
 
 // noteInResult adds the note after the server's own content. It stays out of a
@@ -158,10 +145,8 @@ func extractCallToolMRTRParams(req *mcp.CallToolRequest) (string, mcp.InputRespo
 func (d *Daemon) checkMetaToolConfirmation(
 	req *mcp.CallToolRequest,
 	sessionID string,
-	calledTier guard.Tier,
 	dec guard.Decision,
-	toolID string,
-	coercedArgs json.RawMessage,
+	subject guard.Subject,
 	mrtrMeta mrtrCallMeta,
 	reqState string,
 	inResp mcp.InputResponseMap,
@@ -182,12 +167,12 @@ func (d *Daemon) checkMetaToolConfirmation(
 				bridge.mrtr.abortByToken(reqState)
 				return false, toolErrorResult(fmt.Sprintf(
 					"tool %q (%s) requires user confirmation under current policy; unconfirmed continuation aborted — retry to confirm",
-					toolID, calledTier,
+					subject.Tool, subject.Tier,
 				)), nil
 			}
 			return true, nil, nil
 		}
-		outcome := d.confirmer.CheckOrPrompt(req, calledTier, toolID, coercedArgs)
+		outcome := d.confirmer.CheckOrPrompt(req, subject)
 		switch outcome.Status {
 		case guard.ConfirmNeedsInput, guard.ConfirmDenied:
 			return false, outcome.Result, nil
@@ -324,8 +309,8 @@ func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool
 	return te.Tool
 }
 
-func (h *daemonHost) Decide(t engine.Target, tier, as guard.Tier) guard.Decision {
-	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(t.ID, t.Server, tier, as)
+func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
+	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
 }
 
 func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error) error {
@@ -511,25 +496,4 @@ func mapUpstreamCallError(serverName string, srvCfg config.ServerConfig, prefix 
 			msg:    fmt.Sprintf("%s %q: %s", prefix, serverName, redactServerError(err, srvCfg.URL)),
 		}
 	}
-}
-
-// handleInvalidParamsRefresh is engine.Correct in the daemon's terms; engine.Run
-// does this itself, and only the daemon's tests call it.
-func (d *Daemon) handleInvalidParamsRefresh(
-	ctx context.Context,
-	view effectiveView,
-	u *pool.Upstream,
-	srvName string,
-	srvCfg config.ServerConfig,
-	policy config.PolicyConfig,
-	toolName, canonicalID string,
-	rpcErr *jsonrpc.Error,
-) *mcp.CallToolResult {
-	return engine.Correct(ctx, &daemonHost{d: d, view: view, srvCfg: srvCfg}, engine.Target{
-		ID:        canonicalID,
-		Server:    srvName,
-		Name:      toolName,
-		Strict:    policy.EffectiveStrictDestructive(srvName),
-		Overrides: srvCfg.ReadOnlyOverrides,
-	}, u, rpcErr)
 }

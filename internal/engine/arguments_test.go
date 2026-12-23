@@ -177,6 +177,8 @@ func TestCallIsSentAsItIs(t *testing.T) {
 			assert.Equal(t, tc.names, seen.Names, "seen before approving")
 			assert.Equal(t, tc.names, reply.Unlisted.Names)
 			assert.Equal(t, seen.Note, reply.Unlisted.Note)
+			require.Len(t, h.seen, 1)
+			assert.Equal(t, seen, h.seen[0].Unlisted, "the policy sees them too")
 			assert.Equal(t, []mcp.Content{&mcp.TextContent{Text: "done"}}, reply.Result.Content)
 			assert.False(t, reply.Result.IsError)
 		})
@@ -192,6 +194,9 @@ func TestUnlistedFollowsAChangedDefinition(t *testing.T) {
 	reply, err := Run(t.Context(), h, r)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"m"}, reply.Unlisted.Names)
+	require.Len(t, h.seen, 2)
+	assert.Empty(t, h.seen[0].Unlisted.Names)
+	assert.Equal(t, []string{"m"}, h.seen[1].Unlisted.Names)
 }
 
 func closed(names ...string) *mcp.Tool {

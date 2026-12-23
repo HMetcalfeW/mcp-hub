@@ -144,49 +144,83 @@ func DefinitionHash(tool *mcp.Tool) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// ClassifyTool determines a tool's effective safety tier using hash-pinned
+// TierSource is what decided a tool's tier.
+type TierSource string
+
+// What can decide a tier.
+const (
+	FromAccepted   TierSource = "accepted"   // a pinned definition hash matched
+	FromAnnotation TierSource = "annotation" // the server's claim
+	FromName       TierSource = "name"       // a destructive verb in the name
+	FromDefault    TierSource = "default"    // nothing said
+)
+
+// Classification is a definition's tier and hash.
+type Classification struct {
+	Tier   guard.Tier
+	Source TierSource
+	Hash   string
+	Stale  bool // an override names the tool but pins another definition
+}
+
+// Classify determines a tool's effective safety tier using hash-pinned
 // ReadOnlyOverrides, fail-safe annotation precedence, and destructive-verb
 // escalation for unannotated tools.
+func Classify(tool *mcp.Tool, strictDestructive bool, overrides []servercfg.ReadOnlyOverride) (Classification, error) {
+	hash, err := DefinitionHash(tool)
+	if err != nil {
+		return Classification{}, err
+	}
+	c := Classification{Hash: hash}
+	for _, ov := range overrides {
+		if ov.Tool != tool.Name {
+			continue
+		}
+		if strings.EqualFold(ov.DefinitionHash, hash) {
+			c.Tier, c.Source = guard.TierRead, FromAccepted
+			return c, nil
+		}
+		c.Stale = true
+		break
+	}
+
+	c.Tier, c.Source = classifyByAnnotations(tool.Name, tool.Annotations, strictDestructive)
+	// A stale pinned override signals potential definition tampering; refuse read fallback.
+	if c.Stale && c.Tier == guard.TierRead {
+		c.Tier, c.Source = unannotated(tool.Name, strictDestructive)
+	}
+	return c, nil
+}
+
+// ClassifyTool is Classify for callers that need no source.
 func ClassifyTool(
 	tool *mcp.Tool,
 	strictDestructive bool,
 	overrides []servercfg.ReadOnlyOverride,
 ) (tier guard.Tier, defHash string, overrideMatched, overrideStale bool, err error) {
-	defHash, err = DefinitionHash(tool)
-	if err != nil {
-		return "", "", false, false, err
-	}
-
-	for _, ov := range overrides {
-		if ov.Tool != tool.Name {
-			continue
-		}
-		if strings.EqualFold(ov.DefinitionHash, defHash) {
-			return guard.TierRead, defHash, true, false, nil
-		}
-		overrideStale = true
-		break
-	}
-
-	tier = classifyByAnnotations(tool.Name, tool.Annotations, strictDestructive)
-	// A stale pinned override signals potential definition tampering; refuse read fallback.
-	if overrideStale && tier == guard.TierRead {
-		tier = unannotatedDefaultTier(tool.Name, strictDestructive)
-	}
-	return tier, defHash, false, overrideStale, nil
+	c, err := Classify(tool, strictDestructive, overrides)
+	return c.Tier, c.Hash, c.Source == FromAccepted, c.Stale, err
 }
 
-func classifyByAnnotations(toolName string, ann *mcp.ToolAnnotations, strictDestructive bool) guard.Tier {
+func classifyByAnnotations(toolName string, ann *mcp.ToolAnnotations, strictDestructive bool) (guard.Tier, TierSource) {
 	if ann != nil && ann.DestructiveHint != nil && *ann.DestructiveHint {
-		return guard.TierDestructive
+		return guard.TierDestructive, FromAnnotation
 	}
 	if ann != nil && ann.ReadOnlyHint {
-		return guard.TierRead
+		return guard.TierRead, FromAnnotation
 	}
 	if ann != nil && ann.DestructiveHint != nil {
-		return guard.TierWrite
+		return guard.TierWrite, FromAnnotation
 	}
-	return unannotatedDefaultTier(toolName, strictDestructive)
+	return unannotated(toolName, strictDestructive)
+}
+
+func unannotated(toolName string, strictDestructive bool) (guard.Tier, TierSource) {
+	source := FromDefault
+	if hasDestructiveVerb(toolName) {
+		source = FromName
+	}
+	return unannotatedDefaultTier(toolName, strictDestructive), source
 }
 
 func unannotatedDefaultTier(toolName string, strictDestructive bool) guard.Tier {
