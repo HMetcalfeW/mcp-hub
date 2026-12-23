@@ -765,7 +765,7 @@ func TestAFailedUpstreamIsClosed(t *testing.T) {
 		synctest.Wait()
 		assert.True(t, u.closed.Load())
 		close(m.release)
-		<-running
+		assert.Len(t, []error{<-running}, 1) // how it ends is not the point
 		<-closed
 		require.Error(t, u.session.Ping(t.Context(), nil), "the session is closed")
 	})
