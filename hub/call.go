@@ -34,10 +34,10 @@ type CallRequest struct {
 
 func (s *server) target(name string) engine.Target {
 	t := engine.Target{
-		ID:                  catalog.CanonicalToolID(s.cfg.Name, name),
-		Server:              s.cfg.Name,
-		Name:                name,
-		DistrustAnnotations: !s.cfg.TrustAnnotations,
+		ID:               catalog.CanonicalToolID(s.cfg.Name, name),
+		Server:           s.cfg.Name,
+		Name:             name,
+		TrustAnnotations: s.cfg.TrustAnnotations,
 	}
 	if hash, ok := s.cfg.Accepted[name]; ok {
 		t.Overrides = []servercfg.ReadOnlyOverride{{Tool: name, DefinitionHash: hash}}
