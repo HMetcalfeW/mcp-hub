@@ -47,7 +47,8 @@ type SessionBridge struct {
 
 // CallOptions carries optional per-call MCP metadata (progress, MRTR continuation, SEP-2575 log level).
 type CallOptions struct {
-	// Before runs once the call holds its slot; an error stops it unsent.
+	// Before, when set, runs once the call holds its slot, and an error from it
+	// stops the call unsent. It stands in for the check against ErrListChanged.
 	Before func() error
 
 	Progress       ProgressSink

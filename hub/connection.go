@@ -42,6 +42,7 @@ type link struct {
 	loading *load
 	up      *pool.Upstream
 	tools   []*mcp.Tool // those read within the size limit, each name once
+	raw     []*mcp.Tool // as read, to know a list already taken
 	tooBig  []string    // names of the definitions over it
 	listed  time.Time
 	read    uint64 // counts the lists taken
@@ -202,18 +203,20 @@ func (l *link) close(ctx context.Context) error {
 	return err
 }
 
-// relist reads the list a server announced. A load that is running may have
-// read before the notice, so another follows it. The pool passes notices on no
-// faster than the list may be read.
+// relist reads the list a server announced, once. The pool passes notices on
+// no faster than a list may be read, so a server cannot have it read more often.
 func (h *Hub) relist(l *link) {
 	h.spawn("relist", func() {
 		l.mu.Lock()
-		running := l.loading
+		up := l.up
 		l.mu.Unlock()
-		if running != nil {
-			<-running.done
+		if up == nil || !up.Healthy() {
+			h.load(l) // a first read that is running, or a new connection
+			return
 		}
-		<-h.load(l).done
+		// A read that fails leaves the list known to be old, and the next use
+		// reads it.
+		_ = l.refresh(h.ctx, up)
 	})
 }
 
@@ -255,9 +258,8 @@ func (h *Hub) runLoad(l *link, ld *load) {
 		if up, err = l.pool.Acquire(h.ctx, "", "", l.spec); err != nil {
 			break
 		}
-		var tools []*mcp.Tool
-		if tools, err = up.FreshTools(h.ctx); err == nil {
-			l.take(up, tools)
+		if _, err = up.FreshTools(h.ctx); err == nil {
+			l.take(up)
 			break
 		}
 		if up.Healthy() {
@@ -307,29 +309,32 @@ func (h *Hub) connect(ctx context.Context, l *link) (*pool.Upstream, error) {
 func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
 	var err error
 	goroutine.Do(ctx, func(ctx context.Context) {
-		var tools []*mcp.Tool
-		if tools, err = up.RefreshTools(ctx); err == nil {
-			l.take(up, tools)
+		if _, err = up.RefreshTools(ctx); err == nil {
+			l.take(up)
 		}
 	})
 	return err
 }
 
-// take keeps a list read on up, unless it is the one already held.
-func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
-	if l.keep(up, tools) {
+// take keeps the newest list of up, unless it is the one already held.
+func (l *link) take(up *pool.Upstream) {
+	if l.keep(up) {
 		l.changed()
 	}
 }
 
 // keep is take, and reports a new generation.
-func (l *link) keep(up *pool.Upstream, tools []*mcp.Tool) bool {
+func (l *link) keep(up *pool.Upstream) bool {
 	l.mu.Lock()
-	listed := up.Listed()
-	if up == l.up && listed.Equal(l.listed) {
+	// Asked for under the lock, so that an older list never replaces a newer one.
+	// Not told apart by time: two reads can be within one tick of the clock.
+	listed, tools := up.Listed(), up.Tools()
+	if up == l.up && slices.Equal(tools, l.raw) {
+		l.listed = listed
 		l.mu.Unlock()
 		return false
 	}
+	l.raw = tools
 	first := l.read == 0
 	l.up, l.listed, l.tooBig = up, listed, nil
 	l.read++
@@ -381,6 +386,7 @@ func (l *link) status() ServerStatus {
 		s.ServerInfo = ServerInfo{Name: clip(name), Version: clip(version)}
 	}
 	signedOut, code := l.wire.signedOut()
+	gone := l.wire.unreached()
 	switch {
 	case l.failure != nil:
 		s.Cause, s.HTTPStatus = l.cause, l.code
@@ -389,6 +395,9 @@ func (l *link) status() ServerStatus {
 	case signedOut:
 		s.Cause, s.HTTPStatus = CauseSignIn, code
 		s.State, s.Reason = describe(CauseSignIn, code)
+	case gone != "":
+		s.Cause = gone
+		s.State, s.Reason = describe(gone, 0)
 	case l.up != nil && l.up.Healthy():
 		s.State = StateReady
 	}

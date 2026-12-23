@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -272,6 +273,29 @@ func TestDefinitionChangedBeforeTheCall(t *testing.T) {
 			assert.Zero(t, h.calls.Load())
 		})
 	}
+}
+
+// An approval can take minutes, and the connection may be older than that.
+func TestDefinitionChangedWhileAPersonDecided(t *testing.T) {
+	h := newHost(t)
+	var later atomic.Int64
+	h.pool = pool.New(pool.Options{
+		Fresh: time.Hour,
+		Now:   func() time.Time { return time.Now().Add(time.Duration(later.Load())) },
+	})
+	_, err := Run(t.Context(), h, request())
+	require.NoError(t, err)
+
+	h.decide = action(guard.ActionAsk)
+	r := request()
+	r.Confirm = func(p Prepared) (Confirmation, error) {
+		h.serve(definition("string", false))
+		later.Store(int64(2 * time.Hour))
+		return approve(p)
+	}
+	_, err = Run(t.Context(), h, r)
+	requireRefused(t, err, Changed)
+	assert.EqualValues(t, 1, h.calls.Load())
 }
 
 func TestUnknownToolIsFoundByListing(t *testing.T) {

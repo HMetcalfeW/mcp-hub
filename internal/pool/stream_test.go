@@ -142,13 +142,18 @@ func TestStandaloneStreamCannotEndSession(t *testing.T) {
 			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope"`)
 			w.WriteHeader(http.StatusForbidden)
 		}},
-		{name: "404 with a session", retry: true, get: answer(http.StatusNotFound)},
+		{name: "404 with a session", get: answer(http.StatusNotFound)},
+		{name: "400", get: answer(http.StatusBadRequest)},
+		{name: "501", get: answer(http.StatusNotImplemented)},
 		{name: "405", get: answer(http.StatusMethodNotAllowed)},
 		{name: "405 after Connect stopped waiting", get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
 			time.Sleep(2 * streamOpenWait)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}},
-		{name: "not an event stream", retry: true, get: answer(http.StatusOK)},
+		{name: "JSON", get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{}`)
+		}},
 		{name: "every connection is cut", retry: true, get: func(int32, http.ResponseWriter, *http.Request, http.Handler) {
 			panic(http.ErrAbortHandler)
 		}},
@@ -192,11 +197,11 @@ func TestStandaloneStreamCannotEndSession(t *testing.T) {
 			}
 			f.requireAlive(t)
 			warnings := strings.Count(f.logs.String(), "event stream not received")
-			if tc.retry {
+			if strings.HasPrefix(tc.name, "405") {
+				assert.Zero(t, warnings)
+			} else {
 				assert.Equal(t, 1, warnings, f.logs.String())
 				assert.Contains(t, f.logs.String(), "server=srv")
-			} else {
-				assert.Zero(t, warnings)
 			}
 			require.NoError(t, f.pool.Close(context.Background()))
 		})
@@ -309,12 +314,58 @@ func TestStandaloneStreamCutWhenIdle(t *testing.T) {
 }
 
 func TestStandaloneStreamWaitsGrow(t *testing.T) {
-	times := timings{base: time.Second, max: time.Minute}
-	for failures, want := range map[int]time.Duration{0: 1, 1: 1, 2: 2, 4: 8, 7: 60, 1000: 60} {
-		assert.Equal(t, want*time.Second, times.wait(failures, 0), "after %d", failures)
+	times := timings{base: time.Second, max: time.Minute, server: time.Hour}
+	for failures, least := range map[int]time.Duration{0: 1, 1: 1, 2: 2, 4: 8, 7: 60, 1000: 60} {
+		seen := map[time.Duration]bool{}
+		for range 50 {
+			got := times.wait(failures, 0)
+			assert.GreaterOrEqual(t, got, least*time.Second, "after %d", failures)
+			assert.Less(t, got, 2*least*time.Second, "after %d", failures)
+			seen[got] = true
+		}
+		assert.Greater(t, len(seen), 1, "after %d: the waits are spread", failures)
 	}
-	assert.Equal(t, 5*time.Second, times.wait(1, 5*time.Second), "the server's own wait")
-	assert.Equal(t, time.Minute, times.wait(1, time.Hour))
+	assert.Equal(t, 5*time.Minute, times.wait(1, 5*time.Minute), "the server's own wait")
+	assert.Equal(t, time.Hour, times.wait(1, 2*time.Hour), "up to a limit")
+}
+
+// An event with a new ID ends the run of failures, and the growth of the waits.
+func TestStandaloneStreamCountStartsAgain(t *testing.T) {
+	var fifthEnded, sixthBegan atomic.Int64
+	startStreamFixture(t, func(n int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
+		switch {
+		case n < 5:
+			w.WriteHeader(http.StatusBadGateway)
+		case n == 5:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "id: 1\ndata:\n\n")
+			fifthEnded.Store(time.Now().UnixNano())
+		default:
+			sixthBegan.CompareAndSwap(0, time.Now().UnixNano())
+			held(w, r, "")
+		}
+	}, func() { streamRetryBase, streamRetryMax = 100*time.Millisecond, time.Minute })
+	require.Eventually(t, func() bool { return sixthBegan.Load() != 0 }, 30*time.Second, 10*time.Millisecond)
+	// Four failures in a row would have made it 800 ms at least.
+	assert.Less(t, time.Duration(sixthBegan.Load()-fifthEnded.Load()), 600*time.Millisecond)
+}
+
+// Asked for again, an event over the limit would come again.
+func TestStandaloneStreamEventOverTheLimit(t *testing.T) {
+	defer requireNoLeak(t)
+	limit := streamEventLimit
+	t.Cleanup(func() { streamEventLimit = limit })
+	streamEventLimit = 1 << 10
+	f := startStreamFixture(t, func(_ int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
+		held(w, r, "data: "+strings.Repeat("a", 4<<10)+"\n\n")
+	})
+	require.Eventually(t, f.up.EventStreamLost, 5*time.Second, 10*time.Millisecond)
+	assert.Never(t, func() bool { return f.gets.Load() > 1 || !f.up.Healthy() }, 2*time.Second, 20*time.Millisecond)
+	f.requireAlive(t)
+	assert.Equal(t, 1, strings.Count(f.logs.String(), "an event is over the size limit"), f.logs.String())
+	assert.Contains(t, f.logs.String(), "level=WARN")
+	assert.Contains(t, f.logs.String(), "server=srv limit=1024")
+	require.NoError(t, f.pool.Close(context.Background()))
 }
 
 // go-sdk adds an OAuth token to its own requests only, so a new attempt needs
@@ -498,4 +549,82 @@ func TestStandaloneStreamSessionGone(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	require.Eventually(t, func() bool { return !f.up.Healthy() }, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestRefreshMissed(t *testing.T) {
+	var fail atomic.Bool
+	f := startStreamFixture(t, func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler) {
+		if n == 1 {
+			dropStream(w)
+			return
+		}
+		r.Header.Del("Last-Event-ID")
+		serve.ServeHTTP(w, r)
+	})
+	f.server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/list" && fail.Load() {
+				return nil, errors.New("not now")
+			}
+			return next(ctx, method, req)
+		}
+	})
+	require.Eventually(t, func() bool { return f.gets.Load() == 2 && !f.up.EventStreamLost() },
+		10*time.Second, 10*time.Millisecond)
+
+	fail.Store(true)
+	_, err := f.up.RefreshMissed(t.Context())
+	require.Error(t, err)
+	fail.Store(false)
+	listed, err := f.up.RefreshMissed(t.Context())
+	require.NoError(t, err)
+	assert.True(t, listed, "after an error the next use tries again")
+	listed, err = f.up.RefreshMissed(t.Context())
+	require.NoError(t, err)
+	assert.False(t, listed, "nothing was missed since")
+}
+
+func TestNoStreamMissesNothing(t *testing.T) {
+	f := startStreamFixture(t, answer(http.StatusMethodNotAllowed))
+	listed, err := f.up.RefreshMissed(t.Context())
+	require.NoError(t, err)
+	assert.False(t, listed, "such a server is not listed again before each use")
+}
+
+func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
+	var lists atomic.Int32
+	f := startStreamFixture(t, answer(http.StatusBadGateway))
+	f.server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/list" {
+				lists.Add(1)
+			}
+			return next(ctx, method, req)
+		}
+	})
+	every := unheardFresh
+	t.Cleanup(func() { unheardFresh = every })
+	relist := func() bool {
+		listed, err := f.up.RefreshMissed(t.Context())
+		require.NoError(t, err)
+		return listed
+	}
+	require.Eventually(t, f.up.EventStreamLost, 5*time.Second, 10*time.Millisecond)
+
+	assert.True(t, relist(), "the loss counts at once")
+	for range 5 {
+		assert.False(t, relist())
+	}
+	assert.Equal(t, int32(1), lists.Load())
+
+	// The last read lies ahead: the clock was set back.
+	f.up.toolsMu.Lock()
+	f.up.allRead.at = time.Now().Round(0).Add(time.Hour)
+	f.up.toolsMu.Unlock()
+	assert.True(t, relist(), "a clock set back is not trusted")
+	assert.Equal(t, int32(2), lists.Load())
+
+	unheardFresh = 10 * time.Millisecond
+	time.Sleep(2 * unheardFresh)
+	assert.True(t, relist(), "and again once the time has passed")
 }

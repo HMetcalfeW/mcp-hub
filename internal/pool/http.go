@@ -43,6 +43,11 @@ type httpStatusObserver struct {
 	streamOver   atomic.Bool
 	streamWarned atomic.Bool
 
+	// noStream is set for a server that has no standalone stream. streamOpened
+	// counts the streams opened after a gap.
+	noStream     atomic.Bool
+	streamOpened atomic.Uint64
+
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
 	sawStreamableUnsupported bool
@@ -475,7 +480,8 @@ func connectStreamableHTTP(
 		base:     innerRT,
 		observer: observer,
 		logger:   opts.logger,
-		maxEvent: int(max(mcp.DefaultMaxEventSize, spec.ResponseBytes)),
+		maxEvent: int(max(int64(streamEventLimit), spec.ResponseBytes)),
+		count:    opts.countPanic,
 	}
 	if delegateOAuth {
 		guard.token = accessToken(rawOAuth)

@@ -143,7 +143,7 @@ func (c *call) Connect(ctx context.Context, _ engine.Target) (*pool.Upstream, er
 func (c *call) Recheck(engine.Target, *pool.Upstream) error { return nil }
 
 func (c *call) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
-	c.server.link.take(u, tools)
+	c.server.link.take(u)
 	entries, _ := c.server.list()
 	if e := entries[t.Name]; e != nil {
 		return e.def
@@ -275,8 +275,13 @@ func (c *call) callError(sent bool, err error) *CallError {
 
 // unchanged runs once the call holds its slot, which may have taken long: what
 // is sent must still be what the policy saw.
-func (c *call) unchanged(hash string) error {
+func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) error {
 	name, tool := c.server.cfg.Name, c.record.Tool
+	// Reads the list again only if it may be old, by the pool's one rule.
+	if _, err := up.FreshTools(ctx); err != nil {
+		return c.h.unusable(ctx, c.server, err)
+	}
+	c.server.link.take(up)
 	now := c.h.server(name)
 	switch {
 	case now == nil:
@@ -304,7 +309,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*
 	ctx, cancel := context.WithTimeout(ctx, c.server.link.limits.Call)
 	defer cancel()
 
-	opts := pool.CallOptions{Before: func() error { return c.unchanged(a.Hash) }}
+	opts := pool.CallOptions{Before: func() error { return c.unchanged(ctx, up, a.Hash) }}
 	if progress := c.req.Progress; progress != nil {
 		opts.Progress = func(_ context.Context, u pool.ProgressUpdate) {
 			if c.h.background.add("progress") {
@@ -464,6 +469,8 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 		return as(CauseClosed, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
 	case ctx.Err() != nil:
 		return as("", "the call ended before the server was ready", "call again", ctx.Err())
+	case errors.Is(err, pool.ErrListChanged):
+		return as("", "its tool list changes faster than it can be read", "call again later", ErrUnavailable, err)
 	}
 	code, wire := l.wire.last()
 	cause, code := causeOf(err, wire, code)

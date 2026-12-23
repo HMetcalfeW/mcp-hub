@@ -293,6 +293,7 @@ func (d *Daemon) passthroughListSources(
 ) ([]listSource, error) {
 	names := sortedPassthroughHandleNames(sess.passthroughHandles)
 	sources := make([]listSource, 0, len(names))
+	var live []liveServer
 	for _, name := range names {
 		handle := sess.passthroughHandles[name]
 		if handle == nil {
@@ -313,7 +314,7 @@ func (d *Daemon) passthroughListSources(
 		}
 		// Always route through resolvePassthroughUpstream so spec-changed ScopeSession
 		// upstreams roll over immediately while unchanged healthy specs hit its fast path.
-		_, _, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle)
+		_, srvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle)
 		if ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -321,7 +322,9 @@ func (d *Daemon) passthroughListSources(
 			continue
 		}
 		sources = append(sources, listSource{serverName: name, live: u})
+		live = append(live, liveServer{name: name, cfg: srvCfg, u: u})
 	}
+	d.relistForListing(ctx, view, live)
 	return sources, nil
 }
 
@@ -338,18 +341,25 @@ func (d *Daemon) metaListSources(
 	cat := d.catalogForView(view)
 	liveByServer := make(map[string]*pool.Upstream, len(names))
 	var needSync []string
+	var connected []liveServer
 
 	for _, name := range names {
 		srvCfg := view.cfg.Servers[name]
 		poolKey := poolServerKey(view, name)
 		wantSpec := serverConfigToSpec(poolKey, srvCfg)
 		if live := d.subHub.liveUpstream(poolKey, sess.sessionID, wantSpec); live != nil {
+			connected = append(connected, liveServer{name: name, cfg: srvCfg, u: live})
 			liveByServer[name] = live
 			continue
 		}
 		if needsServerSync(cat, name, srvCfg, true) {
 			needSync = append(needSync, name)
 		}
+	}
+
+	d.relistForListing(ctx, view, connected)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	if len(needSync) > 0 {
@@ -753,7 +763,7 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 	authz authorizedBridgeServer,
 ) (authorizedBridgeServer, error) {
 	if authz.handle != nil {
-		curView, curSrvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, authz.handle)
+		curView, curSrvCfg, u, errMsg, ctxErr := d.resolveForUse(ctx, authz.handle)
 		if ctxErr != nil {
 			return authorizedBridgeServer{}, ctxErr
 		}

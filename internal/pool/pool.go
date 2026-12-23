@@ -78,6 +78,7 @@ type resolvedOptions struct {
 	drain               bool
 	now                 func() time.Time
 	marks               *listMarks
+	countPanic          func(server string) int
 	toolsOnly           bool
 	maxTools            int
 	noInputRounds       bool
@@ -135,13 +136,13 @@ func resolveOptions(opts Options) resolvedOptions {
 		oauthHandlerFactory: opts.OAuthHandlerFactory,
 		events:              events,
 		neutralHints:        opts.NeutralHints,
+		toolsOnly:           opts.ToolsOnly,
+		maxTools:            opts.MaxTools,
+		noInputRounds:       opts.NoInputRounds,
 		fresh:               opts.Fresh,
 		retryMax:            opts.RetryMax,
 		drain:               opts.DrainOnClose,
 		now:                 now,
-		toolsOnly:           opts.ToolsOnly,
-		maxTools:            opts.MaxTools,
-		noInputRounds:       opts.NoInputRounds,
 	}
 }
 
@@ -187,13 +188,19 @@ type Pool struct {
 	sessionStarts  map[string]map[*pendingSessionStart]struct{}
 	sessionBridges map[string]*SessionBridge
 	backoffs       map[string]*backoff
-	tracked        []*Upstream // with DrainOnClose: all that may still have a goroutine
+	tracked        []*Upstream // all that may still have a goroutine
+
+	closeDone chan struct{} // closed once the first Close has its result
+	closeErr  error
+
+	panicMu sync.Mutex
+	panics  map[string]int
 }
 
 // New constructs a Pool with the provided options and defaults.
 func New(opts Options) *Pool {
 	poolCtx, poolCancel := context.WithCancel(context.Background())
-	return &Pool{
+	p := &Pool{
 		opts:           resolveOptions(opts),
 		poolCtx:        poolCtx,
 		poolCancel:     poolCancel,
@@ -203,7 +210,19 @@ func New(opts Options) *Pool {
 		sessionStarts:  make(map[string]map[*pendingSessionStart]struct{}),
 		sessionBridges: make(map[string]*SessionBridge),
 		backoffs:       make(map[string]*backoff),
+		closeDone:      make(chan struct{}),
+		panics:         make(map[string]int),
 	}
+	p.opts.countPanic = p.countPanic
+	return p
+}
+
+func (p *Pool) countPanic(server string) (earlier int) {
+	p.panicMu.Lock()
+	defer p.panicMu.Unlock()
+	earlier = p.panics[server]
+	p.panics[server]++
+	return earlier
 }
 
 // SetSessionBridge registers or clears the bidirectional SessionBridge used for
@@ -270,6 +289,7 @@ func (p *Pool) Acquire(ctx context.Context, sessionID, cwd string, spec Upstream
 
 func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream, error) {
 	for {
+		now := p.backoffClock()
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -289,7 +309,7 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 		if pending, ok := p.starting[spec.Name]; ok {
 			p.mu.Unlock()
 			if stale != nil {
-				_ = stale.Close()
+				stale.retire()
 			}
 			u, retry, err := waitPendingShared(ctx, pending, spec)
 			if retry {
@@ -301,17 +321,18 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 		if err := ctx.Err(); err != nil {
 			p.mu.Unlock()
 			if stale != nil {
-				_ = stale.Close()
+				stale.retire()
 			}
 			return nil, err
 		}
 
-		if err := p.backingOffLocked(spec); err != nil {
+		if wait, last := p.backingOffLocked(spec, now); wait > 0 {
 			p.mu.Unlock()
 			if stale != nil {
-				_ = stale.Close()
+				stale.retire()
 			}
-			return nil, err
+			// Formatting last runs its Error method, so not under the lock.
+			return nil, fmt.Errorf("%w (in %s): %w", ErrBackingOff, wait.Round(time.Second), last)
 		}
 
 		// Derive shared startCtx from p.poolCtx so a short deadline on one caller
@@ -330,7 +351,8 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 		p.startWG.Add(1)
 		p.mu.Unlock()
 
-		goSafe(p.opts.logger, spec.Name, "connect", nil, func() {
+		panicked := func() int { return p.countPanic(spec.Name) }
+		goSafe(p.opts.logger, spec.Name, "connect", panicked, func() {
 			p.runSharedStart(startCtx, cancel, spec, pending, stale)
 		})
 
@@ -375,7 +397,7 @@ func (p *Pool) runSharedStart(
 	}()
 
 	if stale != nil {
-		_ = stale.Close()
+		stale.retire()
 	}
 
 	opts := p.opts
@@ -392,7 +414,8 @@ func (p *Pool) finishSharedStart(
 	u *Upstream,
 	connectErr error,
 ) {
-	logFailure := func() {}
+	failure := p.describeFailure(connectErr)
+	var logWait func()
 	p.mu.Lock()
 	if p.starting[serverName] == pending {
 		delete(p.starting, serverName)
@@ -408,7 +431,7 @@ func (p *Pool) finishSharedStart(
 		err = ErrUpstreamClosed
 		closeAfter = u
 	case err != nil:
-		logFailure = p.connectFailedLocked(pending, err)
+		logWait = p.connectFailedLocked(pending, failure)
 	default:
 		delete(p.backoffs, serverName)
 		p.shared[serverName] = u
@@ -421,11 +444,13 @@ func (p *Pool) finishSharedStart(
 		close(pending.done)
 	}
 	p.mu.Unlock()
-	logFailure()
 
 	if closeAfter != nil {
 		_ = closeAfter.Close()
 		close(pending.done)
+	}
+	if logWait != nil {
+		logWait()
 	}
 	if err != nil {
 		return
@@ -440,7 +465,7 @@ func (p *Pool) finishSharedStart(
 func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec UpstreamSpec) (*Upstream, error) {
 	existing, stale, startCtx, ps, bridge, err := p.beginSessionStartLocked(ctx, sessionID, spec)
 	if stale != nil && (err != nil || existing != nil) {
-		_ = stale.Close()
+		stale.retire()
 	}
 	if err != nil || existing != nil {
 		return existing, err
@@ -449,7 +474,7 @@ func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec U
 	defer ps.cancel()
 
 	if stale != nil {
-		_ = stale.Close()
+		stale.retire()
 	}
 
 	opts := p.opts
@@ -544,7 +569,7 @@ func (p *Pool) installSessionUpstream(
 	p.mu.Unlock()
 
 	if toClose != nil {
-		_ = toClose.Close()
+		toClose.retire()
 	}
 	close(ps.done)
 
@@ -665,7 +690,6 @@ func (p *Pool) EvictShared(ctx context.Context, serverName string) error {
 	p.mu.Lock()
 	u := p.shared[serverName]
 	delete(p.shared, serverName)
-	delete(p.backoffs, serverName)
 	pending := p.starting[serverName]
 	if pending != nil {
 		pending.evicted = true
@@ -696,9 +720,6 @@ func (p *Pool) EvictSharedIfSpec(ctx context.Context, serverName string, oldSpec
 		pending *pendingStart
 	)
 	p.mu.Lock()
-	if b := p.backoffs[serverName]; b != nil && b.spec.Equal(target) {
-		delete(p.backoffs, serverName)
-	}
 	if cur := p.shared[serverName]; cur != nil && cur.SpecEqual(target) {
 		u = cur
 		delete(p.shared, serverName)
@@ -778,29 +799,48 @@ func (p *Pool) Status() []UpstreamStatus {
 	return out
 }
 
-// Close marks the pool closed, cancels in-flight starts, and closes all active upstreams.
+// Close marks the pool closed, cancels in-flight starts, and closes all active
+// upstreams. A later call waits for the first and returns its result.
 func (p *Pool) Close(ctx context.Context) error {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil
+		select {
+		case <-p.closeDone:
+			return p.closeErr
+		default:
+		}
+		select {
+		case <-p.closeDone:
+			return p.closeErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	p.closed = true
 	upstreams := p.collectAllLocked()
 	tracked := p.tracked
 	p.tracked = nil
+	for _, u := range tracked {
+		// One that failed left the maps with its calls still running.
+		if u.failed.Load() {
+			upstreams = append(upstreams, u)
+		}
+	}
 	clear(p.shared)
 	clear(p.sessions)
 	clear(p.sessionBridges)
 	p.poolCancel()
 	p.mu.Unlock()
+	defer close(p.closeDone)
 
 	if p.opts.drain {
-		return p.drainAndClose(ctx, upstreams, tracked)
+		p.closeErr = p.drainAndClose(ctx, upstreams, tracked)
+		return p.closeErr
 	}
-	err := closeUpstreams(ctx, upstreams)
+	p.closeErr = closeUpstreams(ctx, upstreams)
 	p.startWG.Wait()
-	return err
+	return p.closeErr
 }
 
 func closeUpstreams(ctx context.Context, upstreams []*Upstream) error {

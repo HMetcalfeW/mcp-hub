@@ -230,7 +230,8 @@ func (d *Daemon) acquireSessionUpstreams(
 		wg.Add(1)
 		go func(idx int, serverName string, cfg config.ServerConfig) {
 			defer wg.Done()
-			u, err := d.acquireUpstream(ctx, view, sessionID, params.cwd, serverName, cfg)
+			// A starting session makes no request yet, so it does not wait.
+			u, _, err := d.startUpstream(ctx, view, sessionID, params.cwd, serverName, cfg)
 			if err != nil {
 				d.logger.Warn("failed to acquire upstream for session",
 					"func", "daemon.acquireSessionUpstreams",
@@ -276,6 +277,25 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 		}
 	}
 	return matched
+}
+
+// resolveForUse is resolvePassthroughUpstream for a request to the server,
+// which must not go out on lists a change may be missing from.
+func (d *Daemon) resolveForUse(
+	callCtx context.Context,
+	handle *passthroughServerHandle,
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
+	view, srvCfg, u, errMsg, ctxErr = d.resolvePassthroughUpstream(callCtx, handle)
+	if u == nil || errMsg != "" || ctxErr != nil {
+		return view, srvCfg, u, errMsg, ctxErr
+	}
+	if err := d.relistMissed(callCtx, view, handle.serverName, srvCfg, u); err != nil {
+		if callCtx.Err() != nil {
+			return view, srvCfg, nil, "", callCtx.Err()
+		}
+		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), nil
+	}
+	return view, srvCfg, u, "", nil
 }
 
 func (d *Daemon) resolvePassthroughUpstream(
@@ -520,7 +540,7 @@ func (d *Daemon) execPassthroughToolCall(
 		}
 	}
 
-	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolvePassthroughUpstream(callCtx, handle)
+	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolveForUse(callCtx, handle)
 	if ctxErr != nil {
 		abortMRTR()
 		return nil, ctxErr
