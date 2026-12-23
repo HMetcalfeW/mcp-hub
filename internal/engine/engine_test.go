@@ -15,8 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 const toolID = "srv__change"
@@ -29,6 +31,9 @@ type host struct {
 	pool   *pool.Pool
 	known  *mcp.Tool
 	decide func(tier, as guard.Tier) guard.Decision
+	seen   []Candidate
+	ctxs   []context.Context
+	stale  []guard.Tier
 
 	connects, rechecks, drifts int
 	recheck, connect           error
@@ -91,13 +96,18 @@ func (h *host) Recheck(Target, *pool.Upstream) error {
 func (h *host) Listed(t Target, _ *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
 	return find(tools, t.Name)
 }
-func (h *host) Decide(_ Target, tier, as guard.Tier) guard.Decision     { return h.decide(tier, as) }
 func (h *host) ListFailed(_ context.Context, _ Target, err error) error { return err }
 func (h *host) CallError(_ Target, err error) (bool, error)             { return h.relay, err }
 func (h *host) Redact(Target, error) string                             { return "redacted" }
-func (h *host) StaleOverride(Target, guard.Tier)                        {}
 func (h *host) Drifted(Target, string, string)                          { h.drifts++ }
 func (h *host) RefreshFailed(Target, error)                             {}
+
+func (h *host) Decide(ctx context.Context, c Candidate) guard.Decision {
+	h.seen, h.ctxs = append(h.seen, c), append(h.ctxs, ctx)
+	return h.decide(c.Tier, c.As)
+}
+
+func (h *host) StaleOverride(_ Target, tier guard.Tier) { h.stale = append(h.stale, tier) }
 
 func request() Request {
 	return Request{
@@ -337,7 +347,7 @@ func TestCorrectionWhenTheToolCannotBeDescribed(t *testing.T) {
 	require.NoError(t, err)
 	rejected := &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
 	describe := func(name string) string {
-		res := Correct(t.Context(), h, Target{ID: toolID, Server: "srv", Name: name}, u, rejected)
+		res := correct(t.Context(), h, Target{ID: toolID, Server: "srv", Name: name}, u, rejected)
 		assert.True(t, res.IsError)
 		return res.Content[0].(*mcp.TextContent).Text
 	}
@@ -359,4 +369,78 @@ func TestSendFailure(t *testing.T) {
 	require.ErrorAs(t, err, &failure)
 	assert.Equal(t, StageCall, failure.Stage)
 	require.ErrorIs(t, err, broken)
+}
+
+type callKey struct{}
+
+func TestPolicySeesTheCallAsItWouldBeSent(t *testing.T) {
+	h := newHost(t)
+	ctx := context.WithValue(t.Context(), callKey{}, "this one")
+	changed := definition("string", false)
+	changed.Annotations.DestructiveHint = new(true)
+	r := request()
+	r.Confirm = func(Prepared) (Confirmation, error) {
+		h.server.RemoveTools("change")
+		h.serve(changed)
+		return Confirmation{}, nil
+	}
+	reply, err := Run(ctx, h, r)
+	require.NoError(t, err)
+
+	require.Len(t, h.seen, 2, "asked again about the new definition")
+	before, after := h.seen[0], h.seen[1]
+	assert.Equal(t, "this one", h.ctxs[1].Value(callKey{}))
+	assert.Same(t, h.known, before.Definition)
+	assert.JSONEq(t, `{"n":{"a":1}}`, string(before.Args), "repaired for the old schema")
+	assert.JSONEq(t, `{"n":"{\"a\":1}"}`, string(after.Args), "repaired for the new one")
+	assert.Equal(t, guard.TierWrite, before.Tier)
+	assert.Equal(t, guard.TierDestructive, after.Tier)
+	assert.Equal(t, guard.TierDestructive, after.As)
+	assert.Equal(t, catalog.FromAnnotation, after.TierSource)
+	hash, err := catalog.DefinitionHash(after.Definition)
+	require.NoError(t, err)
+	assert.Equal(t, hash, after.Hash)
+	assert.NotEqual(t, before.Hash, after.Hash)
+	assert.Equal(t, guard.TierDestructive, reply.Tier, "the call ran under the new tier")
+}
+
+func TestRefusalSaysWhatWasRefused(t *testing.T) {
+	old, err := catalog.DefinitionHash(definition("object", false))
+	require.NoError(t, err)
+	now, err := catalog.DefinitionHash(definition("string", false))
+	require.NoError(t, err)
+
+	refusal := func(h *host, r Request) *Refusal {
+		_, err := Run(t.Context(), h, r)
+		var got *Refusal
+		require.ErrorAs(t, err, &got)
+		return got
+	}
+
+	h := newHost(t)
+	h.decide = action(guard.ActionDeny)
+	got := refusal(h, request())
+	assert.Equal(t, guard.TierWrite, got.Tier)
+	assert.Equal(t, old, got.Hash)
+
+	h = newHost(t)
+	h.decide = action(guard.ActionAsk)
+	r := request()
+	r.Confirm = func(Prepared) (Confirmation, error) {
+		h.server.RemoveTools("change")
+		h.serve(definition("string", false))
+		return Confirmation{Approved: true}, nil
+	}
+	got = refusal(h, r)
+	assert.Equal(t, Changed, got.Kind)
+	assert.Equal(t, now, got.Hash, "the definition that was refused, not the one approved")
+}
+
+func TestStaleOverrideIsReported(t *testing.T) {
+	h := newHost(t)
+	r := request()
+	r.Tool.Overrides = []servercfg.ReadOnlyOverride{{Tool: "change", DefinitionHash: "0000"}}
+	_, err := Run(t.Context(), h, r)
+	require.NoError(t, err)
+	assert.Equal(t, []guard.Tier{guard.TierWrite}, h.stale)
 }

@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -298,8 +297,8 @@ func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool
 	return te.Tool
 }
 
-func (h *daemonHost) Decide(t engine.Target, tier, as guard.Tier) guard.Decision {
-	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(t.ID, t.Server, tier, as)
+func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
+	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
 }
 
 func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error) error {
@@ -485,25 +484,4 @@ func mapUpstreamCallError(serverName string, srvCfg config.ServerConfig, prefix 
 			msg:    fmt.Sprintf("%s %q: %s", prefix, serverName, redactServerError(err, srvCfg.URL)),
 		}
 	}
-}
-
-// handleInvalidParamsRefresh is engine.Correct in the daemon's terms; engine.Run
-// does this itself, and only the daemon's tests call it.
-func (d *Daemon) handleInvalidParamsRefresh(
-	ctx context.Context,
-	view effectiveView,
-	u *pool.Upstream,
-	srvName string,
-	srvCfg config.ServerConfig,
-	policy config.PolicyConfig,
-	toolName, canonicalID string,
-	rpcErr *jsonrpc.Error,
-) *mcp.CallToolResult {
-	return engine.Correct(ctx, &daemonHost{d: d, view: view, srvCfg: srvCfg}, engine.Target{
-		ID:        canonicalID,
-		Server:    srvName,
-		Name:      toolName,
-		Strict:    policy.EffectiveStrictDestructive(srvName),
-		Overrides: srvCfg.ReadOnlyOverrides,
-	}, u, rpcErr)
 }
