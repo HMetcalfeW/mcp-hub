@@ -909,7 +909,7 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 	toolDelete := &mcp.Tool{Name: "delete_user", Description: "Delete user", Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)}}
 	toolBad := &mcp.Tool{Name: "bad_tool", InputSchema: make(chan int)}
 
-	entryV1 := BuildServerEntry("users", srv, []*mcp.Tool{toolList, nil, toolBad, toolGetV1, toolDelete}, ts)
+	entryV1 := BuildServerEntry("users", srv, []*mcp.Tool{toolList, nil, toolBad, toolGetV1, toolDelete}, ts, nil)
 	assert.Equal(t, "users", entryV1.Name)
 	assert.Equal(t, StaticConfigHash(srv), entryV1.StaticConfigHash)
 	assert.Equal(t, time.UTC, entryV1.SyncedAt.Location())
@@ -947,7 +947,7 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 		toolListV2 := &mcp.Tool{Name: "list_users", Description: "List users v2", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}
 		toolSearch := &mcp.Tool{Name: "search_users", Description: "Search users"}
 
-		entryV2 := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolListV2, toolSearch}, ts.Add(time.Minute))
+		entryV2 := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolListV2, toolSearch}, ts.Add(time.Minute), nil)
 		policy := config.DefaultPolicy()
 		policy.StrictDestructive = true
 
@@ -985,8 +985,8 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 		toolResetV1 := &mcp.Tool{Name: "reset_user", Description: "Reset user v1"}
 		toolResetV2 := &mcp.Tool{Name: "reset_user", Description: "Reset user v2"}
 
-		prevEntry := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV1, toolResetV1}, ts)
-		nextEntry := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolResetV2}, ts.Add(time.Minute))
+		prevEntry := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV1, toolResetV1}, ts, nil)
+		nextEntry := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolResetV2}, ts.Add(time.Minute), nil)
 
 		cases := []struct {
 			name          string

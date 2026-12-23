@@ -18,6 +18,7 @@ import (
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -60,9 +61,7 @@ func newPersistingTokenSourceWithClient(
 	if record.Token == nil {
 		return nil, fmt.Errorf("%w: token is required", ErrInvalidStore)
 	}
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger = hublog.Or(logger)
 	if refreshClient == nil {
 		refreshClient = cloneRefreshHTTPClient(nil)
 	}
@@ -238,10 +237,7 @@ var _ mcpauth.OAuthHandler = (*DaemonOAuthHandler)(nil)
 
 // NewDaemonOAuthHandler constructs a non-interactive OAuthHandler backed by Store.
 func NewDaemonOAuthHandler(opts DaemonOAuthHandlerOptions) *DaemonOAuthHandler {
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger := hublog.Or(opts.Logger)
 	server := strings.TrimSpace(opts.Server)
 	tokenKey := strings.TrimSpace(opts.TokenKey)
 	if tokenKey == "" {

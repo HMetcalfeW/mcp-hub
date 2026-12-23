@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -64,6 +65,7 @@ func runLogin(ctx context.Context, args []string, streams appIO) int {
 		OpenBrowser:  loginOpenBrowser,
 		PromptOut:    streams.stderr,
 		Logger:       slog.New(slog.DiscardHandler),
+		ErrorLog:     log.Default(),
 	})
 	if err != nil {
 		writef(streams.stderr, "error: login failed for %q: %v\n", parsed.server, err)

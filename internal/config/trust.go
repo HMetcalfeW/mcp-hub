@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -101,7 +102,7 @@ func (s *TrustStore) Trust(repoConfigPath, sha256Hex string) (TrustEntry, error)
 		return TrustEntry{}, err
 	}
 
-	unlock, err := atomicfile.Lock(s.path)
+	unlock, err := atomicfile.Lock(s.path, slog.Default())
 	if err != nil {
 		return TrustEntry{}, fmt.Errorf("lock trust store %q: %w", s.path, err)
 	}
@@ -140,7 +141,7 @@ func (s *TrustStore) Untrust(repoConfigPath string) (removed bool, err error) {
 		return false, nil
 	}
 
-	unlock, err := atomicfile.Lock(s.path)
+	unlock, err := atomicfile.Lock(s.path, slog.Default())
 	if err != nil {
 		return false, fmt.Errorf("lock trust store %q: %w", s.path, err)
 	}
@@ -450,7 +451,7 @@ func (s *TrustStore) saveUnlocked(data *trustStoreFile) error {
 	}
 	encoded = append(encoded, '\n')
 
-	if err := atomicfile.WriteFile(s.path, encoded); err != nil {
+	if err := atomicfile.WriteFile(s.path, encoded, slog.Default()); err != nil {
 		return fmt.Errorf("write trust store %q: %w", s.path, err)
 	}
 	return nil
