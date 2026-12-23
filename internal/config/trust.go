@@ -19,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/atomicfile"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 // TrustStatus classifies whether a repo-local .mcp-hub.toml matches the trust store.
@@ -90,7 +91,7 @@ func (s *TrustStore) Trust(repoConfigPath, sha256Hex string) (TrustEntry, error)
 	if err := s.validatePath(); err != nil {
 		return TrustEntry{}, err
 	}
-	if !sha256HexPattern.MatchString(sha256Hex) {
+	if !servercfg.IsSHA256Hex(sha256Hex) {
 		return TrustEntry{}, fmt.Errorf("%w: sha256 digest must be 64 hex characters", ErrInvalidTrustStore)
 	}
 	canonical, err := canonicalPath(repoConfigPath, true)
@@ -304,22 +305,9 @@ func LoadRepoConfig(path string) (*RepoConfig, error) {
 
 // ShadowsRepoServer reports whether name collides with a global server definition
 // or any global policy rule ([policy.servers.<name>] or [policy.tools] "<name>__*").
-func (c *Config) ShadowsRepoServer(name string) bool {
-	if c == nil || name == "" {
-		return false
-	}
-	if _, exists := c.Servers[name]; exists {
-		return true
-	}
-	if _, exists := c.Policy.Servers[name]; exists {
-		return true
-	}
-	for key := range c.Policy.Tools {
-		if srv, _, ok := strings.Cut(key, "__"); ok && srv == name {
-			return true
-		}
-	}
-	return false
+func ShadowsRepoServer(c *Config, name string) bool {
+	_, ok := collectShadowedRepoServers(c)[name]
+	return ok
 }
 
 func collectShadowedRepoServers(c *Config) map[string]struct{} {
@@ -444,7 +432,7 @@ func (s *TrustStore) loadUnlocked() (*trustStoreFile, error) {
 		if entry.Path == "" {
 			entry.Path = key
 		}
-		if entry.Path == "" || !sha256HexPattern.MatchString(entry.SHA256) {
+		if entry.Path == "" || !servercfg.IsSHA256Hex(entry.SHA256) {
 			return nil, fmt.Errorf("%w: invalid entry for %q", ErrInvalidTrustStore, key)
 		}
 		entry.SHA256 = strings.ToLower(entry.SHA256)

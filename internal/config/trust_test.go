@@ -1080,12 +1080,7 @@ func TestConfigShadowsRepoServer(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, tc.cfg.ShadowsRepoServer(tc.server))
-
-			// Verify collectShadowedRepoServers maintains exact parity with ShadowsRepoServer.
-			shadowed := collectShadowedRepoServers(tc.cfg)
-			_, inSet := shadowed[tc.server]
-			assert.Equal(t, tc.want, inSet)
+			assert.Equal(t, tc.want, ShadowsRepoServer(tc.cfg, tc.server))
 		})
 	}
 }

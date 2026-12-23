@@ -16,8 +16,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 const (
@@ -67,18 +67,18 @@ type staticConfigPayload struct {
 // server fields that determine upstream tool discovery: transport, command,
 // args, url, normalized HTTP auth mode, auth env var name, and sorted
 // environment variable names. Live env values and OAuth tokens are never read.
-func StaticConfigHash(srv config.ServerConfig) string {
+func StaticConfigHash(srv servercfg.ServerConfig) string {
 	transport := srv.Transport
 	if transport == "" {
-		transport = config.TransportStdio
+		transport = servercfg.TransportStdio
 	}
 	args := slices.Clone(srv.Args)
 	if args == nil {
 		args = []string{}
 	}
 	authMode := srv.Auth
-	if transport == config.TransportHTTP && authMode == "" {
-		authMode = config.AuthNone
+	if transport == servercfg.TransportHTTP && authMode == "" {
+		authMode = servercfg.AuthNone
 	}
 	// Strip any accidental '=value' suffix so secrets can never enter the hash.
 	authEnv, _, _ := strings.Cut(srv.AuthEnv, "=")
@@ -149,7 +149,7 @@ func DefinitionHash(tool *mcp.Tool) (string, error) {
 func ClassifyTool(
 	tool *mcp.Tool,
 	strictDestructive bool,
-	overrides []config.ReadOnlyOverride,
+	overrides []servercfg.ReadOnlyOverride,
 ) (tier guard.Tier, defHash string, overrideMatched, overrideStale bool, err error) {
 	defHash, err = DefinitionHash(tool)
 	if err != nil {
@@ -450,7 +450,7 @@ func SummarizeCapabilities(caps *mcp.ServerCapabilities) ServerCapabilitiesSumma
 
 // BuildServerEntry constructs a deterministic ServerEntry with sorted ToolEntries
 // and canonical definition hashes.
-func BuildServerEntry(name string, srv config.ServerConfig, tools []*mcp.Tool, syncedAt time.Time) ServerEntry {
+func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool, syncedAt time.Time) ServerEntry {
 	if !syncedAt.IsZero() {
 		syncedAt = syncedAt.UTC()
 	}
@@ -467,7 +467,7 @@ func BuildServerEntry(name string, srv config.ServerConfig, tools []*mcp.Tool, s
 // and deterministically sorting tools, resources, resource templates, and prompts.
 func BuildServerEntryFromSnapshot(
 	name string,
-	srv config.ServerConfig,
+	srv servercfg.ServerConfig,
 	snap ServerSnapshot,
 	syncedAt time.Time,
 ) ServerEntry {
@@ -546,8 +546,8 @@ func CompareDrift(
 	name string,
 	prev *ServerEntry,
 	next ServerEntry,
-	policy config.PolicyConfig,
-	overrides []config.ReadOnlyOverride,
+	policy servercfg.PolicyConfig,
+	overrides []servercfg.ReadOnlyOverride,
 ) (added, removed int, drift []DriftEntry) {
 	prevMap := make(map[string]ToolEntry)
 	if prev != nil {
@@ -587,7 +587,7 @@ func detectToolDrift(
 	existed bool,
 	nextEntry ToolEntry,
 	strictDestructive bool,
-	overrides []config.ReadOnlyOverride,
+	overrides []servercfg.ReadOnlyOverride,
 ) (DriftEntry, bool) {
 	newTier, newHash, newStale, err := classifyEntry(nextEntry, strictDestructive, overrides)
 	if err != nil {
@@ -639,7 +639,7 @@ func detectToolDrift(
 func classifyEntry(
 	entry ToolEntry,
 	strictDestructive bool,
-	overrides []config.ReadOnlyOverride,
+	overrides []servercfg.ReadOnlyOverride,
 ) (tier guard.Tier, defHash string, overrideStale bool, err error) {
 	if entry.Tool == nil {
 		return "", entry.DefinitionHash, false, errors.New("tool entry has nil tool")
