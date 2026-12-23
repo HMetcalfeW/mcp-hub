@@ -3,6 +3,7 @@ package hub_test
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,3 +129,74 @@ func TestListSaysWhyAServerHasNoTools(t *testing.T) {
 }
 
 var _ http.RoundTripper = (*switchable)(nil)
+
+func TestChangedFollowsTheGeneration(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get"), calls.tool("delete")}})
+	server := hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport()}
+	heard := make(chan string, 16)
+	release := make(chan struct{})
+	var h *hub.Hub
+	var block atomic.Bool
+	h = newHub(t, hub.Options{Changed: func(name string) {
+		h.Status() // no lock is held
+		heard <- name
+		if block.Load() {
+			<-release
+		}
+		panic("the program's own")
+	}}, server)
+	hears := func() {
+		t.Helper()
+		select {
+		case name := <-heard:
+			assert.Equal(t, "fake", name)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Changed was not called")
+		}
+	}
+	silent := func() {
+		t.Helper()
+		select {
+		case <-heard:
+			t.Fatal("Changed was called and nothing changed")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	silent() // nothing is read yet
+	first := listOne(t, h, "fake")
+	hears()
+	reread(t, h)
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	silent()
+
+	server.HideTools = []string{"nothing_*"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	silent()
+	assert.Equal(t, first.Generation, listOne(t, h, "fake").Generation)
+
+	server.HideTools = []string{"delete"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	hears()
+
+	block.Store(true)
+	fake.SetTools(calls.tool("get"), calls.tool("add"))
+	reread(t, h) // a callback that does not return holds up no call
+	hears()
+
+	// Close waits for the callback, and says when it does not return.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close(ctx) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while Changed ran")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-closed)
+	require.ErrorIs(t, h.SetServers([]hub.Server{server}), hub.ErrClosed)
+	silent()
+}

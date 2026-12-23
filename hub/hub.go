@@ -42,6 +42,11 @@ type Options struct {
 	Observe func(CallRecord) // nil observes nothing
 	Log     LogFunc          // nil discards
 	Limits  Limits           // a zero field takes its default
+	// Changed hears that a server's definitions that are not hidden are others
+	// than before: its first list, a new one, or new OnlyTools or HideTools.
+	// ServerTools.Generation has moved then. It runs on a goroutine of its own,
+	// several at once, and not after Close returned. Nil hears nothing.
+	Changed func(server string)
 }
 
 // Hub holds the servers, their tool lists and their connections. It is safe for
@@ -107,7 +112,9 @@ func (h *Hub) SetServers(servers []Server) error {
 		} else {
 			l = h.newLink(s, limits)
 		}
-		l.setFilter(s.filter())
+		if l.setFilter(s.filter()) {
+			h.changed(s.Name) // on a goroutine, so h.mu is not held for it
+		}
 		next[s.Name] = &server{cfg: s, link: l}
 	}
 	for name, old := range h.servers {
@@ -156,6 +163,13 @@ func (h *Hub) retire(l *link) {
 			h.log(LevelWarn, "a replaced server did not close cleanly", "server", l.name)
 		}
 	})
+}
+
+// changed tells Options.Changed. It does not wait, so a caller may hold a lock.
+func (h *Hub) changed(server string) {
+	if h.opts.Changed != nil {
+		h.spawn("changed", func() { h.opts.Changed(server) })
+	}
 }
 
 // spawn runs fn on a labelled goroutine that Close waits for. It is false once

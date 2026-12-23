@@ -43,9 +43,10 @@ type link struct {
 	read    uint64 // counts the lists taken
 	failure error  // of the last load
 
-	gens   *atomic.Uint64 // the hub's
-	gen    uint64         // 0 before a list was read
-	hashes string         // of the tools not hidden, when gen was taken
+	changed func()         // tells the program; does not wait
+	gens    *atomic.Uint64 // the hub's
+	gen     uint64         // 0 before a list was read
+	hashes  string         // of the tools not hidden, when gen was taken
 }
 
 // load is one connect and tools/list, shared by all who need it.
@@ -65,10 +66,11 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 		}
 	}
 	return &link{
-		name:   s.Name,
-		cfg:    s,
-		limits: limits,
-		gens:   &h.gens,
+		name:    s.Name,
+		cfg:     s,
+		limits:  limits,
+		gens:    &h.gens,
+		changed: func() { h.changed(s.Name) },
 		pool: pool.New(pool.Options{
 			ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
 			Logger:           h.logger,
@@ -107,18 +109,19 @@ func sameValue(a, b any) bool {
 	return reflect.ValueOf(a).Comparable() && a == b
 }
 
-func (l *link) setFilter(f servercfg.ToolFilter) {
+// setFilter reports a new generation.
+func (l *link) setFilter(f servercfg.ToolFilter) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.filter = f
-	l.regenerate()
+	return l.regenerate()
 }
 
 // regenerate takes a new generation when the definitions of the tools not
-// hidden are others than before. The caller holds mu.
-func (l *link) regenerate() {
+// hidden are others than before, and reports that. The caller holds mu.
+func (l *link) regenerate() bool {
 	if l.read == 0 {
-		return
+		return false
 	}
 	hashes := make([]string, 0, len(l.tools))
 	for _, t := range l.tools {
@@ -132,7 +135,9 @@ func (l *link) regenerate() {
 	slices.Sort(hashes)
 	if joined := strings.Join(hashes, ""); l.gen == 0 || joined != l.hashes {
 		l.hashes, l.gen = joined, l.gens.Add(1)
+		return true
 	}
+	return false
 }
 
 // hidden names the setting that hides the tool, or returns "".
@@ -244,11 +249,18 @@ func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
 
 // take keeps a list read on up, unless it is the one already held.
 func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
+	if l.keep(up, tools) {
+		l.changed()
+	}
+}
+
+// keep is take, and reports a new generation.
+func (l *link) keep(up *pool.Upstream, tools []*mcp.Tool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	listed := up.Listed()
 	if up == l.up && listed.Equal(l.listed) {
-		return
+		return false
 	}
 	l.up, l.listed, l.leftOut = up, listed, 0
 	l.read++
@@ -265,7 +277,7 @@ func (l *link) take(up *pool.Upstream, tools []*mcp.Tool) {
 		seen[t.Name] = true
 		l.tools = append(l.tools, t)
 	}
-	l.regenerate()
+	return l.regenerate()
 }
 
 func (l *link) status() ServerStatus {
