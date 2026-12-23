@@ -33,6 +33,9 @@ type Options struct {
 	TokenStore          auth.Store
 	OAuthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
 	Events              *UpstreamEventCallbacks // optional; leave nil during cold sync to avoid background subscriptions/listen
+	// NeutralHints keeps this program's commands and config file out of
+	// authentication errors, for a caller that is another program.
+	NeutralHints bool
 }
 
 type resolvedOptions struct {
@@ -49,6 +52,7 @@ type resolvedOptions struct {
 	events              *UpstreamEventCallbacks
 	subTracker          *resourceSubTracker
 	bridge              *SessionBridge
+	neutralHints        bool
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -98,6 +102,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		tokenStore:          opts.TokenStore,
 		oauthHandlerFactory: opts.OAuthHandlerFactory,
 		events:              events,
+		neutralHints:        opts.NeutralHints,
 	}
 }
 
