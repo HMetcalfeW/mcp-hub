@@ -131,6 +131,7 @@ func TestStatusNamesTheServerAndTheFirstListIsLogged(t *testing.T) {
 	for range 3 {
 		_, err := h.Tool(t.Context(), "fake__a")
 		require.NoError(t, err)
+		nextTick()
 	}
 	status := h.Status()[0]
 	assert.Equal(t, hub.ServerInfo{Name: "hubtest", Version: "1"}, status.ServerInfo)

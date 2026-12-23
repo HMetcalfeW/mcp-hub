@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -78,6 +79,14 @@ func newHub(t *testing.T, o hub.Options, servers ...hub.Server) *hub.Hub {
 	t.Cleanup(func() { assert.NoError(t, h.Close(context.Background())) })
 	require.NoError(t, h.SetServers(servers))
 	return h
+}
+
+// nextTick waits until the clock shows a later time, so that a list read before is over a Fresh of one
+// nanosecond. The clock of Windows can stand still for 16 ms.
+func nextTick() {
+	for start := time.Now().Round(0); !time.Now().Round(0).After(start); {
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func fake(s *hubtest.Server) hub.Server {
