@@ -36,8 +36,12 @@ const (
 	boostAllTermsMatched = 8.0
 	// A part of a word or a plural counts for this share of a whole word.
 	weightPartial = 0.7
-	// Shorter query words only match whole words and plurals.
+	// Shorter query words do not match the start of a longer word.
 	minPrefixRunes = 3
+	// A shorter plural or singular would be a single letter.
+	minFormRunes = 2
+	// Further words of a query are ignored, so that its cost stays bounded.
+	maxQueryTerms = 32
 )
 
 // SearchRequest specifies identifier search, server listing, or schema expansion parameters.
@@ -206,25 +210,33 @@ func SearchWithUntrusted(
 	targetServers := selectSearchServers(req.Server, activeNames, activeMap)
 	docs := buildSearchCorpus(cat, policy, targetServers, activeMap)
 	resp.Matches, resp.TotalMatches = rankSearchDocs(docs, query, limit)
-	resp.Hint = searchHint(query, len(resp.Matches), resp.TotalMatches, limit)
+	oneServer := req.Server != "" && req.Server != "*"
+	resp.Hint = searchHint(query, oneServer, len(resp.Matches), resp.TotalMatches, limit)
 	return resp
 }
 
-// searchHint is empty unless the matches are none or only some of them.
-func searchHint(query string, shown, total, limit int) string {
+// searchHint is empty unless the matches are none or only some of them. It does
+// not suggest more query words for a long list, because they match more tools.
+func searchHint(query string, oneServer bool, shown, total, limit int) string {
 	switch {
 	case shown == 0 && query == "":
 		return `No tools here; server="*" lists each server's status.`
 	case shown == 0:
-		return `No tool matched; try other or fewer words, or server="*" to list servers.`
+		return `No tool matched; try other words, or server="*" to list servers.`
 	case total == shown:
 		return ""
-	case limit < maxSearchLimit:
-		return "More tools matched; add query words, set server, or raise limit (max " +
-			strconv.Itoa(maxSearchLimit) + ")."
-	default:
-		return "More tools matched; add query words or set server."
 	}
+	var next []string
+	if !oneServer {
+		next = append(next, "set server")
+	}
+	if limit < maxSearchLimit {
+		next = append(next, "raise limit (max "+strconv.Itoa(maxSearchLimit)+")")
+	}
+	if len(next) == 0 {
+		return "More tools matched; use more specific words."
+	}
+	return "More tools matched; " + strings.Join(next, " or ") + "."
 }
 
 // FormatManifest produces a deterministic, compact one-line manifest listing
@@ -592,12 +604,15 @@ func countTokens(tokens []string) map[string]int {
 type scoredDoc struct {
 	match ToolMatch
 	score float64
-	// whole reports that at least one query word is a whole word of the tool.
-	// Such tools rank above those found only by parts of words or plurals.
+	// whole reports that the word of a one-word query is a whole word of the
+	// tool. Such tools rank above those found only by a part or a plural. With
+	// more words only the score counts: otherwise a common word such as "list"
+	// would bury the tool that the other words name in part.
 	whole bool
 }
 
 // queryTerm is one query word and the plural or singular forms it may stand for.
+// The forms are guessed from the spelling, so "news" also stands for "new".
 type queryTerm struct {
 	text  string
 	forms []string
@@ -606,7 +621,7 @@ type queryTerm struct {
 func newQueryTerm(text string) queryTerm {
 	t := queryTerm{text: text}
 	add := func(form string) {
-		if utf8.RuneCountInString(form) >= minPrefixRunes {
+		if utf8.RuneCountInString(form) >= minFormRunes {
 			t.forms = append(t.forms, form)
 		}
 	}
@@ -621,6 +636,10 @@ func newQueryTerm(text string) queryTerm {
 	}
 	if stem, ok := strings.CutSuffix(text, "y"); ok {
 		add(stem + "ies")
+	}
+	// A longer word finds its plural as the start of a word.
+	if utf8.RuneCountInString(text) < minPrefixRunes {
+		add(text + "s")
 	}
 	return t
 }
@@ -693,6 +712,7 @@ func scoreSearchDocs(docs []searchDoc, query string) []scoredDoc {
 	if len(qTerms) == 0 {
 		return nil
 	}
+	qTerms = qTerms[:min(len(qTerms), maxQueryTerms)]
 
 	terms := make([]queryTerm, len(qTerms))
 	for i, t := range qTerms {
@@ -704,7 +724,7 @@ func scoreSearchDocs(docs []searchDoc, query string) []scoredDoc {
 	scored := make([]scoredDoc, 0, len(docs))
 	for i := range docs {
 		if sc, whole := scoreDocument(&docs[i], qLower, terms, stats); sc > 0 {
-			scored = append(scored, scoredDoc{match: docs[i].match, score: sc, whole: whole})
+			scored = append(scored, scoredDoc{match: docs[i].match, score: sc, whole: whole && len(terms) == 1})
 		}
 	}
 
@@ -791,20 +811,24 @@ func scoreDocument(doc *searchDoc, qLower string, terms []queryTerm, stats corpu
 	wholeTerms, partialTerms := 0, 0
 
 	for _, term := range terms {
-		if _, present := doc.allUniqueTerms[term.text]; present {
+		// A query word counts once, by its best reading.
+		best := 0.0
+		_, present := doc.allUniqueTerms[term.text]
+		if present {
 			whole = true
 			wholeTerms++
-			score += smoothedIDF(stats.docCount, stats.df[term.text]) * fieldScore(doc, stats,
+			best = smoothedIDF(stats.docCount, stats.df[term.text]) * fieldScore(doc, stats,
 				doc.nameTF[term.text], doc.serverTagTF[term.text], doc.paramTF[term.text], doc.descTF[term.text])
 		}
 		partial := fieldScore(doc, stats,
 			term.count(doc.nameTF), term.count(doc.serverTagTF), term.count(doc.paramTF), term.count(doc.descTF))
 		if partial > 0 {
-			if _, present := doc.allUniqueTerms[term.text]; !present {
+			if !present {
 				partialTerms++
 			}
-			score += weightPartial * smoothedIDF(stats.docCount, stats.partialDF[term.text]) * partial
+			best = max(best, weightPartial*smoothedIDF(stats.docCount, stats.partialDF[term.text])*partial)
 		}
+		score += best
 	}
 
 	if len(terms) > 1 {
