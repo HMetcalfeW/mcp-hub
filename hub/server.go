@@ -8,7 +8,7 @@ import (
 
 // Server is one MCP server reached over HTTP.
 type Server struct {
-	Name             string            // letters, digits, ".", "_", "-"; at most 64; no "__"
+	Name             string            // letters, digits, ".", "_", "-"; at most 64; no "__" or final "_"
 	URL              string            // https, or http to a loopback host
 	Tags             []string          // extra search words
 	Tokens           TokenSource       // nil sends none; pass the same value to keep the connection

@@ -282,6 +282,7 @@ func (l *link) status() ServerStatus {
 		s.ServerInfo = ServerInfo{Name: clip(name), Version: clip(version)}
 	}
 	signedOut, code := l.wire.signedOut()
+	gone := l.wire.unreached()
 	switch {
 	case l.failure != nil:
 		s.Cause, s.HTTPStatus = l.cause, l.code
@@ -290,6 +291,9 @@ func (l *link) status() ServerStatus {
 	case signedOut:
 		s.Cause, s.HTTPStatus = CauseSignIn, code
 		s.State, s.Reason = describe(CauseSignIn, code)
+	case gone != "":
+		s.Cause = gone
+		s.State, s.Reason = describe(gone, 0)
 	case l.up != nil && l.up.Healthy():
 		s.State = StateReady
 	}

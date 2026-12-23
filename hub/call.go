@@ -275,8 +275,14 @@ func (c *call) callError(sent bool, err error) *CallError {
 
 // unchanged runs once the call holds its slot, which may have taken long: what
 // is sent must still be what the policy saw.
-func (c *call) unchanged(hash string) error {
+func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) error {
 	name, tool := c.server.cfg.Name, c.record.Tool
+	// Reads the list again only if it is old or the server gave notice.
+	tools, err := up.FreshTools(ctx)
+	if err != nil {
+		return c.h.unusable(ctx, c.server, err)
+	}
+	c.server.link.take(up, tools)
 	now := c.h.server(name)
 	switch {
 	case now == nil:
@@ -301,7 +307,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*
 	ctx, cancel := context.WithTimeout(ctx, c.server.link.limits.Call)
 	defer cancel()
 
-	opts := pool.CallOptions{Before: func() error { return c.unchanged(a.Hash) }}
+	opts := pool.CallOptions{Before: func() error { return c.unchanged(ctx, up, a.Hash) }}
 	if progress := c.req.Progress; progress != nil {
 		opts.Progress = func(_ context.Context, u pool.ProgressUpdate) {
 			if c.h.background.add("progress") {

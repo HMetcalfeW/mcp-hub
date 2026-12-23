@@ -28,7 +28,9 @@ type Tool struct {
 	// Hash is SHA-256 over the definition's name, title, description, input and
 	// output schemas and annotations: what says what the tool does. It leaves
 	// out _meta and icons, so a change of those alone voids no approval or
-	// Server.Accepted entry. A program that acts on either compares it itself.
+	// Server.Accepted entry, though a client that is given them may act on them.
+	// A program that passes them on removes them, or compares them itself with
+	// what a person last saw and asks again when they differ.
 	Hash string
 }
 

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -33,6 +34,20 @@ func (t *tokenTransport) last() (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.status, t.err
+}
+
+// unreached is why the last POST did not get to the server, and empty when it
+// did or when the failure does not say the server is gone.
+func (t *tokenTransport) unreached() Cause {
+	_, err := t.last()
+	if err == nil || errors.Is(err, context.Canceled) {
+		return ""
+	}
+	switch cause, _ := causeOf(nil, err, 0); cause {
+	case CauseDNS, CauseRefused, CauseTLS:
+		return cause
+	}
+	return ""
 }
 
 func (t *tokenTransport) signedOut() (bool, int) {
@@ -81,13 +96,17 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.err = err
-	var op *net.OpError
+	var (
+		op   *net.OpError
+		cert *tls.CertificateVerificationError
+	)
 	switch {
 	case err == nil:
 		a.status = resp.StatusCode
 		a.scope = resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header)
 		a.session = req.Header.Get("Mcp-Session-Id") != ""
-	case errors.As(err, &op) && op.Op == "dial":
+	// Neither a failed dial nor a refused certificate lets the request leave.
+	case errors.As(err, &op) && op.Op == "dial", errors.As(err, &cert):
 		a.posted = false
 	}
 }

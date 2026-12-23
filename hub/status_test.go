@@ -2,6 +2,7 @@ package hub_test
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -225,4 +226,50 @@ func TestSearchWithoutWaiting(t *testing.T) {
 	ended, stop := context.WithCancel(context.Background())
 	stop()
 	require.NoError(t, h.Close(ended))
+}
+
+// failing carries requests until it is told to fail them.
+type failing struct {
+	next http.RoundTripper
+	err  atomic.Pointer[error]
+}
+
+func (f *failing) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := f.err.Load(); err != nil {
+		return refuses{*err}.RoundTrip(r)
+	}
+	return f.next.RoundTrip(r)
+}
+
+// A server that was listed and can no longer be reached says so, and nothing of
+// a call to it counts as sent.
+func TestListedServerThatGoesAway(t *testing.T) {
+	for cause, fault := range map[hub.Cause]error{
+		hub.CauseRefused: &net.OpError{Op: "dial", Err: io.ErrClosedPipe},
+		hub.CauseDNS:     &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host"}},
+		hub.CauseTLS:     &tls.CertificateVerificationError{Err: io.ErrClosedPipe},
+	} {
+		t.Run(string(cause), func(t *testing.T) {
+			server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{named("change", "")}})
+			wire := &failing{next: server.Transport()}
+			h := newHub(t, hub.Options{Policy: allow}, hub.Server{Name: "fake", URL: server.URL(), Transport: wire})
+			_, err := call(t, h, "fake__change", "")
+			require.NoError(t, err)
+
+			wire.err.Store(&fault)
+			_, err = call(t, h, "fake__change", "")
+			require.ErrorIs(t, err, hub.ErrUnavailable)
+			assert.Equal(t, cause, callError(t, err).Cause)
+			assert.False(t, callError(t, err).Sent)
+			status := h.Status()[0]
+			assert.Equal(t, hub.StateUnavailable, status.State)
+			assert.Equal(t, cause, status.Cause)
+			assert.NotEmpty(t, status.Reason)
+
+			wire.err.Store(nil)
+			_, err = call(t, h, "fake__change", "")
+			require.NoError(t, err)
+			assert.Equal(t, hub.StateReady, h.Status()[0].State)
+		})
+	}
 }
