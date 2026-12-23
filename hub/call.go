@@ -48,9 +48,9 @@ func (s *server) target(name string) engine.Target {
 // CallResult is the answer to a call the server ran.
 type CallResult struct {
 	Result *mcp.CallToolResult // as the server sent it
-	// Notes are the hub's remarks for whoever made the call, one sentence or
-	// more each, such as which argument names the tool's schema does not list.
-	Notes []string
+	// Unlisted are the names in the arguments that the tool's schema does not
+	// list; the server may have ignored them.
+	Unlisted []string
 	// Repaired says the arguments were changed to fit the tool's schema before
 	// the policy saw them: an object or array sent as a string, for one.
 	Repaired bool
@@ -109,11 +109,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 	if err != nil {
 		return nil, c.explain(ctx, err)
 	}
-	out = &CallResult{Result: reply.Result, Repaired: c.repaired}
-	if reply.Unlisted.Note != "" {
-		out.Notes = []string{reply.Unlisted.Note}
-	}
-	return out, nil
+	return &CallResult{Result: reply.Result, Unlisted: reply.Unlisted.Names, Repaired: c.repaired}, nil
 }
 
 // call is one Call, and the engine's Host for it.

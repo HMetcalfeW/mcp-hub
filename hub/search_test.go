@@ -49,7 +49,6 @@ func TestSearch(t *testing.T) {
 	found := search(hub.SearchRequest{Query: "issue", Limit: 1})
 	assert.Equal(t, 2, found.Matched)
 	require.Len(t, found.Matches, 1)
-	assert.Positive(t, found.Matches[0].Score)
 	assert.Equal(t, "Open a new issue", search(hub.SearchRequest{Query: "create_issue"}).Matches[0].Tool.Definition.Description)
 	assert.Equal(t, []string{"two__close_issue"}, ids(search(hub.SearchRequest{Query: "tickets"})))
 	assert.Equal(t, []string{"two__close_issue"}, ids(search(hub.SearchRequest{Servers: []string{"two", "none"}})))

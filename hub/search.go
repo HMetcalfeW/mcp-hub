@@ -50,10 +50,9 @@ type SearchResult struct {
 	Unavailable []ServerStatus // servers whose tools are missing from this answer
 }
 
-// Match is one hit. Scores compare only within one result.
+// Match is one hit. Matches are in order, best first.
 type Match struct {
-	Tool  Tool
-	Score float64
+	Tool Tool
 }
 
 // server is one Server as set, over its connection.
@@ -174,7 +173,7 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 		hits = hits[:limit]
 	}
 	for _, hit := range hits {
-		out.Matches = append(out.Matches, Match{Tool: found[hit.ID](), Score: hit.Score})
+		out.Matches = append(out.Matches, Match{Tool: found[hit.ID]()})
 	}
 	return out, nil
 }
