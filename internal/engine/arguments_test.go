@@ -139,10 +139,10 @@ func TestUnlistedNoteIsBounded(t *testing.T) {
 }
 
 func TestNearMissNamesTheListedOne(t *testing.T) {
-	def := schemaTool(`{"properties":{"dryRun":{},"per-page":{},"Owner":{},"owner_":{}},"required":["owner_"]}`)
+	def := schemaTool(`{"properties":{"dryRun":{},"per-page":{},"Owner":{},"owner_":{}},"required":["Owner"]}`)
 	got := unlisted(toolID, def, json.RawMessage(`{"dry_run":true,"PerPage":1,"owner":"o","x":1}`))
 	assert.Equal(t, []string{"PerPage", "dry_run", "owner", "x"}, got.Names)
-	assert.Equal(t, map[string]string{"PerPage": "per-page", "dry_run": "dryRun", "owner": "owner_"}, got.ListedAs,
+	assert.Equal(t, map[string]string{"PerPage": "per-page", "dry_run": "dryRun", "owner": "Owner"}, got.ListedAs,
 		"a required name wins over another that folds the same")
 	assert.Contains(t, got.Note, `"dry_run" (listed as "dryRun")`)
 	assert.Contains(t, got.Note, `"x".`)
@@ -178,6 +178,7 @@ func TestCallIsSentAsItIs(t *testing.T) {
 		"letter case":   {listed: []string{"owner"}, args: `{"Owner":"x"}`, names: []string{"Owner"}},
 		"per_page":      {listed: []string{"perPage"}, args: `{"per_page":5}`, names: []string{"per_page"}},
 		"extra comment": {listed: []string{"title"}, args: `{"title":"t","comment":"why"}`, names: []string{"comment"}},
+		"listed":        {listed: []string{"title"}, args: `{"title":"t"}`},
 		"invented":      {listed: []string{"repo"}, args: `{"repo_name":"r"}`, names: []string{"repo_name"}},
 	}
 	for name, tc := range cases {
