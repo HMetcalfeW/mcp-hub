@@ -15,11 +15,14 @@ const (
 	// names and counts are always listed; tool names fill what is left.
 	maxManifestLen = 2000
 	manifestPrefix = "Servers: "
+	// minNames is the fewest names worth showing of a server that has more.
+	minNames = 5
 )
 
 // advertisedName is what a tool name may hold to be written into a model's
-// instructions: a server chooses its names.
-var advertisedName = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,64}$`)
+// instructions: a server chooses its names, and a long one can read as a
+// sentence.
+var advertisedName = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,48}$`)
 
 // FormatManifest produces a deterministic, compact one-line manifest listing
 // all profile-active configured servers with [N], [auth_required], [error], or
@@ -101,13 +104,18 @@ func ManifestEntries(
 	tails := make([]string, len(servers))
 	for done, i := range order {
 		share := max(budget, 0) / (len(order) - done)
-		for n := len(servers[i].names); n > 0; n-- {
+		all := len(servers[i].names)
+		for n := all; n >= min(minNames, all); n-- {
 			if t := servers[i].tail(n); len(t) <= share {
 				tails[i] = t
 				break
 			}
 		}
-		budget -= len(tails[i])
+		if tails[i] == "" {
+			budget -= share // or servers as large would get names and others not
+		} else {
+			budget -= len(tails[i])
+		}
 	}
 
 	entries := make([]ManifestEntry, len(servers))

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
 // ToolsListRequest asks what each server's tools are and what they cost.
@@ -66,9 +67,13 @@ func (d *Daemon) listTools(ctx context.Context, req ToolsListRequest) ToolsListR
 	names := matchingServerNames(view.cfg, req.Profile)
 	cat := d.ensureServersIndexed(ctx, view, names, cwd)
 
-	meta := map[string]int{}
-	for _, e := range catalog.ManifestEntries(d.manifestCatalog(view, cat), view.cfg, view.untrustedServers, req.Profile) {
-		meta[e.Server] = approxTokens(len(e.Text))
+	// A server is in the manifest twice: with names and as a count.
+	chars := map[string]int{}
+	shown := d.manifestCatalog(view, cat)
+	for _, cfg := range []*config.Config{view.cfg, countsOnly(view.cfg)} {
+		for _, e := range catalog.ManifestEntries(shown, cfg, view.untrustedServers, req.Profile) {
+			chars[e.Server] += len(e.Text)
+		}
 	}
 	out := ToolsListResponse{Servers: []ServerTools{}}
 	for _, name := range names {
@@ -79,7 +84,7 @@ func (d *Daemon) listTools(ctx context.Context, req ToolsListRequest) ToolsListR
 		filter := srv.ToolFilter()
 		// The catalog's own entry: ServerIndexStatus leaves out hidden tools.
 		status, _ := catalog.ServerIndexStatus(cat, name, srv)
-		st := ServerTools{Name: name, Status: status, MetaTokens: meta[name]}
+		st := ServerTools{Name: name, Status: status, MetaTokens: approxTokens(chars[name])}
 		if status == catalog.StatusIndexed {
 			var all []string
 			for _, te := range cat.Servers[name].Tools {

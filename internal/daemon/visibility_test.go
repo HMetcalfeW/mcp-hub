@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,12 +178,12 @@ func TestMetaModeAndHTTPRefuseHiddenTools(t *testing.T) {
 
 	cs := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta, Version: "1.0.0"})
 	const manifest = "Servers: rich[3]: missing_type_tool, nil_schema_tool, valid_tool"
-	assert.Equal(t, manifest, cs.InitializeResult().Instructions)
+	assert.Equal(t, namesNote+manifest, cs.InitializeResult().Instructions)
 	tools, err := cs.ListTools(ctx, nil)
 	require.NoError(t, err)
 	i := slices.IndexFunc(tools.Tools, func(tool *mcp.Tool) bool { return tool.Name == metaToolDiscover })
-	assert.Contains(t, tools.Tools[i].Description, manifest)
-	assert.NotContains(t, tools.Tools[i].Description, "error_tool")
+	assert.True(t, strings.HasSuffix(tools.Tools[i].Description, "\nServers: rich[3]"), tools.Tools[i].Description)
+	assert.NotContains(t, tools.Tools[i].Description, "valid_tool", "names are sent once")
 
 	call := func(name string, args map[string]any) *mcp.CallToolResult {
 		t.Helper()
