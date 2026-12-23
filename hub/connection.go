@@ -71,25 +71,12 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 			base, closeIdle = clone, clone.CloseIdleConnections
 		}
 	}
-	return &link{
+	l := &link{
 		name:    s.Name,
 		cfg:     s,
 		limits:  limits,
 		gens:    &h.gens,
 		changed: func() { h.changed(s.Name) },
-		pool: pool.New(pool.Options{
-			ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
-			Logger:           h.logger,
-			ConnectTimeout:   limits.Connect,
-			ListToolsTimeout: limits.List,
-			Fresh:            limits.Fresh,
-			RetryMax:         limits.RetryMax,
-			MaxTools:         min(limits.Tools, math.MaxInt/overread) * overread,
-			DrainOnClose:     true,
-			NeutralHints:     true,
-			ToolsOnly:        true,
-			NoInputRounds:    true,
-		}),
 		spec: pool.UpstreamSpec{
 			Name:          s.Name,
 			Transport:     pool.TransportHTTP,
@@ -100,6 +87,27 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 		},
 		closeIdle: closeIdle,
 	}
+	// A program that asked to hear of changes hears of an announced one without
+	// having to ask for the list.
+	var events *pool.UpstreamEventCallbacks
+	if h.opts.Changed != nil {
+		events = &pool.UpstreamEventCallbacks{OnToolListChanged: func(string, string) { h.relist(l) }}
+	}
+	l.pool = pool.New(pool.Options{
+		ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
+		Logger:           h.logger,
+		Events:           events,
+		ConnectTimeout:   limits.Connect,
+		ListToolsTimeout: limits.List,
+		Fresh:            limits.Fresh,
+		RetryMax:         limits.RetryMax,
+		MaxTools:         min(limits.Tools, math.MaxInt/overread) * overread,
+		DrainOnClose:     true,
+		NeutralHints:     true,
+		ToolsOnly:        true,
+		NoInputRounds:    true,
+	})
+	return l
 }
 
 func (l *link) same(s Server, limits Limits) bool {
@@ -179,6 +187,15 @@ func (l *link) close(ctx context.Context) error {
 	err := l.pool.Close(ctx)
 	l.closeIdle()
 	return err
+}
+
+// relist reads the list a server announced. A load that is running may have
+// read before the notice, so another follows it.
+func (h *Hub) relist(l *link) {
+	h.spawn("relist", func() {
+		<-h.load(l).done
+		<-h.load(l).done
+	})
 }
 
 // load connects if needed and reads the tool list again if it is old. It does

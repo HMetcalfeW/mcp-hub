@@ -311,3 +311,61 @@ func TestAPatternThatMatchesNothingIsLogged(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(log.String(), catalog.UnmatchedWarning), log.String())
 	assert.Contains(t, log.String(), `error_tools`)
 }
+
+func TestPassthroughFollowsAServersNewList(t *testing.T) {
+	t.Parallel()
+	up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	add := func(name, description string) {
+		up.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "from " + name}}}, nil
+			})
+	}
+	add("get", "one")
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil))
+	t.Cleanup(ts.Close) // after the daemon, which was started later
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, HideTools: []string{"delete"}}
+	sock, _ := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg),
+		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
+		Version: "1.0.0",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	open := func() *mcp.ClientSession {
+		return dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough, Version: "1.0.0"})
+	}
+	cs := open()
+	assert.Equal(t, []string{"up__get"}, offered(ctx, t, cs))
+	offers := func(cs *mcp.ClientSession, want ...string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return slices.Equal(offered(ctx, t, cs), want) },
+			5*time.Second, 20*time.Millisecond, "want %v", want)
+	}
+
+	add("new", "two")
+	add("delete", "hidden")
+	offers(cs, "up__get", "up__new")
+	offers(open(), "up__get", "up__new")
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "up__new"})
+	require.NoError(t, err)
+	assert.Contains(t, resultText(t, res), "from new")
+
+	// A changed definition replaces the old one, and a dropped tool goes.
+	add("new", "three")
+	require.Eventually(t, func() bool {
+		tools, listErr := cs.ListTools(ctx, nil)
+		require.NoError(t, listErr)
+		return slices.ContainsFunc(tools.Tools, func(tool *mcp.Tool) bool { return tool.Description == "three" })
+	}, 5*time.Second, 20*time.Millisecond)
+	up.RemoveTools("get")
+	offers(cs, "up__new")
+
+	// The catalog follows too.
+	found, err := NewClient(sock).DiscoverTools(ctx, DiscoverRequest{Query: "new"})
+	require.NoError(t, err)
+	require.Len(t, found.Matches, 1)
+	assert.Equal(t, "three", found.Matches[0].Summary)
+}

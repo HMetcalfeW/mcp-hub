@@ -222,3 +222,24 @@ func TestTierBelongsToTheGeneration(t *testing.T) {
 	require.NoError(t, h.SetServers([]hub.Server{server}))
 	assert.Equal(t, after.Generation, listOne(t, h, "fake").Generation)
 }
+
+func TestChangedFollowsTheServersNoticeWithoutAList(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get")}})
+	var heard atomic.Int32
+	h := newHub(t, hub.Options{Changed: func(string) { heard.Add(1) }},
+		hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport()})
+	require.Len(t, listOne(t, h, "fake").Tools, 1)
+	require.Eventually(t, func() bool { return heard.Load() == 1 }, 5*time.Second, time.Millisecond)
+
+	for n, names := range [][]string{{"get", "add"}, {"add"}} {
+		var tools []hubtest.Tool
+		for _, name := range names {
+			tools = append(tools, calls.tool(name))
+		}
+		fake.SetTools(tools...)
+		require.Eventually(t, func() bool { return heard.Load() >= int32(n+2) }, 5*time.Second, time.Millisecond,
+			"the program asked for nothing")
+		require.Eventually(t, func() bool { return h.Status()[0].Tools == len(names) }, 5*time.Second, time.Millisecond)
+	}
+}

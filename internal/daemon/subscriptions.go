@@ -815,11 +815,38 @@ func (d *Daemon) upstreamEventCallbacks(extra *pool.UpstreamEventCallbacks) *poo
 				extra.OnPromptListChanged(poolKey, sessionID)
 			}
 		},
-	}
-	if extra != nil && extra.OnToolListChanged != nil {
-		cb.OnToolListChanged = extra.OnToolListChanged
+		OnToolListChanged: func(poolKey, sessionID string) {
+			d.subHub.onUpstreamToolListChanged(poolKey, sessionID)
+			if extra != nil && extra.OnToolListChanged != nil {
+				extra.OnToolListChanged(poolKey, sessionID)
+			}
+		},
 	}
 	return cb
+}
+
+// onUpstreamToolListChanged reads the announced list, for the catalog and for
+// the passthrough sessions on that connection.
+func (h *subscriptionHub) onUpstreamToolListChanged(poolKey, ownerSessionID string) {
+	if h == nil || poolKey == "" || h.d.sessionCtx.Err() != nil {
+		return
+	}
+	ref, ok := h.liveUpstreamByOwner(poolKey, ownerSessionID)
+	if !ok || ref.upstream == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.d.sessionCtx, upstreamRefreshTimeout)
+	defer cancel()
+	if _, err := ref.upstream.RefreshTools(ctx); err != nil {
+		h.d.logger.Debug("failed to refresh tools on list_changed notification",
+			"func", "daemon.subscriptionHub.onUpstreamToolListChanged",
+			"server", ref.serverName,
+			"error", err,
+		)
+		return
+	}
+	h.commitRefSnapshotToCatalog(ref)
+	h.d.offerListed(ref.upstream)
 }
 
 func (h *subscriptionHub) onUpstreamResourceSubscriptionEnded(poolKey, ownerSessionID, rawURI string) {
