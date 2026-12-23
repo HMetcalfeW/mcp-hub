@@ -71,6 +71,7 @@ func (l *memListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 // newMemServer must be called inside the synctest bubble, before the pool.
 // A stateless one speaks 2026-07-28; the other keeps a session, as before it.
 func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
+	t.Helper()
 	m := &memServer{
 		mcp:     mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, nil),
 		release: make(chan struct{}),
@@ -145,6 +146,7 @@ func (m *memServer) addTool(name string) {
 }
 
 func newMemPool(t *testing.T, opts Options) *Pool {
+	t.Helper()
 	p := New(opts)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -181,6 +183,7 @@ func TestFreshToolsReadsAnOldListAgain(t *testing.T) {
 }
 
 func testOldListIsReadAgain(t *testing.T, version string, stateless bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a", stateless)
 		m.addTool("late")
@@ -212,6 +215,7 @@ func TestFreshToolsReadsAfterListChanged(t *testing.T) {
 }
 
 func testListChanged(t *testing.T, stateless bool) {
+	t.Helper()
 	for _, fresh := range []time.Duration{0, time.Hour} {
 		synctest.Test(t, func(t *testing.T) {
 			m := newMemServer(t, "a", stateless)
@@ -452,7 +456,7 @@ func TestDrainingCloseNamesAStuckCallback(t *testing.T) {
 		res := <-closeAsync(p, time.Second)
 		require.ErrorContains(t, res.err, "still running after close: progress callback of a")
 		assert.LessOrEqual(t, res.took, time.Second+closeGrace)
-		<-call
+		require.ErrorIs(t, <-call, ErrPoolClosed)
 		close(stuck)
 	})
 }
@@ -495,7 +499,7 @@ func TestAPanicFailsOnlyItsServer(t *testing.T) {
 					time.Sleep(time.Second)
 				case "progress callback":
 					first = acquire(t, p, a)
-					<-callAsync(first, func(context.Context, ProgressUpdate) { panic("secret-from-the-server") })
+					require.NoError(t, <-callAsync(first, func(context.Context, ProgressUpdate) { panic("secret-from-the-server") }))
 				}
 				synctest.Wait()
 

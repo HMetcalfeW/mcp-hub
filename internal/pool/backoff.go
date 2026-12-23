@@ -85,10 +85,10 @@ func retryWait(failures int, ceiling, asked time.Duration) time.Duration {
 	for i := 1; i < failures && step < ceiling; i++ {
 		step = min(2*step, ceiling)
 	}
-	wait := step - rand.N(step/2+1)
+	wait := step - rand.N(step/2+1) //nolint:gosec // G404: spreads retries, guards nothing
 	if asked > 0 {
 		asked = min(asked, max(ceiling, maxAskedWait))
-		wait = max(wait, asked+rand.N(asked/4+1))
+		wait = max(wait, asked+rand.N(asked/4+1)) //nolint:gosec // G404: as above
 	}
 	return wait
 }
