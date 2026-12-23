@@ -261,9 +261,10 @@ func TestPoolSessionIsolationCwdAndEnv(t *testing.T) {
 	t.Setenv("ALLOWED_VAR", "allowed-value")
 	t.Setenv("UNLISTED_SECRET", "top-secret-value")
 
-	p := newTestPool(t, Options{})
+	// Before the pool, so cleanup stops the servers before removing their folders.
 	dir1 := t.TempDir()
 	dir2 := t.TempDir()
+	p := newTestPool(t, Options{})
 
 	spec := mockSpec(t, "sess-srv", ScopeSession, "normal")
 	spec.Env = []string{"ALLOWED_VAR"}
@@ -990,6 +991,8 @@ func TestPoolCrashNoRetryAndHealthyReplacement(t *testing.T) {
 		res, err := su2.CallTool(ctx, "boom", nil)
 		require.NoError(t, err)
 		require.NotEmpty(t, res.Content)
+		// Stop the server now: its working directory is this subtest's folder.
+		require.NoError(t, p.ReleaseSession(context.Background(), "sess-crash"))
 	})
 }
 

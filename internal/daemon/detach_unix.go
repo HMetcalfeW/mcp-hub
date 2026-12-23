@@ -13,3 +13,6 @@ func startDetached(newCmd func() *exec.Cmd) (*exec.Cmd, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd, cmd.Start()
 }
+
+// daemonPlacement leaves the daemon in the caller's working directory.
+func daemonPlacement(p spawnPaths) (string, spawnPaths, error) { return "", p, nil }

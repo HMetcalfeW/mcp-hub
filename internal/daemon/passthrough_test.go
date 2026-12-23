@@ -759,7 +759,10 @@ func TestPassthroughEndToEnd(t *testing.T) {
 	require.NotNil(t, sessCall.StructuredContent)
 
 	sessPayload := decodeRichPayload(t, sessCall)
-	assert.Equal(t, resolvedCwd, sessPayload.Cwd)
+	// Windows may report the same folder under its short (8.3) name.
+	gotCwd, err := filepath.EvalSymlinks(sessPayload.Cwd)
+	require.NoError(t, err)
+	assert.Equal(t, resolvedCwd, gotCwd)
 	assert.Equal(t, "sess", sessPayload.Tag)
 	assert.Equal(t, "allowed-val", sessPayload.Env["TEST_HUB_ALLOWED"])
 	assert.NotContains(t, sessPayload.Env, "TEST_HUB_SECRET")

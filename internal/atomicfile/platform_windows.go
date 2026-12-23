@@ -43,15 +43,13 @@ func RestrictDir(dir string) error {
 		return fmt.Errorf("directory is owned by another account (%s)", owner)
 	}
 
-	want, err := windows.SecurityDescriptorFromString(
-		"D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	want, err := privateDescriptor(user.User.Sid)
 	if err != nil {
 		return fmt.Errorf("build access control list: %w", err)
 	}
 	// Skip when already in place: rewriting it would walk every child again,
 	// including a live socket.
-	if have, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil &&
-		strings.Replace(have.String(), "D:PAI", "D:P", 1) == want.String() {
+	if accessListInPlace(dir, want) {
 		return nil
 	}
 	dacl, _, err := want.DACL()
@@ -77,6 +75,27 @@ func RestrictDir(dir string) error {
 		return errors.New("volume did not keep the access control list")
 	}
 	return nil
+}
+
+// accessListInPlace reports whether dir already has want's entries with
+// inheritance off. The flags before the first entry vary, so only entries compare.
+func accessListInPlace(dir string, want *windows.SECURITY_DESCRIPTOR) bool {
+	have, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	control, _, err := have.Control()
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+		return false
+	}
+	entries := func(sddl string) string { return sddl[max(strings.IndexByte(sddl, '('), 0):] }
+	return entries(have.String()) == entries(want.String())
+}
+
+// privateDescriptor admits only user, SYSTEM and Administrators.
+func privateDescriptor(user *windows.SID) (*windows.SECURITY_DESCRIPTOR, error) {
+	return windows.SecurityDescriptorFromString(
+		"D:P(A;OICI;FA;;;" + user.String() + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 }
 
 // ReadFile reads a file that WriteFile may be replacing.

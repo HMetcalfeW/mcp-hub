@@ -50,3 +50,18 @@ func TestReplaceHeldFileGivesUp(t *testing.T) {
 	require.ErrorContains(t, WriteFile(path, []byte("new")), "rename")
 	assertNoTempFiles(t, filepath.Dir(path))
 }
+
+// Without this the skip in RestrictDir could silently never be taken.
+func TestAccessListInPlace(t *testing.T) {
+	t.Parallel()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	want, err := privateDescriptor(user.User.Sid)
+	require.NoError(t, err)
+
+	dir := filepath.Join(t.TempDir(), "private")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	assert.False(t, accessListInPlace(dir, want), "an inherited list: %s", securityOf(t, dir))
+	require.NoError(t, RestrictDir(dir))
+	assert.True(t, accessListInPlace(dir, want), "after RestrictDir: %s", securityOf(t, dir))
+}

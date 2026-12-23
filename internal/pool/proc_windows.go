@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -110,6 +111,11 @@ func startInJob(pid int) (err error) {
 			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 		},
 	}
+	// x/sys takes these as uintptr through ordinary Go calls, so a stack that moved
+	// would leave the address stale: pin the value, which puts it on the heap.
+	var pinner runtime.Pinner
+	pinner.Pin(&limits)
+	defer pinner.Unpin()
 	//nolint:gosec // G103: the job object API takes a pointer and a length
 	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
@@ -208,8 +214,12 @@ type jobAccounting struct {
 
 func waitJobEmpty(job windows.Handle, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
+	// Pinned for the same reason as the limits in startInJob.
+	var info jobAccounting
+	var pinner runtime.Pinner
+	pinner.Pin(&info)
+	defer pinner.Unpin()
 	for {
-		var info jobAccounting
 		//nolint:gosec // G103: the job object API takes a pointer and a length
 		err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
 			uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)

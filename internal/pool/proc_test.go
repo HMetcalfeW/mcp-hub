@@ -288,7 +288,7 @@ func TestKillProcessGroup(t *testing.T) {
 	t.Run("stops the server", func(t *testing.T) {
 		pid, done := startHelperServer(t, "sleep")
 		require.NoError(t, closeSessionAndGroup(nil, pid, 500*time.Millisecond, logger, nil))
-		<-done
+		waitExit(t, done)
 		assert.True(t, testutil.ProcessGone(pid))
 	})
 
@@ -308,7 +308,7 @@ func TestKillProcessGroup(t *testing.T) {
 		require.True(t, testutil.ProcessAlive(child))
 
 		killProcessGroup(pid, 500*time.Millisecond, logger)
-		<-done
+		waitExit(t, done)
 		require.Eventually(t, func() bool { return testutil.ProcessGone(child) }, 5*time.Second, 20*time.Millisecond)
 	})
 
@@ -330,9 +330,19 @@ func TestKillProcessGroup(t *testing.T) {
 		}, 10*time.Second, 10*time.Millisecond)
 
 		killProcessGroup(pid, 100*time.Millisecond, logger)
-		<-done
+		waitExit(t, done)
 		assert.True(t, testutil.ProcessGone(pid))
 	})
+}
+
+// waitExit fails a stop that leaves the helper to run out its own 30 s.
+func waitExit(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server still running 5s after the stop")
+	}
 }
 
 // startHelperServer starts the test binary in the given mock mode the way the
@@ -350,6 +360,7 @@ func startHelperServer(t *testing.T, mode string, extraArgs ...string) (pid int,
 	pid = cmd.Process.Pid
 	t.Cleanup(func() {
 		killProcessGroup(pid, 100*time.Millisecond, slog.New(slog.DiscardHandler))
+		_ = cmd.Process.Kill()
 		<-exited
 	})
 	return pid, exited

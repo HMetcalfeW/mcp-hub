@@ -752,8 +752,14 @@ func TestTrustStoreNegative(t *testing.T) {
 		_, err := blockedStore.Trust(filepath.Join(t.TempDir(), RepoConfigFileName), testHashLower)
 		require.Error(t, err)
 
-		_, err = blockedStore.Untrust(filepath.Join(t.TempDir(), RepoConfigFileName))
-		require.Error(t, err)
+		removed, err := blockedStore.Untrust(filepath.Join(t.TempDir(), RepoConfigFileName))
+		assert.False(t, removed)
+		if runtime.GOOS == "windows" {
+			// A path below a file reads as not found there: nothing to remove.
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
 
 		// Target path is an existing directory: Trust fails and saveUnlocked cleans up temp file on rename error.
 		dirTarget := filepath.Join(t.TempDir(), "trusted.json")

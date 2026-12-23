@@ -300,6 +300,10 @@ func DefaultSpawnFunc(runtimeDir string) func(ctx context.Context) error {
 	return spawnDaemonFunc(runtimeDir, "", "", "")
 }
 
+// spawnPaths are the folders and files handed to a spawned daemon; empty ones are
+// left for it to resolve.
+type spawnPaths struct{ runtime, config, cache, auth string }
+
 func spawnDaemonFunc(runtimeDir, configPath, cacheDir, authDir string) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
@@ -331,16 +335,23 @@ func spawnDaemonFunc(runtimeDir, configPath, cacheDir, authDir string) func(ctx 
 			return fmt.Errorf("chmod daemon log %q: %w", logPath, err)
 		}
 
+		workDir, paths, err := daemonPlacement(spawnPaths{
+			runtime: runtimeDir, config: configPath, cache: cacheDir, auth: authDir,
+		})
+		if err != nil {
+			return err
+		}
+
 		env := os.Environ()
-		env = setEnvVar(env, config.EnvRuntimeDir, runtimeDir)
-		if configPath != "" {
-			env = setEnvVar(env, config.EnvConfigPath, configPath)
+		env = setEnvVar(env, config.EnvRuntimeDir, paths.runtime)
+		if paths.config != "" {
+			env = setEnvVar(env, config.EnvConfigPath, paths.config)
 		}
-		if cacheDir != "" {
-			env = setEnvVar(env, config.EnvCacheDir, cacheDir)
+		if paths.cache != "" {
+			env = setEnvVar(env, config.EnvCacheDir, paths.cache)
 		}
-		if authDir != "" {
-			env = setEnvVar(env, config.EnvAuthDir, authDir)
+		if paths.auth != "" {
+			env = setEnvVar(env, config.EnvAuthDir, paths.auth)
 		}
 
 		cmd, err := startDetached(func() *exec.Cmd {
@@ -350,6 +361,7 @@ func spawnDaemonFunc(runtimeDir, configPath, cacheDir, authDir string) func(ctx 
 			cmd.Stdout = devNull
 			cmd.Stderr = logFile
 			cmd.Env = env
+			cmd.Dir = workDir
 			return cmd
 		})
 		if err != nil {
