@@ -828,7 +828,7 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 		poolSt := byName[poolKey]
 		poolSt.lastError = sanitizeRepoKeyMessage(poolSt.lastError, poolKey, name)
 		catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
-		servers = append(servers, buildServerStatus(
+		status := buildServerStatus(
 			name,
 			source,
 			srvCfg,
@@ -837,7 +837,9 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 			authErrors[poolKey],
 			catStatus,
 			catEntry,
-		))
+		)
+		status.Unmatched = catalog.UnmatchedPatterns(cat, name, srvCfg)
+		servers = append(servers, status)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(view.untrustedServers)) {

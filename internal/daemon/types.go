@@ -112,8 +112,10 @@ type ServerStatus struct {
 	MaxInflight int      `json:"max_inflight"`
 	State       string   `json:"state"`
 	ToolCount   int      `json:"tool_count"`
-	Inflight    int      `json:"inflight"`
-	LastError   string   `json:"last_error,omitempty"`
+	// Unmatched are the only_tools and hide_tools patterns that match no tool.
+	Unmatched []string `json:"unmatched_patterns,omitempty"`
+	Inflight  int      `json:"inflight"`
+	LastError string   `json:"last_error,omitempty"`
 }
 
 // ServersResponse is returned by GET /v1/servers.

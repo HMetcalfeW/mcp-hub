@@ -278,7 +278,7 @@ hub tools hide github 'delete_*'
 hub tools show github 'delete_*'
 ```
 
-`hub tools` also sums what each server costs a session in each mode, and names the patterns that match no tool. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
+`hub tools` also sums what each server costs a session in each mode. A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
 
 In meta mode the instructions name each server's tools within 2,000 characters for the whole line, shared between the servers, and say that the names come from the servers. A server with more tools than fit shows at least five names or only its count. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions. `advertise = "counts"` under `[daemon]` lists the numbers only.
 

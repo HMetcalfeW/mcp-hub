@@ -138,3 +138,17 @@ func TestACallOfAHiddenToolAsksTheServerNothing(t *testing.T) {
 		assert.Len(t, fake.Requests(), before)
 	}
 }
+
+func TestAMisspeltPatternIsReported(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("delete_repo")}})
+	h := newHub(t, hub.Options{}, hub.Server{
+		Name: "fake", URL: fake.URL(), Transport: fake.Transport(),
+		OnlyTools: []string{"delete_*", "gte_*"}, HideTools: []string{"delete_repos"},
+	})
+	assert.Empty(t, h.Status()[0].Unmatched, "nothing is known before a list is read")
+	got := listOne(t, h, "fake")
+	want := []string{`only_tools: "gte_*"`, `hide_tools: "delete_repos"`}
+	assert.Equal(t, want, got.Status.Unmatched)
+	assert.Equal(t, want, h.Status()[0].Unmatched)
+}

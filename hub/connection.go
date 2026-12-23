@@ -307,6 +307,13 @@ func (l *link) status() ServerStatus {
 	s := ServerStatus{Name: l.name, State: StateIdle, Listed: l.listed}
 	tools, hidden, leftOut := l.visible()
 	s.Tools, s.Hidden = len(tools), hidden
+	if l.read > 0 {
+		names := make([]string, len(l.tools))
+		for i, t := range l.tools {
+			names[i] = t.Name
+		}
+		s.Unmatched = l.filter.Unmatched(names)
+	}
 	switch {
 	case l.failure != nil:
 		s.State, s.Reason = describe(l.failure)

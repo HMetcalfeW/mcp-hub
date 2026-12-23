@@ -323,6 +323,9 @@ func runLs(ctx context.Context, args []string, streams appIO) int {
 		writef(streams.stderr, "error: write server table: %v\n", err)
 		return exitError
 	}
+	for _, srv := range resp.Servers {
+		writeUnmatched(streams.stderr, srv.Name, srv.Unmatched)
+	}
 	return exitOK
 }
 
@@ -416,6 +419,9 @@ func buildOfflineServerStatus(name string, srv config.ServerConfig, isRepo bool,
 		Tags:        slices.Clone(srv.Tags),
 		MaxInflight: srv.MaxInflight,
 		State:       "stopped",
+	}
+	if !isRepo && cat != nil {
+		st.Unmatched = catalog.UnmatchedPatterns(cat, name, srv)
 	}
 	// Global catalog.json never stores repo-local servers; check auth_required only for global servers.
 	if !isRepo && cat != nil {

@@ -53,13 +53,16 @@ const (
 
 // ServerStatus is one server now.
 type ServerStatus struct {
-	Name    string
-	State   State
-	Reason  string    // the hub's own words, never the server's
-	Tools   int       // those not hidden
-	Hidden  int       // listed, and removed by OnlyTools or HideTools
-	Listed  time.Time // when the tool list was last read
-	NextTry time.Time // when an unavailable server is tried again
+	Name   string
+	State  State
+	Reason string // the hub's own words, never the server's
+	Tools  int    // those not hidden
+	Hidden int    // listed, and removed by OnlyTools or HideTools
+	// Unmatched are the OnlyTools and HideTools patterns that match no tool of
+	// the list: a misspelt one hides nothing.
+	Unmatched []string
+	Listed    time.Time // when the tool list was last read
+	NextTry   time.Time // when an unavailable server is tried again
 }
 
 // Status reports every server, ordered by name, without touching the network.

@@ -165,6 +165,28 @@ func ServerIndexStatus(cat *Catalog, name string, srv servercfg.ServerConfig) (s
 	return StatusIndexed, &copied
 }
 
+// UnmatchedWarning is the log line for patterns that match nothing: a
+// misspelt one hides nothing and says nothing.
+const UnmatchedWarning = "tool patterns match no tool of the server"
+
+// UnmatchedPatterns returns srv's only_tools and hide_tools patterns that match
+// no tool of the server, and nothing while its tools are not known.
+func UnmatchedPatterns(cat *Catalog, name string, srv servercfg.ServerConfig) []string {
+	if status, _ := ServerIndexStatus(cat, name, srv); status != StatusIndexed || !srv.ToolFilter().Active() {
+		return nil
+	}
+	// The catalog's own entry: ServerIndexStatus leaves out hidden tools.
+	return unmatched(cat.Servers[name], srv)
+}
+
+func unmatched(entry ServerEntry, srv servercfg.ServerConfig) []string {
+	names := make([]string, len(entry.Tools))
+	for i, te := range entry.Tools {
+		names[i] = te.Name
+	}
+	return srv.ToolFilter().Unmatched(names)
+}
+
 // Search executes server listing (server="*"), ID schema expansion (ids[]),
 // and identifier-aware weighted BM25 tool search scoped to profile.
 func Search(cat *Catalog, cfg *servercfg.Config, profile string, req SearchRequest) SearchResponse {

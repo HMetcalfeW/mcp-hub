@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
@@ -280,4 +282,32 @@ func TestARepositoryHidesItsOwnToolsOnly(t *testing.T) {
 	assert.Contains(t, names, "repo_srv__error_tool")
 	d.offerChangedTools()
 	assert.Equal(t, names, offered(ctx, t, cs))
+}
+
+func TestAPatternThatMatchesNothingIsLogged(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["rich"] = mockUpstreamConfig(config.ScopeShared, "rich")
+	var log lockedBuffer
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0",
+		Logger: slog.New(slog.NewTextHandler(&log, nil)),
+	})
+	reload := func() {
+		rec := httptest.NewRecorder()
+		d.handleReload(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/reload", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	d.discoverTools(t.Context(), DiscoverRequest{Query: "tool"})
+	_, err := config.Update(d.configPath, func(c *config.Config) error {
+		s := c.Servers["rich"]
+		s.HideTools = []string{"error_tools"}
+		c.Servers["rich"] = s
+		return nil
+	})
+	require.NoError(t, err)
+	reload()
+	assert.Equal(t, 1, strings.Count(log.String(), catalog.UnmatchedWarning), log.String())
+	assert.Contains(t, log.String(), `error_tools`)
 }

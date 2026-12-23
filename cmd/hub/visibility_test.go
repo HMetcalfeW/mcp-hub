@@ -52,6 +52,13 @@ func TestToolsCommand(t *testing.T) {
 	assert.Contains(t, out, "passthrough mode: about ")
 	assert.Contains(t, out, `matches no tool: hide_tools: "nope"`)
 
+	_, errOut, code = invokeRun(ctx, []string{"ls"})
+	require.Equal(t, exitOK, code, errOut)
+	assert.Contains(t, errOut, `warning: server gh: hide_tools: "nope" matches no tool`)
+	out, errOut, code = invokeRun(ctx, []string{"sync"})
+	require.Equal(t, exitOK, code, errOut)
+	assert.Contains(t, out, `warning: server gh: hide_tools: "nope" matches no tool`)
+
 	out, errOut, code = invokeRun(ctx, []string{"tools", "--json"})
 	require.Equal(t, exitOK, code, errOut)
 	var listed daemon.ToolsListResponse
@@ -105,5 +112,6 @@ func TestToolsCommand(t *testing.T) {
 		out, _, code := invokeRun(ctx, args)
 		assert.Equal(t, exitOK, code)
 		assert.Contains(t, out, "Usage: hub tools")
+		assert.Contains(t, out, "drop its comments")
 	}
 }

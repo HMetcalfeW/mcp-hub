@@ -70,6 +70,7 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 	repoEvicted := d.reconcileReposOnReload(newCfg)
 	oauthEvicted := d.reconcileOAuthOnReload(newCfg)
 	d.offerChangedTools()
+	d.warnUnmatched(newCfg)
 
 	evictedNames := collectEvictedNames(evictions, repoEvicted, oauthEvicted)
 
@@ -83,6 +84,17 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 		ServerCount:   len(newCfg.Servers),
 		EvictedShared: evictedNames,
 	})
+}
+
+// warnUnmatched says which patterns match no tool of a server already indexed.
+// A sync says it of the others.
+func (d *Daemon) warnUnmatched(cfg *config.Config) {
+	cat := d.catalogSnapshot()
+	for _, name := range cfg.SortedServerNames() {
+		if patterns := catalog.UnmatchedPatterns(cat, name, cfg.Servers[name]); len(patterns) > 0 {
+			d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnUnmatched", "server", name, "patterns", patterns)
+		}
+	}
 }
 
 func collectEvictedNames(evictions []sharedEviction, repoEvicted, oauthEvicted []string) []string {

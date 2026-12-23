@@ -108,6 +108,13 @@ func printableName(name string) string {
 	return name
 }
 
+// writeUnmatched warns of patterns that match no tool, which hide nothing.
+func writeUnmatched(w io.Writer, server string, patterns []string) {
+	for _, pattern := range patterns {
+		writef(w, "warning: server %s: %s matches no tool\n", server, pattern)
+	}
+}
+
 // runToolsEdit changes a server's only_tools and hide_tools settings.
 func runToolsEdit(ctx context.Context, verb string, args []string, streams appIO) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
@@ -210,5 +217,6 @@ tokens each definition costs. hide adds patterns to the server's hide_tools.
 show removes them from it, and adds them to only_tools if the server has that
 list.
 A pattern is a tool name, in which "*" stands for any run of characters.
+Like "hub add", hide and show rewrite config.toml and drop its comments.
 `)
 }
