@@ -143,39 +143,192 @@ func TestTokenNeverGoesFromHTTPSToHTTP(t *testing.T) {
 	opts.HTTPClient = followingClient()
 
 	_, err := newTestPool(t, opts).Acquire(t.Context(), "", "", spec)
-	require.ErrorContains(t, err, "leaves the server's origin")
+	require.ErrorContains(t, err, "redirect to "+plain.URL+" refused")
 	assert.Positive(t, authorized.Load(), "the server's own transport carried the token to it")
 	assert.Empty(t, foreign.requests())
 }
 
-// A legacy SSE server names the address that messages are posted to.
-func TestLegacySSEEndpointOnAnotherOrigin(t *testing.T) {
-	for _, mode := range []string{AuthBearer, AuthOAuth} {
-		t.Run(mode, func(t *testing.T) {
-			foreign := &recorder{}
-			other := newTestHTTPServer(t, foreign)
-			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet {
-					w.WriteHeader(http.StatusMethodNotAllowed)
-					return
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprintf(w, "event: endpoint\ndata: %s/messages\n\n", other.URL)
-				w.(http.Flusher).Flush()
-				<-r.Context().Done()
-			}))
-			spec := bearerSpec(ts.URL)
-			if mode == AuthOAuth {
-				spec.Auth, spec.AuthEnv = AuthOAuth, ""
-			}
-			opts := tokenOptions()
-			opts.ConnectTimeout = time.Second
+// legacySSE is an older server: a GET opens the stream that carries every
+// answer, and names the address that messages are posted to.
+type legacySSE struct {
+	message     string // the address it names
+	contentType string // of the stream; empty is text/event-stream
+	preamble    func(w http.ResponseWriter, r *http.Request)
+	refuse      string // the method whose POST is answered with refuseWith
+	refuseWith  int
+	text        string // what a tool call answers with
 
-			_, err := newTestPool(t, opts).Acquire(t.Context(), "", "", spec)
-			require.Error(t, err)
-			assert.Empty(t, foreign.requests())
-		})
+	replies chan string
+	mu      sync.Mutex
+	posted  []string // the Authorization header of each message
+	got     []string // and of each stream
+}
+
+func (s *legacySSE) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.record(&s.got, r)
+		s.stream(w, r)
+		return
 	}
+	if r.URL.Path != "/messages" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	s.record(&s.posted, r)
+	var msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&msg)
+	if msg.Method == s.refuse {
+		w.WriteHeader(s.refuseWith)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	results := map[string]string{
+		"initialize": `{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"s","version":"1"}}`,
+		"tools/list": `{"tools":[{"name":"ping_tool","inputSchema":{"type":"object"}}]}`,
+		"tools/call": `{"content":[{"type":"text","text":"` + s.text + `"}]}`,
+	}
+	if result, ok := results[msg.Method]; ok {
+		s.replies <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, msg.ID, result)
+	}
+}
+
+func (s *legacySSE) record(list *[]string, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	*list = append(*list, r.Header.Get("Authorization"))
+}
+
+func (s *legacySSE) stream(w http.ResponseWriter, r *http.Request) {
+	contentType := s.contentType
+	if contentType == "" {
+		contentType = "text/event-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	if s.preamble != nil {
+		s.preamble(w, r)
+	}
+	_, _ = fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", s.message)
+	w.(http.Flusher).Flush()
+	for {
+		select {
+		case reply := <-s.replies:
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+			w.(http.Flusher).Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// startLegacySSE serves s, with messages posted where address says, given the
+// server's own URL and that of a second one.
+func startLegacySSE(t *testing.T, s *legacySSE, address func(own, other *url.URL) string) string {
+	t.Helper()
+	s.replies = make(chan string, 10)
+	first, second := newTestHTTPServer(t, s), newTestHTTPServer(t, s)
+	own, err := url.Parse(first.URL)
+	require.NoError(t, err)
+	other, err := url.Parse(second.URL)
+	require.NoError(t, err)
+	s.message = address(own, other)
+	return first.URL
+}
+
+// Message addresses that are not the server's origin and reach it all the same.
+var foreignAddresses = map[string]func(own, other *url.URL) string{
+	"localhost":    func(own, _ *url.URL) string { return "http://localhost:" + own.Port() + "/messages?session=hidden" },
+	"another port": func(_, other *url.URL) string { return "http://" + other.Host + "/messages?session=hidden" },
+}
+
+func legacyAuthSpec(rawURL, mode string) UpstreamSpec {
+	spec := bearerSpec(rawURL)
+	if mode == AuthOAuth {
+		spec.Auth, spec.AuthEnv = AuthOAuth, ""
+	}
+	return spec
+}
+
+func TestLegacySSEMessageAddressOnAnotherOrigin(t *testing.T) {
+	for name, address := range foreignAddresses {
+		for _, mode := range []string{AuthBearer, AuthOAuth} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				srv := &legacySSE{text: "pong"}
+				rawURL := startLegacySSE(t, srv, address)
+
+				u, err := newTestPool(t, tokenOptions()).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
+				require.NoError(t, err)
+				res, err := u.CallTool(t.Context(), "ping_tool", nil)
+				require.NoError(t, err)
+				assert.Equal(t, "pong", res.Content[0].(*mcp.TextContent).Text)
+
+				srv.mu.Lock()
+				defer srv.mu.Unlock()
+				assert.Equal(t, []string{"Bearer " + testToken}, srv.got)
+				require.NotEmpty(t, srv.posted)
+				assert.Empty(t, strings.Join(srv.posted, ""), "no message carried the token")
+			})
+
+			for _, refused := range []string{"initialize", "tools/call"} {
+				for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+					t.Run(fmt.Sprintf("%s/%s/%d at %s", name, mode, status, refused), func(t *testing.T) {
+						srv := &legacySSE{refuse: refused, refuseWith: status}
+						rawURL := startLegacySSE(t, srv, address)
+
+						u, err := newTestPool(t, tokenOptions()).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
+						if refused == "tools/call" {
+							require.NoError(t, err)
+							_, err = u.CallTool(t.Context(), "ping_tool", nil)
+						}
+						require.Error(t, err)
+						assert.Contains(t, err.Error(), "named the message address http://")
+						assert.Contains(t, err.Error(), fmt.Sprintf("answered HTTP %d", status))
+						require.NotErrorIs(t, err, auth.ErrAuthRequired)
+						require.NotErrorIs(t, err, auth.ErrForbidden)
+						for _, unwanted := range []string{"hidden", "hub login", "environment variable", testToken} {
+							assert.NotContains(t, err.Error(), unwanted)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestRedirectRefusalQuotesOnlyTheOrigin(t *testing.T) {
+	other := newTestHTTPServer(t, &recorder{})
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/path?code=hidden", http.StatusTemporaryRedirect)
+	}))
+	for name, client := range map[string]*http.Client{"go-sdk refuses": nil, "the pool refuses": followingClient()} {
+		for _, limit := range []int64{0, testLimit} {
+			t.Run(fmt.Sprintf("%s/limit %d", name, limit), func(t *testing.T) {
+				opts := tokenOptions()
+				opts.HTTPClient = client
+				spec := bearerSpec(ts.URL)
+				spec.ResponseBytes = limit
+				_, err := newTestPool(t, opts).Acquire(t.Context(), "", "", spec)
+				require.ErrorContains(t, err, `Post "`+other.URL+`": `)
+				assert.NotContains(t, err.Error(), "hidden")
+				assert.NotContains(t, err.Error(), "/path")
+			})
+		}
+	}
+}
+
+// A server with no auth has no token to keep, so its requests go where go-sdk
+// and the HTTP client let them.
+func TestServerWithoutAuthHasNoOriginCheck(t *testing.T) {
+	srv := newTestHTTPMCPServer(nil)
+	target := newTestHTTPServer(t, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	_, err := newTestPool(t, Options{HTTPClient: followingClient()}).Acquire(t.Context(), "", "",
+		UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL})
+	require.NoError(t, err)
 }
 
 func TestServerRoundTripper(t *testing.T) {
@@ -383,16 +536,127 @@ func TestResponseLimitAboveTheSDKEventLimit(t *testing.T) {
 	assert.Len(t, res.Content[0].(*mcp.TextContent).Text, size)
 }
 
+// With no limit set, a plain answer has none and an event has go-sdk's 16 MiB.
 func TestResponseLimitOffByDefault(t *testing.T) {
-	rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, _ *http.Request, id string) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, textResult(id, 9<<20))
+	for contentType, format := range map[string]string{"application/json": "%s", "text/event-stream": "data: %s\n\n"} {
+		t.Run(contentType, func(t *testing.T) {
+			rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, _ *http.Request, id string) {
+				w.Header().Set("Content-Type", contentType)
+				_, _ = fmt.Fprintf(w, format, textResult(id, 17<<20))
+			})
+			u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "",
+				UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: rawURL})
+			require.NoError(t, err)
+			_, err = u.CallTool(t.Context(), "ping_tool", nil)
+			if contentType == "application/json" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "exceeded 16777216 bytes")
+		})
+	}
+}
+
+func TestResponseLimitIsExact(t *testing.T) {
+	read := func(events bool, body string, limit int64) error {
+		b := &limitedBody{ReadCloser: io.NopCloser(strings.NewReader(body)), limit: limit, events: events,
+			lineEmpty: true, exceeded: func() {}}
+		_, err := io.ReadAll(b)
+		return err
+	}
+	for _, events := range []bool{false, true} {
+		const body = "data: a\n\n"
+		require.NoError(t, read(events, body, int64(len(body))))
+		require.ErrorIs(t, read(events, body, int64(len(body))-1), ErrResponseTooLarge)
+	}
+}
+
+func TestSpecsWithAnotherResponseLimitDiffer(t *testing.T) {
+	spec := limitSpec("https://example.com")
+	other := spec
+	other.ResponseBytes++
+	assert.False(t, spec.Equal(other))
+}
+
+func TestCallersCancelIsNotTooLarge(t *testing.T) {
+	started := make(chan struct{}, 1)
+	rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, r *http.Request, _ string) {
+		stream(http.StatusOK, "text/event-stream")(w)
+		w.(http.Flusher).Flush()
+		started <- struct{}{}
+		<-r.Context().Done()
 	})
-	u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "",
-		UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: rawURL})
+	u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "", limitSpec(rawURL))
 	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+	_, err = u.CallTool(ctx, "ping_tool", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrResponseTooLarge)
+}
+
+// The stream that no request waits on stays closed once it passed the limit,
+// and the connection goes on.
+func TestResponseLimitStandaloneStreamStaysClosed(t *testing.T) {
+	srv := newTestHTTPMCPServer(nil)
+	upstream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	var gets atomic.Int32
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gets.Add(1)
+			stream(http.StatusOK, "text/event-stream")(w)
+			_, _ = io.WriteString(w, "id: 1\nretry: 10\ndata:\n\ndata: ")
+			forever(w, r, strings.Repeat("a", 4096))
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		// Refusing discovery gets a session, and with it the standalone stream.
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(body, &msg) == nil && msg.Method == "server/discover" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}`, msg.ID)
+			return
+		}
+		upstream.ServeHTTP(w, r)
+	}))
+
+	p := New(Options{})
+	u, err := p.Acquire(t.Context(), "", "", limitSpec(ts.URL))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return gets.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	assert.Never(t, func() bool { return gets.Load() > 1 }, 2*time.Second, 10*time.Millisecond)
 	_, err = u.CallTool(t.Context(), "ping_tool", nil)
 	require.NoError(t, err)
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close(context.Background()) }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("closing the pool hangs on the closed stream")
+	}
+}
+
+func TestResponseLimitWithNoBody(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusInternalServerError} {
+		spec := limitSpec("https://mcp.example.com")
+		spec.RoundTripper = &roundTripper{do: func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{}, Request: req}, nil
+		}}
+		assert.NotPanics(t, func() {
+			_, err := newTestPool(t, Options{ConnectTimeout: time.Second}).Acquire(t.Context(), "", "", spec)
+			assert.Error(t, err)
+		})
+	}
 }
 
 func TestResponseLimitWhileConnecting(t *testing.T) {
@@ -414,70 +678,32 @@ func TestResponseLimitWhileConnecting(t *testing.T) {
 }
 
 func TestResponseLimitOnLegacySSE(t *testing.T) {
+	sameServer := func(own, _ *url.URL) string { return "http://" + own.Host + "/messages" }
 	for name, contentType := range map[string]string{"events": "text/event-stream", "another type": "text/plain"} {
-		for _, at := range []string{"endpoint", "tools/call"} {
-			t.Run(name+"/"+at, func(t *testing.T) {
-				replies := make(chan string, 10)
-				ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodPost {
-						if r.URL.Path != "/messages" {
-							w.WriteHeader(http.StatusMethodNotAllowed)
-							return
-						}
-						var msg struct {
-							ID     json.RawMessage `json:"id"`
-							Method string          `json:"method"`
-						}
-						_ = json.NewDecoder(r.Body).Decode(&msg)
-						w.WriteHeader(http.StatusAccepted)
-						result := ""
-						switch msg.Method {
-						case "initialize":
-							result = `{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"s","version":"1"}}`
-						case "tools/list":
-							result = `{"tools":[{"name":"ping_tool","inputSchema":{"type":"object"}}]}`
-						case "tools/call":
-							result = `{"content":[{"type":"text","text":"` + strings.Repeat("a", testLimit) + `"}]}`
-						default:
-							return
-						}
-						replies <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, msg.ID, result)
-						return
-					}
-					w.Header().Set("Content-Type", contentType)
-					if at == "endpoint" {
-						_, _ = io.WriteString(w, "event: endpoint\ndata: /messages")
-						forever(w, r, strings.Repeat("a", 4096))
-						return
-					}
-					// Far more than the limit in small events first.
-					_, _ = io.WriteString(w, "event: endpoint\ndata: /messages\n\n"+
-						strings.Repeat(": "+strings.Repeat("a", 4096)+"\n\n", 40))
-					w.(http.Flusher).Flush()
-					for {
-						select {
-						case reply := <-replies:
-							_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
-							w.(http.Flusher).Flush()
-						case <-r.Context().Done():
-							return
-						}
-					}
-				}))
-
-				u, err := newTestPool(t, Options{ConnectTimeout: 10 * time.Second}).Acquire(t.Context(), "", "", limitSpec(ts.URL))
-				if at == "endpoint" {
-					require.ErrorIs(t, err, ErrResponseTooLarge)
-					return
-				}
-				require.NoError(t, err)
-				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-				defer cancel()
-				_, err = u.CallTool(ctx, "ping_tool", nil)
-				require.ErrorIs(t, err, ErrResponseTooLarge)
-				require.NoError(t, ctx.Err())
-			})
-		}
+		t.Run(name+"/endpoint", func(t *testing.T) {
+			srv := &legacySSE{contentType: contentType, preamble: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "event: endpoint\ndata: /messages")
+				forever(w, r, strings.Repeat("a", 4096))
+			}}
+			rawURL := startLegacySSE(t, srv, sameServer)
+			_, err := newTestPool(t, Options{ConnectTimeout: 10 * time.Second}).Acquire(t.Context(), "", "", limitSpec(rawURL))
+			require.ErrorIs(t, err, ErrResponseTooLarge)
+		})
+		t.Run(name+"/tools/call", func(t *testing.T) {
+			// Far more than the limit in small events first.
+			srv := &legacySSE{contentType: contentType, text: strings.Repeat("a", testLimit),
+				preamble: func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, strings.Repeat(": "+strings.Repeat("a", 4096)+"\n\n", 40))
+				}}
+			rawURL := startLegacySSE(t, srv, sameServer)
+			u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "", limitSpec(rawURL))
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			_, err = u.CallTool(ctx, "ping_tool", nil)
+			require.ErrorIs(t, err, ErrResponseTooLarge)
+			require.NoError(t, ctx.Err())
+		})
 	}
 }
 

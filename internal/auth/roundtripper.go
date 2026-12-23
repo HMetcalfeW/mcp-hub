@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -180,31 +181,65 @@ func (rt *oauthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, nil
 }
 
+// ErrOffOrigin is in an error about a request that left the server's origin.
+var ErrOffOrigin = errors.New("request outside the server's origin")
+
 type originRoundTripper struct {
 	server string
-	origin *url.URL // nil refuses everything
+	origin *url.URL
 	base   http.RoundTripper
 }
 
-// NewOriginRoundTripper refuses any request that leaves the scheme, host and port
-// of endpoint. Put it below whatever adds a token, so that neither a redirect nor
-// an address the server names can carry the token elsewhere.
+// NewOriginRoundTripper keeps a token on the scheme, host and port of endpoint.
+// A redirect to another origin is refused. Any other request elsewhere, which is
+// an address the server named, goes without the Authorization header. Put it
+// below whatever adds the token.
 func NewOriginRoundTripper(server, endpoint string, base http.RoundTripper) http.RoundTripper {
 	origin, err := url.Parse(endpoint)
 	if err != nil {
-		origin = nil
+		origin = &url.URL{} // nothing is on this origin
 	}
 	return &originRoundTripper{server: server, origin: origin, base: base}
 }
 
 func (rt *originRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if rt.origin == nil || !sameOrigin(rt.origin, req.URL) {
+	if from := rt.redirectedFrom(req); from != nil && !sameOrigin(from, req.URL) {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
-		return nil, fmt.Errorf("server %q: request refused: it leaves the server's origin", rt.server)
+		return nil, fmt.Errorf("%w: server %q: redirect to %s refused", ErrOffOrigin, rt.server, originOf(req.URL))
 	}
-	return rt.base.RoundTrip(req)
+	if sameOrigin(rt.origin, req.URL) {
+		return rt.base.RoundTrip(req)
+	}
+	bare := req.Clone(req.Context())
+	bare.Header.Del("Authorization")
+	resp, err := rt.base.RoundTrip(bare)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+		return resp, nil
+	}
+	netutil.DrainAndClose(resp.Body, 0)
+	return nil, fmt.Errorf("%w: server %q named the message address %s, which was sent no token and answered HTTP %d",
+		ErrOffOrigin, rt.server, originOf(req.URL), resp.StatusCode)
+}
+
+// redirectedFrom is the address whose redirect made req, or nil.
+func (rt *originRoundTripper) redirectedFrom(req *http.Request) *url.URL {
+	switch {
+	case req.Response == nil:
+		return nil
+	case req.Response.Request == nil:
+		return rt.origin
+	}
+	return req.Response.Request.URL
+}
+
+// originOf leaves out the path, the query and any userinfo.
+func originOf(u *url.URL) string {
+	return u.Scheme + "://" + u.Host
 }
 
 func sameOrigin(a, b *url.URL) bool {

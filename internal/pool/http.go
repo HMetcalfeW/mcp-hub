@@ -428,10 +428,10 @@ func connectStreamableHTTP(
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	limitResponses(client, spec, observer, false)
+	explainErrors(client, spec, observer, false)
 	session, err := client.Connect(probeCtx, tracker.tap(transport), nil)
 	if err != nil {
-		err = observer.markTooLarge(err)
+		err = quoteOrigin(observer.markTooLarge(err))
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
@@ -492,7 +492,7 @@ func connectLegacySSE(
 	}
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	limitResponses(client, spec, sseObserver, true)
+	explainErrors(client, spec, sseObserver, true)
 	session, err := client.Connect(sseCtx, tracker.tap(transport), &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
 	})
@@ -500,7 +500,7 @@ func connectLegacySSE(
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
-		err = sseObserver.markTooLarge(err)
+		err = quoteOrigin(sseObserver.markTooLarge(err))
 		if authErr := resolveAuthError(sseObserver.AuthErr(), err); authErr != nil {
 			return nil, authErr
 		}
