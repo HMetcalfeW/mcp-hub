@@ -331,7 +331,11 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 
 	// Read here, after any approval: a person can take minutes over one.
 	tools, err := u.FreshTools(ctx)
-	if err != nil {
+	switch {
+	case errors.Is(err, pool.ErrListChanged):
+		// A change was reported during every read: what was read last is compared.
+		tools = u.Tools()
+	case err != nil:
 		return nil, a, &Failure{Stage: StageList, Err: c.host.ListFailed(ctx, c.Tool, err)}
 	}
 	live := find(tools, c.Tool.Name)

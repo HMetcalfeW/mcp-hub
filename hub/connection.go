@@ -168,8 +168,7 @@ func (h *Hub) runLoad(l *link, ld *load) {
 		if up, err = l.pool.Acquire(h.ctx, "", "", l.spec); err != nil {
 			break
 		}
-		if _, err = up.FreshTools(h.ctx); err == nil {
-			l.take(up)
+		if err = l.freshen(h.ctx, up); err == nil {
 			break
 		}
 		if up.Healthy() {
@@ -224,6 +223,16 @@ func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
 		}
 	})
 	return err
+}
+
+// freshen reads the list again if it may be old, and keeps it. A server that
+// reports a change during every read is taken at what was read last.
+func (l *link) freshen(ctx context.Context, up *pool.Upstream) error {
+	if _, err := up.FreshTools(ctx); err != nil && !errors.Is(err, pool.ErrListChanged) {
+		return err
+	}
+	l.take(up)
+	return nil
 }
 
 // take keeps the newest list of up, unless it is the one already held.

@@ -278,10 +278,9 @@ func (c *call) callError(sent bool, err error) *CallError {
 func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) error {
 	name, tool := c.server.cfg.Name, c.record.Tool
 	// Reads the list again only if it may be old, by the pool's one rule.
-	if _, err := up.FreshTools(ctx); err != nil {
+	if err := c.server.link.freshen(ctx, up); err != nil {
 		return c.h.unusable(ctx, c.server, err)
 	}
-	c.server.link.take(up)
 	now := c.h.server(name)
 	switch {
 	case now == nil:
@@ -466,8 +465,6 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 		return as(CauseClosed, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
 	case ctx.Err() != nil:
 		return as("", "the call ended before the server was ready", "call again", ctx.Err())
-	case errors.Is(err, pool.ErrListChanged):
-		return as("", "its tool list changes faster than it can be read", "call again later", ErrUnavailable, err)
 	}
 	code, wire := l.wire.last()
 	cause, code := causeOf(err, wire, code)
