@@ -16,7 +16,6 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -250,27 +249,9 @@ func (l *link) take(up *pool.Upstream) {
 	}
 	l.raw = tools
 	first := l.read == 0
-	l.up, l.listed, l.leftOut, l.unnamed = up, listed, 0, 0
+	l.up, l.listed = up, listed
 	l.read++
-	l.tools = make([]*mcp.Tool, 0, len(tools))
-	seen := map[string]bool{}
-	for _, t := range tools {
-		if t == nil || t.Name == "" || seen[t.Name] {
-			l.unnamed++
-			continue
-		}
-		if raw, err := json.Marshal(t); err != nil || len(raw) > l.limits.DefinitionBytes {
-			l.leftOut++
-			continue
-		}
-		// What a tool is judged by: one without it cannot be decided on.
-		if _, err := catalog.DefinitionHash(t); err != nil {
-			l.unnamed++
-			continue
-		}
-		seen[t.Name] = true
-		l.tools = append(l.tools, t)
-	}
+	l.tools, l.leftOut, l.unnamed = sift(tools, l.limits.DefinitionBytes)
 	count, over := l.counts()
 	warn := over > 0 && !l.warned
 	l.warned = l.warned || warn
@@ -283,6 +264,30 @@ func (l *link) take(up *pool.Upstream) {
 	if warn {
 		l.log(LevelWarn, "tools left out: the server lists more than Limits.Tools", "server", l.name, "tools", over)
 	}
+}
+
+// sift returns the tools that can be decided on, how many have a definition over
+// the limit, and how many have no name of their own or cannot be encoded.
+func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooLarge, unusable int) {
+	usable = make([]*mcp.Tool, 0, len(tools))
+	seen := map[string]bool{}
+	for _, t := range tools {
+		if t == nil || t.Name == "" || seen[t.Name] {
+			unusable++
+			continue
+		}
+		// What encodes can be classified and hashed.
+		switch raw, err := json.Marshal(t); {
+		case err != nil:
+			unusable++
+		case len(raw) > limit:
+			tooLarge++
+		default:
+			seen[t.Name] = true
+			usable = append(usable, t)
+		}
+	}
+	return usable, tooLarge, unusable
 }
 
 // counts is how many tools can be used and how many are over Limits.Tools. The
@@ -354,14 +359,14 @@ func describe(cause Cause, code int) (State, string) {
 		return StateSignInRequired, "sign-in required"
 	}
 	reason := map[Cause]string{
-		CauseDNS:       "its host name does not resolve",
-		CauseRefused:   "the connection was refused or could not be made",
-		CauseTLS:       "the TLS connection failed",
-		CauseTimeout:   "it did not answer in time",
-		CauseTooLarge:  "its answer is over the size limit",
-		CauseForbidden: "it refuses access",
-		CauseProtocol:  "it does not answer as an MCP server",
-		CauseClosed:    "its connection was closed",
+		CauseDNS:         "its host name does not resolve",
+		CauseUnreachable: "no connection could be made",
+		CauseTLS:         "the TLS connection failed",
+		CauseTimeout:     "it did not answer in time",
+		CauseTooLarge:    "its answer is over the size limit",
+		CauseForbidden:   "it refuses access",
+		CauseProtocol:    "it does not answer as an MCP server",
+		CauseClosed:      "its connection was closed",
 	}[cause]
 	switch {
 	case cause == CauseHTTP:

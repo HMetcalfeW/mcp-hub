@@ -44,7 +44,7 @@ func (t *tokenTransport) unreached() Cause {
 		return ""
 	}
 	switch cause, _ := causeOf(nil, err, 0); cause {
-	case CauseDNS, CauseRefused, CauseTLS:
+	case CauseDNS, CauseUnreachable, CauseTLS:
 		return cause
 	}
 	return ""

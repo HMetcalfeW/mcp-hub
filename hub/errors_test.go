@@ -231,7 +231,7 @@ func TestErrorsBeforeACall(t *testing.T) {
 		{"fake__none", "", hub.ErrUnknownTool, `server "fake": it has no tool "none"; search`, "fake", hub.OutcomeFailed},
 		{"fake__change", `[1]`, hub.ErrInvalidArgs, "correct the arguments", "fake", hub.OutcomeFailed},
 		{"fake__change", `{} {}`, hub.ErrInvalidArgs, "correct the arguments", "fake", hub.OutcomeFailed},
-		{"down__change", "", hub.ErrUnavailable, `server "down": the connection was refused or could not be made; call again later`, "down", hub.OutcomeUnavailable},
+		{"down__change", "", hub.ErrUnavailable, `server "down": no connection could be made; call again later`, "down", hub.OutcomeUnavailable},
 	} {
 		_, err := call(t, h, tc.id, tc.args)
 		require.ErrorIs(t, err, tc.is, tc.id)
@@ -247,8 +247,8 @@ func TestErrorsBeforeACall(t *testing.T) {
 	status := h.Status()
 	require.Len(t, status, 2)
 	assert.Equal(t, hub.StateUnavailable, status[0].State)
-	assert.Equal(t, "the connection was refused or could not be made", status[0].Reason)
-	assert.Equal(t, hub.CauseRefused, status[0].Cause)
+	assert.Equal(t, "no connection could be made", status[0].Reason)
+	assert.Equal(t, hub.CauseUnreachable, status[0].Cause)
 	assert.False(t, status[0].NextTry.IsZero())
 	assert.Equal(t, hub.StateReady, status[1].State)
 	assert.Equal(t, 1, status[1].Tools)
