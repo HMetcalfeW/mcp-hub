@@ -1,14 +1,14 @@
 package auth
 
 import (
+	"io"
+	"log"
 	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
-
-	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 )
 
 func TestNoLoggerDiscards(t *testing.T) {
@@ -25,17 +25,21 @@ func TestNoLoggerDiscards(t *testing.T) {
 	}
 }
 
-func TestCallbackServerLogsToTheLoginLogger(t *testing.T) {
+func TestCallbackServerErrorsGoWhereTheCallerSays(t *testing.T) {
 	t.Parallel()
 
-	var got []string
-	cb, err := startCallbackServer(t.Context(), hublog.New(func(_ hublog.Level, msg string, _ ...any) {
-		got = append(got, msg)
-	}))
+	opts := LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp", Store: NewFileStore("t")}
+	unset, err := resolveLoginOptions(opts)
+	require.NoError(t, err)
+	assert.Equal(t, io.Discard, unset.errorLog.Writer())
+
+	opts.ErrorLog = log.New(io.Discard, "", 0)
+	set, err := resolveLoginOptions(opts)
+	require.NoError(t, err)
+	assert.Same(t, opts.ErrorLog, set.errorLog)
+
+	cb, err := startCallbackServer(t.Context(), set.errorLog)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cb.srv.Close() })
-
-	require.NotNil(t, cb.srv.ErrorLog)
-	cb.srv.ErrorLog.Print("accept failed")
-	assert.Equal(t, []string{"accept failed"}, got)
+	assert.Same(t, opts.ErrorLog, cb.srv.ErrorLog)
 }

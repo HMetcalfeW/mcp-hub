@@ -34,7 +34,7 @@ func TestPrivateDirAccessList(t *testing.T) {
 	}
 
 	file := filepath.Join(dir, "tokens.json")
-	require.NoError(t, WriteFile(file, []byte("secret")))
+	require.NoError(t, WriteFile(file, []byte("secret"), nil))
 	sddl = securityOf(t, file)
 	assert.Equal(t, 3, strings.Count(sddl, "("), "files inherit the directory's list: %s", sddl)
 }
@@ -42,12 +42,12 @@ func TestPrivateDirAccessList(t *testing.T) {
 func TestReplaceHeldFileGivesUp(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
-	require.NoError(t, WriteFile(path, []byte("old")))
+	require.NoError(t, WriteFile(path, []byte("old"), nil))
 	reader, err := os.Open(path)
 	require.NoError(t, err)
 	defer func() { _ = reader.Close() }()
 
-	require.ErrorContains(t, WriteFile(path, []byte("new")), "rename")
+	require.ErrorContains(t, WriteFile(path, []byte("new"), nil), "rename")
 	assertNoTempFiles(t, filepath.Dir(path))
 }
 

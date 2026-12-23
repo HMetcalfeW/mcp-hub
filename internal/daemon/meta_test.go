@@ -402,7 +402,7 @@ func TestMetaModeToolsManifestAndLazySync(t *testing.T) {
 			Description: "pre-indexed get_items",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		},
-	}, time.Now().UTC())
+	}, time.Now().UTC(), nil)
 	preCat.Servers["broken"] = catalog.ServerEntry{
 		Name:             "broken",
 		StaticConfigHash: catalog.StaticConfigHash(cfg.Servers["broken"]),

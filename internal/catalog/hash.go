@@ -451,7 +451,7 @@ func SummarizeCapabilities(caps *mcp.ServerCapabilities) ServerCapabilitiesSumma
 
 // BuildServerEntry constructs a deterministic ServerEntry with sorted ToolEntries
 // and canonical definition hashes.
-func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool, syncedAt time.Time, log ...*slog.Logger) ServerEntry {
+func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool, syncedAt time.Time, log *slog.Logger) ServerEntry {
 	if !syncedAt.IsZero() {
 		syncedAt = syncedAt.UTC()
 	}
@@ -459,7 +459,7 @@ func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool
 		Name:             name,
 		StaticConfigHash: StaticConfigHash(srv),
 		SyncedAt:         syncedAt,
-		Tools:            buildToolEntries("catalog.BuildServerEntry", name, tools, hublog.Or(log...)),
+		Tools:            buildToolEntries("catalog.BuildServerEntry", name, tools, hublog.Or(log)),
 	}
 }
 
@@ -471,7 +471,7 @@ func BuildServerEntryFromSnapshot(
 	srv servercfg.ServerConfig,
 	snap ServerSnapshot,
 	syncedAt time.Time,
-	log ...*slog.Logger,
+	log *slog.Logger,
 ) ServerEntry {
 	if !syncedAt.IsZero() {
 		syncedAt = syncedAt.UTC()
@@ -482,7 +482,7 @@ func BuildServerEntryFromSnapshot(
 		SyncedAt:          syncedAt,
 		Capabilities:      snap.Capabilities,
 		CapabilitiesKnown: true,
-		Tools:             buildToolEntries("catalog.BuildServerEntryFromSnapshot", name, snap.Tools, hublog.Or(log...)),
+		Tools:             buildToolEntries("catalog.BuildServerEntryFromSnapshot", name, snap.Tools, hublog.Or(log)),
 		Resources:         buildResources(snap.Resources),
 		ResourceTemplates: buildResourceTemplates(snap.ResourceTemplates),
 		Prompts:           buildPrompts(snap.Prompts),
