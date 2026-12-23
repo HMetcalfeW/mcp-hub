@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -87,8 +88,8 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 			// A request for more scopes is still the handler's to answer.
 			assert.Equal(t, tc.challenge != "", handler.asked.Load() > 0)
-			if tc.want == auth.ErrForbidden {
-				assert.NotErrorIs(t, err, auth.ErrAuthRequired)
+			if errors.Is(tc.want, auth.ErrForbidden) {
+				require.NotErrorIs(t, err, auth.ErrAuthRequired)
 				_, err = u.CallTool(context.Background(), "ping_tool", nil)
 				require.NoError(t, err)
 			}
