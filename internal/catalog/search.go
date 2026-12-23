@@ -34,6 +34,10 @@ const (
 	boostExactCanonical  = 50.0
 	boostExactToolName   = 30.0
 	boostAllTermsMatched = 8.0
+	// A part of a word or a plural counts for this share of a whole word.
+	weightPartial = 0.7
+	// Shorter query words only match whole words and plurals.
+	minPrefixRunes = 3
 )
 
 // SearchRequest specifies identifier search, server listing, or schema expansion parameters.
@@ -85,6 +89,8 @@ type SearchResponse struct {
 	Tools        []ToolDetail    `json:"tools,omitempty"`
 	NotFound     []string        `json:"not_found,omitempty"`
 	TotalMatches int             `json:"total_matches,omitempty"`
+	// Hint says what to try next when a search finds nothing or is cut off.
+	Hint string `json:"hint,omitempty"`
 }
 
 // Tokenize splits s into lowercase identifier tokens on delimiters, punctuation,
@@ -200,7 +206,25 @@ func SearchWithUntrusted(
 	targetServers := selectSearchServers(req.Server, activeNames, activeMap)
 	docs := buildSearchCorpus(cat, policy, targetServers, activeMap)
 	resp.Matches, resp.TotalMatches = rankSearchDocs(docs, query, limit)
+	resp.Hint = searchHint(query, len(resp.Matches), resp.TotalMatches, limit)
 	return resp
+}
+
+// searchHint is empty unless the matches are none or only some of them.
+func searchHint(query string, shown, total, limit int) string {
+	switch {
+	case shown == 0 && query == "":
+		return `No tools here; server="*" lists each server's status.`
+	case shown == 0:
+		return `No tool matched; try other or fewer words, or server="*" to list servers.`
+	case total == shown:
+		return ""
+	case limit < maxSearchLimit:
+		return "More tools matched; add query words, set server, or raise limit (max " +
+			strconv.Itoa(maxSearchLimit) + ")."
+	default:
+		return "More tools matched; add query words or set server."
+	}
 }
 
 // FormatManifest produces a deterministic, compact one-line manifest listing
@@ -563,11 +587,66 @@ func countTokens(tokens []string) map[string]int {
 type scoredDoc struct {
 	match ToolMatch
 	score float64
+	// whole reports that at least one query word is a whole word of the tool.
+	// Such tools rank above those found only by parts of words or plurals.
+	whole bool
+}
+
+// queryTerm is one query word and the plural or singular forms it may stand for.
+type queryTerm struct {
+	text  string
+	forms []string
+}
+
+func newQueryTerm(text string) queryTerm {
+	t := queryTerm{text: text}
+	add := func(form string) {
+		if utf8.RuneCountInString(form) >= minPrefixRunes {
+			t.forms = append(t.forms, form)
+		}
+	}
+	if stem, ok := strings.CutSuffix(text, "ies"); ok {
+		add(stem + "y")
+	}
+	if stem, ok := strings.CutSuffix(text, "es"); ok {
+		add(stem)
+	}
+	if stem, ok := strings.CutSuffix(text, "s"); ok {
+		add(stem)
+	}
+	if stem, ok := strings.CutSuffix(text, "y"); ok {
+		add(stem + "ies")
+	}
+	return t
+}
+
+// partly reports whether word, which is not the query word itself, begins with
+// it or is one of its plural or singular forms.
+func (t queryTerm) partly(word string) bool {
+	if word == t.text {
+		return false
+	}
+	if utf8.RuneCountInString(t.text) >= minPrefixRunes && strings.HasPrefix(word, t.text) {
+		return true
+	}
+	return slices.Contains(t.forms, word)
+}
+
+// count adds up the occurrences of the words of one field that partly match.
+func (t queryTerm) count(field map[string]int) int {
+	n := 0
+	for word, tf := range field {
+		if t.partly(word) {
+			n += tf
+		}
+	}
+	return n
 }
 
 type corpusStats struct {
 	docCount     int
 	df           map[string]int
+	partialDF    map[string]int // tools with the word, a part of it or a plural
 	avgNameLen   float64
 	avgServerLen float64
 	avgParamLen  float64
@@ -596,17 +675,27 @@ func rankSearchDocs(docs []searchDoc, query string, limit int) ([]ToolMatch, int
 		return nil, 0
 	}
 
-	stats := computeCorpusStats(docs, qTerms)
+	terms := make([]queryTerm, len(qTerms))
+	for i, t := range qTerms {
+		terms[i] = newQueryTerm(t)
+	}
+	stats := computeCorpusStats(docs, terms)
 	qLower := strings.ToLower(query)
 
 	scored := make([]scoredDoc, 0, len(docs))
 	for i := range docs {
-		if sc := scoreDocument(&docs[i], qLower, qTerms, stats); sc > 0 {
-			scored = append(scored, scoredDoc{match: docs[i].match, score: sc})
+		if sc, whole := scoreDocument(&docs[i], qLower, terms, stats); sc > 0 {
+			scored = append(scored, scoredDoc{match: docs[i].match, score: sc, whole: whole})
 		}
 	}
 
 	slices.SortFunc(scored, func(a, b scoredDoc) int {
+		if a.whole != b.whole {
+			if a.whole {
+				return -1
+			}
+			return 1
+		}
 		if a.score != b.score {
 			if a.score > b.score {
 				return -1
@@ -638,9 +727,10 @@ func uniqueQueryTerms(tokens []string) []string {
 	return out
 }
 
-func computeCorpusStats(docs []searchDoc, qTerms []string) corpusStats {
+func computeCorpusStats(docs []searchDoc, terms []queryTerm) corpusStats {
 	n := len(docs)
-	df := make(map[string]int, len(qTerms))
+	df := make(map[string]int, len(terms))
+	partialDF := make(map[string]int, len(terms))
 	var sumName, sumServer, sumParam, sumDesc int
 
 	for i := range docs {
@@ -649,9 +739,17 @@ func computeCorpusStats(docs []searchDoc, qTerms []string) corpusStats {
 		sumServer += d.serverTagLen
 		sumParam += d.paramLen
 		sumDesc += d.descLen
-		for _, term := range qTerms {
-			if _, ok := d.allUniqueTerms[term]; ok {
-				df[term]++
+		for _, term := range terms {
+			if _, ok := d.allUniqueTerms[term.text]; ok {
+				df[term.text]++
+				partialDF[term.text]++
+				continue
+			}
+			for word := range d.allUniqueTerms {
+				if term.partly(word) {
+					partialDF[term.text]++
+					break
+				}
 			}
 		}
 	}
@@ -659,6 +757,7 @@ func computeCorpusStats(docs []searchDoc, qTerms []string) corpusStats {
 	return corpusStats{
 		docCount:     n,
 		df:           df,
+		partialDF:    partialDF,
 		avgNameLen:   avgOrOne(sumName, nf),
 		avgServerLen: avgOrOne(sumServer, nf),
 		avgParamLen:  avgOrOne(sumParam, nf),
@@ -673,27 +772,45 @@ func avgOrOne(sum int, n float64) float64 {
 	return float64(sum) / n
 }
 
-func scoreDocument(doc *searchDoc, qLower string, qTerms []string, stats corpusStats) float64 {
-	score := exactMatchBoost(doc.match, qLower)
-	matchedTerms := 0
+func scoreDocument(doc *searchDoc, qLower string, terms []queryTerm, stats corpusStats) (score float64, whole bool) {
+	score = exactMatchBoost(doc.match, qLower)
+	whole = score > 0
+	wholeTerms, partialTerms := 0, 0
 
-	for _, term := range qTerms {
-		if _, present := doc.allUniqueTerms[term]; !present {
-			continue
+	for _, term := range terms {
+		if _, present := doc.allUniqueTerms[term.text]; present {
+			whole = true
+			wholeTerms++
+			score += smoothedIDF(stats.docCount, stats.df[term.text]) * fieldScore(doc, stats,
+				doc.nameTF[term.text], doc.serverTagTF[term.text], doc.paramTF[term.text], doc.descTF[term.text])
 		}
-		matchedTerms++
-		idf := smoothedIDF(stats.docCount, stats.df[term])
-		termScore := weightToolName*bm25Field(doc.nameTF[term], doc.nameLen, stats.avgNameLen, bToolName) +
-			weightServerTags*bm25Field(doc.serverTagTF[term], doc.serverTagLen, stats.avgServerLen, bServerTags) +
-			weightParams*bm25Field(doc.paramTF[term], doc.paramLen, stats.avgParamLen, bParams) +
-			weightDescription*bm25Field(doc.descTF[term], doc.descLen, stats.avgDescLen, bDescription)
-		score += idf * termScore
+		partial := fieldScore(doc, stats,
+			term.count(doc.nameTF), term.count(doc.serverTagTF), term.count(doc.paramTF), term.count(doc.descTF))
+		if partial > 0 {
+			if _, present := doc.allUniqueTerms[term.text]; !present {
+				partialTerms++
+			}
+			score += weightPartial * smoothedIDF(stats.docCount, stats.partialDF[term.text]) * partial
+		}
 	}
 
-	if len(qTerms) > 1 && matchedTerms == len(qTerms) {
-		score += boostAllTermsMatched
+	if len(terms) > 1 {
+		switch len(terms) {
+		case wholeTerms:
+			score += boostAllTermsMatched
+		case wholeTerms + partialTerms:
+			score += weightPartial * boostAllTermsMatched
+		}
 	}
-	return score
+	return score, whole
+}
+
+// fieldScore weighs how often one query word occurs in each field of doc.
+func fieldScore(doc *searchDoc, stats corpusStats, name, serverTag, param, desc int) float64 {
+	return weightToolName*bm25Field(name, doc.nameLen, stats.avgNameLen, bToolName) +
+		weightServerTags*bm25Field(serverTag, doc.serverTagLen, stats.avgServerLen, bServerTags) +
+		weightParams*bm25Field(param, doc.paramLen, stats.avgParamLen, bParams) +
+		weightDescription*bm25Field(desc, doc.descLen, stats.avgDescLen, bDescription)
 }
 
 func exactMatchBoost(m ToolMatch, qLower string) float64 {
@@ -721,16 +838,30 @@ func bm25Field(tf, fieldLen int, avgLen, b float64) float64 {
 }
 
 func summarizeDescription(desc string) string {
-	trimmed := strings.TrimSpace(desc)
-	if trimmed == "" {
-		return ""
+	var body []string
+	for line := range strings.Lines(desc) {
+		if !isMarkdownHeading(line) {
+			body = append(body, strings.Fields(line)...)
+		}
 	}
-	fields := strings.Fields(trimmed)
-	single := strings.Join(fields, " ")
+	single := strings.Join(body, " ")
+	if single == "" {
+		// The heading is all there is.
+		single = strings.Join(strings.Fields(desc), " ")
+	}
 	if len(single) <= maxSummaryBytes {
 		return single
 	}
 	return utf8Truncate(single, maxSummaryBytes-3) + "..."
+}
+
+// isMarkdownHeading reports whether line is one to six "#" followed by a space
+// or nothing, so that "#general" and "#42" are kept as text.
+func isMarkdownHeading(line string) bool {
+	line = strings.TrimSpace(line)
+	rest := strings.TrimLeft(line, "#")
+	marks := len(line) - len(rest)
+	return marks >= 1 && marks <= 6 && (rest == "" || rest[0] == ' ' || rest[0] == '\t')
 }
 
 func utf8Truncate(s string, maxBytes int) string {
