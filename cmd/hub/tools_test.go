@@ -517,6 +517,13 @@ func TestRunCall(t *testing.T) {
 							map[string]any{"type": "custom", "k": "v"},
 						},
 					}
+				case "srv__noted":
+					return http.StatusOK, daemon.ToolCallResponse{
+						ToolID:       "srv__noted",
+						Tier:         "read",
+						Content:      []any{map[string]any{"type": "text", "text": `{"ok":true}`}},
+						ArgumentNote: "the note",
+					}
 				case "srv__structured":
 					return http.StatusOK, daemon.ToolCallResponse{
 						ToolID:            "srv__structured",
@@ -632,6 +639,12 @@ func TestRunCall(t *testing.T) {
 		assert.Contains(t, stdout, "[resource: file:///a.txt]\ninline-res\n")
 		assert.Contains(t, stdout, "[resource: file:///b.bin]\n[blob: 4 bytes base64]\n")
 		assert.Contains(t, stdout, `"type": "custom"`)
+
+		// The argument note stays off stdout.
+		stdout, stderr, code = invokeRun(context.Background(), []string{"call", "srv__noted"})
+		require.Equal(t, exitOK, code, "stderr: %s", stderr)
+		assert.JSONEq(t, `{"ok":true}`, stdout)
+		assert.Equal(t, "the note\n", stderr)
 
 		// StructuredContent fallback when Content is empty.
 		stdout, stderr, code = invokeRun(context.Background(), []string{"call", "srv__structured"})

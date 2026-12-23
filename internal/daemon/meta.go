@@ -372,10 +372,14 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 			if p.Decision.Action != guard.ActionAsk {
 				return engine.Confirmation{}, nil
 			}
-			return engine.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: fmt.Sprintf(
+			msg := fmt.Sprintf(
 				"%s; HTTP /v1/tools/call has no interactive confirmation channel (use MCP meta-mode or set %q = \"allow\" under [policy.tools])",
 				p.Decision.Reason, target.ID,
-			)}
+			)
+			if p.Unlisted.Note != "" {
+				msg += "\n" + p.Unlisted.Note
+			}
+			return engine.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: msg}
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
 			meta := mrtrCallMeta{
@@ -407,6 +411,8 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 		Content:           encodeMCPContent(guarded.Content),
 		StructuredContent: guarded.StructuredContent,
 		ResultID:          resultID,
+		UnlistedArguments: reply.Unlisted.Names,
+		ArgumentNote:      reply.Unlisted.Note,
 	}, http.StatusOK, ""
 }
 

@@ -60,7 +60,7 @@ func (d *Daemon) execMetaToolCall(
 		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
 			mrtrMeta.argsHash = canonicalJSONHash(p.Args)
 			mrtrMeta.defHash = p.Hash
-			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args}
+			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note}
 			confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
 				req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
@@ -96,7 +96,19 @@ func (d *Daemon) execMetaToolCall(
 		return toolErrorResult(failed.msg), nil
 	}
 	guarded, _ := d.guardReply(view, target, reply, in.MaxBytes)
+	noteInResult(guarded, reply)
 	return guarded, nil
+}
+
+// noteInResult adds the note after the server's own content. It stays out of a
+// question from the server, and of a result that has only structured content,
+// where a client may read that because there is no content.
+func noteInResult(res *mcp.CallToolResult, reply engine.Reply) {
+	note := reply.Unlisted.Note
+	if note == "" || reply.NeedsInput || (len(res.Content) == 0 && res.StructuredContent != nil) {
+		return
+	}
+	res.Content = append(slices.Clip(res.Content), &mcp.TextContent{Text: note})
 }
 
 // guardReply bounds what the server answered. Other answers are the hub's own

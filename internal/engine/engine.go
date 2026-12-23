@@ -68,6 +68,7 @@ type Candidate struct {
 	TierSource catalog.TierSource
 	As         guard.Tier      // the tier the caller asked for, else Tier
 	Args       json.RawMessage // repaired: as they would be sent
+	Unlisted   Unlisted        // of Args against Definition
 }
 
 // Prepared is a call the policy has not refused.
@@ -76,6 +77,7 @@ type Prepared struct {
 	Decision guard.Decision
 	Args     json.RawMessage
 	Hash     string // of the definition the policy saw
+	Unlisted Unlisted
 }
 
 // Confirmation is a person's part in a call. The zero value approves nothing.
@@ -112,6 +114,7 @@ type Reply struct {
 	Tier       guard.Tier
 	FromServer bool // Result is the server's answer to the call
 	NeedsInput bool
+	Unlisted   Unlisted // of the call the server answered
 }
 
 // Kind is why a call was refused.
@@ -265,14 +268,16 @@ func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
 	return class, err
 }
 
-func (c *call) decide(ctx context.Context, def *mcp.Tool, class catalog.Classification, args json.RawMessage) guard.Decision {
+func (c *call) decide(
+	ctx context.Context, def *mcp.Tool, class catalog.Classification, args json.RawMessage, extra Unlisted,
+) guard.Decision {
 	as := c.As
 	if as == "" {
 		as = class.Tier
 	}
 	return c.host.Decide(ctx, Candidate{
 		Tool: c.Tool, Definition: def, Hash: class.Hash,
-		Tier: class.Tier, TierSource: class.Source, As: as, Args: args,
+		Tier: class.Tier, TierSource: class.Source, As: as, Args: args, Unlisted: extra,
 	})
 }
 
@@ -294,14 +299,15 @@ func (c *call) prepare(ctx context.Context) (Prepared, error) {
 	if err != nil {
 		return Prepared{}, refuse(BadArgs, "failed to coerce arguments for %q: %v", c.Tool.ID, err)
 	}
-	dec := c.decide(ctx, c.def, class, args)
+	extra := unlisted(c.Tool.ID, c.def, args)
+	dec := c.decide(ctx, c.def, class, args, extra)
 	if dec.TierMismatch {
 		return Prepared{}, &Refusal{Kind: TierMismatch, Reason: dec.Reason}
 	}
 	if !permits(dec) {
 		return Prepared{}, &Refusal{Kind: Denied, Reason: dec.Reason}
 	}
-	return Prepared{Tier: class.Tier, Decision: dec, Args: args, Hash: class.Hash}, nil
+	return Prepared{Tier: class.Tier, Decision: dec, Args: args, Hash: class.Hash, Unlisted: extra}, nil
 }
 
 // open connects and compares the definition the server lists on that
@@ -343,7 +349,7 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	if a.Args, err = guard.CoerceArgs(c.Args, live.InputSchema); err != nil {
 		return nil, a, refuse(BadArgs, "failed to coerce arguments after tool drift for %q: %v", c.Tool.ID, err)
 	}
-	dec := c.decide(ctx, live, class, a.Args)
+	dec := c.decide(ctx, live, class, a.Args, unlisted(c.Tool.ID, live, a.Args))
 	if dec.TierMismatch {
 		prefix := "tool definition changed on upstream"
 		if class.Stale {
@@ -362,9 +368,10 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 }
 
 func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, error) {
+	note := unlisted(c.Tool.ID, find(u.Tools(), c.Tool.Name), a.Args)
 	res, needsInput, err := c.Send(ctx, u, a)
 	if err == nil {
-		return Reply{Result: res, Tier: a.Tier, FromServer: true, NeedsInput: needsInput}, nil
+		return Reply{Result: res, Tier: a.Tier, FromServer: true, NeedsInput: needsInput, Unlisted: note}, nil
 	}
 	relay, err := c.host.CallError(c.Tool, err)
 	if relay {
