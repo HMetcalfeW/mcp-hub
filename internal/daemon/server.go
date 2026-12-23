@@ -442,6 +442,24 @@ func (d *Daemon) closeAllOAuthHandlers() {
 	for _, h := range evicted {
 		h.CloseIdleConnections()
 	}
+	d.flushTokens()
+}
+
+// flushTokens is for the end of the process: it gives a token refresh in flight,
+// and a token not saved yet, a bounded time to reach the store.
+func (d *Daemon) flushTokens() {
+	store, ok := d.tokenStore.(interface{ Flush(context.Context) error })
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := store.Flush(ctx); err != nil {
+		d.logger.Warn("an OAuth token may be lost on shutdown",
+			"func", "daemon.Daemon.flushTokens",
+			"error", err,
+		)
+	}
 }
 
 func loadInitialCatalog(catPath string, logger *slog.Logger) *catalog.Catalog {

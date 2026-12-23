@@ -21,8 +21,6 @@ import (
 const (
 	defaultRefreshTimeout = 15 * time.Second
 	maxRefreshFormBytes   = 1 << 20
-	// closeSaveTimeout outlasts a refresh that is in flight.
-	closeSaveTimeout = defaultRefreshTimeout + 2*time.Second
 )
 
 // PersistingTokenSource is a Refresher over a token Store, for callers that want
@@ -75,7 +73,7 @@ func newPersistingTokenSourceWithClient(
 		opts.Store = &recordCredentials{records: store, endpoint: record.Endpoint}
 	}
 	return &PersistingTokenSource{
-		refresher:  newRefresher(opts, refreshClient, stateFor(store, opts)),
+		refresher:  keep(store, newRefresher(opts, refreshClient, newCredentialState())),
 		httpClient: refreshClient,
 		offered:    seed{cred: credentialFrom(record)},
 		onPersist:  onPersist,
@@ -144,21 +142,10 @@ func NewDaemonOAuthHandler(opts DaemonOAuthHandlerOptions) *DaemonOAuthHandler {
 }
 
 // CloseIdleConnections closes any idle keep-alive connections held by the
-// handler's shared refresh HTTP client. The daemon calls it when it lets a
-// handler go, so it also tries once more to save a token that could not be.
+// handler's shared refresh HTTP client. It saves nothing: a token that is in
+// flight or waiting to be saved belongs to the store, see FileStore.Flush.
 func (h *DaemonOAuthHandler) CloseIdleConnections() {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	ts := h.cachedTS
-	h.mu.Unlock()
-	if ts != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), closeSaveTimeout)
-		defer cancel()
-		_ = ts.refresher.Flush(ctx) // Flush logs what is lost
-	}
-	if h.refreshClient != nil {
+	if h != nil && h.refreshClient != nil {
 		h.refreshClient.CloseIdleConnections()
 	}
 }

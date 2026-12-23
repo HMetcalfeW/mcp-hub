@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,8 +61,10 @@ func requestRefresh(ctx context.Context, client *http.Client, cred Credential) (
 }
 
 // spendOnceRoundTripper answers a second attempt with the first answer unless
-// that one refused the client. With an unknown AuthStyle, x/oauth2 tries again
-// after any failure, and the server may already have taken the token. A
+// that one says the request was turned down. With an unknown AuthStyle, x/oauth2
+// tries again after any failure, and a server that did not answer, or failed,
+// may already have taken the token. A server that turned the request down has
+// not: it may only want the client identified the other way. A
 // redirect that the client follows is part of the attempt, not another one.
 type spendOnceRoundTripper struct {
 	secretive
@@ -91,10 +94,20 @@ func (rt *spendOnceRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		return nil, err
 	}
 	rt.resp, rt.body = resp, body
-	refused := (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized) &&
-		!bytes.Contains(body, []byte("invalid_grant"))
-	rt.sent = !refused
+	rt.sent = !turnedDown(resp.StatusCode, body)
 	return rt.answer()
+}
+
+func turnedDown(status int, body []byte) bool {
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		var answer struct {
+			Error       string `json:"error"`
+			AccessToken string `json:"access_token"`
+		}
+		return json.Unmarshal(body, &answer) == nil && answer.Error != "" && answer.AccessToken == ""
+	}
+	return status >= http.StatusBadRequest && status < http.StatusInternalServerError &&
+		status != http.StatusTooManyRequests
 }
 
 func (rt *spendOnceRoundTripper) answer() (*http.Response, error) {

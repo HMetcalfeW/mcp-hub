@@ -90,8 +90,8 @@ type tokenStoreFile struct {
 // .lock file. Unix protects it with mode 0600; Windows ignores modes, so the
 // parent directory carries a per-user access control list instead.
 type FileStore struct {
-	path   string
-	states sync.Map // stateKey to *credentialState
+	path       string
+	refreshers sync.Map // stateKey to *Refresher
 }
 
 var (

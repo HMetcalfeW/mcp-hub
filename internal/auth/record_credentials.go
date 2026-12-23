@@ -73,15 +73,37 @@ func keyLockPath(store, key string) string {
 
 type stateKey struct{ key, endpoint, server string }
 
-// stateFor shares one state among the sources of a FileStore, so that a token
-// that could not be saved outlives the source that received it.
-func stateFor(store Store, opts RefresherOptions) *credentialState {
-	files, ok := store.(*FileStore)
-	if !ok {
-		return newCredentialState()
+// keep has the Refreshers of one FileStore credential share a state, so that a
+// token outlives the handler and the source that received it, and remembers one
+// of them for Flush.
+func keep(store Store, r *Refresher) *Refresher {
+	if files, ok := store.(*FileStore); ok {
+		first, _ := files.refreshers.LoadOrStore(stateKey{r.opts.Key, r.opts.Endpoint, r.opts.Server}, r)
+		r.state = first.(*Refresher).state
 	}
-	state, _ := files.states.LoadOrStore(stateKey{opts.Key, opts.Endpoint, opts.Server}, newCredentialState())
-	return state.(*credentialState)
+	return r
+}
+
+// Flush is for the end of the process. It waits for the refreshes in flight and
+// saves the tokens that are not stored yet, all at once and until ctx ends.
+func (s *FileStore) Flush(ctx context.Context) error {
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		failed []error
+	)
+	s.refreshers.Range(func(_, kept any) bool {
+		wg.Go(func() {
+			if err := kept.(*Refresher).Flush(ctx); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				failed = append(failed, err)
+			}
+		})
+		return true
+	})
+	wg.Wait()
+	return errors.Join(failed...)
 }
 
 // recordCredentials is a token Store as a CredentialStore. The fields that a

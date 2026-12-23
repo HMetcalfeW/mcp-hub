@@ -556,10 +556,11 @@ func TestRefresherServesTheOldTokenWhileItLasts(t *testing.T) {
 func TestRefresherSendsATokenOnce(t *testing.T) {
 	t.Parallel()
 	answers := map[string]func() (*http.Response, error){
-		"no answer":     func() (*http.Response, error) { return nil, errors.New("connection reset") },
-		"server error":  func() (*http.Response, error) { return tokenAnswer(500, ``), nil },
-		"unreadable":    func() (*http.Response, error) { return tokenAnswer(200, `{`), nil },
-		"invalid_grant": func() (*http.Response, error) { return tokenAnswer(400, `{"error":"invalid_grant"}`), nil },
+		"no answer":    func() (*http.Response, error) { return nil, errors.New("connection reset") },
+		"server error": func() (*http.Response, error) { return tokenAnswer(500, `{"error":"server_error"}`), nil },
+		"too many":     func() (*http.Response, error) { return tokenAnswer(429, ``), nil },
+		"unreadable":   func() (*http.Response, error) { return tokenAnswer(200, `{`), nil },
+		"no token":     func() (*http.Response, error) { return tokenAnswer(200, `{}`), nil },
 	}
 	for name, answer := range answers {
 		t.Run(name, func(t *testing.T) {
@@ -737,7 +738,7 @@ func TestRecordCredentials(t *testing.T) {
 }
 
 // A token that could not be saved outlives the source that received it, and the
-// daemon's handler tries once more when it is let go.
+// end of the process tries once more to store it.
 func TestDaemonHandlerKeepsAnUnsavedToken(t *testing.T) {
 	t.Parallel()
 	issuer := &memoryIssuer{}
@@ -767,8 +768,12 @@ func TestDaemonHandlerKeepsAnUnsavedToken(t *testing.T) {
 	assert.Equal(t, "access-1", tok.AccessToken)
 	assert.Len(t, issuer.requests(), 1)
 
-	blocked.unblock(t)
 	handler.CloseIdleConnections()
+	second.CloseIdleConnections()
+	require.Error(t, store.Flush(context.Background()), "still unwritable")
+
+	blocked.unblock(t)
+	require.NoError(t, store.Flush(context.Background()))
 	rec, err := store.Get(testKey)
 	require.NoError(t, err)
 	assert.Equal(t, "refresh-1", rec.Token.RefreshToken)
@@ -867,32 +872,72 @@ func TestFlushWaitsForARefreshInFlight(t *testing.T) {
 	})
 }
 
-func TestDaemonHandlerCloseWaitsForARefreshInFlight(t *testing.T) {
+// A reload lets a handler go without waiting. The refresh it started goes on,
+// and the end of the process waits for it, for every credential at once.
+func TestFlushAtExitCoversHandlersThatAreGone(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		store := NewFileStore(filepath.Join(dir, "tokens.json"))
+		client := &http.Client{Transport: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+			time.Sleep(3 * time.Second)
+			return tokenAnswer(200, `{"access_token":"a","refresh_token":"new","expires_in":3600}`), nil
+		})}
+		start := time.Now()
+		var wg sync.WaitGroup
+		servers := []string{"one", "two", "three"}
+		for _, server := range servers {
+			require.NoError(t, store.Put(withCredential(TokenRecord{Server: server}, expiredCredential())))
+			handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: server, Store: store, HTTPClient: client})
+			source, err := handler.TokenSource(context.Background())
+			require.NoError(t, err)
+			wg.Go(func() {
+				_, err := source.Token()
+				assert.NoError(t, err)
+			})
+			synctest.Wait()
+			handler.CloseIdleConnections()
+		}
+		assert.Zero(t, time.Since(start), "letting a handler go waits for nothing")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, store.Flush(ctx))
+		assert.Equal(t, 3*time.Second, time.Since(start), "the three are waited for within the one limit")
+		for _, server := range servers {
+			rec, err := store.Get(server)
+			require.NoError(t, err)
+			assert.Equal(t, "new", rec.Token.RefreshToken, server)
+		}
+		wg.Wait()
+	})
+}
+
+func TestFlushAtExitGivesUpAtItsLimit(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		store := NewFileStore(filepath.Join(dir, "tokens.json"))
 		require.NoError(t, store.Put(withCredential(TokenRecord{Server: testKey}, expiredCredential())))
-		client := (&memoryIssuer{}).client()
-		inner := client.Transport
-		client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			time.Sleep(10 * time.Second)
-			return inner.RoundTrip(req)
-		})
+		client := &http.Client{Transport: testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
 		handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: testKey, Store: store, HTTPClient: client})
 		source, err := handler.TokenSource(context.Background())
 		require.NoError(t, err)
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			_, err := source.Token()
-			assert.NoError(t, err)
+			assert.ErrorIs(t, err, ErrUnavailable)
 		})
 		synctest.Wait()
 
-		handler.CloseIdleConnections()
-		rec, err := store.Get(testKey)
-		require.NoError(t, err)
-		assert.Equal(t, "refresh-1", rec.Token.RefreshToken)
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.ErrorIs(t, store.Flush(ctx), context.DeadlineExceeded)
+		assert.Equal(t, 5*time.Second, time.Since(start))
 		wg.Wait()
 	})
 }
@@ -911,6 +956,7 @@ func TestRefresherHoldsTheLockWhileASaveIsPending(t *testing.T) {
 		require.ErrorIs(t, err, ErrUnavailable)
 		require.NotErrorIs(t, err, ErrAuthRequired)
 		assert.Contains(t, err.Error(), "try again")
+		assert.NotContains(t, err.Error(), ErrUnavailable.Error())
 		assert.Equal(t, []string{"refresh-0"}, issuer.requests())
 
 		store.set(func() { store.saveErr = nil })
@@ -1004,4 +1050,43 @@ func (b *blockedWrites) block(t *testing.T) {
 func (b *blockedWrites) unblock(t *testing.T) {
 	t.Helper()
 	require.NoError(t, os.Remove(b.path()))
+}
+
+// With a client secret, only a second try shows which way the server wants it.
+// A first answer that turns the request down has spent nothing.
+func TestRefresherTriesTheOtherStyleForAClientWithASecret(t *testing.T) {
+	t.Parallel()
+	answers := map[string]struct {
+		status int
+		body   string
+	}{
+		"invalid_grant":    {400, `{"error":"invalid_grant"}`},
+		"invalid_client":   {401, `{"error":"invalid_client"}`},
+		"403":              {403, ``},
+		"200 with a error": {200, `{"error":"invalid_grant"}`},
+	}
+	for name, wrong := range answers {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := expiredCredential()
+			c.AuthStyle = oauth2.AuthStyleAutoDetect
+			c.ClientSecret = "client-secret"
+			c.ClientID = "secret-" + strconv.FormatInt(autoDetectSeq.Add(1), 10)
+			issuer := &memoryIssuer{}
+			client := issuer.client()
+			inner := client.Transport
+			client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if _, _, inHeader := req.BasicAuth(); inHeader {
+					return tokenAnswer(wrong.status, wrong.body), nil
+				}
+				return inner.RoundTrip(req)
+			})
+			store := newMemoryStore(c)
+			got, err := NewRefresher(RefresherOptions{Key: testKey, Store: store, HTTPClient: client}).Token(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, "access-1", got.AccessToken)
+			_, kept := store.get()
+			assert.True(t, kept)
+		})
+	}
 }

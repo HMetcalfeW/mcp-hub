@@ -216,7 +216,7 @@ func (r *Refresher) refresh(ctx context.Context) (time.Time, error) {
 			if errors.Is(err, context.DeadlineExceeded) {
 				op = "another process is still refreshing or saving, try again: lock"
 			}
-			return time.Time{}, r.storeError(op, errors.Join(ErrUnavailable, err))
+			return time.Time{}, r.storeError(op, err, ErrUnavailable)
 		}
 
 		var saved time.Time
@@ -426,9 +426,10 @@ func (r *Refresher) scrub(err error) string {
 	return scrubSecrets(err.Error(), r.state.cred, r.state.stored)
 }
 
-func (r *Refresher) storeError(op string, err error) error {
+// storeError says what err says. errors.Is also matches the errors in as.
+func (r *Refresher) storeError(op string, err error, as ...error) error {
 	return &opaqueError{
 		msg:   fmt.Sprintf("%s OAuth token for server %q: %s", op, r.opts.Server, r.scrub(err)),
-		cause: err,
+		cause: errors.Join(append(as, err)...),
 	}
 }
