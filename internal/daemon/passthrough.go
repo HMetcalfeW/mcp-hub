@@ -443,11 +443,16 @@ func (d *Daemon) offerListed(upstream *pool.Upstream) {
 // handleFilter is the current tool filter of a session's server, and false when
 // the server is no longer configured.
 func (d *Daemon) handleFilter(handle *passthroughServerHandle) (config.ToolFilter, bool) {
+	return d.currentFilter(handle.isRepo, handle.cwd, handle.serverName)
+}
+
+// currentFilter is the tool filter a server has now.
+func (d *Daemon) currentFilter(isRepo bool, cwd, serverName string) (config.ToolFilter, bool) {
 	cfg := d.configSnapshot()
-	if handle.isRepo {
-		cfg = d.resolveEffectiveView(handle.cwd).cfg
+	if isRepo {
+		cfg = d.resolveEffectiveView(cwd).cfg
 	}
-	srv, ok := cfg.Servers[handle.serverName]
+	srv, ok := cfg.Servers[serverName]
 	return srv.ToolFilter(), ok
 }
 
@@ -537,6 +542,10 @@ func (d *Daemon) execPassthroughToolCall(
 	res, needsInput, err := d.execToolCallWithMRTR(
 		callCtx, handle.sessionID, upstream, meta, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
+		func() error {
+			filter, _ := d.handleFilter(handle)
+			return engine.Check(engine.Target{ID: toolID, Server: handle.serverName, Name: origName, Filter: filter})
+		},
 	)
 	if err != nil {
 		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
@@ -566,6 +575,10 @@ func (d *Daemon) handlePassthroughToolError(
 	upstream *pool.Upstream,
 	err error,
 ) (*mcp.CallToolResult, error) {
+	var refusal *engine.Refusal
+	if errors.As(err, &refusal) { // hidden while the call waited for its slot
+		return toolErrorResult(refusal.Reason), nil
+	}
 	if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
 		return nil, mrtrRPC
 	}

@@ -45,23 +45,41 @@ func (s *server) target(name string) engine.Target {
 	return t
 }
 
+// CallResult is the answer to a call the server ran.
+type CallResult struct {
+	Result *mcp.CallToolResult // as the server sent it
+	// Notes are the hub's remarks for whoever made the call, one sentence or
+	// more each, such as which argument names the tool's schema does not list.
+	Notes []string
+	// Repaired says the arguments were changed to fit the tool's schema before
+	// the policy saw them: an object or array sent as a string, for one.
+	Repaired bool
+}
+
 // Call checks and runs one tool call. It never sends a request again once the
-// server may have run it. A result with IsError set is the server's report that
-// the tool failed, and comes with a nil error. When the arguments named what
-// the tool's schema does not list, a sentence saying so follows the server's
-// content.
+// server may have run it. A Result with IsError set is the server's report that
+// the tool failed, and comes with a nil error.
 //
 // A call that needs or carries an approval must not repeat a key in its
 // arguments: a person shown them may read another value than the server gets.
-func (h *Hub) Call(ctx context.Context, r CallRequest) (res *mcp.CallToolResult, err error) {
+func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err error) {
 	c := &call{h: h, req: r, record: CallRecord{Caller: r.Caller, Started: time.Now()}}
-	defer func() { h.observe(c.record, res, err) }()
+	observed := context.WithoutCancel(ctx)
+	observe := func() {
+		var res *mcp.CallToolResult
+		if out != nil {
+			res = out.Result
+		}
+		h.observe(observed, c.record, res, err)
+	}
 
 	ctx, end, err := h.begin(ctx)
 	if err != nil {
+		observe()
 		return nil, err
 	}
 	defer end()
+	defer observe() // before end, so that Close waits for it
 
 	s, name, err := h.resolve(r.ID)
 	if err != nil {
@@ -72,7 +90,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (res *mcp.CallToolResult,
 	if err != nil {
 		return nil, failed(s.cfg.Name, err.Error(), "correct the arguments", ErrInvalidArgs)
 	}
-	c.record.ArgsBytes = int64(len(args))
+	c.record.ArgsBytes, c.given = int64(len(args)), args
 	e, ld, err := h.find(ctx, s, name)
 	if err != nil {
 		return nil, err
@@ -91,16 +109,11 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (res *mcp.CallToolResult,
 	if err != nil {
 		return nil, c.explain(ctx, err)
 	}
-	noteUnlisted(reply.Result, reply.Unlisted.Note)
-	return reply.Result, nil
-}
-
-// noteUnlisted stays out of a result that has only structured content, where a
-// program may read that because there is no content.
-func noteUnlisted(res *mcp.CallToolResult, note string) {
-	if note != "" && (len(res.Content) > 0 || res.StructuredContent == nil) {
-		res.Content = append(slices.Clip(res.Content), &mcp.TextContent{Text: note})
+	out = &CallResult{Result: reply.Result, Repaired: c.repaired}
+	if reply.Unlisted.Note != "" {
+		out.Notes = []string{reply.Unlisted.Note}
 	}
+	return out, nil
 }
 
 // call is one Call, and the engine's Host for it.
@@ -112,6 +125,8 @@ type call struct {
 	record CallRecord
 
 	unlisted []string
+	given    []byte // the arguments before any repair
+	repaired bool
 	asked    bool // the policy has answered
 	decision guard.Decision
 	changed  bool // the definition changed after the policy saw it
@@ -154,6 +169,7 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 		return refuse(err.Error())
 	}
 	c.asked, c.unlisted = true, cand.Unlisted.Names
+	c.repaired = !bytes.Equal(c.given, args)
 	c.record.Hash, c.record.ArgsBytes = cand.Hash, int64(len(args))
 	c.record.Tier, c.record.TierSource = Tier(cand.Tier), TierSource(cand.TierSource)
 
@@ -235,8 +251,10 @@ func (c *call) confirm(p engine.Prepared) (engine.Confirmation, error) {
 		def = e.def
 	}
 	return engine.Confirmation{}, &ApprovalError{
+		Server:   c.server.cfg.Name,
 		Tool:     c.server.tool(def, c.record.Tier, c.record.TierSource, p.Hash),
 		Reason:   reason,
+		Rule:     c.record.Rule,
 		Unlisted: c.unlisted,
 		State:    state,
 		Expires:  time.Now().Add(approvalTTL).Truncate(time.Second),
@@ -245,19 +263,53 @@ func (c *call) confirm(p engine.Prepared) (engine.Confirmation, error) {
 
 func (c *call) id() string { return catalog.CanonicalToolID(c.server.cfg.Name, c.record.Tool) }
 
+// callError is err as the failure of this call.
+func (c *call) callError(sent bool, err error) *CallError {
+	out := &CallError{ID: c.id(), Server: c.server.cfg.Name, Sent: sent, Err: err}
+	var failure *ServerError
+	if errors.As(err, &failure) {
+		out.Cause, out.HTTPStatus = failure.Cause, failure.HTTPStatus
+	}
+	return out
+}
+
+// unchanged runs once the call holds its slot, which may have taken long: what
+// is sent must still be what the policy saw.
+func (c *call) unchanged(hash string) error {
+	name, tool := c.server.cfg.Name, c.record.Tool
+	now := c.h.server(name)
+	switch {
+	case now == nil:
+		return unknownTool(name, "it was removed")
+	case now.link != c.server.link:
+		return failed(name, "its settings were replaced", "call again", ErrUnavailable)
+	}
+	if by := now.link.hidden(tool); by != "" {
+		return hiddenTool(name, tool, by)
+	}
+	entries, _ := now.list()
+	if e := entries[tool]; e == nil || e.hash != hash || e.tier != c.record.Tier || e.source != c.record.TierSource {
+		return toolChanged(name, tool)
+	}
+	return nil
+}
+
 // send makes the request. It makes it again only when the server said it did
 // not run it, because the session was gone.
 func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
 	args, err := canonicalArgs(a.Args)
 	if err != nil {
-		return nil, false, &CallError{ID: c.id(), Err: err}
+		return nil, false, c.callError(false, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.server.link.limits.Call)
 	defer cancel()
 
-	var opts pool.CallOptions
+	opts := pool.CallOptions{Before: func() error { return c.unchanged(a.Hash) }}
 	if progress := c.req.Progress; progress != nil {
 		opts.Progress = func(_ context.Context, u pool.ProgressUpdate) {
+			if c.h.background.add("progress") {
+				defer c.h.background.done("progress")
+			}
 			progress(&mcp.ProgressNotificationParams{Progress: u.Progress, Total: u.Total, Message: u.Message})
 		}
 	}
@@ -269,23 +321,23 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*
 		})
 		if err != nil && try == 0 && at.sessionLost() && ctx.Err() == nil {
 			if fresh, connectErr := c.h.connect(ctx, c.server.link); connectErr == nil {
-				entries, _ := c.server.list()
-				if e := entries[c.record.Tool]; e == nil || e.hash != a.Hash {
-					return nil, false, &CallError{ID: c.id(), Err: toolChanged(c.server.cfg.Name, c.record.Tool)}
-				}
 				up = fresh
 				continue
 			}
 		}
+		var unsent *ServerError
+		if errors.As(err, &unsent) { // from unchanged: the hub's own, never go-sdk's
+			return nil, false, c.callError(false, unsent)
+		}
 		if err != nil {
 			sent, cause := c.sendFailure(ctx, at, err)
 			c.record.Sent = sent
-			return nil, false, &CallError{ID: c.id(), Sent: sent, Err: cause}
+			return nil, false, c.callError(sent, cause)
 		}
 		c.record.Sent = true
 		if res.NeedsInput() || res.InputRequests != nil || res.RequestState != "" {
-			return nil, false, &CallError{ID: c.id(), Sent: true, Err: failed(c.server.cfg.Name,
-				"it asked for input, which the hub cannot relay", "use a tool that needs none", ErrNeedsInput)}
+			return nil, false, c.callError(true, failed(c.server.cfg.Name,
+				"it asked for input, which the hub cannot relay", "use a tool that needs none", ErrNeedsInput))
 		}
 		return res, false, nil
 	}
@@ -296,15 +348,21 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	name := c.server.cfg.Name
-	notSent := func(what, next string, causes ...error) (bool, error) {
-		return false, failed(name, what, next, append(causes, err)...)
+	why, code := causeOf(err, a.err, a.status)
+	as := func(why Cause, what, next string, causes ...error) *ServerError {
+		e := failed(name, what, next, append(causes, err)...)
+		e.Cause, e.HTTPStatus = why, code
+		return e
+	}
+	notSent := func(why Cause, what, next string, causes ...error) (bool, error) {
+		return false, as(why, what, next, causes...)
 	}
 	// Whether the server ran it is unknown, unless the request never left.
-	lost := func(what string, causes ...error) (bool, error) {
+	lost := func(why Cause, what string, causes ...error) (bool, error) {
 		if !a.posted {
-			return notSent(what, "call again later", causes...)
+			return notSent(why, what, "call again later", causes...)
 		}
-		return true, failed(name, what, "it may have run: check before calling again", append(causes, ErrNoAnswer, err)...)
+		return true, as(why, what, "it may have run: check before calling again", append(causes, ErrNoAnswer)...)
 	}
 	const signIn = "sign in to it and call again"
 	var (
@@ -313,34 +371,37 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 	)
 	switch {
 	case c.h.ctx.Err() != nil:
-		return lost("the hub closed before it answered", ErrClosed)
+		return lost(CauseClosed, "the hub closed before it answered", ErrClosed)
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return lost("the call ran out of time", context.DeadlineExceeded)
+		return lost(CauseTimeout, "the call ran out of time", context.DeadlineExceeded)
 	case ctx.Err() != nil:
-		return lost("the call was cancelled", context.Canceled)
+		return lost("", "the call was cancelled", context.Canceled)
 	case errors.As(err, &tokenErr) && errors.Is(err, ErrUnavailable):
-		return notSent("no access token can be had now", "call again later")
+		return notSent("", "no access token can be had now", "call again later")
 	case errors.As(err, &tokenErr), a.status == http.StatusUnauthorized, a.scope:
-		return notSent("sign-in required", signIn, ErrSignInRequired)
+		return notSent(CauseSignIn, "sign-in required", signIn, ErrSignInRequired)
 	case a.status == http.StatusForbidden:
-		return notSent("it refuses this account (HTTP 403)", "ask its owner for access", ErrServer)
+		return notSent(CauseForbidden, "it refuses this account (HTTP 403)", "ask its owner for access", ErrServer)
 	case a.status == http.StatusNotFound && a.session:
-		return notSent("it lost the session", "call again later", ErrUnavailable)
+		return notSent(CauseHTTP, "it lost the session", "call again later", ErrUnavailable)
 	case errors.Is(err, pool.ErrResponseTooLarge):
-		return lost("its answer is over the size limit", ErrTooLarge)
+		return lost(CauseTooLarge, "its answer is over the size limit", ErrTooLarge)
 	case errors.Is(err, auth.ErrAuthRequired):
-		return notSent("sign-in required", signIn, ErrSignInRequired)
+		return notSent(CauseSignIn, "sign-in required", signIn, ErrSignInRequired)
+	case errors.Is(err, pool.ErrPoolClosed):
+		return lost(CauseClosed, "its settings were replaced", ErrUnavailable)
 	case a.status/100 == 2 && errors.As(err, &rpc) && fromServer(rpc):
-		causes := []error{ErrServer, err}
+		code = 0 // the server's own answer, not a failing one
+		causes := []error{ErrServer}
 		if rpc.Code == jsonrpc.CodeInvalidParams {
 			causes = append(causes, ErrInvalidArgs)
 		}
-		return true, failed(name, "it answered with JSON-RPC error "+strconv.FormatInt(rpc.Code, 10),
+		return true, as("", "it answered with JSON-RPC error "+strconv.FormatInt(rpc.Code, 10),
 			"correct the call, or see the server's error", causes...)
 	case !a.posted:
-		return notSent("it cannot be reached", "call again later", ErrUnavailable)
+		return notSent(why, "it cannot be reached", "call again later", ErrUnavailable)
 	default:
-		return lost("the connection failed before it answered")
+		return lost(why, "the connection failed before it answered")
 	}
 }
 
@@ -376,12 +437,12 @@ func (c *call) explain(ctx context.Context, err error) error {
 		case refusal.Kind == engine.NotFound:
 			return unknownTool(name, refusal.Reason)
 		case refusal.Kind == engine.Denied:
-			return &RefusedError{ID: c.id(), Reason: refusal.Reason, Rule: c.record.Rule}
+			return &RefusedError{ID: c.id(), Server: name, Reason: refusal.Reason, Rule: c.record.Rule}
 		default:
 			return failed(name, refusal.Reason, "report this as a bug", refusal)
 		}
 	case errors.As(err, &failure):
-		return &CallError{ID: c.id(), Err: c.h.unusable(ctx, c.server, failure.Err)}
+		return c.callError(false, c.h.unusable(ctx, c.server, failure.Err))
 	default:
 		return err
 	}
@@ -390,18 +451,36 @@ func (c *call) explain(ctx context.Context, err error) error {
 // unusable words why a server could not be connected to or listed. Nothing of
 // the call was sent.
 func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
-	name := s.cfg.Name
-	switch {
-	case h.ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed):
-		return failed(name, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
-	case ctx.Err() != nil:
-		return failed(name, "the call ended before the server was ready", "call again", ctx.Err())
-	case errors.Is(err, auth.ErrAuthRequired):
-		return failed(name, "sign-in required", "sign in to it and call again", ErrSignInRequired, err)
-	case errors.Is(err, pool.ErrResponseTooLarge):
-		return failed(name, "its answer is over the size limit", "raise Limits.ResponseBytes or fix the server", ErrTooLarge, err)
-	default:
-		_, reason := describe(err)
-		return failed(name, reason, "call again later", ErrUnavailable, err)
+	name, l := s.cfg.Name, s.link
+	as := func(cause Cause, what, next string, causes ...error) error {
+		e := failed(name, what, next, causes...)
+		e.Cause = cause
+		return e
 	}
+	switch {
+	case h.ctx.Err() == nil && errors.Is(err, pool.ErrPoolClosed) && !h.isClosed():
+		return as(CauseClosed, "its settings were replaced", "call again", ErrUnavailable, err)
+	case h.ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed):
+		return as(CauseClosed, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
+	case ctx.Err() != nil:
+		return as("", "the call ended before the server was ready", "call again", ctx.Err())
+	}
+	code, wire := l.wire.last()
+	cause, code := causeOf(err, wire, code)
+	l.mu.Lock()
+	if l.failure != nil {
+		cause, code = l.cause, l.code
+	}
+	l.mu.Unlock()
+	_, reason := describe(cause, code)
+	next, sentinel := "call again later", ErrUnavailable
+	switch cause {
+	case CauseSignIn:
+		next, sentinel = "sign in to it and call again", ErrSignInRequired
+	case CauseTooLarge:
+		next, sentinel = "raise Limits.ResponseBytes or fix the server", ErrTooLarge
+	}
+	e := failed(name, reason, next, sentinel, err)
+	e.Cause, e.HTTPStatus = cause, code
+	return e
 }

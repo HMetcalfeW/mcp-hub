@@ -25,7 +25,7 @@ var (
 )
 
 // RefusedError is a call the policy refused. Nothing was sent.
-type RefusedError struct{ ID, Reason, Rule string }
+type RefusedError struct{ ID, Server, Reason, Rule string }
 
 func (e *RefusedError) Error() string {
 	return "hub: refused " + e.ID + ": " + e.Reason + "; do not call it again as it is"
@@ -33,8 +33,10 @@ func (e *RefusedError) Error() string {
 
 // ApprovalError is a call that needs a person. Nothing was sent.
 type ApprovalError struct {
+	Server   string
 	Tool     Tool
 	Reason   string
+	Rule     string   // the policy's Verdict.Rule
 	Unlisted []string // as PolicyCall.Unlisted
 	State    string   // pass back as CallRequest.Approval; one use
 	Expires  time.Time
@@ -47,9 +49,12 @@ func (e *ApprovalError) Error() string {
 
 // CallError is a call that failed after it was allowed.
 type CallError struct {
-	ID   string
-	Sent bool // it may have run; do not send it again without asking
-	Err  error
+	ID         string
+	Server     string
+	Sent       bool  // it may have run; do not send it again without asking
+	Cause      Cause // empty when the server was not the trouble
+	HTTPStatus int   // of the failing answer, where there was one
+	Err        error
 }
 
 func (e *CallError) Error() string { return "hub: call " + e.ID + ": " + e.Err.Error() }
@@ -57,21 +62,28 @@ func (e *CallError) Error() string { return "hub: call " + e.ID + ": " + e.Err.E
 // Unwrap returns the cause.
 func (e *CallError) Unwrap() error { return e.Err }
 
-// serverError words a failure for one server. Its causes keep their own text,
-// which may quote what the server wrote, so it is not part of this one.
-type serverError struct {
-	server, what, next string
-	causes             []error
+// ServerError is a failure that concerns one server; errors.As finds it in
+// every such error that is not a RefusedError or an ApprovalError. Its causes
+// keep their own text, which may quote what the server wrote, so it is not part
+// of this one's.
+type ServerError struct {
+	Server     string
+	Cause      Cause // empty when the server was not the trouble
+	HTTPStatus int   // of the failing answer, where there was one
+
+	what, next string
+	causes     []error
 }
 
-func (e *serverError) Error() string {
-	return fmt.Sprintf("server %q: %s; %s", e.server, e.what, e.next)
+func (e *ServerError) Error() string {
+	return fmt.Sprintf("server %q: %s; %s", e.Server, e.what, e.next)
 }
 
-func (e *serverError) Unwrap() []error { return e.causes }
+// Unwrap returns the sentinel errors and causes behind it.
+func (e *ServerError) Unwrap() []error { return e.causes }
 
-func failed(server, what, next string, causes ...error) error {
-	return &serverError{server: server, what: what, next: next, causes: causes}
+func failed(server, what, next string, causes ...error) *ServerError {
+	return &ServerError{Server: server, what: what, next: next, causes: causes}
 }
 
 func errClosed() error {
@@ -83,6 +95,6 @@ func unknownTool(server, what string) error {
 }
 
 func toolChanged(server, tool string) error {
-	return failed(server, fmt.Sprintf("the definition of tool %q changed during the call", tool),
+	return failed(server, fmt.Sprintf("tool %q changed during the call, in its definition or settings", tool),
 		"read the tool again and call again", ErrToolChanged)
 }

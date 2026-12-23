@@ -3,12 +3,14 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -368,4 +370,86 @@ func TestPassthroughFollowsAServersNewList(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, found.Matches, 1)
 	assert.Equal(t, "three", found.Matches[0].Summary)
+}
+
+func TestAQueuedCallOfAToolHiddenMeanwhileIsNotSent(t *testing.T) {
+	t.Parallel()
+	release, started := make(chan struct{}), make(chan struct{}, 1)
+	var ran atomic.Int32
+	up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	up.AddTool(&mcp.Tool{Name: "slow", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			started <- struct{}{}
+			<-release
+			return &mcp.CallToolResult{}, nil
+		})
+	up.AddTool(&mcp.Tool{
+		Name: "get", InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ran.Add(1)
+		return &mcp.CallToolResult{}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil))
+	t.Cleanup(ts.Close)
+
+	for _, mode := range []string{"http", ModeMeta, ModePassthrough} {
+		cfg := config.Default()
+		cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, MaxInflight: 1}
+		d, _ := newDirectBridgeDaemon(t, cfg)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		cs := connectInMemoryBridgeSession(t, d, ModePassthrough, "slow-"+mode, passthroughParams{}, "", nil)
+		go func() { _, _ = cs.CallTool(ctx, &mcp.CallToolParams{Name: "up__slow"}) }()
+		<-started
+
+		answer := make(chan string, 1)
+		var queued *mcp.ClientSession
+		if mode != "http" {
+			queued = connectInMemoryBridgeSession(t, d, mode, "queued-"+mode, passthroughParams{}, "", nil)
+		}
+		go func() {
+			if mode == "http" {
+				_, status, msg := d.execHTTPToolCall(ctx, ToolCallRequest{ID: "up__get"})
+				answer <- fmt.Sprint(status, " ", msg)
+				return
+			}
+			params := &mcp.CallToolParams{Name: "up__get"}
+			if mode == ModeMeta {
+				params = &mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{"id": "up__get"}}
+			}
+			res, err := queued.CallTool(ctx, params)
+			if err != nil {
+				answer <- err.Error()
+				return
+			}
+			raw, err := json.Marshal(res.Content)
+			answer <- fmt.Sprint(string(raw), err)
+		}()
+		select {
+		case got := <-answer:
+			t.Fatalf("%s: the call did not wait for the slot: %s", mode, got)
+		case <-time.After(300 * time.Millisecond):
+		}
+
+		_, err := config.Update(d.configPath, func(c *config.Config) error {
+			s := c.Servers["up"]
+			s.HideTools = []string{"get"}
+			c.Servers["up"] = s
+			return nil
+		})
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		d.handleReload(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/reload", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		release <- struct{}{}
+
+		got := <-answer
+		assert.Contains(t, got, "hide_tools", mode)
+		if mode == "http" {
+			assert.Contains(t, got, "403 ")
+		}
+		assert.Zero(t, ran.Load(), mode)
+	}
 }

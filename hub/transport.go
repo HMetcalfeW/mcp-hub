@@ -21,15 +21,47 @@ type tokenTransport struct {
 	h      *Hub
 	tokens TokenSource // nil adds nothing
 	next   http.RoundTripper
+
+	// What became of the last POST, to say why a server is not usable.
+	mu       sync.Mutex
+	err      error
+	status   int
+	unsigned bool // the last answer asked for a sign-in
+}
+
+func (t *tokenTransport) last() (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status, t.err
+}
+
+func (t *tokenTransport) signedOut() (bool, int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.unsigned, t.status
+}
+
+func (t *tokenTransport) record(resp *http.Response, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.err, t.status = err, 0
+	var noToken *tokenError
+	switch {
+	case err == nil:
+		t.status, t.unsigned = resp.StatusCode, refused(resp)
+	case errors.As(err, &noToken) && !errors.Is(err, ErrUnavailable):
+		t.unsigned = true
+	}
 }
 
 // attempt is what happened to one tool call's request.
 type attempt struct {
 	mu      sync.Mutex
-	posted  bool // the request may have reached the server
-	status  int  // of the answer to it
-	scope   bool // the status is a 403 for insufficient_scope
-	session bool // the request named a session
+	posted  bool  // the request may have reached the server
+	err     error // of the round trip
+	status  int   // of the answer to it
+	scope   bool  // the status is a 403 for insufficient_scope
+	session bool  // the request named a session
 }
 
 type attemptKey struct{}
@@ -48,6 +80,7 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.err = err
 	var op *net.OpError
 	switch {
 	case err == nil:
@@ -66,6 +99,16 @@ func (a *attempt) sessionLost() bool {
 }
 
 func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.authorized(req)
+	if req.Method == http.MethodPost {
+		t.record(resp, err)
+	}
+	return resp, err
+}
+
+// authorized sends req with a token, and once more with a new one if the server
+// refuses the first.
+func (t *tokenTransport) authorized(req *http.Request) (*http.Response, error) {
 	var a *attempt
 	if req.Method == http.MethodPost {
 		a, _ = req.Context().Value(attemptKey{}).(*attempt)

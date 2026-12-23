@@ -14,14 +14,15 @@ type Outcome string
 
 // The outcomes.
 const (
-	OutcomeOK          Outcome = "ok"
-	OutcomeToolError   Outcome = "tool_error" // the server ran it and reported an error
-	OutcomeRefused     Outcome = "refused"
-	OutcomeAsked       Outcome = "asked"
-	OutcomeUnavailable Outcome = "unavailable"
-	OutcomeTimeout     Outcome = "timeout"
-	OutcomeCancelled   Outcome = "cancelled"
-	OutcomeFailed      Outcome = "failed"
+	OutcomeOK             Outcome = "ok"
+	OutcomeToolError      Outcome = "tool_error" // the server ran it and reported an error
+	OutcomeRefused        Outcome = "refused"
+	OutcomeAsked          Outcome = "asked"
+	OutcomeUnavailable    Outcome = "unavailable"
+	OutcomeSignInRequired Outcome = "sign_in_required"
+	OutcomeTimeout        Outcome = "timeout"
+	OutcomeCancelled      Outcome = "cancelled"
+	OutcomeFailed         Outcome = "failed"
 )
 
 // CallRecord describes one finished call. It holds no arguments, no result
@@ -36,6 +37,8 @@ type CallRecord struct {
 	Approved                   bool // a person approved this call
 	Outcome                    Outcome
 	Sent                       bool   // the request may have reached the server
+	Cause                      Cause  // why the server could not be used
+	HTTPStatus                 int    // of the failing answer, where there was one
 	ProtocolVersion            string // agreed with the server
 	Started                    time.Time
 	Duration                   time.Duration
@@ -43,12 +46,16 @@ type CallRecord struct {
 }
 
 // observe finishes the record and gives it to the program.
-func (h *Hub) observe(r CallRecord, res *mcp.CallToolResult, err error) {
+func (h *Hub) observe(ctx context.Context, r CallRecord, res *mcp.CallToolResult, err error) {
 	if h.opts.Observe == nil {
 		return
 	}
 	r.Duration = time.Since(r.Started)
 	r.Outcome = outcome(res, err)
+	var failure *ServerError
+	if errors.As(err, &failure) {
+		r.Cause, r.HTTPStatus = failure.Cause, failure.HTTPStatus
+	}
 	if res != nil {
 		if raw, mErr := json.Marshal(res); mErr == nil {
 			r.ResultBytes = int64(len(raw))
@@ -58,7 +65,7 @@ func (h *Hub) observe(r CallRecord, res *mcp.CallToolResult, err error) {
 		defer h.background.done("observer")
 	}
 	defer h.recovered("observer")
-	h.opts.Observe(r)
+	h.opts.Observe(ctx, r)
 }
 
 func outcome(res *mcp.CallToolResult, err error) Outcome {
@@ -79,7 +86,9 @@ func outcome(res *mcp.CallToolResult, err error) Outcome {
 		return OutcomeTimeout
 	case errors.Is(err, context.Canceled), errors.Is(err, ErrClosed):
 		return OutcomeCancelled
-	case errors.Is(err, ErrUnavailable), errors.Is(err, ErrSignInRequired):
+	case errors.Is(err, ErrSignInRequired):
+		return OutcomeSignInRequired
+	case errors.Is(err, ErrUnavailable):
 		return OutcomeUnavailable
 	default:
 		return OutcomeFailed

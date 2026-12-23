@@ -24,8 +24,12 @@ type Tool struct {
 	Definition *mcp.Tool // a copy of what the server sent
 	Tier       Tier
 	TierSource TierSource
-	ClaimsRead bool   // the server says read-only, whether or not that is believed
-	Hash       string // SHA-256 over the whole definition
+	ClaimsRead bool // the server says read-only, whether or not that is believed
+	// Hash is SHA-256 over the definition's name, title, description, input and
+	// output schemas and annotations: what says what the tool does. It leaves
+	// out _meta and icons, so a change of those alone voids no approval or
+	// Server.Accepted entry. A program that acts on either compares it itself.
+	Hash string
 }
 
 // SearchRequest is one search.
@@ -236,17 +240,22 @@ func (h *Hub) resolve(id string) (*server, string, error) {
 	}
 	s := h.server(prefix)
 	if s == nil {
-		return nil, "", fmt.Errorf("%w: there is no server %q; search for the tool again", ErrUnknownTool, prefix)
+		return nil, "", unknownTool(prefix, "there is no such server")
 	}
 	return s, name, nil
+}
+
+// hiddenTool is the refusal of a tool that the setting by hides.
+func hiddenTool(server, name, by string) error {
+	return failed(server, fmt.Sprintf("tool %q is hidden by the server's filter (%s)", name, by),
+		"change Server.OnlyTools or Server.HideTools to use it", ErrHiddenTool, ErrUnknownTool)
 }
 
 // find returns a tool from a list that is current, reading the list once more
 // for a name it does not hold.
 func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, error) {
 	if by := s.link.hidden(name); by != "" {
-		return nil, nil, failed(s.cfg.Name, fmt.Sprintf("tool %q is hidden by the server's filter (%s)", name, by),
-			"change Server.OnlyTools or Server.HideTools to use it", ErrHiddenTool, ErrUnknownTool)
+		return nil, nil, hiddenTool(s.cfg.Name, name, by)
 	}
 	ld := h.load(s.link)
 	select {

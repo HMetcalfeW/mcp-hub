@@ -82,10 +82,16 @@ func (h *Hub) ask(ctx context.Context, c PolicyCall, limits Limits) Verdict {
 	}
 	select {
 	case v := <-answer:
-		if ctx.Err() == nil {
-			return v
-		}
+		return inTime(ctx, v)
 	case <-ctx.Done():
+		return inTime(ctx, Verdict{})
 	}
-	return Verdict{Reason: "the policy did not answer in time"}
+}
+
+// inTime is what an answer counts for: a refusal once its time is up.
+func inTime(ctx context.Context, v Verdict) Verdict {
+	if ctx.Err() != nil {
+		return Verdict{Reason: "the policy did not answer in time"}
+	}
+	return v
 }

@@ -32,11 +32,10 @@ func Example() {
 }
 
 func run(ctx context.Context, url string) error {
-
 	h, err := hub.New(hub.Options{
 		Name:    "example",
 		Version: "1.0.0",
-		Observe: func(r hub.CallRecord) {
+		Observe: func(_ context.Context, r hub.CallRecord) {
 			fmt.Printf("record: %s %s %s, sent %v\n", r.Server, r.Tool, r.Outcome, r.Sent)
 		},
 	})
@@ -71,7 +70,7 @@ func run(ctx context.Context, url string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(res.Content[0].(*mcp.TextContent).Text)
+	fmt.Println(res.Result.Content[0].(*mcp.TextContent).Text)
 	return nil
 }
 

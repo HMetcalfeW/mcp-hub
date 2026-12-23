@@ -47,6 +47,9 @@ type SessionBridge struct {
 
 // CallOptions carries optional per-call MCP metadata (progress, MRTR continuation, SEP-2575 log level).
 type CallOptions struct {
+	// Before runs once the call holds its slot; an error stops it unsent.
+	Before func() error
+
 	Progress       ProgressSink
 	InputResponses mcp.InputResponseMap
 	RequestState   string
@@ -506,6 +509,17 @@ func applyCallLogLevel(meta *mcp.Meta, opts CallOptions) {
 	}
 	//nolint:staticcheck // SA1019: bridging SEP-2575 per-request log level during SEP-2577 deprecation window
 	(*meta)[mcp.MetaKeyLogLevel] = opts.LogLevel
+}
+
+// ServerInfo returns the name and version the server gave when it connected.
+func (u *Upstream) ServerInfo() (name, version string) {
+	if u == nil || u.session == nil {
+		return "", ""
+	}
+	if res := u.session.InitializeResult(); res != nil && res.ServerInfo != nil {
+		return res.ServerInfo.Name, res.ServerInfo.Version
+	}
+	return "", ""
 }
 
 // ProtocolVersion returns the negotiated MCP protocol version for this upstream,

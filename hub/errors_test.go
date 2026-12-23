@@ -115,7 +115,7 @@ func TestFailedCallsSayWhetherTheyMayHaveRun(t *testing.T) {
 		"invalid params":    {answer(-32602), []error{hub.ErrInvalidArgs, hub.ErrServer}, []error{hub.ErrNoAnswer}, true, hub.OutcomeFailed},
 		"server's error":    {answer(-32000), []error{hub.ErrServer}, []error{hub.ErrNoAnswer, hub.ErrInvalidArgs}, true, hub.OutcomeFailed},
 		"refused account":   {status(403), []error{hub.ErrServer}, []error{hub.ErrNoAnswer}, false, hub.OutcomeFailed},
-		"token refused":     {status(401), []error{hub.ErrSignInRequired}, []error{hub.ErrNoAnswer}, false, hub.OutcomeUnavailable},
+		"token refused":     {status(401), []error{hub.ErrSignInRequired}, []error{hub.ErrNoAnswer}, false, hub.OutcomeSignInRequired},
 		"answer too large": {func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(bytes.Repeat([]byte(" "), 1<<20))
@@ -227,11 +227,11 @@ func TestErrorsBeforeACall(t *testing.T) {
 		outcome  hub.Outcome
 	}{
 		{"nonsense", "", hub.ErrUnknownTool, "<server>__<tool>", "", hub.OutcomeFailed},
-		{"none__change", "", hub.ErrUnknownTool, `no server "none"`, "", hub.OutcomeFailed},
+		{"none__change", "", hub.ErrUnknownTool, `server "none": there is no such server`, "", hub.OutcomeFailed},
 		{"fake__none", "", hub.ErrUnknownTool, `server "fake": it has no tool "none"; search`, "fake", hub.OutcomeFailed},
 		{"fake__change", `[1]`, hub.ErrInvalidArgs, "correct the arguments", "fake", hub.OutcomeFailed},
 		{"fake__change", `{} {}`, hub.ErrInvalidArgs, "correct the arguments", "fake", hub.OutcomeFailed},
-		{"down__change", "", hub.ErrUnavailable, `server "down": it cannot be reached; call again later`, "down", hub.OutcomeUnavailable},
+		{"down__change", "", hub.ErrUnavailable, `server "down": the connection was refused or could not be made; call again later`, "down", hub.OutcomeUnavailable},
 	} {
 		_, err := call(t, h, tc.id, tc.args)
 		require.ErrorIs(t, err, tc.is, tc.id)
@@ -247,7 +247,8 @@ func TestErrorsBeforeACall(t *testing.T) {
 	status := h.Status()
 	require.Len(t, status, 2)
 	assert.Equal(t, hub.StateUnavailable, status[0].State)
-	assert.Equal(t, "it cannot be reached", status[0].Reason)
+	assert.Equal(t, "the connection was refused or could not be made", status[0].Reason)
+	assert.Equal(t, hub.CauseRefused, status[0].Cause)
 	assert.False(t, status[0].NextTry.IsZero())
 	assert.Equal(t, hub.StateReady, status[1].State)
 	assert.Equal(t, 1, status[1].Tools)
@@ -265,7 +266,7 @@ func TestToolErrorIsAResult(t *testing.T) {
 	h := newHub(t, hub.Options{Policy: allow, Observe: rec.observe}, fake(server))
 	res, err := call(t, h, "fake__change", "")
 	require.NoError(t, err)
-	assert.True(t, res.IsError)
+	assert.True(t, res.Result.IsError)
 	assert.Equal(t, hub.OutcomeToolError, rec.last(t).Outcome)
 }
 

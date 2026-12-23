@@ -36,12 +36,15 @@ const (
 
 // Options are plain values.
 type Options struct {
-	Name    string           // sent to servers as clientInfo; required
-	Version string           // sent with Name; required
-	Policy  Policy           // nil is DefaultPolicy
-	Observe func(CallRecord) // nil observes nothing
-	Log     LogFunc          // nil discards
-	Limits  Limits           // a zero field takes its default
+	Name    string // sent to servers as clientInfo; required
+	Version string // sent with Name; required
+	Policy  Policy // nil is DefaultPolicy
+	// Observe gets one record per call; nil observes nothing. Its context has
+	// the values of the one given to Call and is never cancelled, so return
+	// promptly.
+	Observe func(context.Context, CallRecord)
+	Log     LogFunc // nil discards
+	Limits  Limits  // a zero field takes its default
 	// Changed hears that a server's definitions that are not hidden are others
 	// or their tiers are others than before: its first list, a new one, or new
 	// settings of the Server.
@@ -62,9 +65,11 @@ type Hub struct {
 
 	gens atomic.Uint64 // the generations given out
 
-	mu      sync.Mutex
-	closed  bool
-	servers map[string]*server
+	mu       sync.Mutex
+	closed   bool
+	servers  map[string]*server
+	done     chan struct{} // closed once the first Close has its answer
+	closeErr error         // that answer
 
 	ops        tracker // Search, Tool and Call in flight
 	background tracker // goroutines and the program's functions, by kind
@@ -85,6 +90,7 @@ func New(o Options) (*Hub, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 		servers: map[string]*server{},
+		done:    make(chan struct{}),
 	}
 	h.logger = slog.New(&logHandler{log: h.log})
 	return h, nil
@@ -130,8 +136,9 @@ func (h *Hub) SetServers(servers []Server) error {
 func validate(servers []Server) error {
 	seen := map[string]bool{}
 	for _, s := range servers {
-		if servercfg.ValidateServerName(s.Name) != nil {
-			return fmt.Errorf("%w: %q is not a name: use at most 64 letters, digits, \".\", \"_\" and \"-\", without \"__\"",
+		// "a_" and "a" would make the same ID for tools "b" and "_b".
+		if servercfg.ValidateServerName(s.Name) != nil || strings.HasSuffix(s.Name, "_") {
+			return fmt.Errorf("%w: %q is not a name: use at most 64 letters, digits, \".\", \"_\" and \"-\", without \"__\" or a final \"_\"",
 				ErrInvalidServer, s.Name)
 		}
 		// The parser's error can quote the address, and so its secrets.
@@ -156,7 +163,7 @@ func (s Server) filter() servercfg.ToolFilter {
 
 // retire closes a connection that is no longer used, once its calls have ended.
 func (h *Hub) retire(l *link) {
-	if !l.wasUsed() {
+	if l.retireUnused() {
 		return
 	}
 	h.spawn("disconnect", func() {
@@ -211,6 +218,12 @@ func (h *Hub) begin(ctx context.Context) (context.Context, func(), error) {
 	}, nil
 }
 
+func (h *Hub) isClosed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed
+}
+
 func (h *Hub) server(name string) *server {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -231,15 +244,23 @@ func (h *Hub) inScope(names []string) []*server {
 }
 
 // Close refuses new work, lets calls in flight run until ctx ends, then cancels
-// them. It returns once every goroutine the hub started has ended. When a
-// function the program supplied does not return, the error names its kind.
+// them. It returns once every goroutine the hub started has ended and the last
+// record has been observed. When a function the program supplied does not
+// return, the error names its kind. A later Close waits for the first and
+// returns its error.
 func (h *Hub) Close(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return nil
+		select {
+		case <-h.done:
+			return h.closeErr
+		case <-ctx.Done():
+			return fmt.Errorf("hub: waiting for Close: %w", ctx.Err())
+		}
 	}
 	h.closed = true
+	defer close(h.done)
 	servers := h.servers
 	h.mu.Unlock()
 
@@ -274,8 +295,8 @@ func (h *Hub) Close(ctx context.Context) error {
 		}
 	}
 	if stuck := append(h.background.running(), h.ops.running()...); len(stuck) > 0 {
-		return fmt.Errorf("hub: still running after Close: %s; make the program's functions return when their context ends",
+		h.closeErr = fmt.Errorf("hub: still running after Close: %s; make the program's functions return when their context ends",
 			strings.Join(stuck, ", "))
 	}
-	return nil
+	return h.closeErr
 }

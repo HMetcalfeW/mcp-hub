@@ -104,6 +104,7 @@ func TestHiddenToolsDoNotUseUpTheToolLimit(t *testing.T) {
 	assert.Equal(t, []string{"fake__b1", "fake__b2"}, toolIDs(got.Tools))
 	assert.Equal(t, 2, got.Status.Tools)
 	assert.Equal(t, 2, got.Status.Hidden)
+	assert.Equal(t, 1, got.Status.OverLimit, "b3; a hidden tool is not over the limit")
 
 	// Shown again without a new read, and the limit holds.
 	requests := len(fake.Requests())

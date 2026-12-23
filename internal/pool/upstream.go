@@ -564,6 +564,11 @@ func (u *Upstream) CallToolWithOptions(
 		return nil, err
 	}
 	defer release()
+	if opts.Before != nil {
+		if err := opts.Before(); err != nil {
+			return nil, err
+		}
+	}
 
 	params := &mcp.CallToolParams{
 		Name:           toolName,

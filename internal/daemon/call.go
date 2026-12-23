@@ -82,6 +82,7 @@ func (d *Daemon) execMetaToolCall(
 			}
 			return d.execToolCallWithMRTRConfirmed(
 				ctx, sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
+				host.beforeSend(target),
 			)
 		},
 	})
@@ -263,6 +264,16 @@ func lookupServerForTool(
 	return srvName, toolName, canonicalID, srvCfg, nil
 }
 
+// beforeSend refuses a tool that was hidden while the call waited for its slot.
+func (h *daemonHost) beforeSend(t engine.Target) func() error {
+	return func() error {
+		if filter, ok := h.d.currentFilter(h.view.isRepoServer(t.Server), h.cwd, t.Server); ok {
+			t.Filter = filter
+		}
+		return engine.Check(t)
+	}
+}
+
 // Cached reads the catalog, syncing a server that was never indexed.
 func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, error) {
 	d := h.d
@@ -325,6 +336,10 @@ func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error)
 }
 
 func (h *daemonHost) CallError(t engine.Target, err error) (bool, error) {
+	var refusal *engine.Refusal
+	if errors.As(err, &refusal) { // from beforeSend: the hub's own
+		return true, refusal
+	}
 	if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
 		return true, mrtrRPC
 	}

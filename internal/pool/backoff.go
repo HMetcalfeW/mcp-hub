@@ -56,11 +56,12 @@ func (p *Pool) backingOffLocked(spec UpstreamSpec) error {
 	return fmt.Errorf("%w (in %s): %w", ErrBackingOff, wait.Round(time.Second), b.err)
 }
 
-func (p *Pool) connectFailedLocked(pending *pendingStart, err error) {
+func (p *Pool) connectFailedLocked(pending *pendingStart, err error) (log func()) {
+	log = func() {}
 	// A refused sign-in is not an outage, and has to work as soon as it is fixed.
 	if p.opts.retryMax <= 0 || errors.Is(err, auth.ErrAuthRequired) || errors.Is(err, auth.ErrForbidden) {
 		delete(p.backoffs, pending.spec.Name)
-		return
+		return log
 	}
 	b := p.backoffs[pending.spec.Name]
 	if b == nil || !b.spec.Equal(pending.spec) {
@@ -70,12 +71,17 @@ func (p *Pool) connectFailedLocked(pending *pendingStart, err error) {
 	b.failures++
 	wait := retryWait(b.failures, p.opts.retryMax, time.Duration(pending.hint.asked.Load()))
 	b.next, b.err = p.opts.now().Add(wait), err
-	p.opts.logger.Warn("upstream unavailable; waiting before the next try",
-		"func", "pool.Pool.connectFailed",
-		"server", pending.spec.Name,
-		"failures", b.failures,
-		"wait", wait,
-	)
+	logger, name, failures := p.opts.logger, pending.spec.Name, b.failures
+	// Logged by the caller once it has let go of the lock: a logger may ask the
+	// pool a question.
+	return func() {
+		logger.Warn("upstream unavailable; waiting before the next try",
+			"func", "pool.Pool.connectFailed",
+			"server", name,
+			"failures", failures,
+			"wait", wait,
+		)
+	}
 }
 
 // retryWait doubles from firstRetry up to ceiling and takes a random point in the
