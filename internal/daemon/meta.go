@@ -73,7 +73,7 @@ func (d *Daemon) buildMetaMCPServer(
 ) *mcp.Server {
 	view := d.resolveEffectiveView(params.cwd)
 	cat := d.catalogForView(view)
-	manifest := catalog.FormatManifestWithUntrusted(cat, view.cfg, view.untrustedServers, params.profile)
+	manifest := catalog.FormatManifestWithUntrusted(d.manifestCatalog(view, cat), view.cfg, view.untrustedServers, params.profile)
 	sess := newMCPSessionHandle(sessionID, ModeMeta, params, nil)
 
 	// Non-nil Tools with ListChanged: false hard-suppresses tools/list_changed

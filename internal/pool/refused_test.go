@@ -1,0 +1,83 @@
+package pool
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"io"
+	"net/http"
+	"testing"
+
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+)
+
+// A handler may answer every Authorize with "sign in again". A plain 403 on a
+// connected server must not reach it.
+func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
+	challenge := `Bearer error="insufficient_scope"`
+	tests := []struct {
+		name      string
+		legacySSE bool
+		auth      string
+		challenge string
+		want      error
+	}{
+		{name: "streamable", want: auth.ErrForbidden},
+		{name: "legacy sse", legacySSE: true, want: auth.ErrForbidden},
+		{name: "streamable without auth", auth: AuthNone, want: auth.ErrForbidden},
+		{name: "legacy sse without auth", legacySSE: true, auth: AuthNone, want: auth.ErrForbidden},
+		{name: "streamable scope", challenge: challenge, want: auth.ErrAuthRequired},
+		{name: "legacy sse scope", legacySSE: true, challenge: challenge, want: auth.ErrAuthRequired},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newTestHTTPMCPServer(nil)
+			getServer := func(*http.Request) *mcp.Server { return server }
+			var inner http.Handler = mcp.NewStreamableHTTPHandler(getServer, nil)
+			if tc.legacySSE {
+				sse := mcp.NewSSEHandler(getServer, nil)
+				inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "" {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
+					sse.ServeHTTP(w, r)
+				})
+			}
+			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					body, _ := io.ReadAll(r.Body)
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					if bytes.Contains(body, []byte(`"name":"refused"`)) {
+						if tc.challenge != "" {
+							w.Header().Set("WWW-Authenticate", tc.challenge)
+						}
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+				}
+				inner.ServeHTTP(w, r)
+			}))
+			p := newTestPool(t, Options{OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
+				return &countingOAuthHandler{token: "tok"}
+			}})
+			u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
+				Name: "oauth-test", Transport: TransportHTTP, URL: ts.URL, Auth: cmp.Or(tc.auth, AuthOAuth),
+			})
+			require.NoError(t, err)
+
+			_, err = u.CallTool(context.Background(), "refused", nil)
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == auth.ErrForbidden {
+				assert.NotErrorIs(t, err, auth.ErrAuthRequired)
+				_, err = u.CallTool(context.Background(), "ping_tool", nil)
+				require.NoError(t, err)
+			}
+		})
+	}
+}
