@@ -48,9 +48,9 @@ func (s *server) target(name string) engine.Target {
 // CallResult is the answer to a call the server ran.
 type CallResult struct {
 	Result *mcp.CallToolResult // as the server sent it
-	// Notes are the hub's remarks for whoever made the call, one sentence or
-	// more each, such as which argument names the tool's schema does not list.
-	Notes []string
+	// Unlisted are the names in the arguments that the tool's schema does not
+	// list; the server may have ignored them.
+	Unlisted []string
 	// Repaired says the arguments were changed to fit the tool's schema before
 	// the policy saw them: an object or array sent as a string, for one.
 	Repaired bool
@@ -86,7 +86,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 		return nil, err
 	}
 	c.server, c.record.Server = s, s.cfg.Name
-	args, err := canonicalArgs(r.Args)
+	args, err := c.canonical(r.Args)
 	if err != nil {
 		return nil, failed(s.cfg.Name, err.Error(), "correct the arguments", ErrInvalidArgs)
 	}
@@ -109,11 +109,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 	if err != nil {
 		return nil, c.explain(ctx, err)
 	}
-	out = &CallResult{Result: reply.Result, Repaired: c.repaired}
-	if reply.Unlisted.Note != "" {
-		out.Notes = []string{reply.Unlisted.Note}
-	}
-	return out, nil
+	return &CallResult{Result: reply.Result, Unlisted: reply.Unlisted.Names, Repaired: c.repaired}, nil
 }
 
 // call is one Call, and the engine's Host for it.
@@ -126,6 +122,7 @@ type call struct {
 
 	unlisted []string
 	given    []byte // the arguments before any repair
+	from, to []byte // the last arguments encoded, and what came of them
 	repaired bool
 	asked    bool // the policy has answered
 	decision guard.Decision
@@ -133,6 +130,19 @@ type call struct {
 }
 
 var _ engine.Host = (*call)(nil)
+
+// canonical is canonicalArgs, done once: the engine hands every step the same
+// bytes unless it has repaired them.
+func (c *call) canonical(raw json.RawMessage) (json.RawMessage, error) {
+	if c.to != nil && (bytes.Equal(raw, c.from) || bytes.Equal(raw, c.to)) {
+		return c.to, nil
+	}
+	out, err := canonicalArgs(raw)
+	if err == nil {
+		c.from, c.to = raw, out
+	}
+	return out, err
+}
 
 func (c *call) Cached(context.Context, engine.Target) (*mcp.Tool, error) { return c.entry.def, nil }
 
@@ -164,7 +174,7 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 		}
 		return c.decision
 	}
-	args, err := canonicalArgs(cand.Args)
+	args, err := c.canonical(cand.Args)
 	if err != nil {
 		return refuse(err.Error())
 	}
@@ -180,7 +190,7 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 
 		Unlisted: slices.Clone(cand.Unlisted.Names),
 	}, c.server.link.limits)
-	c.record.Rule = v.Rule
+	c.record.Rule, c.record.Reason = v.Rule, v.Reason
 	switch v.Action {
 	case Allow:
 		c.record.Action = Allow
@@ -189,7 +199,8 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 		c.record.Action = Ask
 		c.decision = guard.Decision{Action: guard.ActionAsk, Reason: v.Reason}
 	default:
-		c.decision = refuse(cmp.Or(v.Reason, "the policy refused it"))
+		c.record.Reason = cmp.Or(v.Reason, "the policy refused it")
+		c.decision = refuse(c.record.Reason)
 	}
 	return c.decision
 }
@@ -225,7 +236,7 @@ func (c *call) confirm(p engine.Prepared) (engine.Confirmation, error) {
 	if !needs {
 		return engine.Confirmation{}, nil
 	}
-	args, err := canonicalArgs(p.Args)
+	args, err := c.canonical(p.Args)
 	if err != nil {
 		return engine.Confirmation{}, err
 	}
@@ -278,10 +289,9 @@ func (c *call) callError(sent bool, err error) *CallError {
 func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) error {
 	name, tool := c.server.cfg.Name, c.record.Tool
 	// Reads the list again only if it may be old, by the pool's one rule.
-	if _, err := up.FreshTools(ctx); err != nil {
+	if err := c.server.link.freshen(ctx, up); err != nil {
 		return c.h.unusable(ctx, c.server, err)
 	}
-	c.server.link.take(up)
 	now := c.h.server(name)
 	switch {
 	case now == nil:
@@ -299,7 +309,7 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) er
 // send makes the request. It makes it again only when the server said it did
 // not run it, because the session was gone.
 func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
-	args, err := canonicalArgs(a.Args)
+	args, err := c.canonical(a.Args)
 	if err != nil {
 		return nil, false, c.callError(false, err)
 	}
@@ -466,8 +476,6 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 		return as(CauseClosed, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
 	case ctx.Err() != nil:
 		return as("", "the call ended before the server was ready", "call again", ctx.Err())
-	case errors.Is(err, pool.ErrListChanged):
-		return as("", "its tool list changes faster than it can be read", "call again later", ErrUnavailable, err)
 	}
 	code, wire := l.wire.last()
 	cause, code := causeOf(err, wire, code)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -40,6 +41,7 @@ type link struct {
 	tools   []*mcp.Tool // those within the limits
 	raw     []*mcp.Tool // as read, to know a list already taken
 	leftOut int         // definitions over the size limit
+	unnamed int         // tools without a name of their own, or unreadable
 	listed  time.Time
 	read    uint64 // counts the lists taken
 	warned  bool   // about tools over Limits.Tools
@@ -168,8 +170,7 @@ func (h *Hub) runLoad(l *link, ld *load) {
 		if up, err = l.pool.Acquire(h.ctx, "", "", l.spec); err != nil {
 			break
 		}
-		if _, err = up.FreshTools(h.ctx); err == nil {
-			l.take(up)
+		if err = l.freshen(h.ctx, up); err == nil {
 			break
 		}
 		if up.Healthy() {
@@ -226,6 +227,16 @@ func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
 	return err
 }
 
+// freshen reads the list again if it may be old, and keeps it. A server that
+// reports a change during every read is taken at what was read last.
+func (l *link) freshen(ctx context.Context, up *pool.Upstream) error {
+	if _, err := up.FreshTools(ctx); err != nil && !errors.Is(err, pool.ErrListChanged) {
+		return err
+	}
+	l.take(up)
+	return nil
+}
+
 // take keeps the newest list of up, unless it is the one already held.
 func (l *link) take(up *pool.Upstream) {
 	l.mu.Lock()
@@ -239,16 +250,22 @@ func (l *link) take(up *pool.Upstream) {
 	}
 	l.raw = tools
 	first := l.read == 0
-	l.up, l.listed, l.leftOut = up, listed, 0
+	l.up, l.listed, l.leftOut, l.unnamed = up, listed, 0, 0
 	l.read++
 	l.tools = make([]*mcp.Tool, 0, len(tools))
 	seen := map[string]bool{}
 	for _, t := range tools {
 		if t == nil || t.Name == "" || seen[t.Name] {
+			l.unnamed++
 			continue
 		}
 		if raw, err := json.Marshal(t); err != nil || len(raw) > l.limits.DefinitionBytes {
 			l.leftOut++
+			continue
+		}
+		// What a tool is judged by: one without it cannot be decided on.
+		if _, err := catalog.DefinitionHash(t); err != nil {
+			l.unnamed++
 			continue
 		}
 		seen[t.Name] = true
@@ -279,7 +296,7 @@ func (l *link) status() ServerStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	count, over := l.counts()
-	s := ServerStatus{Name: l.name, State: StateIdle, Tools: count, OverLimit: over, Listed: l.listed}
+	s := ServerStatus{Name: l.name, State: StateIdle, Tools: count, OverLimit: over, Unusable: l.unnamed, Listed: l.listed}
 	if l.up != nil {
 		s.ProtocolVersion = l.up.ProtocolVersion()
 		name, version := l.up.ServerInfo()
@@ -302,19 +319,22 @@ func (l *link) status() ServerStatus {
 		s.State = StateReady
 	}
 	if s.Reason == "" {
-		s.Reason = leftOut(over, l.leftOut)
+		s.Reason = leftOut(over, l.leftOut, l.unnamed)
 	}
 	return s
 }
 
 // leftOut says which of a server's tools cannot be used.
-func leftOut(over, tooLarge int) string {
+func leftOut(over, tooLarge, unusable int) string {
 	var why []string
 	if over > 0 {
 		why = append(why, fmt.Sprintf("%d tools left out: over Limits.Tools", over))
 	}
 	if tooLarge > 0 {
 		why = append(why, fmt.Sprintf("%d tools left out: definition over the size limit", tooLarge))
+	}
+	if unusable > 0 {
+		why = append(why, fmt.Sprintf("%d tools left out: name missing or listed twice, or definition unreadable", unusable))
 	}
 	return strings.Join(why, "; ")
 }
