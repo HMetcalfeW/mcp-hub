@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -544,4 +545,32 @@ func TestHiddenToolIsRefusedBeforeAnything(t *testing.T) {
 		})
 	}
 	require.NoError(t, Check(Target{Name: "change"}))
+}
+
+// A server that reports a change during every read is compared on what was read
+// last, also for a caller with no check of its own.
+func TestChangedDefinitionOfAServerThatAlwaysReportsAChange(t *testing.T) {
+	h := newHost(t)
+	h.pool = pool.New(pool.Options{Fresh: time.Minute})
+	var reads atomic.Int32
+	h.server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if method == "tools/list" {
+				h.server.AddTool(&mcp.Tool{Name: "other", Description: strconv.Itoa(int(reads.Add(1))),
+					InputSchema: map[string]any{"type": "object"}}, nil)
+				time.Sleep(50 * time.Millisecond) // the notice is sent after a pause
+			}
+			return res, err
+		}
+	})
+	h.decide = action(guard.ActionAsk)
+	r := request()
+	r.Confirm = func(p Prepared) (Confirmation, error) {
+		h.serve(definition("string", false))
+		return approve(p)
+	}
+	_, err := Run(t.Context(), h, r)
+	requireRefused(t, err, Changed)
+	assert.Zero(t, h.calls.Load())
 }

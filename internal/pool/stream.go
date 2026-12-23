@@ -51,7 +51,7 @@ func markRequests(observer *httpStatusObserver, logger *slog.Logger) mcp.Middlew
 			res, err := next(context.WithValue(ctx, requestKey{}, true), method, req)
 			if method == "subscriptions/listen" && ctx.Err() == nil && wantsListChanges(req) {
 				observer.streamLost.Store(true)
-				observer.warnStreamLost(logger, "the subscriptions/listen stream ended", slog.LevelWarn)
+				observer.warnStreamLost(logger, ReasonListenEnded, slog.LevelWarn)
 			}
 			return res, err
 		}
@@ -117,6 +117,16 @@ func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// The reasons for a lost stream that are this package's own words. Any other can
+// quote the server, its address or a token source.
+const (
+	ReasonStreamKeepsClosing = "it keeps closing without an event"
+	ReasonListenEnded        = "the subscriptions/listen stream ended"
+)
+
+// StreamLostFunc is the "func" attribute of the line about a lost stream.
+const StreamLostFunc = "pool.httpStatusObserver.warnStreamLost"
+
 // warnStreamLost logs the loss once a session.
 func (o *httpStatusObserver) warnStreamLost(logger *slog.Logger, reason string, level slog.Level) {
 	if !o.streamWarned.CompareAndSwap(false, true) {
@@ -124,7 +134,7 @@ func (o *httpStatusObserver) warnStreamLost(logger *slog.Logger, reason string, 
 	}
 	logger.Log(context.Background(), level,
 		"event stream not received: list changes, resource updates, log messages and requests sent outside a call may not arrive",
-		"func", "pool.httpStatusObserver.warnStreamLost",
+		"func", StreamLostFunc,
 		"server", o.server,
 		"reason", reason,
 	)
@@ -292,7 +302,7 @@ func (g *standaloneStreamGuard) fill(
 				continue
 			}
 			failures++
-			g.observer.warnStreamLost(g.logger, "it keeps closing without an event", slog.LevelWarn)
+			g.observer.warnStreamLost(g.logger, ReasonStreamKeepsClosing, slog.LevelWarn)
 			continue
 		}
 		cancel()
