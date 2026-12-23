@@ -392,6 +392,7 @@ func (p *Pool) finishSharedStart(
 	u *Upstream,
 	connectErr error,
 ) {
+	logFailure := func() {}
 	p.mu.Lock()
 	if p.starting[serverName] == pending {
 		delete(p.starting, serverName)
@@ -407,7 +408,7 @@ func (p *Pool) finishSharedStart(
 		err = ErrUpstreamClosed
 		closeAfter = u
 	case err != nil:
-		p.connectFailedLocked(pending, err)
+		logFailure = p.connectFailedLocked(pending, err)
 	default:
 		delete(p.backoffs, serverName)
 		p.shared[serverName] = u
@@ -420,6 +421,7 @@ func (p *Pool) finishSharedStart(
 		close(pending.done)
 	}
 	p.mu.Unlock()
+	logFailure()
 
 	if closeAfter != nil {
 		_ = closeAfter.Close()
