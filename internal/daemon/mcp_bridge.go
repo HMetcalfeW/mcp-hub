@@ -527,7 +527,7 @@ func (d *Daemon) handleBridgeReadResource(
 		return res, nil
 	}
 
-	rewritten := catalog.RewriteReadResourceResultURIs(target.srvName, hubURI, res)
+	rewritten := catalog.RewriteReadResourceResultURIs(target.srvName, hubURI, res, slog.Default())
 	if rewritten == nil {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{}}, nil
 	}
@@ -591,7 +591,7 @@ func (d *Daemon) handleBridgeGetPrompt(
 		return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{}}, nil
 	}
 	out := *res
-	out.Messages = catalog.RewritePromptMessageResourceURIs(target.srvName, res.Messages)
+	out.Messages = catalog.RewritePromptMessageResourceURIs(target.srvName, res.Messages, slog.Default())
 	if out.Messages == nil {
 		out.Messages = []*mcp.PromptMessage{}
 	}
@@ -1101,7 +1101,7 @@ func rewriteToolResultResourceURIs(serverName string, res *mcp.CallToolResult) *
 	if res == nil || len(res.Content) == 0 {
 		return res
 	}
-	rewritten := catalog.RewriteContentResourceURIs(serverName, res.Content)
+	rewritten := catalog.RewriteContentResourceURIs(serverName, res.Content, slog.Default())
 	if len(rewritten) == len(res.Content) && &rewritten[0] == &res.Content[0] {
 		return res
 	}

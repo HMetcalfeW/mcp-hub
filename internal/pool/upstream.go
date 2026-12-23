@@ -158,7 +158,7 @@ func connectStdio(
 
 	snap, stage, err := introspectUpstream(ctx, session, spec.Name, opts.listToolsTimeout, opts.logger)
 	if err != nil {
-		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger, func() {
+		_ = closeSessionAndGroup(session, pgid, opts.terminateDuration, opts.logger, stderrCol, func() {
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 		})
 		bridgeDisp.close()
@@ -675,7 +675,7 @@ func (u *Upstream) Close() error {
 		}
 		u.closeDone()
 
-		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.killProcessGroupOnce)
+		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
 		if u.monDone != nil {
 			<-u.monDone
 		}

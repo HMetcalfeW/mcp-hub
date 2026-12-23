@@ -57,7 +57,7 @@ func TestServerIndexStatus(t *testing.T) {
 	}
 
 	indexedCat := NewCatalog()
-	indexedCat.Servers["github"] = BuildServerEntry("github", srv, []*mcp.Tool{{Name: "list_issues"}}, now)
+	indexedCat.Servers["github"] = BuildServerEntry("github", srv, []*mcp.Tool{{Name: "list_issues"}}, now, nil)
 	indexedCat.Servers["broken"] = ServerEntry{
 		Name:             "broken",
 		StaticConfigHash: StaticConfigHash(srv),
@@ -167,7 +167,7 @@ func buildSearchFixture(t *testing.T) (*Catalog, *config.Config) {
 			},
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		},
-	}, now)
+	}, now, nil)
 
 	cat.Servers["postgres"] = BuildServerEntry("postgres", pgSrv, []*mcp.Tool{
 		{
@@ -194,7 +194,7 @@ func buildSearchFixture(t *testing.T) (*Catalog, *config.Config) {
 			},
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
 		},
-	}, now)
+	}, now, nil)
 
 	cat.Servers["jira"] = BuildServerEntry("jira", workSrv, []*mcp.Tool{
 		{
@@ -202,7 +202,7 @@ func buildSearchFixture(t *testing.T) (*Catalog, *config.Config) {
 			Description: "List sprint tickets in Jira.",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		},
-	}, now)
+	}, now, nil)
 
 	cat.Servers["broken"] = ServerEntry{
 		Name:             "broken",
@@ -345,7 +345,7 @@ func TestSearch(t *testing.T) {
 			}
 		}
 		bigCat := NewCatalog()
-		bigCat.Servers["big"] = BuildServerEntry("big", srv, tools, time.Now().UTC())
+		bigCat.Servers["big"] = BuildServerEntry("big", srv, tools, time.Now().UTC(), nil)
 
 		defaultResp := Search(bigCat, bigCfg, "", SearchRequest{})
 		assert.Equal(t, 60, defaultResp.TotalMatches)
@@ -384,7 +384,7 @@ func TestFormatManifest(t *testing.T) {
 		c := config.Default()
 		c.Servers["empty"] = emptySrv
 		ec := NewCatalog()
-		ec.Servers["empty"] = BuildServerEntry("empty", emptySrv, nil, time.Now().UTC())
+		ec.Servers["empty"] = BuildServerEntry("empty", emptySrv, nil, time.Now().UTC(), nil)
 
 		assert.Equal(t, "Servers: empty[0]", FormatManifest(ec, c, ""))
 		assert.Equal(t, "Servers: (none)", FormatManifest(ec, config.Default(), ""))
@@ -441,7 +441,7 @@ func TestSearchWithUntrustedAndAuthRequired(t *testing.T) {
 			Description: "Untrusted repo secret tool",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		},
-	}, now)
+	}, now, nil)
 
 	t.Run("server wildcard includes auth_required and profile-matching untrusted sorted with cfg winning collisions", func(t *testing.T) {
 		resp := SearchWithUntrusted(cat, cfg, untrusted, "", SearchRequest{Server: "*"})
@@ -635,7 +635,7 @@ func TestSearchStrictDestructiveAndDestructiveVerbs(t *testing.T) {
 		for _, srvName := range []string{"strict_srv", "relaxed_srv", "default_srv"} {
 			srvCfg := config.ServerConfig{Command: srvName + "-mcp"}
 			cfg.Servers[srvName] = srvCfg
-			cat.Servers[srvName] = BuildServerEntry(srvName, srvCfg, makeTools(), now)
+			cat.Servers[srvName] = BuildServerEntry(srvName, srvCfg, makeTools(), now, nil)
 		}
 		return cat, cfg
 	}

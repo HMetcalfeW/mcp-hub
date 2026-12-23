@@ -54,7 +54,9 @@ func SyncServer(
 		return handleSyncAcquireError(logger, name, norm, now, err)
 	}
 
-	entry := BuildServerEntryFromSnapshot(name, norm, snap, now)
+	// The cold sync is the command's and the daemon's, and this warning has
+	// always gone to their global logger.
+	entry := BuildServerEntryFromSnapshot(name, norm, snap, now, slog.Default())
 	tiers, candidates := summarizeEntryTools(name, entry, policy.EffectiveStrictDestructive(name), norm.ReadOnlyOverrides)
 	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
 

@@ -188,6 +188,16 @@ func TestRefreshDuringSignInStaysOnItsOrigin(t *testing.T) {
 	assert.Empty(t, other.moved)
 }
 
+func TestCodeExchangeKeepsItsMethod(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		s := newSignInServer(t, &signInServer{redirect: status, to: "/moved-token"})
+		require.ErrorContains(t, signIn(t, s), "token exchange failed")
+		s.mu.Lock()
+		assert.Empty(t, s.moved, status)
+		s.mu.Unlock()
+	}
+}
+
 func TestSSEProbeStaysOnItsOrigin(t *testing.T) {
 	other := newSignInServer(t, &signInServer{sseOnly: true})
 	s := newSignInServer(t, &signInServer{sseOnly: true, probeTo: other.url + "/mcp"})

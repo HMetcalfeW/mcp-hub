@@ -130,8 +130,9 @@ func (u *Upstream) fail() (earlier int) {
 }
 
 func (u *Upstream) namedLogger() *slog.Logger {
-	if u.logger == nil {
-		return nil
+	// The stderr collector of a command names the server in what it logs.
+	if u.logger == nil || u.stderr != nil {
+		return u.logger
 	}
 	return u.logger.With("server", u.spec.Name)
 }

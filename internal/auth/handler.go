@@ -18,6 +18,7 @@ import (
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -60,9 +61,7 @@ func newPersistingTokenSourceWithClient(
 	if record.Token == nil {
 		return nil, fmt.Errorf("%w: token is required", ErrInvalidStore)
 	}
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger = hublog.Or(logger)
 	if refreshClient == nil {
 		refreshClient = cloneRefreshHTTPClient(nil)
 	}
@@ -238,10 +237,7 @@ var _ mcpauth.OAuthHandler = (*DaemonOAuthHandler)(nil)
 
 // NewDaemonOAuthHandler constructs a non-interactive OAuthHandler backed by Store.
 func NewDaemonOAuthHandler(opts DaemonOAuthHandlerOptions) *DaemonOAuthHandler {
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger := hublog.Or(opts.Logger)
 	server := strings.TrimSpace(opts.Server)
 	tokenKey := strings.TrimSpace(opts.TokenKey)
 	if tokenKey == "" {
@@ -432,10 +428,11 @@ func (rt *refreshResourceRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 }
 
 // followWithinOrigin is a CheckRedirect that stays on the scheme, host and port
-// of the first request. A redirect elsewhere is returned as the answer, so a 307
-// or 308 cannot send a token request's secrets on to wherever it names.
+// of the first request and keeps its method, so a POST follows a 307 or 308
+// only. Any other redirect is returned as the answer, and a token request's
+// secrets go no further.
 func followWithinOrigin(next *http.Request, via []*http.Request) error {
-	if len(via) >= 10 || !sameOrigin(via[0].URL, next.URL) {
+	if len(via) >= 10 || next.Method != via[0].Method || !sameOrigin(via[0].URL, next.URL) {
 		return http.ErrUseLastResponse
 	}
 	return nil

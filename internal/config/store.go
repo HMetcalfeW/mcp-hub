@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -65,7 +66,7 @@ func Save(path string, cfg *Config) error {
 	if err := toml.NewEncoder(&buf).Encode(normalizeConfig(cfg)); err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
-	if err := atomicfile.WriteFile(path, buf.Bytes()); err != nil {
+	if err := atomicfile.WriteFile(path, buf.Bytes(), slog.Default()); err != nil {
 		return fmt.Errorf("write config %q: %w", path, err)
 	}
 	return nil
@@ -81,7 +82,7 @@ func Update(path string, fn func(*Config) error) (*Config, error) {
 		return nil, fmt.Errorf("%w: update function is nil", ErrInvalidConfig)
 	}
 
-	unlock, err := atomicfile.Lock(path)
+	unlock, err := atomicfile.Lock(path, slog.Default())
 	if err != nil {
 		return nil, fmt.Errorf("lock config %q: %w", path, err)
 	}
