@@ -62,13 +62,10 @@ func TestOAuthHandlerNeverSendsAUsedRefreshToken(t *testing.T) {
 
 	use := func() {
 		src, err := h.TokenSource(t.Context())
-		if !assert.NoError(t, err) {
-			return
-		}
+		require.NoError(t, err)
 		tok, err := src.Token()
-		if assert.NoError(t, err) {
-			assert.Equal(t, "fresh", tok.AccessToken)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, "fresh", tok.AccessToken)
 	}
 	store.afterRead = func() {
 		// Without the lock held, a second caller can refresh right here.
