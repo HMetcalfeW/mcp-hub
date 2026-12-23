@@ -192,6 +192,18 @@ func Classify(tool *mcp.Tool, strictDestructive bool, overrides []servercfg.Read
 	return c, nil
 }
 
+// Distrust drops what the server's annotations said in the tool's favour: a
+// tier below destructive that rests on them alone is decided again by the name.
+func (c Classification) Distrust(toolName string, strictDestructive bool) Classification {
+	if c.Source != FromAnnotation || c.Tier == guard.TierDestructive {
+		return c
+	}
+	if tier, source := unannotated(toolName, strictDestructive); tier != c.Tier {
+		c.Tier, c.Source = tier, source
+	}
+	return c
+}
+
 // ClassifyTool is Classify for callers that need no source.
 func ClassifyTool(
 	tool *mcp.Tool,

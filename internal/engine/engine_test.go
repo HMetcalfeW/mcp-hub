@@ -444,3 +444,20 @@ func TestStaleOverrideIsReported(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []guard.Tier{guard.TierWrite}, h.stale)
 }
+
+func TestDistrustedAnnotationsDoNotMakeAToolRead(t *testing.T) {
+	h := newHost(t)
+	h.known = definition("object", true)
+	h.serve(h.known)
+	r := request()
+	_, err := Run(t.Context(), h, r)
+	require.NoError(t, err)
+	r.Tool.DistrustAnnotations = true
+	_, err = Run(t.Context(), h, r)
+	require.NoError(t, err)
+
+	require.Len(t, h.seen, 2)
+	assert.Equal(t, guard.TierRead, h.seen[0].Tier)
+	assert.Equal(t, guard.TierWrite, h.seen[1].Tier)
+	assert.Equal(t, catalog.FromDefault, h.seen[1].TierSource)
+}

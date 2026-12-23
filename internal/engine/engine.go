@@ -25,6 +25,9 @@ type Target struct {
 	// Strict and Overrides are the server's classification settings.
 	Strict    bool
 	Overrides []servercfg.ReadOnlyOverride
+	// DistrustAnnotations ignores what the server's annotations say in a tool's
+	// favour, read-only above all.
+	DistrustAnnotations bool
 }
 
 // Host is the part of a call that belongs to the program: its tool lists, its
@@ -235,6 +238,9 @@ func (c *call) resolve(ctx context.Context) error {
 
 func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
 	class, err := catalog.Classify(def, c.Tool.Strict, c.Tool.Overrides)
+	if err == nil && c.Tool.DistrustAnnotations {
+		class = class.Distrust(def.Name, c.Tool.Strict)
+	}
 	if err == nil {
 		c.tier, c.hash = class.Tier, class.Hash
 	}
