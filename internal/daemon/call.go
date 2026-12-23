@@ -25,7 +25,12 @@ func (d *Daemon) execMetaToolCall(
 	params passthroughParams,
 	calledTier guard.Tier,
 	in metaCallInput,
-) (*mcp.CallToolResult, error) {
+) (result *mcp.CallToolResult, callError error) {
+	callCtx, rec := newCallRecord(callCtx, doorMeta, strings.TrimSpace(in.ID), in.Args)
+	defer func() {
+		rec.resultBytes = resultSize(result)
+		d.logCall(rec)
+	}()
 	reqState, inResp := extractCallToolMRTRParams(req)
 	abortMRTR := func() {
 		if bridge := d.bridges.get(sessionID); bridge != nil && isMRTRToken(reqState) {
@@ -36,6 +41,7 @@ func (d *Daemon) execMetaToolCall(
 	rawArgs, callErr := validateCallInput(in.ID, in.Args, in.MaxBytes)
 	if callErr != nil {
 		abortMRTR()
+		rec.refuse(callErr.msg)
 		return toolErrorResult(callErr.msg), nil
 	}
 
@@ -43,8 +49,12 @@ func (d *Daemon) execMetaToolCall(
 	host, target, callErr := d.callTarget(view, sessionID, params.profile, params.cwd, strings.TrimSpace(in.ID))
 	if callErr != nil {
 		abortMRTR()
+		rec.refuse(callErr.msg)
 		return toolErrorResult(callErr.msg), nil
 	}
+	rec.named(target.Server, target.Name)
+	rec.stdio = host.srvCfg.Transport != config.TransportHTTP
+	host.rec = rec
 
 	mrtrMeta := mrtrCallMeta{
 		method:     mcpMethodCallTool,
@@ -64,6 +74,14 @@ func (d *Daemon) execMetaToolCall(
 			confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
 				req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
+			switch {
+			case protoErr != nil:
+				rec.refuse("the continuation is not valid")
+			case confirmRes != nil && confirmRes.NeedsInput():
+				rec.outcome, rec.reason = outcomeAsked, p.Decision.Reason
+			case confirmRes != nil:
+				rec.refuse(p.Decision.Reason)
+			}
 			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
@@ -81,11 +99,12 @@ func (d *Daemon) execMetaToolCall(
 				clientCaps = req.ClientCapabilities()
 			}
 			return d.execToolCallWithMRTRConfirmed(
-				ctx, sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
+				rec.sending(ctx), sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
 			)
 		},
 	})
 	if err != nil {
+		rec.engineError(callCtx, err)
 		failed, protoErr := host.callFailure(callCtx, target, err)
 		if protoErr != nil {
 			return nil, protoErr
@@ -95,9 +114,22 @@ func (d *Daemon) execMetaToolCall(
 		}
 		return toolErrorResult(failed.msg), nil
 	}
+	rec.answered(reply)
 	guarded, _ := d.guardReply(view, target, reply, in.MaxBytes)
 	noteInResult(guarded, reply)
 	return guarded, nil
+}
+
+// answered records a reply of engine.Run.
+func (r *callRecord) answered(reply engine.Reply) {
+	r.tier = string(reply.Tier)
+	switch {
+	case reply.FromServer:
+		r.result(reply.Result, reply.NeedsInput)
+	case r.call != nil:
+		// The engine's own answer to a call the server rejected.
+		r.outcome, r.reason = outcomeFailed, "the server refused the arguments"
+	}
 }
 
 // noteInResult adds the note after the server's own content. It stays out of a
@@ -206,6 +238,7 @@ type daemonHost struct {
 	sessionID string
 	cwd       string
 	srvCfg    config.ServerConfig
+	rec       *callRecord
 }
 
 // callTarget resolves a tool id against the servers this call may see.
@@ -312,7 +345,9 @@ func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool
 }
 
 func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
-	return configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
+	dec := configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
+	h.rec.decided(c.Tier, dec)
+	return dec
 }
 
 func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error) error {

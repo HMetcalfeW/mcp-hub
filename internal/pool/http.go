@@ -643,7 +643,7 @@ func serverTransport(spec UpstreamSpec, client *http.Client, observer *httpStatu
 	if rt == nil {
 		rt, closeIdle = cloneBaseTransport(client)
 	}
-	rt = &retryAfterRoundTripper{base: rt}
+	rt = &retryAfterRoundTripper{base: traceRoundTripper{rt}}
 	if spec.ResponseBytes > 0 {
 		rt = &limitedRoundTripper{base: rt, limit: spec.ResponseBytes, observer: observer}
 	}

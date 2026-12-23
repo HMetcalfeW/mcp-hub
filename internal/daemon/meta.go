@@ -341,13 +341,18 @@ func (d *Daemon) handleMetaCallTier(
 }
 
 func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*ToolCallResponse, int, string) {
+	ctx, rec := newCallRecord(ctx, doorHTTP, strings.TrimSpace(req.ID), req.Args)
+	defer d.logCall(rec)
+
 	rawArgs, callErr := validateCallInput(req.ID, req.Args, req.MaxBytes)
 	if callErr != nil {
+		rec.refuse(callErr.msg)
 		return nil, callErr.status, callErr.msg
 	}
 
 	calledTier, explicitTier, tierErr := parseOptionalTier(req.Tier)
 	if tierErr != nil {
+		rec.refuse("the tier is not one of read, write and destructive")
 		return nil, http.StatusBadRequest, tierErr.Error()
 	}
 
@@ -359,8 +364,12 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 	view := d.resolveEffectiveView(cwd)
 	host, target, callErr := d.callTarget(view, sessionID, profile, cwd, strings.TrimSpace(req.ID))
 	if callErr != nil {
+		rec.refuse(callErr.msg)
 		return nil, callErr.status, callErr.msg
 	}
+	rec.named(target.Server, target.Name)
+	rec.stdio = host.srvCfg.Transport != config.TransportHTTP
+	host.rec = rec
 
 	var as guard.Tier
 	if explicitTier {
@@ -381,6 +390,7 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 			if p.Unlisted.Note != "" {
 				msg += "\n" + p.Unlisted.Note
 			}
+			rec.outcome, rec.reason = outcomeRefused, p.Decision.Reason
 			return engine.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: msg}
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
@@ -391,10 +401,11 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				targetKey:  target.ID,
 				argsHash:   canonicalJSONHash(a.Args),
 			}
-			return d.execToolCallWithMRTRConfirmed(ctx, "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil)
+			return d.execToolCallWithMRTRConfirmed(rec.sending(ctx), "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil)
 		},
 	})
 	if err != nil {
+		rec.engineError(ctx, err)
 		failed, ctxErr := host.callFailure(ctx, target, err)
 		if ctxErr != nil {
 			if errors.Is(ctxErr, context.DeadlineExceeded) {
@@ -404,7 +415,9 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 		}
 		return nil, failed.status, failed.msg
 	}
+	rec.answered(reply)
 	guarded, resultID := d.guardReply(view, target, reply, req.MaxBytes)
+	rec.resultBytes = resultSize(guarded)
 
 	return &ToolCallResponse{
 		ToolID:            target.ID,

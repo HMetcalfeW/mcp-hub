@@ -27,7 +27,7 @@ func runDaemon(ctx context.Context, args []string, streams appIO) int {
 		return code
 	}
 
-	logger := slog.New(slog.NewTextHandler(streams.stderr, &slog.HandlerOptions{
+	logger := slog.New(slog.NewTextHandler(daemon.LogWriter(streams.stderr), &slog.HandlerOptions{
 		Level: parsed.level,
 	}))
 

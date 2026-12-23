@@ -12,6 +12,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,7 @@ func (d *Daemon) buildPassthroughMCPServerForSession(
 	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
 	// daemon shutdown cancels callCtx outermost (go-sdk wraps right-to-left).
 	d.attachProtocolBridge(mcpServer, sess)
+	d.logPassthroughCalls(mcpServer)
 	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 
 	toolCount := 0
@@ -389,6 +391,36 @@ func (d *Daemon) registerUpstreamTools(
 	return registered
 }
 
+type callRecordKey struct{}
+
+// logPassthroughCalls writes the line for every tools/call of a passthrough
+// session, those of a tool the session does not have among them.
+func (d *Daemon) logPassthroughCalls(mcpServer *mcp.Server) {
+	mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			call, ok := req.(*mcp.CallToolRequest)
+			if !ok || call.Params == nil {
+				return next(ctx, method, req)
+			}
+			ctx, rec := newCallRecord(ctx, doorPassthrough, call.Params.Name, call.Params.Arguments)
+			rec.server, rec.tool, _ = strings.Cut(rec.tool, "__")
+			defer d.logCall(rec)
+			res, err := next(context.WithValue(ctx, callRecordKey{}, rec), method, req)
+			switch out, _ := res.(*mcp.CallToolResult); {
+			case rec.outcome != "":
+			case err != nil:
+				rec.refuse("the session has no such tool")
+			default:
+				rec.result(out, false)
+			}
+			if out, ok := res.(*mcp.CallToolResult); ok {
+				rec.resultBytes = resultSize(out)
+			}
+			return res, err
+		}
+	})
+}
+
 func (d *Daemon) execPassthroughToolCall(
 	callCtx context.Context,
 	req *mcp.CallToolRequest,
@@ -408,12 +440,22 @@ func (d *Daemon) execPassthroughToolCall(
 		}
 	}
 
+	rec, _ := callCtx.Value(callRecordKey{}).(*callRecord)
+	if rec == nil { // called without the server's middleware
+		callCtx, rec = newCallRecord(callCtx, doorPassthrough, toolID, rawArgs)
+	}
+	rec.named(handle.serverName, origName)
 	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolveForUse(callCtx, handle)
 	if ctxErr != nil {
+		rec.failed(callCtx, ctxErr, true)
 		abortMRTR()
 		return nil, ctxErr
 	}
 	if errMsg != "" {
+		rec.failed(callCtx, nil, true)
+		if rec.cause == "sign_in" {
+			rec.outcome = outcomeSignIn
+		}
 		abortMRTR()
 		return toolErrorResult(errMsg), nil
 	}
@@ -433,14 +475,17 @@ func (d *Daemon) execPassthroughToolCall(
 		clientCaps = req.ClientCapabilities()
 	}
 
+	rec.stdio = curSrvCfg.Transport != config.TransportHTTP
 	res, needsInput, err := d.execToolCallWithMRTR(
-		callCtx, handle.sessionID, upstream, meta, origName, rawArgs,
+		rec.sending(callCtx), handle.sessionID, upstream, meta, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
 	)
 	if err != nil {
+		rec.failed(callCtx, err, false)
 		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
 	}
 	d.clearServerError(poolKey)
+	rec.result(res, needsInput)
 	if needsInput {
 		return res, nil
 	}
