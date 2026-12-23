@@ -225,7 +225,9 @@ func closeSessionAndGroup(
 		closeErr = <-closeCh
 	}
 
-	if closeErr == nil {
+	// go-sdk signals a child that outlives its wait. If killGroup ended the
+	// child in between, the signal finds no process: the close succeeded.
+	if closeErr == nil || errors.Is(closeErr, os.ErrProcessDone) {
 		return nil
 	}
 	var exitErr *exec.ExitError
