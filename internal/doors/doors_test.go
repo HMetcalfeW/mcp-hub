@@ -361,7 +361,7 @@ func (d *hubDoor) call(ctx context.Context, id, args string, _ bool) string {
 	res, err := d.h.Call(ctx, hub.CallRequest{ID: id, Args: json.RawMessage(args)})
 	if err == nil {
 		saw := said(res.Result)
-		if len(res.Notes) > 0 {
+		if len(res.Unlisted) > 0 {
 			saw += "+note"
 		}
 		return saw
