@@ -248,6 +248,7 @@ type Subject struct {
 	Hash   string // of the tool's definition
 	Tier   Tier
 	Args   json.RawMessage
+	Note   string // shown under the question; no part of the approval
 }
 
 // Mint returns a state that approves s once, until it expires. It is signed
@@ -313,7 +314,7 @@ func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, s Subject, canonicalA
 	token := c.mintToken(s, argsHash)
 	params := &mcp.ElicitParams{
 		Mode:    "form",
-		Message: buildConfirmMessage(tier, toolID, canonicalArgs),
+		Message: buildConfirmMessage(tier, toolID, canonicalArgs, s.Note),
 		RequestedSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -575,12 +576,16 @@ func checkValueKeys(dec *json.Decoder) error {
 	return err
 }
 
-func buildConfirmMessage(tier Tier, toolID string, canonicalArgs []byte) string {
+func buildConfirmMessage(tier Tier, toolID string, canonicalArgs []byte, note string) string {
 	preview := string(canonicalArgs)
 	if len(preview) > confirmMsgArgsPreview {
 		preview = utf8Prefix(preview, confirmMsgArgsPreview) + "..."
 	}
-	return fmt.Sprintf("Approve %s tool %q?\nArguments: %s", tier, toolID, preview)
+	msg := fmt.Sprintf("Approve %s tool %q?\nArguments: %s", tier, toolID, preview)
+	if note != "" {
+		msg += "\n" + note
+	}
+	return msg
 }
 
 func deniedOutcome(msg string) ConfirmOutcome {
