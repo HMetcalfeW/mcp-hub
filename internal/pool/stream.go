@@ -85,25 +85,18 @@ func (u *Upstream) EventStreamLost() bool {
 var unheardFresh = time.Minute
 
 // RefreshMissed reads the lists again when a change to them may have gone
-// unnoticed: the standalone stream was opened again after a gap, or was lost
-// since the last read, or has stayed lost for unheardFresh. It reports whether it
-// did. After an error they are as out of date as before, and the next use tries
-// again.
+// unnoticed, by the rule FreshTools follows for tools. It reports whether it did.
+// After an error they are as out of date as before, and the next use tries again.
 func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
 	o := u.httpObserver
 	if o == nil || o.noStream.Load() {
 		return false, nil
 	}
-	// Lost is read first: a stream that returns counts its gap before it stops
-	// reading as lost.
-	lost, now := u.EventStreamLost(), time.Now().Round(0)
-	opened := o.streamOpened.Load()
-	o.mu.Lock()
-	// Negative time passed is a clock that cannot be trusted. None is a coarse one.
-	age := now.Sub(o.listedAt)
-	old := opened != o.listed.Load() || lost && (!o.listedLost || age < 0 || age >= unheardFresh)
-	o.mu.Unlock()
-	if !old {
+	now := u.listNow()
+	u.toolsMu.RLock()
+	last := u.allRead
+	u.toolsMu.RUnlock()
+	if !u.mayBeOld(last, now.at) {
 		return false, nil
 	}
 	if _, err := u.RefreshTools(ctx); err != nil {
@@ -118,10 +111,9 @@ func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
 	if _, err := u.RefreshPrompts(ctx); err != nil {
 		return false, err
 	}
-	o.mu.Lock()
-	o.listed.Store(opened)
-	o.listedAt, o.listedLost = now, lost
-	o.mu.Unlock()
+	u.toolsMu.Lock()
+	u.allRead = now
+	u.toolsMu.Unlock()
 	return true, nil
 }
 
@@ -152,6 +144,15 @@ type standaloneStreamGuard struct {
 	token    func(context.Context) (string, error)
 	maxEvent int
 	gone     atomic.Bool // the server no longer knows the session
+	count    func(server string) (earlier int)
+}
+
+func (g *standaloneStreamGuard) panicked() (earlier int) {
+	g.observer.streamLost.Store(true)
+	if g.count == nil {
+		return 0
+	}
+	return g.count(g.observer.server)
 }
 
 func (g *standaloneStreamGuard) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -163,7 +164,8 @@ func (g *standaloneStreamGuard) RoundTrip(req *http.Request) (*http.Response, er
 	reader, writer := io.Pipe()
 	stop := context.AfterFunc(ctx, func() { _ = writer.Close() })
 	first := make(chan int, 1)
-	go g.fill(ctx, req, writer, first, streamTimings())
+	t := streamTimings()
+	goSafe(g.logger, g.observer.server, "event stream", g.panicked, func() { g.fill(ctx, req, writer, first, t) })
 
 	select {
 	case status := <-first:

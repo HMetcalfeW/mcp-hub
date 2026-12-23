@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -45,15 +44,9 @@ type httpStatusObserver struct {
 	streamWarned atomic.Bool
 
 	// noStream is set for a server that has no standalone stream. streamOpened
-	// counts the streams opened after a gap, listed the last count that the
-	// lists were read after.
+	// counts the streams opened after a gap.
 	noStream     atomic.Bool
 	streamOpened atomic.Uint64
-	listed       atomic.Uint64
-	// Guarded by mu: when the lists were last read again, and whether the
-	// stream was lost then.
-	listedAt   time.Time
-	listedLost bool
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
@@ -488,6 +481,7 @@ func connectStreamableHTTP(
 		observer: observer,
 		logger:   opts.logger,
 		maxEvent: int(max(int64(streamEventLimit), spec.ResponseBytes)),
+		count:    opts.countPanic,
 	}
 	if delegateOAuth {
 		guard.token = accessToken(rawOAuth)
@@ -649,6 +643,7 @@ func serverTransport(spec UpstreamSpec, client *http.Client, observer *httpStatu
 	if rt == nil {
 		rt, closeIdle = cloneBaseTransport(client)
 	}
+	rt = &retryAfterRoundTripper{base: rt}
 	if spec.ResponseBytes > 0 {
 		rt = &limitedRoundTripper{base: rt, limit: spec.ResponseBytes, observer: observer}
 	}

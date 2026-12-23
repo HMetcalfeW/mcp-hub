@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 const (
 	eventQueueSize  = 64
 	eventCloseGrace = 100 * time.Millisecond
+	emptyListWait   = time.Second
 
 	// go-sdk uses -31001 internally for unsupported optional methods on some peers.
 	codeUnsupportedMethod = -31001
@@ -78,6 +80,7 @@ type eventDispatcher struct {
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
+	hook     panicHook
 }
 
 func newEventDispatcher(
@@ -97,7 +100,7 @@ func newEventDispatcher(
 		stop:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
-	go d.run()
+	goSafe(logger, poolKey, "event callback", d.hook.fire, d.run)
 	return d
 }
 
@@ -256,6 +259,16 @@ func introspectUpstream(
 	if err != nil {
 		return upstreamSnapshot{}, "list tools", err
 	}
+	if len(tools) == 0 && offersTools(sessionCapabilities(session)) && !knownEmpty(ctx) {
+		var answered bool
+		tools, answered, err = listToolsAgain(ctx, session, serverName, timeout, logger)
+		if err != nil {
+			return upstreamSnapshot{}, "list tools", err
+		}
+		if answered && len(tools) == 0 {
+			rememberEmpty(ctx)
+		}
+	}
 	resources, err := listResources(ctx, session, serverName, timeout, logger)
 	if err != nil {
 		return upstreamSnapshot{}, "list resources", err
@@ -275,6 +288,68 @@ func introspectUpstream(
 		resourceTemplates: templates,
 		prompts:           prompts,
 	}, "", nil
+}
+
+// listToolsAgain covers a server that lists nothing while it is still starting.
+// A second read that fails leaves the empty list, unanswered; only a done ctx is
+// an error.
+func listToolsAgain(
+	ctx context.Context,
+	session *mcp.ClientSession,
+	serverName string,
+	timeout time.Duration,
+	logger *slog.Logger,
+) (tools []*mcp.Tool, answered bool, err error) {
+	select {
+	case <-time.After(emptyListWait):
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	tools, err = listTools(ctx, session, timeout)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("upstream listed no tools and the second read failed",
+				"func", "pool.listToolsAgain", "server", serverName, "error", err)
+		}
+		return []*mcp.Tool{}, false, ctx.Err()
+	}
+	return tools, true, nil
+}
+
+// emptyServers holds the servers that were still empty after a second read, so
+// that connecting again soon does not wait again. It is shared by all pools: one
+// program may connect through a short-lived pool first and then through another.
+var emptyServers sync.Map // emptyKey to time.Time
+
+const emptyRemembered = time.Minute
+
+type emptyKey struct {
+	name, url, command string
+	roundTripper       any
+}
+
+type emptyContextKey struct{}
+
+func withEmptyKey(ctx context.Context, spec UpstreamSpec) context.Context {
+	return context.WithValue(ctx, emptyContextKey{}, emptyKey{
+		name: spec.Name, url: spec.URL, roundTripper: spec.RoundTripper,
+		command: strings.Join(append([]string{spec.Command}, spec.Args...), "\x00"),
+	})
+}
+
+func knownEmpty(ctx context.Context) bool {
+	at, ok := emptyServers.Load(ctx.Value(emptyContextKey{}))
+	return ok && time.Since(at.(time.Time)) < emptyRemembered
+}
+
+func rememberEmpty(ctx context.Context) {
+	if key := ctx.Value(emptyContextKey{}); key != nil {
+		emptyServers.Store(key, time.Now())
+	}
+}
+
+func offersTools(caps *mcp.ServerCapabilities) bool {
+	return caps != nil && caps.Tools != nil
 }
 
 func sessionCapabilities(session *mcp.ClientSession) *mcp.ServerCapabilities {
@@ -409,6 +484,8 @@ func (u *Upstream) acquireSlot(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	case <-u.done:
 		return nil, ErrUpstreamClosed
+	case <-u.gate.draining():
+		return nil, ErrPoolClosed
 	}
 
 	u.inflight.Add(1)

@@ -52,6 +52,9 @@ var (
 	ErrSharedEnvForbidden = errors.New("shared scope forbids forwarded env vars")
 	// ErrUpstreamClosed is returned when invoking a method on a closed or exited upstream.
 	ErrUpstreamClosed = errors.New("upstream closed")
+	// ErrListChanged is returned when a tool may have changed while the caller
+	// waited for a list or for its call's turn. Such a call was not sent.
+	ErrListChanged = errors.New("upstream tool list changed")
 	// ErrSessionReset is returned when a stateful upstream HTTP session expires (HTTP 404).
 	ErrSessionReset = errors.New("upstream HTTP session expired")
 	// ErrResponseTooLarge is returned when a server's answer passes UpstreamSpec.ResponseBytes.

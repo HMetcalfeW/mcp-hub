@@ -50,6 +50,24 @@ type Upstream struct {
 
 	toolsMu sync.RWMutex
 	tools   []*mcp.Tool
+	// Guarded by toolsMu: when tools was read, as wall time, and the change count
+	// it covers.
+	toolsRead listMark // of the read that gave tools
+	allRead   listMark // of the last RefreshMissed that read every list
+	listedSeq uint64
+	readSeq   atomic.Uint64
+
+	fresh   time.Duration
+	now     func() time.Time
+	marks   *listMarks
+	readMu  sync.Mutex
+	reading *listRead // the read FreshTools callers are waiting for
+
+	gate       *workGate     // nil without DrainOnClose
+	failClosed chan struct{} // closed once fail has closed the session
+	failOnce   sync.Once
+	failed     atomic.Bool
+	countPanic func() int
 
 	resourcesMu       sync.RWMutex
 	resources         []*mcp.Resource
@@ -93,8 +111,12 @@ func connectUpstreamWithSession(
 	opts resolvedOptions,
 ) (*Upstream, error) {
 	spec = spec.Normalized()
+	ctx = withEmptyKey(ctx, spec)
 	subTracker := newResourceSubTracker()
 	opts.subTracker = subTracker
+	if opts.fresh > 0 {
+		opts.marks = &listMarks{}
+	}
 
 	var (
 		u   *Upstream
@@ -111,6 +133,7 @@ func connectUpstreamWithSession(
 	}
 	u.subs = subTracker
 	subTracker.attachUpstream(u)
+	u.adopt(opts)
 	if u.bridgeDispatch != nil {
 		u.clientMRTRDisabled = u.bridgeDispatch.clientMRTRDisabled
 		u.usesDynamicRoots = u.bridgeDispatch.dynamicRoots
@@ -261,6 +284,7 @@ func newMCPClient(
 		clientOpts.ProgressNotificationHandler = tracker.handleNotification
 	}
 	events.configureClientOptions(clientOpts)
+	opts.marks.watch(clientOpts)
 	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
 	client.AddSendingMiddleware(noListCache)
@@ -324,7 +348,7 @@ func normalizeToolArgs(rawArgs json.RawMessage) any {
 func (u *Upstream) startMonitor(onExit func(*Upstream)) {
 	u.onExit = onExit
 	u.monDone = make(chan struct{})
-	go u.monitor()
+	goSafe(u.logger, u.spec.Name, "monitor", u.fail, u.monitor)
 }
 
 func (u *Upstream) monitor() {
@@ -440,18 +464,108 @@ func (u *Upstream) Tools() []*mcp.Tool {
 	return slices.Clone(u.tools)
 }
 
+// FreshTools returns the cached tool definitions, reading them again first when
+// they may be old: a change was reported or may have been missed, or they are
+// past Options.Fresh.
+// Concurrent callers share one read and its result. A change reported during the
+// read makes it read again, maxReads times at most; after that it returns
+// ErrListChanged, so that nothing is called on a list known to be old.
+func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
+	if !u.listStale() {
+		return u.Tools(), nil
+	}
+	want := u.changes()
+	for reads := 1; ; {
+		u.readMu.Lock()
+		r := u.reading
+		lead := r == nil
+		if lead {
+			r = &listRead{gen: u.changes(), done: make(chan struct{})}
+			u.reading = r
+		}
+		u.readMu.Unlock()
+
+		if lead {
+			u.read(ctx, r)
+		} else {
+			select {
+			case <-r.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if r.gen < want || r.abandoned {
+				continue
+			}
+		}
+		if r.err != nil || r.gen >= u.changes() {
+			return slices.Clone(r.tools), r.err
+		}
+		if reads >= maxReads {
+			return nil, fmt.Errorf("%w during each of %d reads", ErrListChanged, reads)
+		}
+		reads, want = reads+1, u.changes()
+	}
+}
+
+type listRead struct {
+	gen       uint64 // changes reported before it began
+	done      chan struct{}
+	tools     []*mcp.Tool
+	err       error
+	abandoned bool // its caller gave up, so the others have no answer yet
+}
+
+func (u *Upstream) read(ctx context.Context, r *listRead) {
+	r.abandoned = true // unless RefreshTools returns
+	defer func() {
+		u.readMu.Lock()
+		u.reading = nil
+		u.readMu.Unlock()
+		close(r.done)
+	}()
+	r.tools, r.err = u.RefreshTools(ctx)
+	r.abandoned = r.err != nil && ctx.Err() != nil
+}
+
+func (u *Upstream) listStale() bool {
+	now := u.clock().Round(0)
+	u.toolsMu.RLock()
+	last := u.toolsRead
+	u.toolsMu.RUnlock()
+	return u.mayBeOld(last, now)
+}
+
+// Listed is when the tool list was last read.
+func (u *Upstream) Listed() time.Time {
+	u.toolsMu.RLock()
+	defer u.toolsMu.RUnlock()
+	return u.toolsRead.at
+}
+
 // RefreshTools re-queries the upstream's paginated tools/list endpoint and updates the cache.
 func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	if !u.Healthy() {
 		return nil, ErrUpstreamClosed
 	}
+	ctx, end, err := u.gate.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	// Read before listing, so a change reported during the read stays unseen.
+	started := u.listNow()
+	seq := u.readSeq.Add(1)
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout)
 	if err != nil {
-		err = u.classifyCallError(ctx, err)
+		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err)
 	}
 	u.toolsMu.Lock()
-	u.tools = tools
+	// A read that began earlier and finished later has the older list.
+	if seq > u.listedSeq {
+		u.tools, u.listedSeq = tools, seq
+		u.toolsRead = started
+	}
 	u.toolsMu.Unlock()
 	return slices.Clone(tools), nil
 }
@@ -481,11 +595,19 @@ func (u *Upstream) CallToolWithOptions(
 	rawArgs json.RawMessage,
 	opts CallOptions,
 ) (*mcp.CallToolResult, error) {
-	release, err := u.acquireSlot(ctx)
+	// The caller decided on the list held now; the wait for a slot can be long.
+	u.toolsMu.RLock()
+	decidedOn := u.toolsRead.changes
+	u.toolsMu.RUnlock()
+	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	// Without Fresh the caller does not track changes, and nothing is refused.
+	if u.fresh > 0 && u.changes() != decidedOn {
+		return nil, fmt.Errorf("%w: call to %q not sent; read the tool again and retry", ErrListChanged, toolName)
+	}
 
 	params := &mcp.CallToolParams{
 		Name:           toolName,
@@ -502,7 +624,7 @@ func (u *Upstream) CallToolWithOptions(
 
 	res, err := u.session.CallTool(ctx, params)
 	if err != nil {
-		return nil, u.classifyCallError(ctx, err)
+		return nil, u.gate.explain(u.classifyCallError(ctx, err))
 	}
 	return res, nil
 }
@@ -569,7 +691,7 @@ func (u *Upstream) Close() error {
 		}
 		u.closeDone()
 
-		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.logger, u.stderr, u.killProcessGroupOnce)
+		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
 		if u.monDone != nil {
 			<-u.monDone
 		}
