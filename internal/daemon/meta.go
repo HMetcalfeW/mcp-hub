@@ -501,7 +501,8 @@ func (d *Daemon) acquireUpstream(
 		}
 	}
 
-	d.clearServerError(poolKey)
+	// An upstream that was already connected says nothing about a rejected token.
+	d.clearNonAuthError(poolKey)
 	ownerSessionID := ""
 	if u.Scope() == pool.ScopeSession {
 		ownerSessionID = sessionID

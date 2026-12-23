@@ -602,6 +602,7 @@ func TestCallersCancelIsNotTooLarge(t *testing.T) {
 // The stream that no request waits on stays closed once it passed the limit,
 // and the connection goes on.
 func TestResponseLimitStandaloneStreamStaysClosed(t *testing.T) {
+	fastStream(t)
 	srv := newTestHTTPMCPServer(nil)
 	upstream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
 	var gets atomic.Int32
@@ -632,6 +633,9 @@ func TestResponseLimitStandaloneStreamStaysClosed(t *testing.T) {
 	u, err := p.Acquire(t.Context(), "", "", limitSpec(ts.URL))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return gets.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, u.EventStreamLost, 5*time.Second, 10*time.Millisecond)
+	// It stays reported, though the stream that stands in for it is open.
+	assert.Never(t, func() bool { return !u.EventStreamLost() }, time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return gets.Load() > 1 }, 2*time.Second, 10*time.Millisecond)
 	_, err = u.CallTool(t.Context(), "ping_tool", nil)
 	require.NoError(t, err)

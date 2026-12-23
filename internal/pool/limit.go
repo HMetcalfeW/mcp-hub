@@ -109,7 +109,7 @@ func (rt *limitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 			if watch == nil {
 				if eventsAsked {
 					rt.streamOver.Store(true)
-					rt.observer.streamLost.Store(true)
+					rt.observer.streamOver.Store(true)
 					rt.observer.logger.Warn("closed a stream that passed the response limit",
 						"func", "pool.limitedRoundTripper.RoundTrip",
 						"server", rt.observer.server,

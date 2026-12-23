@@ -13,33 +13,48 @@ import (
 	"net/http/httptest"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
+	"golang.org/x/oauth2"
 )
+
+// fastStream shortens the stream's timings for one test.
+func fastStream(t *testing.T) {
+	t.Helper()
+	base, longest, stable, open, header := streamRetryBase, streamRetryMax, streamStableAfter, streamOpenWait, streamHeaderWait
+	streamRetryBase, streamRetryMax = 10*time.Millisecond, 80*time.Millisecond
+	streamStableAfter, streamOpenWait, streamHeaderWait = 150*time.Millisecond, 200*time.Millisecond, 3*time.Second
+	t.Cleanup(func() {
+		streamRetryBase, streamRetryMax, streamStableAfter, streamOpenWait, streamHeaderWait = base, longest, stable, open, header
+	})
+}
 
 // streamFixture is a stateful server whose standalone GET is answered by get,
 // with the count of those requests so far.
 type streamFixture struct {
-	server *mcp.Server
-	up     *Upstream
-	pool   *Pool
-	gets   atomic.Int32
-	logs   lockedBuffer
+	server  *mcp.Server
+	up      *Upstream
+	pool    *Pool
+	gets    atomic.Int32
+	changes atomic.Int32
+	logs    lockedBuffer
 }
 
-func startStreamFixture(
-	t *testing.T,
-	get func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler),
-	events *UpstreamEventCallbacks,
-) *streamFixture {
+type streamGet func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler)
+
+func startStreamFixture(t *testing.T, get streamGet, tune ...func()) *streamFixture {
 	t.Helper()
+	fastStream(t)
+	for _, set := range tune {
+		set()
+	}
 	f := &streamFixture{server: newTestHTTPMCPServer(nil)}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return f.server }, nil)
 	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +64,10 @@ func startStreamFixture(
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	f.pool = New(Options{Logger: slog.New(slog.NewTextHandler(&f.logs, nil)), Events: events})
+	f.pool = New(Options{
+		Logger: slog.New(slog.NewTextHandler(&f.logs, nil)),
+		Events: &UpstreamEventCallbacks{OnToolListChanged: func(string, string) { f.changes.Add(1) }},
+	})
 	t.Cleanup(func() { _ = f.pool.Close(context.Background()) })
 	u, err := f.pool.Acquire(t.Context(), "", "", UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL})
 	require.NoError(t, err)
@@ -64,6 +82,20 @@ func (f *streamFixture) requireAlive(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// requireListChange changes the server's tools until the pool hears of it.
+func (f *streamFixture) requireListChange(t *testing.T) {
+	t.Helper()
+	before, n := f.changes.Load(), 0
+	require.Eventually(t, func() bool {
+		n++
+		f.server.AddTool(&mcp.Tool{Name: fmt.Sprint("new", before, "-", n), InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{}, nil
+			})
+		return f.changes.Load() > before
+	}, 10*time.Second, 50*time.Millisecond)
+}
+
 // requireNoLeak fails if a goroutine of the client's connection outlives it.
 func requireNoLeak(t *testing.T) {
 	t.Helper()
@@ -71,6 +103,7 @@ func requireNoLeak(t *testing.T) {
 		var stacks strings.Builder
 		_ = pprof.Lookup("goroutine").WriteTo(&stacks, 1)
 		return !strings.Contains(stacks.String(), "mcp.(*streamableClientConn)") &&
+			!strings.Contains(stacks.String(), "pool.(*standaloneStreamGuard)") &&
 			!strings.Contains(stacks.String(), "pool.silentStream")
 	}, 5*time.Second, 20*time.Millisecond)
 }
@@ -80,130 +113,312 @@ func dropStream(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, "retry: 10\n\n")
 }
 
+func answer(status int) streamGet {
+	return func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) { w.WriteHeader(status) }
+}
+
+// held keeps an event stream open, after writing first, until the client leaves.
+func held(w http.ResponseWriter, r *http.Request, first string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, first)
+	w.(http.Flusher).Flush()
+	<-r.Context().Done()
+}
+
 func TestStandaloneStreamCannotEndSession(t *testing.T) {
-	unavailable := func(w http.ResponseWriter) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}
 	tests := []struct {
-		name string
-		get  func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler)
-		lost bool
+		name  string
+		get   streamGet
+		retry bool
 	}{
-		{
-			name: "503",
-			get:  func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) { unavailable(w) },
-			lost: true,
-		},
-		{
-			name: "plain 403",
-			get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
-				w.WriteHeader(http.StatusForbidden)
-			},
-			lost: true,
-		},
-		{
-			name: "405",
-			get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-			},
-			lost: true,
-		},
-		{
-			name: "every connection is cut",
-			get:  func(int32, http.ResponseWriter, *http.Request, http.Handler) { panic(http.ErrAbortHandler) },
-			lost: true,
-		},
-		{
-			name: "every stream is dropped",
-			get:  func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) { dropStream(w) },
-			lost: true,
-		},
-		{
-			name: "served, then refused",
-			get: func(n int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
-				if n == 1 {
-					dropStream(w)
-					return
-				}
-				w.WriteHeader(http.StatusMethodNotAllowed)
-			},
-			lost: true,
-		},
-		{
-			name: "served, then cut",
-			get: func(n int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
-				if n == 1 {
-					dropStream(w)
-					return
-				}
-				panic(http.ErrAbortHandler)
-			},
-			lost: true,
-		},
-		{
-			// Every other stream brings a new event, so go-sdk may go on.
-			name: "dropped, with an event now and then",
-			get: func(n int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				if n%2 == 1 {
-					_, _ = fmt.Fprintf(w, "id: %d\n", n)
-				}
-				_, _ = io.WriteString(w, "retry: 10\ndata:\n\n")
-				if n == 7 {
-					w.(http.Flusher).Flush()
-					<-r.Context().Done()
-				}
-			},
-		},
+		{name: "503 as a stream", retry: true, get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}},
+		{name: "502", retry: true, get: answer(http.StatusBadGateway)},
+		{name: "401", retry: true, get: answer(http.StatusUnauthorized)},
+		{name: "403", retry: true, get: answer(http.StatusForbidden)},
+		{name: "403 for a scope", retry: true, get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope"`)
+			w.WriteHeader(http.StatusForbidden)
+		}},
+		{name: "404 with a session", retry: true, get: answer(http.StatusNotFound)},
+		{name: "405", get: answer(http.StatusMethodNotAllowed)},
+		{name: "405 after Connect stopped waiting", get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			time.Sleep(2 * streamOpenWait)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}},
+		{name: "not an event stream", retry: true, get: answer(http.StatusOK)},
+		{name: "every connection is cut", retry: true, get: func(int32, http.ResponseWriter, *http.Request, http.Handler) {
+			panic(http.ErrAbortHandler)
+		}},
+		{name: "every stream is dropped", retry: true, get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			dropStream(w)
+		}},
+		{name: "cut inside an event", retry: true, get: func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "id: 9\ndata: {\"jsonrpc\":")
+		}},
+		{name: "served, then refused", retry: true, get: func(n int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			if n == 1 {
+				dropStream(w)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}},
+		{name: "redirected in a loop", retry: true, get: func(_ int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
+			http.Redirect(w, r, r.URL.Path, http.StatusTemporaryRedirect)
+		}},
+		{name: "redirected elsewhere", retry: true, get: func(_ int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
+			http.Redirect(w, r, "http://127.0.0.1:1/", http.StatusTemporaryRedirect)
+		}},
+		{name: "never answered", retry: true, get: func(_ int32, _ http.ResponseWriter, r *http.Request, _ http.Handler) {
+			<-r.Context().Done()
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			defer requireNoLeak(t)
-			f := startStreamFixture(t, tc.get, nil)
-			// Wait until the stream is given up, or has connected seven times.
-			require.Eventually(t, func() bool {
-				if tc.lost {
-					return f.up.EventStreamLost()
-				}
-				return f.gets.Load() == 7
-			}, 20*time.Second, 10*time.Millisecond)
-			// go-sdk asks no more, so it cannot reach its own limit later.
-			settled := f.gets.Load()
-			assert.Never(t, func() bool { return f.gets.Load() > settled || !f.up.Healthy() }, 1500*time.Millisecond, 20*time.Millisecond)
+			started := time.Now()
+			f := startStreamFixture(t, tc.get)
+			assert.Less(t, time.Since(started), 2*time.Second, "connecting does not wait for the stream")
+			require.Eventually(t, f.up.EventStreamLost, 5*time.Second, 10*time.Millisecond)
+			if tc.retry {
+				// More often than go-sdk would have allowed.
+				require.Eventually(t, func() bool { return f.gets.Load() >= 5 }, 20*time.Second, 10*time.Millisecond)
+			} else {
+				// Longer than go-sdk waits before it reconnects.
+				assert.Never(t, func() bool { return f.gets.Load() > 1 || !f.up.Healthy() }, 4*time.Second, 20*time.Millisecond)
+			}
 			f.requireAlive(t)
-			assert.Equal(t, tc.lost, f.up.EventStreamLost())
 			warnings := strings.Count(f.logs.String(), "event stream not received")
-			switch {
-			case tc.name == "405" || !tc.lost:
-				assert.Zero(t, warnings)
-			default:
+			if tc.retry {
 				assert.Equal(t, 1, warnings, f.logs.String())
 				assert.Contains(t, f.logs.String(), "server=srv")
+			} else {
+				assert.Zero(t, warnings)
 			}
 			require.NoError(t, f.pool.Close(context.Background()))
 		})
 	}
 }
 
-func TestStandaloneStreamDeliversListChange(t *testing.T) {
-	changed := make(chan struct{}, 8)
-	f := startStreamFixture(t,
-		func(_ int32, w http.ResponseWriter, r *http.Request, serve http.Handler) { serve.ServeHTTP(w, r) },
-		&UpstreamEventCallbacks{OnToolListChanged: func(string, string) { changed <- struct{}{} }})
-	require.Eventually(t, func() bool { return f.gets.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
-
-	// The stream may not be attached to the session yet, so change it until seen.
-	n := 0
-	require.Eventually(t, func() bool {
-		n++
-		f.server.AddTool(&mcp.Tool{Name: fmt.Sprint("new", n), InputSchema: map[string]any{"type": "object"}},
-			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return &mcp.CallToolResult{}, nil
+// As after a laptop sleeps: whatever made the stream fail passes.
+func TestStandaloneStreamComesBack(t *testing.T) {
+	for name, first := range map[string]streamGet{
+		"refused at first": answer(http.StatusBadGateway),
+		"served, then refused": func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			dropStream(w)
+		},
+		"never answered": func(_ int32, _ http.ResponseWriter, r *http.Request, _ http.Handler) {
+			<-r.Context().Done()
+		},
+		// What was read of it must not run into the next stream's first event.
+		"cut inside an event": func(_ int32, w http.ResponseWriter, _ *http.Request, _ http.Handler) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"jsonrpc\":\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer requireNoLeak(t)
+			f := startStreamFixture(t, func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler) {
+				switch {
+				case n == 1:
+					first(n, w, r, serve)
+				case n < 5:
+					w.WriteHeader(http.StatusBadGateway)
+				default:
+					serve.ServeHTTP(w, r)
+				}
 			})
-		return len(changed) > 0
-	}, 5*time.Second, 100*time.Millisecond)
-	assert.False(t, f.up.EventStreamLost())
+			require.Eventually(t, func() bool { return f.gets.Load() >= 5 && !f.up.EventStreamLost() },
+				20*time.Second, 10*time.Millisecond)
+			f.requireListChange(t)
+			f.requireAlive(t)
+			require.NoError(t, f.pool.Close(context.Background()))
+		})
+	}
+}
+
+func TestStandaloneStreamDeliversListChange(t *testing.T) {
+	f := startStreamFixture(t, func(_ int32, w http.ResponseWriter, r *http.Request, serve http.Handler) {
+		serve.ServeHTTP(w, r)
+	})
+	assert.False(t, f.up.EventStreamLost(), "a first stream has nothing to prove")
+	f.requireListChange(t)
+}
+
+// A stream that lived long enough is followed by one that counts at once.
+func TestStandaloneStreamReopenedAfterALongOne(t *testing.T) {
+	f := startStreamFixture(t, func(n int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
+		if n == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			time.Sleep(3 * time.Second / 2)
+			return
+		}
+		held(w, r, ": open\n\n")
+	}, func() { streamStableAfter = time.Second })
+	require.Eventually(t, func() bool { return f.gets.Load() == 2 }, 10*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return !f.up.EventStreamLost() }, streamStableAfter/2, 5*time.Millisecond)
+}
+
+// The session's requests are not sent to another origin to open the stream.
+func TestStandaloneStreamStaysOnItsOrigin(t *testing.T) {
+	var elsewhere atomic.Int32
+	other := newTestHTTPServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
+	f := startStreamFixture(t, func(_ int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	})
+	require.Eventually(t, func() bool { return f.gets.Load() >= 3 }, 10*time.Second, 10*time.Millisecond)
+	assert.Zero(t, elsewhere.Load())
+	f.requireAlive(t)
+}
+
+// A proxy that cuts idle streams is no fault, however often it does so.
+func TestStandaloneStreamCutWhenIdle(t *testing.T) {
+	defer requireNoLeak(t)
+	var ids []string
+	var mu sync.Mutex
+	f := startStreamFixture(t, func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler) {
+		mu.Lock()
+		ids = append(ids, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+		if n < 5 {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*streamStableAfter)
+			defer cancel()
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 2 {
+				_, _ = io.WriteString(w, "id: kept\ndata:\n\n")
+			}
+			w.(http.Flusher).Flush()
+			<-ctx.Done()
+			return
+		}
+		r.Header.Del("Last-Event-ID") // the real server keeps no events
+		serve.ServeHTTP(w, r)
+	})
+	require.Eventually(t, func() bool { return f.gets.Load() >= 5 }, 20*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	// The server's own last ID is what a new stream resumes from.
+	assert.Equal(t, []string{"", "", "kept", "kept", "kept"}, ids[:5])
+	mu.Unlock()
+	assert.NotContains(t, f.logs.String(), "event stream not received")
+	f.requireAlive(t)
+	require.NoError(t, f.pool.Close(context.Background()))
+}
+
+func TestStandaloneStreamWaitsGrow(t *testing.T) {
+	times := timings{base: time.Second, max: time.Minute}
+	for failures, want := range map[int]time.Duration{0: 1, 1: 1, 2: 2, 4: 8, 7: 60, 1000: 60} {
+		assert.Equal(t, want*time.Second, times.wait(failures, 0), "after %d", failures)
+	}
+	assert.Equal(t, 5*time.Second, times.wait(1, 5*time.Second), "the server's own wait")
+	assert.Equal(t, time.Minute, times.wait(1, time.Hour))
+}
+
+// go-sdk adds an OAuth token to its own requests only, so a new attempt needs
+// one of its own, and failing to get one must not end the session.
+func TestStandaloneStreamOAuthToken(t *testing.T) {
+	defer requireNoLeak(t)
+	fastStream(t)
+	server := newTestHTTPMCPServer(nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	source := &changingToken{}
+	source.set("first", nil)
+	var seen atomic.Value
+	var gets atomic.Int32
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gets.Add(1)
+			seen.Store(r.Header.Get("Authorization"))
+			dropStream(w)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	p := New(Options{OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler { return source }})
+	defer func() { require.NoError(t, p.Close(context.Background())) }()
+	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL, Auth: AuthOAuth})
+	require.NoError(t, err)
+
+	source.set("second", nil)
+	require.Eventually(t, func() bool { return seen.Load() == "Bearer second" }, 5*time.Second, 10*time.Millisecond)
+
+	source.set("", errors.New("refresh failed"))
+	time.Sleep(300 * time.Millisecond)
+	assert.True(t, u.Healthy())
+	source.set("third", nil)
+	require.Eventually(t, func() bool { return seen.Load() == "Bearer third" }, 5*time.Second, 10*time.Millisecond)
+	_, err = u.CallTool(t.Context(), "ping_tool", nil)
+	require.NoError(t, err)
+}
+
+type changingToken struct {
+	mu    sync.Mutex
+	token string
+	err   error
+}
+
+func (c *changingToken) set(token string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.token, c.err = token, err
+}
+
+func (c *changingToken) TokenSource(context.Context) (oauth2.TokenSource, error) { return c, nil }
+
+func (c *changingToken) Token() (*oauth2.Token, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return nil, c.err
+	}
+	return &oauth2.Token{AccessToken: c.token}, nil
+}
+
+func (c *changingToken) Authorize(context.Context, *http.Request, *http.Response) error {
+	return errors.New("sign in")
+}
+
+// On 2026-07-28 list changes arrive on a listen stream, which go-sdk does not
+// open again.
+func TestCutListenStreamIsReported(t *testing.T) {
+	server := newTestHTTPMCPServer(nil)
+	handler := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	cut := make(chan struct{})
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"subscriptions/listen"`)) {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			go func() {
+				select {
+				case <-cut:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			r = r.WithContext(ctx)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	var logs lockedBuffer
+	p := newTestPool(t, Options{
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Events: &UpstreamEventCallbacks{OnToolListChanged: func(string, string) {}},
+	})
+	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL})
+	require.NoError(t, err)
+	require.Equal(t, sep2575ProtocolVersion, u.ProtocolVersion())
+	assert.False(t, u.EventStreamLost())
+
+	close(cut)
+	require.Eventually(t, u.EventStreamLost, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "event stream not received") },
+		5*time.Second, 10*time.Millisecond)
 }
 
 // A GET that resumes a request's stream is not the standalone one: silenced, the
@@ -281,51 +496,6 @@ func TestStandaloneStreamSessionGone(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	}, nil)
+	})
 	require.Eventually(t, func() bool { return !f.up.Healthy() }, 10*time.Second, 10*time.Millisecond)
-	assert.False(t, f.up.EventStreamLost())
-}
-
-func TestStandaloneStreamGuardCounts(t *testing.T) {
-	observer := &httpStatusObserver{server: "srv"}
-	down := errors.New("connection refused")
-	guard := &standaloneStreamGuard{
-		observer: observer,
-		logger:   slog.New(slog.DiscardHandler),
-		base:     testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) { return nil, down }),
-	}
-	connected := context.WithValue(t.Context(), connectionKey{}, true)
-	get := func(ctx context.Context) (int, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:1", nil)
-		require.NoError(t, err)
-		resp, err := guard.RoundTrip(req)
-		if err != nil {
-			return 0, err
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode, nil
-	}
-
-	// A GET of a request's own, or of no connection, is passed on as it is.
-	_, err := markRequests(func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
-		for range 5 {
-			_, err := get(ctx)
-			require.ErrorIs(t, err, down)
-		}
-		return nil, nil
-	})(connected, "", nil)
-	require.NoError(t, err)
-	_, err = get(t.Context())
-	require.ErrorIs(t, err, down)
-	assert.False(t, observer.streamLost.Load())
-
-	// go-sdk's own retries of the first GET are left to it.
-	for range streamableMaxRetries {
-		_, err = get(connected)
-		require.ErrorIs(t, err, down)
-	}
-	status, err := get(connected)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusMethodNotAllowed, status)
-	assert.True(t, observer.streamLost.Load())
 }

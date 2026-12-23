@@ -1078,7 +1078,15 @@ func (h *subscriptionHub) commitRefSnapshotToCatalog(ref liveUpstreamRef) {
 		srvCfg = activeSrv
 		view = globalOnlyView(globalCfg)
 	}
-	h.d.updateServerCatalogSnapshot(view, ref.serverName, srvCfg, ref.upstream, ref.upstream.Tools())
+	tools := ref.upstream.Tools()
+	// The upstream's list must not pass for a new one while the entry is stale.
+	if cat := h.d.catalogForView(view); cat != nil && cat.Servers[ref.serverName].ToolsStale {
+		var err error
+		if tools, err = ref.upstream.RefreshTools(h.d.sessionCtx); err != nil {
+			return
+		}
+	}
+	h.d.updateServerCatalogSnapshot(view, ref.serverName, srvCfg, ref.upstream, tools)
 }
 
 func (h *subscriptionHub) snapshotListChangedTargets(ownerSessionID, serverName string) []sessionNotifyTarget {
