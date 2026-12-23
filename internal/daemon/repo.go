@@ -285,7 +285,7 @@ func (d *Daemon) activeTrustedRepoServer(repo *config.RepoConfig, serverName str
 	if repo == nil {
 		return config.ServerConfig{}, false
 	}
-	if d.configSnapshot().ShadowsRepoServer(serverName) {
+	if config.ShadowsRepoServer(d.configSnapshot(), serverName) {
 		return config.ServerConfig{}, false
 	}
 	srvCfg, ok := repo.Servers[serverName]

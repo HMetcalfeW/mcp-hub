@@ -152,7 +152,7 @@ func isActiveTrustedRepoServer(
 	if repo == nil {
 		return false
 	}
-	if globalCfg != nil && globalCfg.ShadowsRepoServer(serverName) {
+	if globalCfg != nil && config.ShadowsRepoServer(globalCfg, serverName) {
 		return false
 	}
 	_, ok := repo.Servers[serverName]

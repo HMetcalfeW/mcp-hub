@@ -11,8 +11,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 const (
@@ -130,7 +130,7 @@ func appendCamelTokens(dst []string, run []rune) []string {
 
 // ServerIndexStatus reports whether name is "indexed", "unindexed", "error",
 // or "auth_required" in cat relative to its live static configuration srv.
-func ServerIndexStatus(cat *Catalog, name string, srv config.ServerConfig) (status string, entry *ServerEntry) {
+func ServerIndexStatus(cat *Catalog, name string, srv servercfg.ServerConfig) (status string, entry *ServerEntry) {
 	if cat == nil {
 		return StatusUnindexed, nil
 	}
@@ -153,7 +153,7 @@ func ServerIndexStatus(cat *Catalog, name string, srv config.ServerConfig) (stat
 
 // Search executes server listing (server="*"), ID schema expansion (ids[]),
 // and identifier-aware weighted BM25 tool search scoped to profile.
-func Search(cat *Catalog, cfg *config.Config, profile string, req SearchRequest) SearchResponse {
+func Search(cat *Catalog, cfg *servercfg.Config, profile string, req SearchRequest) SearchResponse {
 	return SearchWithUntrusted(cat, cfg, nil, profile, req)
 }
 
@@ -162,8 +162,8 @@ func Search(cat *Catalog, cfg *config.Config, profile string, req SearchRequest)
 // tool search matches or ID schema expansion.
 func SearchWithUntrusted(
 	cat *Catalog,
-	cfg *config.Config,
-	untrusted map[string]config.ServerConfig,
+	cfg *servercfg.Config,
+	untrusted map[string]servercfg.ServerConfig,
 	profile string,
 	req SearchRequest,
 ) SearchResponse {
@@ -179,7 +179,7 @@ func SearchWithUntrusted(
 		resp.Servers = buildServerSummaries(cat, activeNames, activeMap, untrustedNames, untrustedMap)
 	}
 
-	var policy config.PolicyConfig
+	var policy servercfg.PolicyConfig
 	if cfg != nil {
 		policy = cfg.Policy
 	}
@@ -206,7 +206,7 @@ func SearchWithUntrusted(
 // FormatManifest produces a deterministic, compact one-line manifest listing
 // all profile-active configured servers with [N], [auth_required], [error], or
 // [unindexed] tags.
-func FormatManifest(cat *Catalog, cfg *config.Config, profile string) string {
+func FormatManifest(cat *Catalog, cfg *servercfg.Config, profile string) string {
 	return FormatManifestWithUntrusted(cat, cfg, nil, profile)
 }
 
@@ -216,8 +216,8 @@ func FormatManifest(cat *Catalog, cfg *config.Config, profile string) string {
 // [untrusted] tags. If a server name appears in both cfg and untrusted, cfg wins.
 func FormatManifestWithUntrusted(
 	cat *Catalog,
-	cfg *config.Config,
-	untrusted map[string]config.ServerConfig,
+	cfg *servercfg.Config,
+	untrusted map[string]servercfg.ServerConfig,
 	profile string,
 ) string {
 	activeNames, activeMap := activeServersForProfile(cfg, profile)
@@ -238,7 +238,7 @@ func FormatManifestWithUntrusted(
 	return "Servers: " + strings.Join(parts, ", ")
 }
 
-func formatManifestEntry(cat *Catalog, name string, activeMap map[string]config.ServerConfig) string {
+func formatManifestEntry(cat *Catalog, name string, activeMap map[string]servercfg.ServerConfig) string {
 	srv, ok := activeMap[name]
 	if !ok {
 		return name + "[" + StatusUntrusted + "]"
@@ -256,13 +256,13 @@ func formatManifestEntry(cat *Catalog, name string, activeMap map[string]config.
 	}
 }
 
-func activeServersForProfile(cfg *config.Config, profile string) ([]string, map[string]config.ServerConfig) {
+func activeServersForProfile(cfg *servercfg.Config, profile string) ([]string, map[string]servercfg.ServerConfig) {
 	if cfg == nil {
 		return nil, nil
 	}
 	allNames := cfg.SortedServerNames()
 	activeNames := make([]string, 0, len(allNames))
-	activeMap := make(map[string]config.ServerConfig, len(allNames))
+	activeMap := make(map[string]servercfg.ServerConfig, len(allNames))
 	for _, name := range allNames {
 		srv := cfg.Servers[name]
 		if !srv.MatchesProfile(profile) {
@@ -275,15 +275,15 @@ func activeServersForProfile(cfg *config.Config, profile string) ([]string, map[
 }
 
 func untrustedServersForProfile(
-	cfg *config.Config,
-	untrusted map[string]config.ServerConfig,
+	cfg *servercfg.Config,
+	untrusted map[string]servercfg.ServerConfig,
 	profile string,
-) ([]string, map[string]config.ServerConfig) {
+) ([]string, map[string]servercfg.ServerConfig) {
 	if len(untrusted) == 0 {
 		return nil, nil
 	}
 	names := make([]string, 0, len(untrusted))
-	filtered := make(map[string]config.ServerConfig, len(untrusted))
+	filtered := make(map[string]servercfg.ServerConfig, len(untrusted))
 	for name, srv := range untrusted {
 		if cfg != nil {
 			if _, exists := cfg.Servers[name]; exists {
@@ -303,9 +303,9 @@ func untrustedServersForProfile(
 func buildServerSummaries(
 	cat *Catalog,
 	activeNames []string,
-	activeMap map[string]config.ServerConfig,
+	activeMap map[string]servercfg.ServerConfig,
 	untrustedNames []string,
-	untrustedMap map[string]config.ServerConfig,
+	untrustedMap map[string]servercfg.ServerConfig,
 ) []ServerSummary {
 	summaries := make([]ServerSummary, 0, len(activeNames)+len(untrustedNames))
 	for _, name := range activeNames {
@@ -343,9 +343,9 @@ func buildServerSummaries(
 
 func expandToolIDs(
 	cat *Catalog,
-	policy config.PolicyConfig,
+	policy servercfg.PolicyConfig,
 	activeNames []string,
-	activeMap map[string]config.ServerConfig,
+	activeMap map[string]servercfg.ServerConfig,
 	ids []string,
 ) (tools []ToolDetail, notFound []string) {
 	seen := make(map[string]struct{}, len(ids))
@@ -418,7 +418,7 @@ func normalizeSearchLimit(limit int) int {
 func selectSearchServers(
 	serverFilter string,
 	activeNames []string,
-	activeMap map[string]config.ServerConfig,
+	activeMap map[string]servercfg.ServerConfig,
 ) []string {
 	if serverFilter == "" || serverFilter == "*" {
 		return activeNames
@@ -444,9 +444,9 @@ type searchDoc struct {
 
 func buildSearchCorpus(
 	cat *Catalog,
-	policy config.PolicyConfig,
+	policy servercfg.PolicyConfig,
 	targetServers []string,
-	activeMap map[string]config.ServerConfig,
+	activeMap map[string]servercfg.ServerConfig,
 ) []searchDoc {
 	var docs []searchDoc
 	for _, srvName := range targetServers {
