@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -65,7 +67,7 @@ func (d *Daemon) buildMetaMCPServer(
 ) *mcp.Server {
 	view := d.resolveEffectiveView(params.cwd)
 	cat := d.catalogForView(view)
-	manifest := catalog.FormatManifestWithUntrusted(cat, view.cfg, view.untrustedServers, params.profile)
+	manifest := catalog.FormatManifestWithUntrusted(d.manifestCatalog(view, cat), view.cfg, view.untrustedServers, params.profile)
 	sess := newMCPSessionHandle(sessionID, ModeMeta, params, nil)
 
 	// Non-nil Tools with ListChanged: false hard-suppresses tools/list_changed
@@ -444,8 +446,27 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 	}
 }
 
-// acquireUpstream returns the upstream for a caller that is about to use it.
+// acquireUpstream returns the upstream for a caller that is about to use it,
+// with its lists read again where a change may be missing from them.
 func (d *Daemon) acquireUpstream(
+	ctx context.Context,
+	view effectiveView,
+	sessionID, cwd, srvName string,
+	srvCfg config.ServerConfig,
+) (*pool.Upstream, error) {
+	u, err := d.connectUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.relistMissed(ctx, view, srvName, srvCfg, u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// connectUpstream is acquireUpstream for a caller that reads the lists again
+// itself, or asks the server nothing.
+func (d *Daemon) connectUpstream(
 	ctx context.Context,
 	view effectiveView,
 	sessionID, cwd, srvName string,
@@ -464,7 +485,7 @@ func (d *Daemon) acquireUpstream(
 	return u, err
 }
 
-// startUpstream is acquireUpstream without the wait. The channel closes once the
+// startUpstream is connectUpstream without the wait. The channel closes once the
 // subscriptions held before a restart have been restored, and may be nil.
 func (d *Daemon) startUpstream(
 	ctx context.Context,
@@ -523,7 +544,8 @@ func (d *Daemon) startUpstream(
 		}
 	}
 
-	d.clearServerError(poolKey)
+	// An upstream that was already connected says nothing about a rejected token.
+	d.clearNonAuthError(poolKey)
 	ownerSessionID := ""
 	if u.Scope() == pool.ScopeSession {
 		ownerSessionID = sessionID
@@ -534,6 +556,61 @@ func (d *Daemon) startUpstream(
 		repoPath = view.repoPath
 	}
 	return u, d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u), nil
+}
+
+// relistWait is how long showing lists waits for servers to be read again.
+var relistWait = 3 * time.Second
+
+type liveServer struct {
+	name string
+	cfg  config.ServerConfig
+	u    *pool.Upstream
+}
+
+// relistForListing reads the lists of live servers again, all at once and for at
+// most relistWait. A server that does not answer in time is shown with the lists
+// read before, and is asked again at the next use.
+func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer) {
+	waited, cancel := context.WithTimeout(ctx, relistWait)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, server := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := d.relistMissed(waited, view, server.name, server.cfg, server.u); err != nil {
+				d.logger.Info("showing lists that may be out of date",
+					"func", "daemon.relistForListing",
+					"server", server.name,
+					"error", redactServerError(err, server.cfg.URL),
+				)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// relistMissed reads u's lists again where a change may have gone unnoticed, so
+// that nothing is decided on the old ones.
+func (d *Daemon) relistMissed(
+	ctx context.Context,
+	view effectiveView,
+	srvName string,
+	srvCfg config.ServerConfig,
+	u *pool.Upstream,
+) error {
+	listed, err := u.RefreshMissed(ctx)
+	if err != nil {
+		err = sanitizeRepoKeyError(err, poolServerKey(view, srvName), srvName)
+		if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
+			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
+		}
+		return fmt.Errorf("list again after a gap in the event stream: %w", err)
+	}
+	if listed {
+		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+	}
+	return nil
 }
 
 type activeRepoSpec struct {

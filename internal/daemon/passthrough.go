@@ -269,6 +269,25 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 	return matched
 }
 
+// resolveForUse is resolvePassthroughUpstream for a request to the server,
+// which must not go out on lists a change may be missing from.
+func (d *Daemon) resolveForUse(
+	callCtx context.Context,
+	handle *passthroughServerHandle,
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
+	view, srvCfg, u, errMsg, ctxErr = d.resolvePassthroughUpstream(callCtx, handle)
+	if u == nil || errMsg != "" || ctxErr != nil {
+		return view, srvCfg, u, errMsg, ctxErr
+	}
+	if err := d.relistMissed(callCtx, view, handle.serverName, srvCfg, u); err != nil {
+		if callCtx.Err() != nil {
+			return view, srvCfg, nil, "", callCtx.Err()
+		}
+		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), nil
+	}
+	return view, srvCfg, u, "", nil
+}
+
 func (d *Daemon) resolvePassthroughUpstream(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
@@ -389,7 +408,7 @@ func (d *Daemon) execPassthroughToolCall(
 		}
 	}
 
-	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolvePassthroughUpstream(callCtx, handle)
+	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolveForUse(callCtx, handle)
 	if ctxErr != nil {
 		abortMRTR()
 		return nil, ctxErr
@@ -457,6 +476,9 @@ func (d *Daemon) handlePassthroughToolError(
 		msg := formatAuthRequiredMessage(handle.serverName, curSrvCfg, err)
 		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)
 		return toolErrorResult(msg), nil
+	}
+	if errors.Is(err, auth.ErrForbidden) {
+		return toolErrorResult(fmt.Sprintf("server %q refused the call: %s", handle.serverName, redactServerError(err, curSrvCfg.URL))), nil
 	}
 	if errors.Is(err, pool.ErrSessionReset) {
 		handle.clearIfSame(upstream)

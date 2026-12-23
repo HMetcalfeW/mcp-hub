@@ -280,7 +280,7 @@ func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, er
 		}
 	}
 
-	if status == catalog.StatusIndexed && entry != nil {
+	if status == catalog.StatusIndexed && entry != nil && !entry.ToolsStale {
 		if te, found := findCatalogTool(entry.Tools, t.Name); found {
 			return te.Tool, nil
 		}

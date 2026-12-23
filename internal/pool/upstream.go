@@ -263,6 +263,7 @@ func newMCPClient(
 	events.configureClientOptions(clientOpts)
 	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
+	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
 	}

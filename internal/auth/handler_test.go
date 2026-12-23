@@ -1991,3 +1991,12 @@ func TestCloneRefreshHTTPClientIsolation(t *testing.T) {
 		h.CloseIdleConnections()
 	})
 }
+
+func TestForbiddenInvalidTokenSuggestsSignIn(t *testing.T) {
+	header := http.Header{}
+	header.Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	err := ClassifyAuthResponse("s", "", "sign in", &http.Response{StatusCode: http.StatusForbidden, Header: header})
+	require.ErrorIs(t, err, ErrForbidden)
+	require.NotErrorIs(t, err, ErrAuthRequired)
+	assert.ErrorContains(t, err, "if this goes on, sign in")
+}

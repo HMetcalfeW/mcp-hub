@@ -1212,6 +1212,15 @@ func (d *Daemon) clearServerError(poolKey string) {
 	d.errMu.Unlock()
 }
 
+func (d *Daemon) clearNonAuthError(poolKey string) {
+	d.errMu.Lock()
+	if !d.serverAuthErrors[poolKey] {
+		delete(d.serverErrors, poolKey)
+		delete(d.serverErrorAt, poolKey)
+	}
+	d.errMu.Unlock()
+}
+
 func (d *Daemon) clearAuthRequiredError(poolKey string) {
 	d.errMu.Lock()
 	if d.serverAuthErrors[poolKey] {
