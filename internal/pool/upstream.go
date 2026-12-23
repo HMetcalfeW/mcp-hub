@@ -468,8 +468,8 @@ func (u *Upstream) Tools() []*mcp.Tool {
 // they may be old: a change was reported or may have been missed, or they are
 // past Options.Fresh.
 // Concurrent callers share one read and its result. A change reported during the
-// read makes it read again, maxReads times at most; after that the last list is
-// returned and stays stale.
+// read makes it read again, maxReads times at most; after that it returns
+// ErrListChanged, so that nothing is called on a list known to be old.
 func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	if !u.listStale() {
 		return u.Tools(), nil
@@ -497,8 +497,11 @@ func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 				continue
 			}
 		}
-		if r.err != nil || r.gen >= u.changes() || reads >= maxReads {
+		if r.err != nil || r.gen >= u.changes() {
 			return slices.Clone(r.tools), r.err
+		}
+		if reads >= maxReads {
+			return nil, fmt.Errorf("%w during each of %d reads", ErrListChanged, reads)
 		}
 		reads, want = reads+1, u.changes()
 	}
@@ -592,11 +595,16 @@ func (u *Upstream) CallToolWithOptions(
 	rawArgs json.RawMessage,
 	opts CallOptions,
 ) (*mcp.CallToolResult, error) {
+	// The wait for a slot can be long, and the caller decided before it.
+	before := u.changes()
 	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	if u.changes() != before {
+		return nil, fmt.Errorf("%w: call to %q not sent", ErrListChanged, toolName)
+	}
 
 	params := &mcp.CallToolParams{
 		Name:           toolName,

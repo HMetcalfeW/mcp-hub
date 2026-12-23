@@ -496,7 +496,9 @@ func TestFreshToolsAfterANoticeDoesNotTakeAnOlderRead(t *testing.T) {
 		close(st.open)
 		assert.Contains(t, <-first, "late")
 		assert.Contains(t, <-second, "late")
-		assert.EqualValues(t, 3, m.lists.Load(), "one read for the connect, one stale, one again")
+		// One for the connect, the stale one, and again; the second caller reads
+		// once more if the first is done before it wakes.
+		assert.Contains(t, []int64{3, 4}, m.lists.Load())
 	})
 }
 
@@ -632,7 +634,9 @@ func TestAServerThatAlwaysReportsAChangeIsReadThreeTimes(t *testing.T) {
 		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
 		time.Sleep(time.Hour)
 		m.notify.Store(true)
-		assert.Contains(t, toolNames(t, u), "echo")
+		_, err := u.FreshTools(t.Context())
+		require.ErrorIs(t, err, ErrListChanged)
+		assert.NotEmpty(t, u.Tools(), "the list is still there to show")
 		assert.EqualValues(t, 1+maxReads, m.lists.Load())
 	})
 }
@@ -690,6 +694,156 @@ func TestDrainingCloseRefusesACallStillWaitingForASlot(t *testing.T) {
 		close(m.release)
 		require.NoError(t, <-running)
 		require.NoError(t, (<-closed).err)
+	})
+}
+
+func TestAChangeWhileACallWaitsForASlotStopsIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.spec.MaxInflight = 1
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		running := callAsync(u, nil)
+		synctest.Wait()
+		queued := callAsync(u, nil)
+		synctest.Wait()
+
+		m.addTool("late")
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		close(m.release)
+		require.NoError(t, <-running)
+		require.ErrorIs(t, <-queued, ErrListChanged)
+
+		toolNames(t, u)
+		require.NoError(t, <-callAsync(u, nil), "a list read since is good to call on")
+	})
+}
+
+func TestAWaiterLeavesWhenItsContextEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		time.Sleep(time.Hour)
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
+		first := freshAsync(t, u)
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := u.FreshTools(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, time.Second, time.Since(start))
+		close(st.open)
+		<-first
+	})
+}
+
+func TestAFailedUpstreamIsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		p := newMemPool(t, Options{})
+		u := acquire(t, p, m)
+		running := callAsync(u, nil)
+		synctest.Wait()
+		u.fail()
+		// Close does not forget it, though it has left the pool's maps.
+		_ = acquire(t, p, m)
+		closed := closeAsync(p, time.Second)
+		synctest.Wait()
+		assert.True(t, u.closed.Load())
+		close(m.release)
+		<-running
+		<-closed
+		require.Error(t, u.session.Ping(t.Context(), nil), "the session is closed")
+	})
+}
+
+func TestAPanicClosesTheSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{}), m)
+		require.NoError(t, u.session.Ping(t.Context(), nil))
+		u.fail()
+		synctest.Wait()
+		require.Error(t, u.session.Ping(t.Context(), nil))
+	})
+}
+
+type panicOn string
+
+func (p panicOn) Write(line []byte) (int, error) {
+	if strings.Contains(string(line), string(p)) {
+		panic("boom")
+	}
+	return len(line), nil
+}
+
+func TestAPanicInTheMonitorFailsTheUpstream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		logger := slog.New(slog.NewTextHandler(panicOn("upstream exited unexpectedly"), nil))
+		u := acquire(t, newMemPool(t, Options{Logger: logger}), m)
+		_ = u.session.Close() // as if it ended by itself
+		synctest.Wait()
+		assert.True(t, u.failed.Load())
+		assert.Equal(t, errPanicked.Error(), u.lastError())
+	})
+}
+
+func TestAPanicInABridgeCallbackFailsTheUpstream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		//nolint:staticcheck // SA1019: the bridge still carries MCP logging
+		bridge := newBridgeDispatcher("a", &SessionBridge{OnLoggingMessage: func(string, *mcp.LoggingMessageParams) {
+			panic("boom")
+		}}, nil)
+		defer bridge.close()
+		u := &Upstream{done: make(chan struct{}), bridgeDispatch: bridge}
+		u.adopt(resolveOptions(Options{}))
+		//nolint:staticcheck // SA1019: as above
+		bridge.logQueue.enqueue(&mcp.LoggingMessageParams{})
+		synctest.Wait()
+		assert.True(t, u.failed.Load())
+	})
+}
+
+func TestDrainingCloseWaitsForASessionUpstream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.spec.Scope = ScopeSession
+		p := newMemPool(t, Options{DrainOnClose: true})
+		u, err := p.Acquire(t.Context(), "s1", "", m.spec)
+		require.NoError(t, err)
+		call := callAsync(u, nil)
+		synctest.Wait()
+
+		closed := closeAsync(p, time.Minute)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		assert.Empty(t, closed, "Close waits for the call")
+		close(m.release)
+		require.NoError(t, <-call)
+		require.NoError(t, (<-closed).err)
+	})
+}
+
+func TestARefusedSignInStartsTheCountAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		p := newMemPool(t, Options{RetryMax: time.Hour})
+		try := func(status int) {
+			m.status.Store(int64(status))
+			p.RetryNow("a")
+			_, err := p.Acquire(t.Context(), "", "", m.spec)
+			require.Error(t, err)
+		}
+		for range 5 {
+			try(http.StatusInternalServerError)
+		}
+		try(http.StatusUnauthorized)
+		try(http.StatusInternalServerError)
+		assert.LessOrEqual(t, time.Until(p.NextTry("a")), time.Second)
 	})
 }
 
