@@ -142,7 +142,7 @@ func (c *call) Connect(ctx context.Context, _ engine.Target) (*pool.Upstream, er
 
 func (c *call) Recheck(engine.Target, *pool.Upstream) error { return nil }
 
-func (c *call) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
+func (c *call) Listed(t engine.Target, u *pool.Upstream, _ []*mcp.Tool) *mcp.Tool {
 	c.server.link.take(u)
 	entries, _ := c.server.list()
 	if e := entries[t.Name]; e != nil {
