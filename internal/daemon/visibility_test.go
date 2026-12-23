@@ -550,3 +550,46 @@ func TestARenameThatHidingMissesIsLogged(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	assert.Equal(t, 1, strings.Count(log.String(), catalog.UnmatchedWarning), log.String())
 }
+
+// The new tool is only in the answer, so nothing announces it.
+func TestANewSessionReadsTheListOfAServerThatNeverAnnounces(t *testing.T) {
+	t.Parallel()
+	up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	addTool(up, "get")
+	var grown atomic.Bool
+	up.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if list, ok := res.(*mcp.ListToolsResult); ok && grown.Load() {
+				list.Tools = append(list.Tools, &mcp.Tool{Name: "later", InputSchema: map[string]any{"type": "object"}})
+			}
+			return res, err
+		}
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil))
+	t.Cleanup(ts.Close)
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: config.ScopeShared}
+	d := newTestDaemonDirect(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	names := func(session string) []string {
+		view := d.resolveEffectiveView("")
+		var out []string
+		for _, h := range d.acquireSessionUpstreams(ctx, session, view, passthroughParams{}) {
+			h.readTools(h.upstream)
+			for _, tool := range h.listed {
+				out = append(out, tool.Name)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	require.Equal(t, []string{"get"}, names("one"))
+
+	grown.Store(true)
+	time.Sleep(sessionListAge + 100*time.Millisecond)
+	assert.Equal(t, []string{"get", "later"}, names("two"))
+	assert.True(t, catalogHas(d, "later"))
+}
