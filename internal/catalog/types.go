@@ -139,6 +139,8 @@ type ServerSyncReport struct {
 	Drift                 []DriftEntry        `json:"drift,omitempty"`
 	CandidateOverrides    []CandidateOverride `json:"candidate_overrides,omitempty"`
 	Error                 string              `json:"error,omitempty"`
+	// Unmatched are the only_tools and hide_tools patterns that match no tool.
+	Unmatched []string `json:"unmatched_patterns,omitempty"`
 }
 
 // SyncReport aggregates per-server cold sync outcomes in deterministic server order.

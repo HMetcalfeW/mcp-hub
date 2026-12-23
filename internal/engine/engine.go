@@ -28,6 +28,8 @@ type Target struct {
 	// TrustAnnotations believes what the server's annotations say in a tool's
 	// favour, read-only above all. A claim of harm is always believed.
 	TrustAnnotations bool
+	// Filter is which of the server's tools may be called.
+	Filter servercfg.ToolFilter
 }
 
 // Host is the part of a call that belongs to the program: its tool lists, its
@@ -129,6 +131,7 @@ const (
 	BadArgs
 	NotFound
 	Internal
+	Hidden
 )
 
 // Refusal is a call that was not sent.
@@ -142,6 +145,17 @@ type Refusal struct {
 }
 
 func (r *Refusal) Error() string { return r.Reason }
+
+// Check refuses a tool that the server's settings remove. Run asks it first; a
+// program that sends a call by another way, or answers for a tool without
+// calling Run, asks it itself.
+func Check(t Target) error {
+	if by := t.Filter.Hidden(t.Name); by != "" {
+		return refuse(Hidden, "tool %q is hidden by the %s setting of server %q; change that setting to use it",
+			t.ID, by, t.Server)
+	}
+	return nil
+}
 
 // Stage is the request to the server that failed.
 type Stage int
@@ -188,6 +202,9 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 			refusal.Tier, refusal.Hash = c.tier, c.hash
 		}
 	}()
+	if err := Check(r.Tool); err != nil {
+		return Reply{}, err
+	}
 	if err := c.resolve(ctx); err != nil {
 		return Reply{}, err
 	}

@@ -24,6 +24,7 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
      ├── POST /v1/sync            Cold-sync upstream schemas into catalog.json (and per-repo overlay)
      ├── POST /v1/tools/discover  Lazy cold sync + identifier-aware tool search
      ├── POST /v1/tools/call      Policy + selective coercion + output guardrails
+     ├── POST /v1/tools/list      Every tool, and why one is missing (hub tools)
      ├── GET  /v1/results/{id}    Slice cached oversized output (?select=&offset=&max_bytes=)
      └── /v1/mcp (UDS) & /mcp (opt-in loopback TCP):
             ├── passthrough       Direct <server>__<tool> proxy (default on hub stdio)
@@ -258,9 +259,32 @@ Both `passthrough` and `meta` modes forward long-running request lifecycle signa
 - **Progress notifications:** Downstream `_meta.progressToken` values (both string and numeric) on `tools/call`, `resources/read`, and `prompts/get` are mapped through unique upstream progress tokens and relayed back via `notifications/progress` without blocking the JSON-RPC read loop.
 - **Cancellation:** Downstream `notifications/cancelled` cancels the in-flight upstream context and transmits `notifications/cancelled` to the upstream MCP server for `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, and bidirectional calls.
 
+## Choose which tools an agent sees
+
+Two settings on a server in `config.toml` remove tools:
+
+```toml
+[servers.github]
+only_tools = ["get_*", "search_*"]   # only these
+hide_tools = ["get_secret_*"]        # all but these; wins over only_tools
+```
+
+A pattern is a tool name, in which `*` stands for any run of characters. Nothing else is special and letter case counts, so a server that renames `delete_repo` to `Delete_Repo` gets past `hide_tools = ["delete_*"]`; `only_tools` lets no new name through. A hidden tool is not listed, searched or advertised, and cannot be called: meta mode and `hub call` answer with the setting that hides it (`/v1/tools/call` answers `403` with `"code": "tool_hidden"`), and a passthrough session does not know it. Resources and prompts are not affected. An older version of `hub` refuses to start while `hide_tools` or `only_tools` is set, and names the key. A repository's `.mcp-hub.toml` sets these for its own servers only and cannot change yours.
+
+```bash
+hub tools                        # every tool: tier, and what hides it
+hub tools github --json
+hub tools hide github 'delete_*'
+hub tools show github 'delete_*'
+```
+
+A passthrough session is offered the tools of the servers that work when it starts: a server that recovers later reaches new sessions, not open ones. `POST /v1/tools/list` gives each missing tool or server a `reason` with a `code` (`hidden` or `unusable` for a tool, or the server's status: `untrusted`, `auth_required`, `error`, `unindexed`). A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
+
+In meta mode the instructions name each server's tools when the whole line stays within 2,000 characters, and say that the names come from the servers; a longer line gives the counts alone. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions.
+
 ## Meta-Mode (`hub stdio --mode meta`)
 
-Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` (while bridging all `v0.1.0` MCP protocol capabilities natively at zero extra tool-schema token cost) and embedding a frozen server manifest (`Servers: docs[4], fs[12], k8s[unindexed], linear[auth_required], project[untrusted]`) in both `InitializeResult.Instructions` and `discover_tools.Description`:
+Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable by advertising exactly **4 static tools** with `tools.listChanged = false` (while bridging all `v0.1.0` MCP protocol capabilities natively at zero extra tool-schema token cost) and embedding a frozen server manifest (`Servers: docs[2]: get_document, search_docs; fs[14]: create_directory, edit_file and 12 more; k8s[unindexed]; linear[auth_required]; project[untrusted]`) in `InitializeResult.Instructions`; `discover_tools.Description` carries the counts alone:
 
 | Meta-Tool | Purpose |
 |---|---|
@@ -314,6 +338,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 scope = "session"
 env = ["PROJECT_TOKEN"]
 max_inflight = 8
+hide_tools = ["delete_*"]   # see "Choose which tools an agent sees"
 
 [servers.docs]
 transport = "stdio"

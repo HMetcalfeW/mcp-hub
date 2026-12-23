@@ -905,9 +905,10 @@ func (d *Daemon) execToolCallWithMRTR(
 	//nolint:staticcheck // SA1019: bridging SEP-2575 per-request log level
 	metaLogLevel mcp.LoggingLevel,
 	clientCaps *mcp.ClientCapabilities,
+	before func() error,
 ) (*mcp.CallToolResult, bool, error) {
 	return d.execToolCallWithMRTRConfirmed(
-		callCtx, sessionID, u, meta, false, toolName, rawArgs, reqState, inResp, sink, metaLogLevel, clientCaps,
+		callCtx, sessionID, u, meta, false, toolName, rawArgs, reqState, inResp, sink, metaLogLevel, clientCaps, before,
 	)
 }
 
@@ -925,11 +926,13 @@ func (d *Daemon) execToolCallWithMRTRConfirmed(
 	//nolint:staticcheck // SA1019: bridging SEP-2575 per-request log level
 	metaLogLevel mcp.LoggingLevel,
 	clientCaps *mcp.ClientCapabilities,
+	before func() error, // runs once the call holds its slot
 ) (*mcp.CallToolResult, bool, error) {
 	broker, baseOpts := d.mrtrBrokerAndOpts(callCtx, sessionID, u, sink, metaLogLevel)
 	return execMRTR(
 		callCtx, broker, u, meta, hubConfirmed, reqState, inResp, baseOpts, clientCaps,
 		func(ctx context.Context, opts pool.CallOptions) (*mcp.CallToolResult, error) {
+			opts.Before = before
 			return u.CallToolWithOptions(ctx, toolName, rawArgs, opts)
 		},
 		func(reqs mcp.InputRequestMap, state string) *mcp.CallToolResult {

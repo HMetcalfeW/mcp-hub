@@ -82,6 +82,7 @@ func (d *Daemon) execMetaToolCall(
 			}
 			return d.execToolCallWithMRTRConfirmed(
 				ctx, sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
+				d.beforeSend(view.isRepoServer(target.Server), params.cwd, target),
 			)
 		},
 	})
@@ -226,6 +227,7 @@ func (d *Daemon) callTarget(
 		Overrides: srvCfg.ReadOnlyOverrides,
 		// The daemon's servers are the ones its user configured and trusts.
 		TrustAnnotations: true,
+		Filter:           srvCfg.ToolFilter(),
 	}, nil
 }
 
@@ -260,6 +262,17 @@ func lookupServerForTool(
 		}
 	}
 	return srvName, toolName, canonicalID, srvCfg, nil
+}
+
+// beforeSend refuses a tool that was hidden while its call waited for a slot,
+// for both MCP modes and HTTP.
+func (d *Daemon) beforeSend(isRepo bool, cwd string, t engine.Target) func() error {
+	return func() error {
+		if filter, ok := d.currentFilter(isRepo, cwd, t.Server); ok {
+			t.Filter = filter
+		}
+		return engine.Check(t)
+	}
 }
 
 // Cached reads the catalog, syncing a server that was never indexed.
@@ -324,6 +337,10 @@ func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error)
 }
 
 func (h *daemonHost) CallError(t engine.Target, err error) (bool, error) {
+	var refusal *engine.Refusal
+	if errors.As(err, &refusal) { // from beforeSend: the hub's own
+		return true, refusal
+	}
 	if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
 		return true, mrtrRPC
 	}
@@ -373,7 +390,11 @@ func (h *daemonHost) callFailure(ctx context.Context, t engine.Target, err error
 	)
 	switch {
 	case errors.As(err, &refusal):
-		return &toolCallError{status: refusalStatus(refusal.Kind), msg: refusal.Reason}, nil
+		out := &toolCallError{status: refusalStatus(refusal.Kind), msg: refusal.Reason}
+		if refusal.Kind == engine.Hidden {
+			out.code = CodeToolHidden
+		}
+		return out, nil
 	case errors.As(err, &failure):
 		switch failure.Stage {
 		case engine.StageConnect:

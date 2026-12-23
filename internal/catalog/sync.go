@@ -72,7 +72,13 @@ func SyncServer(
 		"drift", len(drift),
 	)
 
+	patterns := unmatched(entry, norm)
+	if len(patterns) > 0 {
+		logger.Warn(UnmatchedWarning, "func", "catalog.SyncServer", "server", name, "patterns", patterns)
+	}
+
 	report := ServerSyncReport{
+		Unmatched:             patterns,
 		Server:                name,
 		Status:                SyncStatusOK,
 		ToolCount:             len(entry.Tools),

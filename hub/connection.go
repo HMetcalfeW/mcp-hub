@@ -12,12 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 // link is the connection to one server and the last tool list read on it. It
@@ -34,12 +36,14 @@ type link struct {
 
 	mu      sync.Mutex
 	used    bool
-	retired bool // replaced before its first use, so never to connect
+	set     Server               // as now set; its filter and classification
+	filter  servercfg.ToolFilter // of set
+	retired bool                 // replaced before its first use, so never to connect
 	loading *load
 	up      *pool.Upstream
-	tools   []*mcp.Tool // those within the limits
+	tools   []*mcp.Tool // those read within the size limit, each name once
 	raw     []*mcp.Tool // as read, to know a list already taken
-	leftOut int         // definitions over the size limit
+	tooBig  []string    // names of the definitions over it
 	unnamed int         // tools without a name of their own, or unreadable
 	listed  time.Time
 	read    uint64 // counts the lists taken
@@ -48,6 +52,11 @@ type link struct {
 	failure error // of the last load
 	cause   Cause // of failure
 	code    int   // of failure, the HTTP status
+
+	changed func()         // tells the program; does not wait
+	gens    *atomic.Uint64 // the hub's
+	gen     uint64         // 0 before a list was read
+	hashes  string         // of the tools not hidden, when gen was taken
 }
 
 // load is one connect and tools/list, shared by all who need it.
@@ -67,23 +76,12 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 		}
 	}
 	wire := h.transport(s, base)
-	return &link{
-		name:   s.Name,
-		cfg:    s,
-		limits: limits,
-		pool: pool.New(pool.Options{
-			ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
-			Logger:           h.logger,
-			ConnectTimeout:   limits.Connect,
-			ListToolsTimeout: limits.List,
-			Fresh:            limits.Fresh,
-			RetryMax:         limits.RetryMax,
-			MaxTools:         readBound(limits.Tools),
-			DrainOnClose:     true,
-			NeutralHints:     true,
-			ToolsOnly:        true,
-			NoInputRounds:    true,
-		}),
+	l := &link{
+		name:    s.Name,
+		cfg:     s,
+		limits:  limits,
+		gens:    &h.gens,
+		changed: func() { h.changed(s.Name) },
 		spec: pool.UpstreamSpec{
 			Name:          s.Name,
 			Transport:     pool.TransportHTTP,
@@ -96,10 +94,32 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 		log:       h.log,
 		closeIdle: closeIdle,
 	}
+	// A program that asked to hear of changes hears of an announced one without
+	// having to ask for the list.
+	var events *pool.UpstreamEventCallbacks
+	if h.opts.Changed != nil {
+		events = &pool.UpstreamEventCallbacks{OnToolListChanged: func(string, string) { h.relist(l) }}
+	}
+	l.pool = pool.New(pool.Options{
+		ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
+		Logger:           h.logger,
+		Events:           events,
+		ConnectTimeout:   limits.Connect,
+		ListToolsTimeout: limits.List,
+		Fresh:            limits.Fresh,
+		RetryMax:         limits.RetryMax,
+		MaxTools:         readBound(limits.Tools),
+		DrainOnClose:     true,
+		NeutralHints:     true,
+		ToolsOnly:        true,
+		NoInputRounds:    true,
+	})
+	return l
 }
 
 // readBound is how many tools are read from a server that may use n. The rest
-// are counted, so that a person can be told what is missing.
+// are counted, so that a person can be told what is missing, and a hidden tool
+// can be shown again without a new read.
 func readBound(n int) int {
 	return 10 * min(n, math.MaxInt/10)
 }
@@ -117,6 +137,59 @@ func sameValue(a, b any) bool {
 	return reflect.ValueOf(a).Comparable() && a == b
 }
 
+// use takes the settings of the Server now set, and reports a new generation.
+func (l *link) use(s Server) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.set, l.filter = s, s.filter()
+	return l.regenerate()
+}
+
+// visible returns the tools a program sees: those not hidden, up to
+// Limits.Tools. hidden counts the others that are read, and over those left out
+// by the limit, which hidden tools do not use up. The caller holds mu.
+func (l *link) visible() (tools []*mcp.Tool, hidden, over int) {
+	for _, t := range l.tools {
+		switch {
+		case l.filter.Hidden(t.Name) != "":
+			hidden++
+		case len(tools) < l.limits.Tools:
+			tools = append(tools, t)
+		default:
+			over++
+		}
+	}
+	return tools, hidden, over
+}
+
+// regenerate takes a new generation when the definitions of the tools not
+// hidden, or their tiers, are others than before, and reports that. The caller holds mu.
+func (l *link) regenerate() bool {
+	if l.read == 0 {
+		return false
+	}
+	tools, _, _ := l.visible()
+	hashes := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if c, err := classification(l.set, t); err == nil {
+			hashes = append(hashes, c.Hash+string(c.Tier)+string(c.Source))
+		}
+	}
+	slices.Sort(hashes)
+	if joined := strings.Join(hashes, ""); l.gen == 0 || joined != l.hashes {
+		l.hashes, l.gen = joined, l.gens.Add(1)
+		return true
+	}
+	return false
+}
+
+// hidden names the setting that hides the tool, or returns "".
+func (l *link) hidden(name string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.filter.Hidden(name)
+}
+
 // retireUnused is true when nothing has used l, and keeps it so.
 func (l *link) retireUnused() bool {
 	l.mu.Lock()
@@ -129,6 +202,23 @@ func (l *link) close(ctx context.Context) error {
 	err := l.pool.Close(ctx)
 	l.closeIdle()
 	return err
+}
+
+// relist reads the list a server announced, once. The pool passes notices on
+// no faster than a list may be read, so a server cannot have it read more often.
+func (h *Hub) relist(l *link) {
+	h.spawn("relist", func() {
+		l.mu.Lock()
+		up := l.up
+		l.mu.Unlock()
+		if up == nil || !up.Healthy() {
+			h.load(l) // a first read that is running, or a new connection
+			return
+		}
+		// A read that fails leaves the list known to be old, and the next use
+		// reads it.
+		_ = l.refresh(h.ctx, up)
+	})
 }
 
 // load connects if needed and reads the tool list again if it is old. It does
@@ -238,6 +328,13 @@ func (l *link) freshen(ctx context.Context, up *pool.Upstream) error {
 
 // take keeps the newest list of up, unless it is the one already held.
 func (l *link) take(up *pool.Upstream) {
+	if l.keep(up) {
+		l.changed()
+	}
+}
+
+// keep is take, and reports a new generation.
+func (l *link) keep(up *pool.Upstream) bool {
 	l.mu.Lock()
 	// Asked for under the lock, so that an older list never replaces a newer one.
 	// Not told apart by time: two reads can be within one tick of the clock.
@@ -245,14 +342,16 @@ func (l *link) take(up *pool.Upstream) {
 	if up == l.up && slices.Equal(tools, l.raw) {
 		l.listed = listed
 		l.mu.Unlock()
-		return
+		return false
 	}
 	l.raw = tools
 	first := l.read == 0
 	l.up, l.listed = up, listed
 	l.read++
-	l.tools, l.leftOut, l.unnamed = sift(tools, l.limits.DefinitionBytes)
-	count, over := l.counts()
+	l.tools, l.tooBig, l.unnamed = sift(tools, l.limits.DefinitionBytes)
+	moved := l.regenerate()
+	usable, _, over := l.visible()
+	count := len(usable)
 	warn := over > 0 && !l.warned
 	l.warned = l.warned || warn
 	l.mu.Unlock()
@@ -264,11 +363,13 @@ func (l *link) take(up *pool.Upstream) {
 	if warn {
 		l.log(LevelWarn, "tools left out: the server lists more than Limits.Tools", "server", l.name, "tools", over)
 	}
+	return moved
 }
 
-// sift returns the tools that can be decided on, how many have a definition over
-// the limit, and how many have no name of their own or cannot be encoded.
-func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooLarge, unusable int) {
+// sift returns the tools that can be decided on, the names of those whose
+// definition is over the limit, and how many have no name of their own or cannot
+// be encoded.
+func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooBig []string, unusable int) {
 	usable = make([]*mcp.Tool, 0, len(tools))
 	seen := map[string]bool{}
 	for _, t := range tools {
@@ -281,27 +382,27 @@ func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooLarge, unusable 
 		case err != nil:
 			unusable++
 		case len(raw) > limit:
-			tooLarge++
+			tooBig = append(tooBig, t.Name)
 		default:
 			seen[t.Name] = true
 			usable = append(usable, t)
 		}
 	}
-	return usable, tooLarge, unusable
-}
-
-// counts is how many tools can be used and how many are over Limits.Tools. The
-// caller holds mu.
-func (l *link) counts() (usable, over int) {
-	usable = min(len(l.tools), l.limits.Tools)
-	return usable, len(l.tools) - usable
+	return usable, tooBig, unusable
 }
 
 func (l *link) status() ServerStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	count, over := l.counts()
-	s := ServerStatus{Name: l.name, State: StateIdle, Tools: count, OverLimit: over, Unusable: l.unnamed, Listed: l.listed}
+	tools, hidden, over := l.visible()
+	s := ServerStatus{Name: l.name, State: StateIdle, Tools: len(tools), Hidden: hidden, OverLimit: over, Unusable: l.unnamed, Listed: l.listed}
+	if l.read > 0 {
+		names := slices.Clone(l.tooBig)
+		for _, t := range l.tools {
+			names = append(names, t.Name)
+		}
+		s.Unmatched = l.filter.Unmatched(names)
+	}
 	if l.up != nil {
 		s.ProtocolVersion = l.up.ProtocolVersion()
 		name, version := l.up.ServerInfo()
@@ -324,7 +425,13 @@ func (l *link) status() ServerStatus {
 		s.State = StateReady
 	}
 	if s.Reason == "" {
-		s.Reason = leftOut(over, l.leftOut, l.unnamed)
+		tooLarge := 0
+		for _, name := range l.tooBig {
+			if l.filter.Hidden(name) == "" {
+				tooLarge++
+			}
+		}
+		s.Reason = leftOut(over, tooLarge, l.unnamed)
 	}
 	return s
 }

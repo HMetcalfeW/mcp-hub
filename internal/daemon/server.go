@@ -646,6 +646,7 @@ func (d *Daemon) newHTTPServer() *http.Server {
 	mux.HandleFunc("/v1/sync", d.handleSync)
 	mux.HandleFunc("/v1/tools/discover", d.handleToolsDiscover)
 	mux.HandleFunc("/v1/tools/call", d.handleToolsCall)
+	mux.HandleFunc("/v1/tools/list", d.handleToolsList)
 	mux.HandleFunc("/v1/results/", d.handleResults)
 	mux.HandleFunc("/v1/mcp", d.handleMCP)
 
@@ -842,20 +843,9 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 		if view.isRepoServer(name) {
 			source = sourceRepo
 		}
-		poolKey := poolServerKey(view, name)
-		poolSt := byName[poolKey]
-		poolSt.lastError = sanitizeRepoKeyMessage(poolSt.lastError, poolKey, name)
-		catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
-		servers = append(servers, buildServerStatus(
-			name,
-			source,
-			srvCfg,
-			poolSt,
-			sanitizeRepoKeyMessage(lastErrors[poolKey], poolKey, name),
-			authErrors[poolKey],
-			catStatus,
-			catEntry,
-		))
+		status := serverStatus(view, cat, name, source, byName, lastErrors, authErrors)
+		status.Unmatched = catalog.UnmatchedPatterns(cat, name, srvCfg)
+		servers = append(servers, status)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(view.untrustedServers)) {
@@ -870,6 +860,32 @@ func (d *Daemon) handleServers(w http.ResponseWriter, r *http.Request) {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	writeJSON(w, http.StatusOK, ServersResponse{Servers: servers})
+}
+
+// serverStatus is what is known now of a server of the view.
+func serverStatus(
+	view effectiveView,
+	cat *catalog.Catalog,
+	name, source string,
+	byName map[string]aggregatedPoolStatus,
+	lastErrors map[string]string,
+	authErrors map[string]bool,
+) ServerStatus {
+	srvCfg := view.cfg.Servers[name]
+	poolKey := poolServerKey(view, name)
+	poolSt := byName[poolKey]
+	poolSt.lastError = sanitizeRepoKeyMessage(poolSt.lastError, poolKey, name)
+	catStatus, catEntry := catalog.ServerIndexStatus(cat, name, srvCfg)
+	return buildServerStatus(
+		name,
+		source,
+		srvCfg,
+		poolSt,
+		sanitizeRepoKeyMessage(lastErrors[poolKey], poolKey, name),
+		authErrors[poolKey],
+		catStatus,
+		catEntry,
+	)
 }
 
 func (d *Daemon) handleToolsDiscover(w http.ResponseWriter, r *http.Request) {
@@ -898,7 +914,11 @@ func (d *Daemon) handleToolsCall(w http.ResponseWriter, r *http.Request) {
 
 	resp, status, errMsg := d.execHTTPToolCall(r.Context(), req)
 	if errMsg != "" {
-		writeError(w, status, errMsg)
+		code := ""
+		if resp != nil {
+			code = resp.errorCode
+		}
+		writeJSON(w, status, ErrorResponse{Error: errMsg, Code: code})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
