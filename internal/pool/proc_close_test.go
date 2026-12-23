@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -46,7 +47,7 @@ func closeWithError(t *testing.T, closeErr error, stderr *stderrCollector, logge
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "c", Version: "1"}, nil).
 		Connect(ctx, closeErrTransport{clientSide, closeErr}, nil)
 	require.NoError(t, err)
-	return closeSessionAndGroup(session, 0, 50*time.Millisecond, logger, stderr, func() {})
+	return closeSessionAndGroup(session, 0, defaultTerminateDuration, logger, stderr, func() {})
 }
 
 func TestCloseSessionAndGroupErrors(t *testing.T) {
@@ -72,6 +73,18 @@ func TestCloseSessionAndGroupErrors(t *testing.T) {
 		require.NoError(t, closeWithError(t, os.ErrProcessDone, newStderrCollector("alpha", logger, nil), logger))
 		assert.Contains(t, logs.String(), "may still run")
 		assert.Contains(t, logs.String(), "server=alpha")
+	})
+
+	// The warning must not cost a second terminate wait.
+	t.Run("stderr still open adds only a short wait", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			logger := slog.New(slog.DiscardHandler)
+			stderr := newStderrCollector("alpha", logger, nil)
+			start := time.Now()
+			require.NoError(t, closeWithError(t, os.ErrProcessDone, stderr, logger))
+			assert.Equal(t, sigkillWaitDuration, time.Since(start))
+		})
 	})
 
 	t.Run("any other error is returned", func(t *testing.T) {

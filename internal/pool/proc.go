@@ -202,15 +202,14 @@ func (c *stderrCollector) Tail() string {
 	return strings.TrimSpace(string(c.ring))
 }
 
-// waitDrained reports whether stderr reached EOF within timeout.
-func (c *stderrCollector) waitDrained(timeout time.Duration) bool {
-	if timeout <= 0 {
-		timeout = defaultTerminateDuration
-	}
+// waitDrained reports whether stderr reached EOF. The process group is gone by
+// now, so the wait is as short as the one after SIGKILL: callers of Close have
+// deadlines of their own.
+func (c *stderrCollector) waitDrained() bool {
 	select {
 	case <-c.drained:
 		return true
-	case <-time.After(timeout):
+	case <-time.After(sigkillWaitDuration):
 		return false
 	}
 }
@@ -259,7 +258,7 @@ func closeSessionAndGroup(
 	// ErrProcessDone says the child itself is gone. Wait also waits for stderr,
 	// which stays open if a process outside the group still holds it.
 	if errors.Is(closeErr, os.ErrProcessDone) {
-		if stderr != nil && !stderr.waitDrained(terminateDuration) {
+		if stderr != nil && !stderr.waitDrained() {
 			logger.Warn("a process the upstream started may still run: stderr stayed open after the upstream exited",
 				"func", "pool.closeSessionAndGroup",
 				"server", stderr.serverName,
