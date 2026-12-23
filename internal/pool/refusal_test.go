@@ -57,7 +57,10 @@ func TestRefusedStandaloneStreamQuotesOnlyTheOrigin(t *testing.T) {
 						_, _ = io.WriteString(w, "id: 1\nretry: 200\ndata:\n\n")
 						return
 					}
-					http.Redirect(w, r, other.URL+"/path?code=hidden", http.StatusTemporaryRedirect)
+					// http.Client keeps a user name in the address it quotes, and
+					// a query keeps its quote marks.
+					http.Redirect(w, r, strings.Replace(other.URL, "//", "//someone:pw@", 1)+`/path?a="&code=hidden`,
+						http.StatusTemporaryRedirect)
 				})
 				var logs syncBuffer
 				opts := tokenOptions()
@@ -77,6 +80,7 @@ func TestRefusedStandaloneStreamQuotesOnlyTheOrigin(t *testing.T) {
 				for _, text := range append(texts, err.Error(), logs.String()) {
 					assert.NotContains(t, text, "hidden")
 					assert.NotContains(t, text, "/path")
+					assert.NotContains(t, text, "someone")
 				}
 			})
 		}
