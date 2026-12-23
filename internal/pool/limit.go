@@ -110,6 +110,7 @@ func (rt *limitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 			if watch == nil {
 				if eventsAsked {
 					rt.streamOver.Store(true)
+					rt.observer.streamLost.Store(true)
 				}
 				return
 			}

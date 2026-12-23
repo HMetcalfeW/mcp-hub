@@ -629,9 +629,7 @@ func TestResponseLimitStandaloneStreamStaysClosed(t *testing.T) {
 	}))
 
 	p := New(Options{})
-	spec := limitSpec(ts.URL)
-	spec.EventStream = true
-	u, err := p.Acquire(t.Context(), "", "", spec)
+	u, err := p.Acquire(t.Context(), "", "", limitSpec(ts.URL))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return gets.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return gets.Load() > 1 }, 2*time.Second, 10*time.Millisecond)

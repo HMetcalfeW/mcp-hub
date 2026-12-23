@@ -1246,8 +1246,6 @@ func TestPrimitivesHTTPFullAndEvents(t *testing.T) {
 				Name:      tc.serverName,
 				Transport: TransportHTTP,
 				URL:       ts.URL,
-				// Updates from a Streamable HTTP server of this version arrive on it.
-				EventStream: true,
 			})
 			require.NoError(t, err)
 
