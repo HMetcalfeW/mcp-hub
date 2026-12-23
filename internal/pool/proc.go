@@ -102,6 +102,11 @@ type stderrCollector struct {
 	extra      io.Writer
 	pending    []byte
 	ring       []byte
+
+	// drained closes when the process's stderr reaches EOF, so that nothing
+	// still holds it open.
+	drained   chan struct{}
+	drainOnce sync.Once
 }
 
 func newStderrCollector(serverName string, logger *slog.Logger, extra io.Writer) *stderrCollector {
@@ -109,7 +114,17 @@ func newStderrCollector(serverName string, logger *slog.Logger, extra io.Writer)
 		serverName: serverName,
 		logger:     logger,
 		extra:      extra,
+		drained:    make(chan struct{}),
 	}
+}
+
+// ReadFrom is what os/exec's copy of stderr ends up calling.
+func (c *stderrCollector) ReadFrom(r io.Reader) (int64, error) {
+	n, err := io.Copy(struct{ io.Writer }{c}, r)
+	if err == nil {
+		c.drainOnce.Do(func() { close(c.drained) })
+	}
+	return n, err
 }
 
 func (c *stderrCollector) Write(p []byte) (int, error) {
@@ -187,11 +202,25 @@ func (c *stderrCollector) Tail() string {
 	return strings.TrimSpace(string(c.ring))
 }
 
+// waitDrained reports whether stderr reached EOF within timeout.
+func (c *stderrCollector) waitDrained(timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = defaultTerminateDuration
+	}
+	select {
+	case <-c.drained:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 func closeSessionAndGroup(
 	session *mcp.ClientSession,
 	pgid int,
 	terminateDuration time.Duration,
 	logger *slog.Logger,
+	stderr *stderrCollector,
 	killGroup func(),
 ) error {
 	if killGroup == nil {
@@ -223,9 +252,20 @@ func closeSessionAndGroup(
 		closeErr = <-closeCh
 	}
 
-	// go-sdk signals a child that outlives its wait. If killGroup ended the
-	// child in between, the signal finds no process: the close succeeded.
-	if closeErr == nil || errors.Is(closeErr, os.ErrProcessDone) {
+	if closeErr == nil {
+		return nil
+	}
+	// go-sdk gives up on a child whose Wait has not returned and signals it.
+	// ErrProcessDone says the child itself is gone. Wait also waits for stderr,
+	// which stays open if a process outside the group still holds it.
+	if errors.Is(closeErr, os.ErrProcessDone) {
+		if stderr != nil && !stderr.waitDrained(terminateDuration) {
+			logger.Warn("a process the upstream started may still run: stderr stayed open after the upstream exited",
+				"func", "pool.closeSessionAndGroup",
+				"server", stderr.serverName,
+				"pgid", pgid,
+			)
+		}
 		return nil
 	}
 	var exitErr *exec.ExitError
