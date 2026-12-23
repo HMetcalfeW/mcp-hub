@@ -24,7 +24,9 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
@@ -1684,21 +1686,23 @@ func TestMetaModePerServerStrictDestructive(t *testing.T) {
 		assert.Contains(t, driftText, "call_destructive")
 		assert.Equal(t, 0, countLines(t, callCounter))
 
-		// handleInvalidParamsRefresh also formats refreshed signature using EffectiveStrictDestructive.
-		view := d.resolveEffectiveView("")
-		u, err := d.acquireUpstream(ctx, view, "sess-inv", "", "strict_srv", strictCfg)
-		require.NoError(t, err)
+		// The answer to rejected arguments also classifies per server.
+		cfg.Policy.DefaultDestructive = config.PolicyAllow
+		d.cfgMu.Lock()
+		d.cfg = cfg.Clone()
+		d.cfgMu.Unlock()
 		defer d.releaseSessionUpstreams("sess-inv")
-
-		refRes := d.handleInvalidParamsRefresh(
-			ctx, view, u, "strict_srv",
-			config.ServerConfig{Transport: config.TransportStdio, Command: strictCfg.Command, Args: strictCfg.Args},
-			cfg.Policy, "unannotated_get", "strict_srv__unannotated_get",
-			&jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad param"},
-		)
-		require.NotNil(t, refRes)
-		assert.True(t, refRes.IsError)
-		assert.Contains(t, extractResultText(t, refRes), "[destructive]")
+		host, target, callErr := d.callTarget(d.resolveEffectiveView(""), "sess-inv", "", "", "strict_srv__unannotated_get")
+		require.Nil(t, callErr)
+		reply, err := engine.Run(ctx, host, engine.Request{
+			Tool: target,
+			Send: func(context.Context, *pool.Upstream, engine.Allowed) (*mcp.CallToolResult, bool, error) {
+				return nil, false, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad param"}
+			},
+		})
+		require.NoError(t, err)
+		assert.True(t, reply.Result.IsError)
+		assert.Contains(t, extractResultText(t, reply.Result), "[destructive]")
 	})
 
 	t.Run("per-server strict_destructive false overrides global true while preserving destructive-verb escalation", func(t *testing.T) {
