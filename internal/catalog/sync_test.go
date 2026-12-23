@@ -36,7 +36,7 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == mockCatalogFlag {
 		os.Exit(runMockCatalogServer(os.Args[2], os.Args[3:]))
 	}
-	os.Exit(m.Run())
+	os.Exit(testutil.RunWithThrowawayHome(m.Run))
 }
 
 func runMockCatalogServer(mode string, extra []string) int {

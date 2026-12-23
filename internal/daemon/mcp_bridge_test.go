@@ -3003,6 +3003,8 @@ func TestMCPBridgeResubscribeAfterUpstreamRespawn(t *testing.T) {
 			// Active subscription must be re-established automatically on the replacement upstream.
 			waitForCounterLines(t, startCounter, 2)
 			waitForCounterLines(t, subCounter, 2)
+			// The server counts a subscription before it holds it; the reply ends the wait.
+			d.subHub.bgWG.Wait()
 
 			if tc.mode == ModeMeta {
 				_, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -3266,6 +3268,7 @@ func TestMCPBridgeRecordLiveUpstreamNoRedundantResubscribe(t *testing.T) {
 	require.NoError(t, err)
 	waitForCounterLines(t, startCounter, 3)
 	waitForCounterLines(t, subCounter, 3)
+	d.subHub.bgWG.Wait() // as above: the update is lost until the subscribe returns
 
 	_, err = cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      metaToolCallRead,
