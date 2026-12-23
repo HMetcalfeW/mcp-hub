@@ -234,7 +234,7 @@ func connectOnce(
 	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	transport := newStdioTransport(cmd, opts.terminateDuration)
 
-	session, err = client.Connect(ctx, transport, sessionOpts)
+	session, err = client.Connect(ctx, tracker.tap(transport), sessionOpts)
 	if cmd.Process != nil {
 		started = true
 		pgid = cmd.Process.Pid

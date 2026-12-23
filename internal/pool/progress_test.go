@@ -76,10 +76,6 @@ func newProgressHTTPMCPServer(
 				}
 			}
 		}
-		if tok != nil {
-			time.Sleep(15 * time.Millisecond)
-		}
-
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
