@@ -42,6 +42,7 @@ type httpStatusObserver struct {
 	streamLost   atomic.Bool
 	streamOver   atomic.Bool
 	streamWarned atomic.Bool
+	marks        *listMarks
 
 	mu                       sync.Mutex
 	cancelProbe              context.CancelFunc
@@ -448,6 +449,7 @@ func connectStreamableHTTP(
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
 	observer.neutralHints = opts.neutralHints
+	observer.marks = opts.marks
 	observer.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, observer)
 

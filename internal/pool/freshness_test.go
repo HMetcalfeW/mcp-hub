@@ -575,6 +575,29 @@ func TestALostListenStreamIsNotTrusted(t *testing.T) {
 	})
 }
 
+// A server does not repeat what it sent while the stream was away.
+func TestAChangeMadeWhileTheStreamWasAwayIsRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
+		time.Sleep(time.Minute)
+		require.False(t, u.EventStreamLost())
+
+		m.drop()
+		synctest.Wait()
+		m.addTool("late")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		require.False(t, u.EventStreamLost(), "the stream is back")
+		assert.Contains(t, toolNames(t, u), "late")
+		reads := m.lists.Load()
+		time.Sleep(time.Second)
+		toolNames(t, u)
+		assert.Equal(t, reads, m.lists.Load(), "one gap is one read")
+	})
+}
+
 // 2: the connection that replaces a failed one does not wait for its calls.
 func TestAfterAPanicReconnectingDoesNotWaitForRunningCalls(t *testing.T) {
 	for _, drain := range []bool{false, true} {
