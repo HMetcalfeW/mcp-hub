@@ -20,7 +20,7 @@ func TestNoLoggerDiscards(t *testing.T) {
 	login, err := resolveLoginOptions(LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp", Store: NewFileStore("t")})
 	require.NoError(t, err)
 
-	for name, log := range map[string]*slog.Logger{"token source": ts.logger, "handler": handler.logger, "login": login.logger} {
+	for name, log := range map[string]*slog.Logger{"token source": ts.refresher.logger, "handler": handler.logger, "login": login.logger} {
 		assert.False(t, log.Enabled(t.Context(), slog.LevelError), name)
 	}
 }

@@ -24,6 +24,8 @@ var (
 	ErrTokenNotFound = errors.New("token not found")
 	// ErrInvalidStore indicates the token store path, record, or persisted JSON payload is invalid.
 	ErrInvalidStore = errors.New("invalid token store")
+	// ErrUnavailable indicates a token endpoint that could not be reached or read.
+	ErrUnavailable = errors.New("authorization server unavailable")
 )
 
 // AuthRequiredError describes an actionable authentication failure for a specific upstream server.
@@ -249,4 +251,30 @@ func replaceEndpointInMessage(msg, rawURL string) string {
 	}
 	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(redacted))
 	return strings.ReplaceAll(msg, rawURL, redacted)
+}
+
+// opaqueError answers errors.Is for its cause and hands out nothing else of it,
+// whose text may quote a secret.
+type opaqueError struct {
+	msg   string
+	cause error
+}
+
+func (e *opaqueError) Error() string        { return e.msg }
+func (e *opaqueError) Is(target error) bool { return errors.Is(e.cause, target) }
+
+// minScrubbedSecret keeps a short stand-in value from blanking ordinary words.
+const minScrubbedSecret = 6
+
+// scrubSecrets blanks the secrets of creds, as they are or form-encoded.
+func scrubSecrets(text string, creds ...Credential) string {
+	for _, c := range creds {
+		for _, secret := range []string{c.RefreshToken, c.AccessToken, c.ClientSecret} {
+			if len(secret) >= minScrubbedSecret {
+				text = strings.ReplaceAll(text, secret, "[redacted]")
+				text = strings.ReplaceAll(text, url.QueryEscape(secret), "[redacted]")
+			}
+		}
+	}
+	return text
 }

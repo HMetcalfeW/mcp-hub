@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -92,6 +93,8 @@ func parseSyncArgs(args []string, streams appIO) (syncArgs, int, bool) {
 	}, exitOK, false
 }
 
+const tokenFlushTimeout = 5 * time.Second
+
 func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -122,10 +125,17 @@ func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport,
 		}
 	}
 
+	tokens := auth.NewFileStore(config.TokensPath(authDir))
+	defer func() {
+		// A token refreshed during the sync may still be waiting to be saved.
+		ctx, cancel := context.WithTimeout(context.Background(), tokenFlushTimeout)
+		defer cancel()
+		_ = tokens.Flush(ctx) // Flush logs what is lost
+	}()
 	poolOpts := pool.Options{
 		Logger:     slog.New(slog.DiscardHandler),
 		ClientInfo: &mcp.Implementation{Name: "mcp-hub", Version: Version},
-		TokenStore: auth.NewFileStore(config.TokensPath(authDir)),
+		TokenStore: tokens,
 	}
 
 	if len(merged.RepoServers) > 0 && (serverFilter == "" || slices.Contains(merged.RepoServers, serverFilter)) {
