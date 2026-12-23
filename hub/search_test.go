@@ -100,11 +100,13 @@ func TestChangedListIsSeen(t *testing.T) {
 	require.NoError(t, err)
 
 	server.SetTools(named("a", "other"))
+	nextTick()
 	got, err := h.Tool(t.Context(), "fake__a")
 	require.NoError(t, err)
 	assert.Equal(t, "other", got.Definition.Description)
 
 	server.SetTools(named("b", ""))
+	nextTick()
 	_, err = h.Tool(t.Context(), "fake__a")
 	require.ErrorIs(t, err, hub.ErrUnknownTool)
 }

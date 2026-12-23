@@ -211,6 +211,7 @@ func TestApprovalEndsWithTheDefinition(t *testing.T) {
 	require.ErrorAs(t, err, &ask)
 	change.Definition = &mcp.Tool{Name: "change", Description: "now does more"}
 	server.SetTools(change)
+	nextTick()
 
 	_, err = h.Call(t.Context(), hub.CallRequest{ID: "fake__change", Approval: ask.State})
 	var again *hub.ApprovalError
