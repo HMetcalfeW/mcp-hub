@@ -207,7 +207,7 @@ func (d *Daemon) mergeSyncedCatalogEntries(
 			if !d.isRepoServerHashCurrent(view.repoPath, srvRep.Server, entry.StaticConfigHash) {
 				continue
 			}
-			mergedRepo.Servers[srvRep.Server] = entry
+			mergedRepo.Servers[srvRep.Server] = keepToolsWithoutSignIn(mergedRepo, srvRep.Server, entry)
 			repoCommitted = append(repoCommitted, srvRep)
 			continue
 		}
@@ -219,7 +219,7 @@ func (d *Daemon) mergeSyncedCatalogEntries(
 			)
 			continue
 		}
-		mergedGlobal.Servers[srvRep.Server] = entry
+		mergedGlobal.Servers[srvRep.Server] = keepToolsWithoutSignIn(mergedGlobal, srvRep.Server, entry)
 		globalCommitted = append(globalCommitted, srvRep)
 	}
 	return globalCommitted, repoCommitted
@@ -354,6 +354,23 @@ func (d *Daemon) commitServerCatalogEntry(
 	d.commitServerCatalogEntryWithOptions(view, serverName, entry, syncErr, isAuthErr, false)
 }
 
+// keepToolsWithoutSignIn returns the entry base already has when entry says only
+// that the server wants a sign-in and base knows its tools. The daemon's error
+// state says the sign-in is needed, so the tools stay searchable. They are marked
+// stale: what a server offers after a rejected token is not assumed.
+func keepToolsWithoutSignIn(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
+	if base == nil || !entry.AuthRequired {
+		return entry
+	}
+	prev, ok := base.Servers[serverName]
+	if !ok || prev.StaticConfigHash != entry.StaticConfigHash || prev.AuthRequired || len(prev.Tools) == 0 {
+		return entry
+	}
+	kept := prev.Clone()
+	kept.ToolsStale = true
+	return kept
+}
+
 func preserveCatalogPrimitives(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
 	if base == nil {
 		return entry
@@ -404,6 +421,7 @@ func (d *Daemon) commitServerCatalogEntryWithOptions(
 	if preservePrimitives {
 		entry = preserveCatalogPrimitives(next, serverName, entry)
 	}
+	entry = keepToolsWithoutSignIn(next, serverName, entry)
 	next.Servers[serverName] = entry
 
 	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
@@ -445,6 +463,7 @@ func (d *Daemon) commitRepoServerCatalogEntryLocked(
 	if preservePrimitives {
 		entry = preserveCatalogPrimitives(nextRepo, serverName, entry)
 	}
+	entry = keepToolsWithoutSignIn(nextRepo, serverName, entry)
 	nextRepo.Servers[serverName] = entry
 	d.repoCats[view.repoPath] = nextRepo
 	d.catMu.Unlock()
@@ -475,7 +494,66 @@ func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog
 	}
 	targets := discoverSyncTargets(view.cfg, req.Profile, searchReq)
 	cat := d.ensureServersIndexed(ctx, view, targets, cwd)
-	return catalog.SearchWithUntrusted(cat, view.cfg, view.untrustedServers, req.Profile, searchReq)
+	cat = d.relistStale(ctx, view, cat, req.IDs, cwd)
+	resp := catalog.SearchWithUntrusted(cat, view.cfg, view.untrustedServers, req.Profile, searchReq)
+	d.markSignInNeeded(view, resp.Servers)
+	return resp
+}
+
+// relistStale lists again, before their definitions are shown, the servers named
+// by ids whose tools are stale.
+func (d *Daemon) relistStale(
+	ctx context.Context,
+	view effectiveView,
+	cat *catalog.Catalog,
+	ids []string,
+	cwd string,
+) *catalog.Catalog {
+	if cat == nil || len(ids) == 0 {
+		return cat
+	}
+	names := slices.Sorted(maps.Keys(view.cfg.Servers))
+	listed := map[string]bool{}
+	for _, id := range ids {
+		name, _, _, err := catalog.ResolveToolID(id, names)
+		if err != nil || listed[name] || !cat.Servers[name].ToolsStale {
+			continue
+		}
+		listed[name] = true
+		// A failure leaves the entry stale, and the next call lists again.
+		_ = d.syncServerSingleflightInternal(ctx, view, name, cwd, true)
+	}
+	return d.catalogForView(view)
+}
+
+// manifestCatalog is cat as the server manifest should show it: a server whose
+// token was rejected reads as needing sign-in.
+func (d *Daemon) manifestCatalog(view effectiveView, cat *catalog.Catalog) *catalog.Catalog {
+	shown := cat.Clone()
+	if shown == nil {
+		return nil
+	}
+	_, authErrs := d.serverErrorsSnapshot()
+	for name, entry := range shown.Servers {
+		if authErrs[poolServerKey(view, name)] {
+			entry.AuthRequired = true
+			shown.Servers[name] = entry
+		}
+	}
+	return shown
+}
+
+// markSignInNeeded shows a server whose token was rejected as needing sign-in,
+// although its tools are still indexed.
+func (d *Daemon) markSignInNeeded(view effectiveView, servers []catalog.ServerSummary) {
+	errs, authErrs := d.serverErrorsSnapshot()
+	for i := range servers {
+		key := poolServerKey(view, servers[i].Name)
+		if servers[i].Status == catalog.StatusIndexed && authErrs[key] {
+			servers[i].Status = catalog.StatusAuthRequired
+			servers[i].LastError = errs[key]
+		}
+	}
 }
 
 func discoverSyncTargets(cfg *config.Config, profile string, req catalog.SearchRequest) []string {
@@ -528,7 +606,8 @@ func needsServerSync(
 	if status == catalog.StatusUnindexed {
 		return true
 	}
-	return requireCapabilities && status == catalog.StatusIndexed && (entry == nil || !entry.CapabilitiesKnown)
+	return requireCapabilities && status == catalog.StatusIndexed &&
+		(entry == nil || !entry.CapabilitiesKnown || entry.ToolsStale)
 }
 
 func (d *Daemon) ensureServersIndexed(

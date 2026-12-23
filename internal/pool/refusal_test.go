@@ -66,18 +66,16 @@ func TestRefusedStandaloneStreamQuotesOnlyTheOrigin(t *testing.T) {
 				opts := tokenOptions()
 				opts.HTTPClient = client
 				opts.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-				texts := []string{}
-
+				fastStream(t)
 				u, err := newTestPool(t, opts).Acquire(t.Context(), "", "", bearerSpec(rawURL))
-				if err == nil {
-					require.Eventually(t, func() bool { return !u.Healthy() }, 20*time.Second, 10*time.Millisecond)
-					_, err = u.CallTool(t.Context(), "ping_tool", nil)
-					texts = append(texts, u.lastError())
-				}
-				require.Error(t, err)
-				require.Eventually(t, func() bool { return strings.Contains(logs.String()+err.Error(), "redirect") },
+				require.NoError(t, err)
+				require.Eventually(t, func() bool { return strings.Contains(logs.String(), "redirect") },
 					5*time.Second, 10*time.Millisecond)
-				for _, text := range append(texts, err.Error(), logs.String()) {
+				// The session does not depend on the stream.
+				_, err = u.CallTool(t.Context(), "ping_tool", nil)
+				require.NoError(t, err)
+				assert.True(t, u.EventStreamLost())
+				for _, text := range []string{u.lastError(), logs.String()} {
 					assert.NotContains(t, text, "hidden")
 					assert.NotContains(t, text, "/path")
 					assert.NotContains(t, text, "someone")
