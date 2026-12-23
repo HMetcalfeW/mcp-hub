@@ -376,6 +376,9 @@ func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, er
 	note := unlisted(c.Tool.ID, find(u.Tools(), c.Tool.Name), a.Args)
 	res, needsInput, err := c.Send(ctx, u, a)
 	if err == nil {
+		if note.Note != "" && !needsInput {
+			note.Note += madeNote
+		}
 		return Reply{Result: res, Tier: a.Tier, FromServer: true, NeedsInput: needsInput, Unlisted: note}, nil
 	}
 	relay, err := c.host.CallError(c.Tool, err)

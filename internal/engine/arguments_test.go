@@ -68,7 +68,7 @@ func TestUnlisted(t *testing.T) {
 		},
 		"required but unlisted": {schema: `{"properties":{"a":{}},"required":["repo_name"]}`},
 		"listed names":          {schema: `{` + props + `}`, args: `{"repo":{"anything":1},"owner":"o"}`},
-		"another spelling":      {schema: `{"properties":{"perPage":{},"dry_run":{}}}`, args: `{"per_page":1,"Dry-Run":true}`},
+		"listed twice over":     {schema: `{"properties":{"dryRun":{},"dry_run":{}}}`, args: `{"dry_run":true,"dryRun":true}`},
 		"arguments not a map":   {schema: `{` + props + `}`, args: `[1]`},
 		"no arguments":          {schema: `{` + props + `}`, args: `{}`},
 	}
@@ -115,15 +115,37 @@ func TestUnlistedNoteIsBounded(t *testing.T) {
 		given[fmt.Sprintf("%02d%s", i, strings.Repeat("\U000e0001", 500))] = 1
 	}
 	got = note(long, props, given)
-	assert.Less(t, len(got.Note), 800)
+	assert.Less(t, len(got.Note), 800, len(got.Note))
 	assert.NotContains(t, got.Note, "\n")
 	assert.Contains(t, got.Note, `\n"… does not list`, "a cut name is marked")
 	assert.Contains(t, got.Note, `"00\n`)
 	assert.Contains(t, got.Note, `\n"…, "01`)
 
+	near := map[string]any{}
+	for i := range 30 {
+		near[fmt.Sprintf("Name_%02d_%s", i, strings.Repeat("a", 100))] = 1
+	}
+	listed := map[string]any{}
+	for name := range near {
+		listed[strings.ToLower(name)] = 1
+	}
+	got = note(long, listed, near)
+	assert.Contains(t, got.Note, " (listed as ", "one near miss always fits")
+	assert.Less(t, len(got.Note), 800)
+
 	exact := strings.Repeat("x", maxNameBytes-2)
 	assert.Equal(t, `"`+exact+`"`, quote(exact, maxNameBytes))
 	assert.Equal(t, `"`+exact+`"…`, quote(exact+"x", maxNameBytes))
+}
+
+func TestNearMissNamesTheListedOne(t *testing.T) {
+	def := schemaTool(`{"properties":{"dryRun":{},"per-page":{},"Owner":{},"owner_":{}},"required":["Owner"]}`)
+	got := unlisted(toolID, def, json.RawMessage(`{"dry_run":true,"PerPage":1,"owner":"o","x":1}`))
+	assert.Equal(t, []string{"PerPage", "dry_run", "owner", "x"}, got.Names)
+	assert.Equal(t, map[string]string{"PerPage": "per-page", "dry_run": "dryRun", "owner": "Owner"}, got.ListedAs,
+		"a required name wins over another that folds the same")
+	assert.Contains(t, got.Note, `"dry_run" (listed as "dryRun")`)
+	assert.Contains(t, got.Note, `"x".`)
 }
 
 // takes is a tool that lists these arguments and, whatever its schema says, is
@@ -153,9 +175,10 @@ func TestCallIsSentAsItIs(t *testing.T) {
 		names  []string
 	}{
 		"alias":         {listed: []string{"query"}, args: `{"q":"x"}`, names: []string{"q"}},
-		"letter case":   {listed: []string{"owner"}, args: `{"Owner":"x"}`},
-		"per_page":      {listed: []string{"perPage"}, args: `{"per_page":5}`},
+		"letter case":   {listed: []string{"owner"}, args: `{"Owner":"x"}`, names: []string{"Owner"}},
+		"per_page":      {listed: []string{"perPage"}, args: `{"per_page":5}`, names: []string{"per_page"}},
 		"extra comment": {listed: []string{"title"}, args: `{"title":"t","comment":"why"}`, names: []string{"comment"}},
+		"listed":        {listed: []string{"title"}, args: `{"title":"t"}`},
 		"invented":      {listed: []string{"repo"}, args: `{"repo_name":"r"}`, names: []string{"repo_name"}},
 	}
 	for name, tc := range cases {
@@ -176,7 +199,12 @@ func TestCallIsSentAsItIs(t *testing.T) {
 			assert.JSONEq(t, tc.args, (*got)[0])
 			assert.Equal(t, tc.names, seen.Names, "seen before approving")
 			assert.Equal(t, tc.names, reply.Unlisted.Names)
-			assert.Equal(t, seen.Note, reply.Unlisted.Note)
+			if tc.names == nil {
+				assert.Empty(t, reply.Unlisted.Note)
+			} else {
+				assert.NotContains(t, seen.Note, "was made", "not yet")
+				assert.Equal(t, seen.Note+" The call was made: check the result before calling again.", reply.Unlisted.Note)
+			}
 			require.Len(t, h.seen, 1)
 			assert.Equal(t, seen, h.seen[0].Unlisted, "the policy sees them too")
 			assert.Equal(t, []mcp.Content{&mcp.TextContent{Text: "done"}}, reply.Result.Content)

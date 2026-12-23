@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,11 @@ func TestUnlistedArgumentsReachTheCaller(t *testing.T) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"ok":true}`}}}, nil
 		})
 	}
+	long := strings.Repeat("x", 4000)
+	server.AddTool(&mcp.Tool{Name: "long_items", InputSchema: schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: long}}}, nil
+		})
 	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	t.Cleanup(upstream.Close)
 
@@ -72,6 +78,24 @@ func TestUnlistedArgumentsReachTheCaller(t *testing.T) {
 	assert.Equal(t, `{"ok":true}`, res.Content[0].(*mcp.TextContent).Text)
 	assert.Contains(t, res.Content[1].(*mcp.TextContent).Text, note)
 	assert.Len(t, call(metaToolCallRead, "srv__list_items", map[string]any{"repo": "r"}).Content, 1)
+
+	// The note follows the cut, whole, and is no part of the cached result.
+	cut, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{
+		"id": "srv__long_items", "args": map[string]any{"repo_name": "r"}, "max_bytes": 100,
+	}})
+	require.NoError(t, err)
+	require.Len(t, cut.Content, 2)
+	preview := cut.Content[0].(*mcp.TextContent).Text
+	assert.Contains(t, preview, "result_id")
+	assert.NotContains(t, preview, "mcp-hub:")
+	added := cut.Content[1].(*mcp.TextContent).Text
+	assert.Contains(t, added, note)
+	assert.True(t, strings.HasSuffix(added, "before calling again."), added)
+	rest, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{
+		"result_id": extractResultID(t, preview), "offset": 3900, "max_bytes": 1000,
+	}})
+	require.NoError(t, err)
+	assert.NotContains(t, extractResultText(t, rest), "mcp-hub:")
 
 	assert.True(t, call(metaToolCallDestructive, "srv__drop_items", map[string]any{"repo_name": "r"}).IsError)
 	assert.Contains(t, prompt, note)
