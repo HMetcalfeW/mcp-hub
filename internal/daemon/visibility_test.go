@@ -610,3 +610,19 @@ func TestToolsListSaysWhyAServerHasNoTools(t *testing.T) {
 	assert.Equal(t, catalog.StatusUntrusted, got[1].Reason.Code)
 	assert.Contains(t, got[1].Reason.Detail, "trust")
 }
+
+func TestToolsListMarksANameListedTwice(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	srv := config.ServerConfig{Transport: config.TransportStdio, Command: "twice"}
+	cfg.Servers["twice"] = srv
+	def := &mcp.Tool{Name: "get", InputSchema: map[string]any{"type": "object"}}
+	cat := catalog.NewCatalog()
+	cat.Servers["twice"] = catalog.BuildServerEntry("twice", srv, []*mcp.Tool{def, def}, time.Now(), nil)
+
+	got := listServerTools(cfg, cat, "twice").Tools
+	require.Len(t, got, 2)
+	assert.Nil(t, got[0].Reason)
+	require.NotNil(t, got[1].Reason)
+	assert.Equal(t, ReasonUnusable, got[1].Reason.Code)
+}

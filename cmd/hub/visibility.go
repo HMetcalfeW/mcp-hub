@@ -86,8 +86,12 @@ func writeToolsList(w io.Writer, resp *daemon.ToolsListResponse) error {
 		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 		for _, tool := range srv.Tools {
 			by := ""
-			if tool.Reason != nil {
-				by = tool.Reason.Code + " by " + tool.Reason.Detail // "hidden by hide_tools = ..."
+			switch {
+			case tool.Reason == nil:
+			case tool.Reason.Code == daemon.ReasonHidden:
+				by = "hidden by " + tool.Reason.Detail
+			default:
+				by = tool.Reason.Code + ": " + tool.Reason.Detail
 			}
 			// A server chooses its tool names, so they are quoted where odd.
 			writef(tw, "  %s\t%s\t%s\n", printableName(tool.Name), tool.Tier, by)

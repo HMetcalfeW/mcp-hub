@@ -48,8 +48,11 @@ type Reason struct {
 	Detail string `json:"detail,omitempty"` // for a person
 }
 
-// ReasonHidden is the code of a tool that only_tools or hide_tools removes.
-const ReasonHidden = "hidden"
+// The codes of one tool.
+const (
+	ReasonHidden   = "hidden"   // only_tools or hide_tools removes it
+	ReasonUnusable = "unusable" // no name of its own: none, or listed before
+)
 
 func (d *Daemon) handleToolsList(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
@@ -107,6 +110,7 @@ func listServerTools(cfg *config.Config, cat *catalog.Catalog, name string) Serv
 		return st
 	}
 	var all []string
+	seen := map[string]bool{}
 	// The catalog's own entry: ServerIndexStatus leaves out hidden tools.
 	for _, te := range cat.Servers[name].Tools {
 		if te.Tool == nil {
@@ -118,9 +122,13 @@ func listServerTools(cfg *config.Config, cat *catalog.Catalog, name string) Serv
 		if err == nil {
 			tool.Tier = string(tier)
 		}
-		if by := filter.Hidden(te.Name); by != "" {
+		switch by := filter.Hidden(te.Name); {
+		case by != "":
 			tool.Reason = &Reason{Code: ReasonHidden, Detail: by}
+		case te.Name == "" || seen[te.Name]:
+			tool.Reason = &Reason{Code: ReasonUnusable, Detail: "name missing or listed twice"}
 		}
+		seen[te.Name] = true
 		st.Tools = append(st.Tools, tool)
 	}
 	st.Unmatched = filter.Unmatched(all)
