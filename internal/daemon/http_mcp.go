@@ -165,7 +165,7 @@ func generateAndWriteHTTPToken(tokenPath string) ([]byte, error) {
 	fileData := make([]byte, len(token)+1)
 	copy(fileData, token)
 	fileData[len(token)] = '\n'
-	if err := atomicfile.WriteFile(tokenPath, fileData); err != nil {
+	if err := atomicfile.WriteFile(tokenPath, fileData, slog.Default()); err != nil {
 		return nil, fmt.Errorf("write http bearer token: %w", err)
 	}
 	return token, nil

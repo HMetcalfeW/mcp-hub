@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -306,7 +307,7 @@ func (d *Daemon) updateServerCatalogTools(
 	srvCfg config.ServerConfig,
 	tools []*mcp.Tool,
 ) catalog.ServerEntry {
-	entry := catalog.BuildServerEntry(serverName, srvCfg, tools, time.Now().UTC())
+	entry := catalog.BuildServerEntry(serverName, srvCfg, tools, time.Now().UTC(), slog.Default())
 	return d.commitServerCatalogEntryWithOptions(view, serverName, entry, "", false, true)
 }
 
@@ -327,7 +328,7 @@ func (d *Daemon) updateServerCatalogSnapshot(
 		ResourceTemplates: u.ResourceTemplates(),
 		Prompts:           u.Prompts(),
 	}
-	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC())
+	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC(), slog.Default())
 	d.commitServerCatalogEntry(view, serverName, entry, "", false)
 	return entry
 }

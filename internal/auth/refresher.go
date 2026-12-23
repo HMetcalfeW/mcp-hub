@@ -9,6 +9,8 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 )
 
 const (
@@ -26,7 +28,7 @@ type RefresherOptions struct {
 	Key        string          // the credential's name in Store
 	Store      CredentialStore // nil keeps the credential in memory only
 	HTTPClient *http.Client    // for token requests; no redirect is followed
-	Logger     *slog.Logger
+	Logger     *slog.Logger    // nil discards
 	// PersistAccessToken also stores the access token, so that a process that
 	// waited for another one's refresh has nothing left to ask for.
 	PersistAccessToken bool
@@ -68,11 +70,7 @@ func NewRefresher(opts RefresherOptions) *Refresher {
 }
 
 func newRefresher(opts RefresherOptions, client *http.Client, state *credentialState) *Refresher {
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	return &Refresher{opts: opts, client: client, logger: logger, state: state}
+	return &Refresher{opts: opts, client: client, logger: hublog.Or(opts.Logger), state: state}
 }
 
 // Token returns the credential with a usable access token, refreshing it first

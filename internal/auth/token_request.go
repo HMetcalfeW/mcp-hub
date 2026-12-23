@@ -55,7 +55,8 @@ func requestRefresh(ctx context.Context, client *http.Client, cred Credential) (
 
 // spendOnceRoundTripper answers a second attempt with the first answer unless
 // that one refused the client. With an unknown AuthStyle, x/oauth2 tries again
-// after any failure, and the server may already have taken the token.
+// after any failure, and the server may already have taken the token. A
+// redirect that the client follows is part of the attempt, not another one.
 type spendOnceRoundTripper struct {
 	base http.RoundTripper
 	sent bool
@@ -65,7 +66,7 @@ type spendOnceRoundTripper struct {
 }
 
 func (rt *spendOnceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if rt.sent {
+	if rt.sent && req.Response == nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}

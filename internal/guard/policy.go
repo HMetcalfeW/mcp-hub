@@ -229,6 +229,25 @@ func NewConfirmer(opts ConfirmerOptions) *Confirmer {
 	}
 }
 
+// Mint returns a one-use state that approves this one call: the tier, the tool
+// and the exact arguments.
+func (c *Confirmer) Mint(tier Tier, toolID string, args json.RawMessage) (string, error) {
+	_, argsHash, err := canonicalArgsDigest(args)
+	if err != nil {
+		return "", err
+	}
+	return c.mintToken(tier, toolID, argsHash), nil
+}
+
+// Redeem checks that state was minted for this call and uses it up.
+func (c *Confirmer) Redeem(state string, tier Tier, toolID string, args json.RawMessage) error {
+	_, argsHash, err := canonicalArgsDigest(args)
+	if err != nil {
+		return err
+	}
+	return c.verifyAndConsumeToken(state, tier, toolID, argsHash)
+}
+
 // SupportsFormElicitation reports whether the calling MCP client advertises form elicitation.
 func SupportsFormElicitation(req *mcp.CallToolRequest) bool {
 	if req == nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -336,7 +337,7 @@ func (s *FileStore) lock() (func(), error) {
 	if err := atomicfile.EnsurePrivateDir(filepath.Dir(s.path)); err != nil {
 		return nil, err
 	}
-	return atomicfile.Lock(s.path)
+	return atomicfile.Lock(s.path, slog.Default()) // the file store is the daemon's
 }
 
 func (s *FileStore) writeEnvelope(envelope *tokenStoreFile) error {
@@ -345,7 +346,7 @@ func (s *FileStore) writeEnvelope(envelope *tokenStoreFile) error {
 		return fmt.Errorf("encode token store: %w", err)
 	}
 	data = append(data, '\n')
-	return atomicfile.WriteFile(s.path, data)
+	return atomicfile.WriteFile(s.path, data, slog.Default())
 }
 
 func cloneToken(tok *oauth2.Token) *oauth2.Token {

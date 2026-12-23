@@ -24,7 +24,7 @@ func TestLockHelper(t *testing.T) {
 	if os.Getenv(lockHelperEnv) != "1" {
 		t.Skip("only runs as the child of a lock test")
 	}
-	unlock, err := Lock(lockedFile)
+	unlock, err := Lock(lockedFile, nil)
 	require.NoError(t, err)
 	defer unlock()
 	require.NoError(t, os.WriteFile(lockedFile+".held", nil, 0o600))
@@ -67,7 +67,7 @@ func TestLockAcrossProcesses(t *testing.T) {
 
 			acquired := make(chan error, 1)
 			go func() {
-				unlock, err := Lock(path)
+				unlock, err := Lock(path, nil)
 				if err == nil {
 					unlock()
 				}
@@ -97,7 +97,7 @@ func TestLockAcrossProcesses(t *testing.T) {
 func TestReplaceOpenFile(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
-	require.NoError(t, WriteFile(path, []byte("old")))
+	require.NoError(t, WriteFile(path, []byte("old"), nil))
 
 	// os.Open shares no delete access on Windows, so the rename must wait for Close.
 	reader, err := os.Open(path)
@@ -106,7 +106,7 @@ func TestReplaceOpenFile(t *testing.T) {
 	defer timer.Stop()
 	defer func() { _ = reader.Close() }()
 
-	require.NoError(t, WriteFile(path, []byte("new")))
+	require.NoError(t, WriteFile(path, []byte("new"), nil))
 	got, err := ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "new", string(got))

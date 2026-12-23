@@ -7,8 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
-	"strings"
+	"regexp"
 	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -110,6 +109,11 @@ func (rt *limitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 			if watch == nil {
 				if eventsAsked {
 					rt.streamOver.Store(true)
+					rt.observer.logger.Warn("closed a stream that passed the response limit",
+						"func", "pool.limitedRoundTripper.RoundTrip",
+						"server", rt.observer.server,
+						"limit", rt.limit,
+					)
 				}
 				return
 			}
@@ -148,20 +152,19 @@ func (b *silentBody) Close() error {
 	return b.PipeReader.Close()
 }
 
-// quoteOrigin cuts the address that http.Client puts around a refusal, ours or
-// go-sdk's of a redirect, down to scheme, host and port.
+// refusedURL is the address http.Client puts around a refusal, ours or go-sdk's
+// of a redirect. It is matched as text because go-sdk drops the error chain of a
+// stream it could not open.
+var refusedURL = regexp.MustCompile(`( "[a-zA-Z]+://)(?:[^/"?#@]*@)?([^/"?#\\]*)(?:[^"\\]|\\.)*(": (?:redirect not followed|` +
+	regexp.QuoteMeta(auth.ErrOffOrigin.Error()) + `))`)
+
+// quoteOrigin cuts the address of a refusal down to scheme, host and port.
 func quoteOrigin(err error) error {
-	var urlErr *url.Error
-	if !errors.As(err, &urlErr) ||
-		(!errors.Is(urlErr.Err, auth.ErrOffOrigin) && !strings.HasPrefix(urlErr.Err.Error(), "redirect not followed")) {
+	msg := refusedURL.ReplaceAllString(err.Error(), "$1$2$3")
+	if msg == err.Error() {
 		return err
 	}
-	address := "(address)"
-	if u, parseErr := url.Parse(urlErr.URL); parseErr == nil {
-		address = u.Scheme + "://" + u.Host
-	}
-	short := &url.Error{Op: urlErr.Op, URL: address, Err: urlErr.Err}
-	return &rewordedError{msg: strings.Replace(err.Error(), urlErr.Error(), short.Error(), 1), err: err}
+	return &rewordedError{msg: msg, err: err}
 }
 
 type rewordedError struct {

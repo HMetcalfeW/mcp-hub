@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/hublog"
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
@@ -450,7 +451,7 @@ func SummarizeCapabilities(caps *mcp.ServerCapabilities) ServerCapabilitiesSumma
 
 // BuildServerEntry constructs a deterministic ServerEntry with sorted ToolEntries
 // and canonical definition hashes.
-func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool, syncedAt time.Time) ServerEntry {
+func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool, syncedAt time.Time, log *slog.Logger) ServerEntry {
 	if !syncedAt.IsZero() {
 		syncedAt = syncedAt.UTC()
 	}
@@ -458,7 +459,7 @@ func BuildServerEntry(name string, srv servercfg.ServerConfig, tools []*mcp.Tool
 		Name:             name,
 		StaticConfigHash: StaticConfigHash(srv),
 		SyncedAt:         syncedAt,
-		Tools:            buildToolEntries("catalog.BuildServerEntry", name, tools),
+		Tools:            buildToolEntries("catalog.BuildServerEntry", name, tools, hublog.Or(log)),
 	}
 }
 
@@ -470,6 +471,7 @@ func BuildServerEntryFromSnapshot(
 	srv servercfg.ServerConfig,
 	snap ServerSnapshot,
 	syncedAt time.Time,
+	log *slog.Logger,
 ) ServerEntry {
 	if !syncedAt.IsZero() {
 		syncedAt = syncedAt.UTC()
@@ -480,14 +482,14 @@ func BuildServerEntryFromSnapshot(
 		SyncedAt:          syncedAt,
 		Capabilities:      snap.Capabilities,
 		CapabilitiesKnown: true,
-		Tools:             buildToolEntries("catalog.BuildServerEntryFromSnapshot", name, snap.Tools),
+		Tools:             buildToolEntries("catalog.BuildServerEntryFromSnapshot", name, snap.Tools, hublog.Or(log)),
 		Resources:         buildResources(snap.Resources),
 		ResourceTemplates: buildResourceTemplates(snap.ResourceTemplates),
 		Prompts:           buildPrompts(snap.Prompts),
 	}
 }
 
-func buildToolEntries(fn, name string, tools []*mcp.Tool) []ToolEntry {
+func buildToolEntries(fn, name string, tools []*mcp.Tool, log *slog.Logger) []ToolEntry {
 	entries := make([]ToolEntry, 0, len(tools))
 	for _, t := range tools {
 		if t == nil {
@@ -495,7 +497,7 @@ func buildToolEntries(fn, name string, tools []*mcp.Tool) []ToolEntry {
 		}
 		defHash, err := DefinitionHash(t)
 		if err != nil {
-			slog.Warn("skipping tool with unhashable definition",
+			log.Warn("skipping tool with unhashable definition",
 				"func", fn,
 				"server", name,
 				"tool", t.Name,
