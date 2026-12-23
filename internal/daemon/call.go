@@ -82,7 +82,7 @@ func (d *Daemon) execMetaToolCall(
 			}
 			return d.execToolCallWithMRTRConfirmed(
 				ctx, sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
-				host.beforeSend(target),
+				d.beforeSend(view.isRepoServer(target.Server), params.cwd, target),
 			)
 		},
 	})
@@ -264,10 +264,11 @@ func lookupServerForTool(
 	return srvName, toolName, canonicalID, srvCfg, nil
 }
 
-// beforeSend refuses a tool that was hidden while the call waited for its slot.
-func (h *daemonHost) beforeSend(t engine.Target) func() error {
+// beforeSend refuses a tool that was hidden while its call waited for a slot,
+// for both MCP modes and HTTP.
+func (d *Daemon) beforeSend(isRepo bool, cwd string, t engine.Target) func() error {
 	return func() error {
-		if filter, ok := h.d.currentFilter(h.view.isRepoServer(t.Server), h.cwd, t.Server); ok {
+		if filter, ok := d.currentFilter(isRepo, cwd, t.Server); ok {
 			t.Filter = filter
 		}
 		return engine.Check(t)

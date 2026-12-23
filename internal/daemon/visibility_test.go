@@ -97,21 +97,20 @@ func TestPassthroughOffersOnlyVisibleToolsAndFollowsAReload(t *testing.T) {
 			}
 
 			assert.Equal(t, []string{"rich__missing_type_tool", "rich__nil_schema_tool", "rich__valid_tool"}, offered(ctx, t, cs))
-			res := call("rich__error_tool")
-			assert.True(t, res.IsError)
-			assert.Contains(t, resultText(t, res), `hide_tools = \"error_*\"`)
-			assert.NotContains(t, resultText(t, res), "tool failed cleanly")
+			unknown := func(name string) {
+				t.Helper()
+				_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name})
+				require.ErrorContains(t, err, "unknown tool")
+			}
+			unknown("rich__error_tool")
 			// Another spelling is another name, which no session offers.
-			_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "rich__Error_Tool"})
-			require.ErrorContains(t, err, "unknown tool")
+			unknown("rich__Error_Tool")
 
 			change(func(s *config.ServerConfig) { s.HideTools, s.OnlyTools = nil, []string{"valid_tool", "error_tool"} })
 			waitChanged()
 			assert.Equal(t, []string{"rich__error_tool", "rich__valid_tool"}, offered(ctx, t, cs))
 			assert.Contains(t, resultText(t, call("rich__error_tool")), "tool failed cleanly")
-			res = call("rich__nil_schema_tool")
-			assert.True(t, res.IsError)
-			assert.Contains(t, resultText(t, res), "the only_tools setting")
+			unknown("rich__nil_schema_tool")
 
 			change(func(s *config.ServerConfig) { s.OnlyTools = nil })
 			waitChanged()
@@ -147,19 +146,15 @@ func TestMetaModeAndHTTPRefuseHiddenTools(t *testing.T) {
 	st := listed.Servers[0]
 	require.Len(t, st.Tools, len(richTools))
 	assert.Equal(t, []string{"gone_*"}, st.Unmatched)
-	visible := 0
+	assert.Nil(t, st.Reason)
 	for _, tool := range st.Tools {
-		assert.Positive(t, tool.Tokens)
 		assert.NotEmpty(t, tool.Tier)
 		if tool.Name == "error_tool" {
-			assert.Equal(t, `hide_tools = "error_*"`, tool.HiddenBy)
+			assert.Equal(t, &Reason{Code: ReasonHidden, Detail: `hide_tools = "error_*"`}, tool.Reason)
 			continue
 		}
-		assert.Empty(t, tool.HiddenBy)
-		visible += tool.Tokens
+		assert.Nil(t, tool.Reason)
 	}
-	assert.Equal(t, visible, st.PassthroughTokens)
-	assert.Positive(t, st.MetaTokens)
 
 	_, err = client.ListTools(ctx, ToolsListRequest{Server: "nope"})
 	require.ErrorContains(t, err, `server "nope" is not available`)
@@ -205,7 +200,7 @@ func TestMetaModeAndHTTPRefuseHiddenTools(t *testing.T) {
 	}
 }
 
-func TestContinuationOfAHiddenToolIsRefusedAndDropped(t *testing.T) {
+func TestContinuationOfAHiddenToolIsNotSent(t *testing.T) {
 	t.Parallel()
 	srv := mockUpstreamConfig(config.ScopeShared, "rich")
 	srv.HideTools = []string{"error_tool"}
@@ -218,12 +213,8 @@ func TestContinuationOfAHiddenToolIsRefusedAndDropped(t *testing.T) {
 	meta := mrtrCallMeta{method: mcpMethodCallTool, serverName: "rich", targetKey: "rich__error_tool"}
 	state, err := b.mrtr.storeNativeEntry(meta, false, nativePhaseForwardUpstream, "up", nil, nil, nil)
 	require.NoError(t, err)
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "rich__error_tool", RequestState: state})
-	require.NoError(t, err)
-	assert.True(t, res.IsError)
-	assert.Contains(t, resultText(t, res), "hide_tools")
-	_, err = b.mrtr.verifyTokenForConfirmBypass(state, meta)
-	require.ErrorContains(t, err, "not found")
+	_, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "rich__error_tool", RequestState: state})
+	require.ErrorContains(t, err, "unknown tool")
 }
 
 func TestHiddenToolsLeaveResourcesAndPromptsAlone(t *testing.T) {
@@ -244,9 +235,8 @@ func TestHiddenToolsLeaveResourcesAndPromptsAlone(t *testing.T) {
 	prompts, err := cs.ListPrompts(ctx, nil)
 	require.NoError(t, err)
 	assert.NotEmpty(t, prompts.Prompts)
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "alpha__trigger_update"})
-	require.NoError(t, err)
-	assert.True(t, res.IsError)
+	_, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "alpha__trigger_update"})
+	require.ErrorContains(t, err, "unknown tool")
 }
 
 func TestARepositoryHidesItsOwnToolsOnly(t *testing.T) {
@@ -592,4 +582,31 @@ func TestANewSessionReadsTheListOfAServerThatNeverAnnounces(t *testing.T) {
 	time.Sleep(sessionListAge + 100*time.Millisecond)
 	assert.Equal(t, []string{"get", "later"}, names("two"))
 	assert.True(t, catalogHas(d, "later"))
+}
+
+func TestToolsListSaysWhyAServerHasNoTools(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["gone"] = config.ServerConfig{Transport: config.TransportStdio, Command: filepath.Join(dir, "no-such-program")}
+	cfgPath := writeTestConfig(t, dir, cfg)
+	repo := createTestGitRepo(t, "untrusted")
+	writeRepoConfig(t, repo, map[string]config.ServerConfig{"theirs": mockUpstreamConfig(config.ScopeShared, "rich")})
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: dir, ConfigPath: cfgPath, Version: "1.0.0",
+		TrustPath: config.TrustedPath(filepath.Dir(cfgPath)),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	got := d.listTools(ctx, ToolsListRequest{Cwd: repo}).Servers
+	require.Len(t, got, 2)
+	assert.Equal(t, "gone", got[0].Name)
+	require.NotNil(t, got[0].Reason)
+	assert.Equal(t, catalog.StatusError, got[0].Reason.Code)
+	assert.Contains(t, got[0].Reason.Detail, "no-such-program")
+	assert.Equal(t, "theirs", got[1].Name)
+	require.NotNil(t, got[1].Reason)
+	assert.Equal(t, catalog.StatusUntrusted, got[1].Reason.Code)
+	assert.Contains(t, got[1].Reason.Detail, "trust")
 }

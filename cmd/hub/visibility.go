@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"unicode"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
@@ -74,25 +75,26 @@ func writeToolsList(w io.Writer, resp *daemon.ToolsListResponse) error {
 	for _, srv := range resp.Servers {
 		hidden := 0
 		for _, tool := range srv.Tools {
-			if tool.HiddenBy != "" {
+			if tool.Reason != nil && tool.Reason.Code == daemon.ReasonHidden {
 				hidden++
 			}
 		}
 		fmt.Fprintf(&b, "%s: %s, %d tools, %d hidden\n", srv.Name, srv.Status, len(srv.Tools), hidden)
+		if srv.Reason != nil && srv.Reason.Detail != "" {
+			fmt.Fprintf(&b, "  %s\n", printableText(srv.Reason.Detail))
+		}
 		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 		for _, tool := range srv.Tools {
 			by := ""
-			if tool.HiddenBy != "" {
-				by = "hidden by " + tool.HiddenBy
+			if tool.Reason != nil {
+				by = tool.Reason.Code + " by " + tool.Reason.Detail // "hidden by hide_tools = ..."
 			}
 			// A server chooses its tool names, so they are quoted where odd.
-			writef(tw, "  %s\t%s\tabout %d tokens\t%s\n", printableName(tool.Name), tool.Tier, tool.Tokens, by)
+			writef(tw, "  %s\t%s\t%s\n", printableName(tool.Name), tool.Tier, by)
 		}
 		if err := tw.Flush(); err != nil {
 			return err
 		}
-		fmt.Fprintf(&b, "  passthrough mode: about %d tokens; meta mode: about %d tokens\n",
-			srv.PassthroughTokens, srv.MetaTokens)
 		for _, pattern := range srv.Unmatched {
 			fmt.Fprintf(&b, "  matches no tool: %q\n", pattern)
 		}
@@ -106,6 +108,14 @@ func printableName(name string) string {
 		return quoted
 	}
 	return name
+}
+
+// printableText quotes text with anything but printable characters in it.
+func printableText(text string) string {
+	if strings.ContainsFunc(text, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return fmt.Sprintf("%q", text)
+	}
+	return text
 }
 
 // writeUnmatched warns of patterns that match no tool, which hide nothing.
@@ -212,8 +222,7 @@ func printToolsUsage(w io.Writer) {
        hub tools hide <server> <pattern>...
        hub tools show <server> <pattern>...
 
-Lists each server's tools, which are hidden and by what, and about how many
-tokens each definition costs. hide adds patterns to the server's hide_tools.
+Lists each server's tools, and which are hidden and by what. hide adds patterns to the server's hide_tools.
 show removes them from it, and adds them to only_tools if the server has that
 list.
 A pattern is a tool name, in which "*" stands for any run of characters.

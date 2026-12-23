@@ -13,7 +13,6 @@ import (
 	"net"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -109,7 +108,6 @@ func (d *Daemon) buildPassthroughMCPServerForSession(
 	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
 	// daemon shutdown cancels callCtx outermost (go-sdk wraps right-to-left).
 	d.attachProtocolBridge(mcpServer, sess)
-	mcpServer.AddReceivingMiddleware(d.refuseHiddenTools(upstreams))
 	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 
 	toolCount := 0
@@ -514,34 +512,6 @@ func (d *Daemon) currentServer(isRepo bool, cwd, serverName string) (config.Serv
 	return srv, ok
 }
 
-// refuseHiddenTools answers a passthrough call to a hidden tool, which the
-// session does not offer, with the setting that hides it. Every passthrough
-// call comes this way, a continuation included.
-func (d *Daemon) refuseHiddenTools(upstreams []*passthroughServerHandle) mcp.Middleware {
-	return func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			call, ok := req.(*mcp.CallToolRequest)
-			if !ok || call.Params == nil {
-				return next(ctx, method, req)
-			}
-			server, name, ok := strings.Cut(call.Params.Name, "__")
-			i := slices.IndexFunc(upstreams, func(h *passthroughServerHandle) bool { return h.serverName == server })
-			if !ok || i < 0 {
-				return next(ctx, method, req)
-			}
-			filter, _ := d.handleFilter(upstreams[i])
-			err := engine.Check(engine.Target{ID: call.Params.Name, Server: server, Name: name, Filter: filter})
-			if err == nil {
-				return next(ctx, method, req)
-			}
-			if bridge := d.bridges.get(upstreams[i].sessionID); bridge != nil && isMRTRToken(call.Params.RequestState) {
-				bridge.mrtr.abortByToken(call.Params.RequestState)
-			}
-			return toolErrorResult(err.Error()), nil
-		}
-	}
-}
-
 // offerChangedTools applies changed only_tools and hide_tools settings to the open
 // passthrough sessions, which their clients hear of as tools/list_changed.
 func (d *Daemon) offerChangedTools() {
@@ -600,10 +570,7 @@ func (d *Daemon) execPassthroughToolCall(
 	res, needsInput, err := d.execToolCallWithMRTR(
 		callCtx, handle.sessionID, upstream, meta, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
-		func() error {
-			filter, _ := d.handleFilter(handle)
-			return engine.Check(engine.Target{ID: toolID, Server: handle.serverName, Name: origName, Filter: filter})
-		},
+		d.beforeSend(handle.isRepo, handle.cwd, engine.Target{ID: toolID, Server: handle.serverName, Name: origName}),
 	)
 	if err != nil {
 		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)

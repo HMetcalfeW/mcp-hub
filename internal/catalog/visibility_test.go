@@ -86,23 +86,24 @@ func numbered(prefix string, n int) []string {
 	return out
 }
 
-func TestManifestIsBoundedAndSharedFairly(t *testing.T) {
-	cat, cfg := madeUp(t, map[string][]string{
-		"big": numbered("big", 400), "other": numbered("other", 400), "small": {"one", "two"},
-	})
+func TestManifestNamesEveryToolOrNone(t *testing.T) {
+	cat, cfg := madeUp(t, map[string][]string{"a": numbered("add", 40), "small": {"one", "two"}})
 	line := FormatManifest(cat, cfg, "")
-	assert.LessOrEqual(t, len(line), maxManifestLen)
-	assert.Greater(t, len(line), maxManifestLen-100, "the limit is used")
-	assert.Equal(t, line, FormatManifest(cat, cfg, ""))
+	assert.Equal(t, 40, strings.Count(line, "add_tool_number_"))
+	assert.True(t, strings.HasSuffix(line, "; small[2]: one, two"), line)
 
-	entries := ManifestEntries(cat, cfg, nil, "")
-	require.Len(t, entries, 3)
-	big, other := entries[0].Text, entries[1].Text
-	assert.Equal(t, "small[2]: one, two", entries[2].Text, "what fits is whole")
-	assert.InDelta(t, len(big), len(other), 40)
-	assert.True(t, strings.HasPrefix(big, "big[400]: big_tool_number_001, big_tool_number_002, "), big)
-	shown := strings.Count(big, "big_tool_number_")
-	assert.True(t, strings.HasSuffix(big, fmt.Sprintf(" and %d more", 400-shown)), big)
+}
+
+func TestManifestNamesUpToTheLimit(t *testing.T) {
+	// 39 names of 48 characters leave room for one of 34.
+	var tools []string
+	for i := range 39 {
+		tools = append(tools, fmt.Sprintf("a%02d%s", i, strings.Repeat("a", 45)))
+	}
+	cat, cfg := madeUp(t, map[string][]string{"a": append(tools, strings.Repeat("b", 34))})
+	assert.Len(t, FormatManifest(cat, cfg, ""), maxManifestLen)
+	cat, cfg = madeUp(t, map[string][]string{"a": append(tools, strings.Repeat("b", 35))})
+	assert.Equal(t, "Servers: a[40]", FormatManifest(cat, cfg, ""))
 }
 
 func TestManifestAlwaysListsEveryServer(t *testing.T) {
@@ -114,32 +115,4 @@ func TestManifestAlwaysListsEveryServer(t *testing.T) {
 	line := FormatManifest(cat, cfg, "")
 	assert.Equal(t, 200, strings.Count(line, "[1]"))
 	assert.NotContains(t, line, "a_tool")
-}
-
-func TestManifestGivesTheRoomLeftToTheSmallServers(t *testing.T) {
-	servers := map[string][]string{"tiny": {"a", "b"}}
-	for i := range 40 {
-		servers[fmt.Sprintf("server%02d", i)] = numbered("add_comment", 25)
-	}
-	// Nine tools need less room than 25.
-	servers["server39"] = numbered("add_comment", 9)
-	cat, cfg := madeUp(t, servers)
-	line := FormatManifest(cat, cfg, "")
-	assert.LessOrEqual(t, len(line), maxManifestLen)
-	assert.Equal(t, 40-1, strings.Count(line, "[25]"))
-	assert.Contains(t, line, "tiny[2]: a, b")
-
-	named := 0
-	for _, e := range ManifestEntries(cat, cfg, nil, "") {
-		if n := strings.Count(e.Text, "add_comment"); n > 0 {
-			assert.GreaterOrEqual(t, n, minNames, e.Text)
-			named++
-		}
-		if e.Server == "server39" {
-			assert.Equal(t, 9, strings.Count(e.Text, "add_comment"), "the smallest goes first: %s", e.Text)
-		}
-	}
-	assert.GreaterOrEqual(t, named, 2)
-	// What is left is too little for five more names of one of them.
-	assert.Greater(t, len(line), maxManifestLen-len(numbered("add_comment", 1)[0])*(minNames+1))
 }

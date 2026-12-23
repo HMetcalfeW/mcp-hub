@@ -24,7 +24,7 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
      ├── POST /v1/sync            Cold-sync upstream schemas into catalog.json (and per-repo overlay)
      ├── POST /v1/tools/discover  Lazy cold sync + identifier-aware tool search
      ├── POST /v1/tools/call      Policy + selective coercion + output guardrails
-     ├── POST /v1/tools/list      Every tool, hidden ones included, with its cost (hub tools)
+     ├── POST /v1/tools/list      Every tool, and why one is missing (hub tools)
      ├── GET  /v1/results/{id}    Slice cached oversized output (?select=&offset=&max_bytes=)
      └── /v1/mcp (UDS) & /mcp (opt-in loopback TCP):
             ├── passthrough       Direct <server>__<tool> proxy (default on hub stdio)
@@ -269,18 +269,18 @@ only_tools = ["get_*", "search_*"]   # only these
 hide_tools = ["get_secret_*"]        # all but these; wins over only_tools
 ```
 
-A pattern is a tool name, in which `*` stands for any run of characters. Nothing else is special and letter case counts, so a server that renames `delete_repo` to `Delete_Repo` gets past `hide_tools = ["delete_*"]`; `only_tools` lets no new name through. A hidden tool is not listed, searched or advertised, and a call to it is refused by every route with a message naming the setting (`/v1/tools/call` answers `403` with `"code": "tool_hidden"`). Resources and prompts are not affected. A repository's `.mcp-hub.toml` sets these for its own servers only and cannot change yours.
+A pattern is a tool name, in which `*` stands for any run of characters. Nothing else is special and letter case counts, so a server that renames `delete_repo` to `Delete_Repo` gets past `hide_tools = ["delete_*"]`; `only_tools` lets no new name through. A hidden tool is not listed, searched or advertised, and cannot be called: meta mode and `hub call` answer with the setting that hides it (`/v1/tools/call` answers `403` with `"code": "tool_hidden"`), and a passthrough session does not know it. Resources and prompts are not affected. A repository's `.mcp-hub.toml` sets these for its own servers only and cannot change yours.
 
 ```bash
-hub tools                        # every tool: tier, hidden by what, about how many tokens
+hub tools                        # every tool: tier, and what hides it
 hub tools github --json
 hub tools hide github 'delete_*'
 hub tools show github 'delete_*'
 ```
 
-`hub tools` also sums what each server costs a session in each mode. A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
+`POST /v1/tools/list` gives each missing tool or server a `reason` with a `code` (`hidden`, or the server's status: `untrusted`, `auth_required`, `error`, `unindexed`). A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
 
-In meta mode the instructions name each server's tools within 2,000 characters for the whole line, shared between the servers, and say that the names come from the servers. A server with more tools than fit shows at least five names or only its count. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions. `advertise = "counts"` under `[daemon]` lists the numbers only.
+In meta mode the instructions name each server's tools when the whole line stays within 2,000 characters, and say that the names come from the servers; a longer line gives the counts alone. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions. `advertise = "counts"` under `[daemon]` lists the numbers only.
 
 ## Meta-Mode (`hub stdio --mode meta`)
 

@@ -2,15 +2,15 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
-// ToolsListRequest asks what each server's tools are and what they cost.
+// ToolsListRequest asks what each server's tools are and why any is missing.
 type ToolsListRequest struct {
 	Server  string `json:"server,omitempty"` // "" is every server
 	Profile string `json:"profile,omitempty"`
@@ -18,8 +18,7 @@ type ToolsListRequest struct {
 }
 
 // ToolsListResponse is every tool of each server, the hidden ones included. It
-// is for a person: nothing an agent reads is made from it. Token counts are
-// estimates, characters divided by four.
+// is for a person: nothing an agent reads is made from it.
 type ToolsListResponse struct {
 	Servers []ServerTools `json:"servers"`
 }
@@ -28,21 +27,29 @@ type ToolsListResponse struct {
 type ServerTools struct {
 	Name   string `json:"name"`
 	Status string `json:"status"`
-	// PassthroughTokens is what the definitions of the tools not hidden cost in
-	// passthrough mode, and MetaTokens the server's part of the meta manifest.
-	PassthroughTokens int        `json:"passthrough_tokens"`
-	MetaTokens        int        `json:"meta_tokens"`
-	Tools             []ListTool `json:"tools,omitempty"`
-	Unmatched         []string   `json:"unmatched_patterns,omitempty"`
+	// Reason is why none of the server's tools can be used, when that is so.
+	Reason    *Reason    `json:"reason,omitempty"`
+	Tools     []ListTool `json:"tools,omitempty"`
+	Unmatched []string   `json:"unmatched_patterns,omitempty"`
 }
 
 // ListTool is one tool of a ToolsListResponse.
 type ListTool struct {
-	Name     string `json:"name"`
-	Tier     string `json:"tier"`
-	HiddenBy string `json:"hidden_by,omitempty"`
-	Tokens   int    `json:"tokens"`
+	Name string `json:"name"`
+	Tier string `json:"tier"`
+	// Reason is why the tool is missing from what an agent sees.
+	Reason *Reason `json:"reason,omitempty"`
 }
+
+// Reason says why a tool, or all of a server's, is missing. A program goes by
+// Code, which for a server is its status; more codes may be added.
+type Reason struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"` // for a person
+}
+
+// ReasonHidden is the code of a tool that only_tools or hide_tools removes.
+const ReasonHidden = "hidden"
 
 func (d *Daemon) handleToolsList(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
@@ -66,50 +73,56 @@ func (d *Daemon) listTools(ctx context.Context, req ToolsListRequest) ToolsListR
 	view := d.resolveEffectiveView(cwd)
 	names := matchingServerNames(view.cfg, req.Profile)
 	cat := d.ensureServersIndexed(ctx, view, names, cwd)
+	untrusted := matchingServerNames(&config.Config{Servers: view.untrustedServers}, req.Profile)
+	all := slices.Concat(names, untrusted)
+	slices.Sort(all)
 
-	// A server is in the manifest twice: with names and as a count.
-	chars := map[string]int{}
-	shown := d.manifestCatalog(view, cat)
-	for _, cfg := range []*config.Config{view.cfg, countsOnly(view.cfg)} {
-		for _, e := range catalog.ManifestEntries(shown, cfg, view.untrustedServers, req.Profile) {
-			chars[e.Server] += len(e.Text)
-		}
-	}
 	out := ToolsListResponse{Servers: []ServerTools{}}
-	for _, name := range names {
+	for _, name := range slices.Compact(all) {
 		if req.Server != "" && name != req.Server {
 			continue
 		}
-		srv := view.cfg.Servers[name]
-		filter := srv.ToolFilter()
-		// The catalog's own entry: ServerIndexStatus leaves out hidden tools.
-		status, _ := catalog.ServerIndexStatus(cat, name, srv)
-		st := ServerTools{Name: name, Status: status, MetaTokens: approxTokens(chars[name])}
-		if status == catalog.StatusIndexed {
-			var all []string
-			for _, te := range cat.Servers[name].Tools {
-				if te.Tool == nil {
-					continue
-				}
-				all = append(all, te.Name)
-				tool := ListTool{Name: te.Name, HiddenBy: filter.Hidden(te.Name)}
-				tier, _, _, _, err := catalog.ClassifyTool(te.Tool, view.cfg.Policy.EffectiveStrictDestructive(name), srv.ReadOnlyOverrides)
-				if err == nil {
-					tool.Tier = string(tier)
-				}
-				if raw, err := json.Marshal(buildProxiedTool(name, te.Tool)); err == nil {
-					tool.Tokens = approxTokens(len([]rune(string(raw))))
-				}
-				if tool.HiddenBy == "" {
-					st.PassthroughTokens += tool.Tokens
-				}
-				st.Tools = append(st.Tools, tool)
-			}
-			st.Unmatched = filter.Unmatched(all)
+		if _, ok := view.cfg.Servers[name]; !ok {
+			out.Servers = append(out.Servers, ServerTools{
+				Name: name, Status: catalog.StatusUntrusted,
+				Reason: &Reason{Code: catalog.StatusUntrusted, Detail: UntrustedServerMessage(name, config.TrustStatusUntrusted)},
+			})
+			continue
 		}
-		out.Servers = append(out.Servers, st)
+		out.Servers = append(out.Servers, listServerTools(view.cfg, cat, name))
 	}
 	return out
 }
 
-func approxTokens(chars int) int { return (chars + 3) / 4 }
+func listServerTools(cfg *config.Config, cat *catalog.Catalog, name string) ServerTools {
+	srv := cfg.Servers[name]
+	filter := srv.ToolFilter()
+	status, entry := catalog.ServerIndexStatus(cat, name, srv)
+	st := ServerTools{Name: name, Status: status}
+	if status != catalog.StatusIndexed {
+		st.Reason = &Reason{Code: status}
+		if status != catalog.StatusUnindexed {
+			st.Reason.Detail = redactServerErrorText(entry.LastError, srv.URL)
+		}
+		return st
+	}
+	var all []string
+	// The catalog's own entry: ServerIndexStatus leaves out hidden tools.
+	for _, te := range cat.Servers[name].Tools {
+		if te.Tool == nil {
+			continue
+		}
+		all = append(all, te.Name)
+		tool := ListTool{Name: te.Name}
+		tier, _, _, _, err := catalog.ClassifyTool(te.Tool, cfg.Policy.EffectiveStrictDestructive(name), srv.ReadOnlyOverrides)
+		if err == nil {
+			tool.Tier = string(tier)
+		}
+		if by := filter.Hidden(te.Name); by != "" {
+			tool.Reason = &Reason{Code: ReasonHidden, Detail: by}
+		}
+		st.Tools = append(st.Tools, tool)
+	}
+	st.Unmatched = filter.Unmatched(all)
+	return st
+}

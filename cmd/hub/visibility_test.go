@@ -48,8 +48,6 @@ func TestToolsCommand(t *testing.T) {
 	assert.Contains(t, out, `hidden by hide_tools = "delete_*"`)
 	assert.Contains(t, out, `"odd\x1b[31m"`)
 	assert.NotContains(t, out, "\x1b", "a server writes nothing to the terminal")
-	assert.Contains(t, out, "about ")
-	assert.Contains(t, out, "passthrough mode: about ")
 	assert.Contains(t, out, `matches no tool: "nope"`)
 
 	_, errOut, code = invokeRun(ctx, []string{"ls"})
