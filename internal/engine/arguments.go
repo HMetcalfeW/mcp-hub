@@ -16,7 +16,10 @@ import (
 // zero value means there is nothing to say.
 type Unlisted struct {
 	Names []string // sorted, as the caller wrote them
-	Note  string   // a bounded sentence for a person or a model
+	// ListedAs gives the listed name of each of Names that differs from one only
+	// in letter case, "_" or "-". A server may take it, or drop it.
+	ListedAs map[string]string
+	Note     string // a bounded sentence for a person or a model
 }
 
 // The most a note says, in names and in bytes.
@@ -73,42 +76,64 @@ func unlisted(id string, def *mcp.Tool, args json.RawMessage) Unlisted {
 	slices.Sort(required)
 	listed := slices.Compact(append(required, slices.Sorted(maps.Keys(props))...))
 	// Required names lead, so that the limit drops optional ones first.
-	seen, spelled := map[string]bool{}, map[string]bool{}
+	seen, spelled := map[string]bool{}, map[string]string{}
 	listed = slices.DeleteFunc(listed, func(name string) bool {
 		dup := seen[name]
-		seen[name], spelled[fold(name)] = true, true
+		seen[name] = true
+		if _, ok := spelled[fold(name)]; !ok {
+			spelled[fold(name)] = name
+		}
 		return dup
 	})
 
-	var names []string
+	u := Unlisted{}
 	for name := range given {
-		if !spelled[fold(name)] {
-			names = append(names, name)
+		if !seen[name] {
+			u.Names = append(u.Names, name)
 		}
 	}
-	if len(names) == 0 {
+	if len(u.Names) == 0 {
 		return Unlisted{}
 	}
-	slices.Sort(names)
-	return Unlisted{Names: names, Note: fmt.Sprintf(
+	slices.Sort(u.Names)
+	sent := make([]string, len(u.Names))
+	for i, name := range u.Names {
+		sent[i] = quote(name, maxNameBytes)
+		if near, ok := spelled[fold(name)]; ok {
+			if u.ListedAs == nil {
+				u.ListedAs = map[string]string{}
+			}
+			u.ListedAs[name] = near
+			sent[i] += " (listed as " + quote(near, maxNameBytes) + ")"
+		}
+	}
+	for i, name := range listed {
+		listed[i] = quote(name, maxNameBytes)
+	}
+	u.Note = fmt.Sprintf(
 		"mcp-hub: %s does not list these arguments: %s. It lists: %s. The server may ignore them.",
-		quote(id, maxToolBytes), list(names, maxUnlistedNames, maxUnlistedBytes),
+		quote(id, maxToolBytes), list(sent, maxUnlistedNames, maxUnlistedBytes),
 		list(listed, maxListedNames, maxListedBytes),
-	)}
+	)
+	return u
 }
+
+// madeNote follows a note about a call that the server has answered: a name it
+// took after all must not read as a reason to send the change again.
+const madeNote = " The call was made: check the result before calling again."
 
 // fold drops what servers commonly forgive in a name: case, "_" and "-".
 func fold(name string) string {
 	return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(name))
 }
 
+// list joins quoted names up to a limit.
 func list(names []string, maxNames, maxBytes int) string {
 	if len(names) == 0 {
 		return "none"
 	}
 	var b strings.Builder
-	for i, name := range names {
-		q := quote(name, maxNameBytes)
+	for i, q := range names {
 		if i == maxNames || b.Len()+len(q) > maxBytes {
 			fmt.Fprintf(&b, " and %d more", len(names)-i)
 			break
