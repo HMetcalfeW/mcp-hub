@@ -25,6 +25,8 @@ import (
 type pickyServer struct {
 	url string
 	mcp *mcp.Server
+	// hangList leaves tools/list unanswered.
+	hangList atomic.Bool
 	// stop ends the streams that are open.
 	stop        func()
 	status      atomic.Int32
@@ -73,6 +75,14 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 		if r.Method == http.MethodGet {
 			p.gets.Add(1)
 			r.Header.Del("Last-Event-ID") // no events are kept
+		}
+		if p.hangList.Load() && r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte(`"method":"tools/list"`)) {
+				<-r.Context().Done()
+				return
+			}
 		}
 		if p.failList.Load() && r.Method == http.MethodPost {
 			body, _ := io.ReadAll(r.Body)
@@ -321,6 +331,11 @@ func TestRejectedTokenOnARepositoryServer(t *testing.T) {
 	_, err = client.CallTool(ctx, ToolCallRequest{ID: "picky__ping", Cwd: repo})
 	require.ErrorContains(t, err, "401")
 
+	report, err := client.Sync(ctx, SyncRequest{Cwd: repo})
+	require.NoError(t, err)
+	require.Len(t, report.Servers, 1)
+	require.Equal(t, catalog.SyncStatusAuthRequired, report.Servers[0].Status)
+
 	found, err := client.DiscoverTools(ctx, DiscoverRequest{Query: "pong", Cwd: repo})
 	require.NoError(t, err)
 	assert.Len(t, found.Matches, 2)
@@ -405,6 +420,60 @@ func TestListsAreReadAgainAfterAGapInTheStream(t *testing.T) {
 			require.Error(t, err, "the default policy denies a destructive tool")
 			assert.Contains(t, err.Error(), "denied")
 			assert.Equal(t, 2, resources())
+		})
+	}
+}
+
+// Servers that do not answer hold a listing up once, not each in turn.
+func TestHungServersDoNotAddUpInAListing(t *testing.T) {
+	wait := relistWait
+	t.Cleanup(func() { relistWait = wait })
+	relistWait = time.Second
+
+	for _, mode := range []string{ModeMeta, ModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			dir := shortTempDir(t)
+			cfg := config.Default()
+			servers := map[string]*pickyServer{}
+			for _, name := range []string{"one", "two", "three", "well"} {
+				servers[name] = startPickyServer(t, false)
+				cfg.Servers[name] = config.ServerConfig{Transport: config.TransportHTTP, URL: servers[name].url}
+			}
+			sock, _, _ := startTestDaemon(t, Options{
+				RuntimeDir: dir,
+				ConfigPath: writeTestConfig(t, dir, cfg),
+				CacheDir:   filepath.Join(dir, "cache"),
+			})
+			client := NewClient(sock)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})
+			for name := range servers {
+				_, err := client.CallTool(ctx, ToolCallRequest{ID: name + "__ping"})
+				require.NoError(t, err)
+			}
+
+			for name, srv := range servers {
+				require.Eventually(t, func() bool { return srv.gets.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+				srv.hangList.Store(name != "well")
+				before := srv.gets.Load()
+				srv.stop()
+				require.Eventually(t, func() bool { return srv.gets.Load() > before }, 10*time.Second, 10*time.Millisecond)
+			}
+			servers["well"].mcp.AddResource(&mcp.Resource{URI: "test://new", Name: "new"},
+				func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+					return &mcp.ReadResourceResult{}, nil
+				})
+
+			// A session opened now waits no longer than one opened before.
+			for _, s := range []*mcp.ClientSession{session, dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})} {
+				started := time.Now()
+				list, err := s.ListResources(ctx, nil)
+				require.NoError(t, err)
+				assert.Less(t, time.Since(started), 2500*time.Millisecond)
+				// Those that did not answer show what was read before.
+				assert.Len(t, list.Resources, 5)
+			}
 		})
 	}
 }

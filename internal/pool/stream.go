@@ -81,6 +81,9 @@ func (u *Upstream) EventStreamLost() bool {
 	return o != nil && (o.streamLost.Load() || o.streamOver.Load())
 }
 
+// unheardFresh is how often the lists are read again while the stream stays lost.
+var unheardFresh = time.Minute
+
 // RefreshMissed reads the lists again when a change to them may have gone
 // unnoticed, by the rule FreshTools follows for tools. It reports whether it did.
 // After an error they are as out of date as before, and the next use tries again.

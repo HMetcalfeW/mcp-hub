@@ -36,8 +36,6 @@ const (
 	// maxReads bounds how often FreshTools reads again for a server that reports
 	// a change during every read.
 	maxReads = 3
-	// unheardFresh is the age limit of a list whose changes may not be heard.
-	unheardFresh = time.Minute
 )
 
 // listMark is what was known when a read of a list began. A list may be old when
