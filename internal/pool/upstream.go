@@ -331,6 +331,9 @@ func (u *Upstream) monitor() {
 	defer close(u.monDone)
 
 	err := u.session.Wait()
+	if err != nil {
+		err = quoteOrigin(err)
+	}
 	u.healthy.Store(false)
 	if u.subs != nil {
 		u.subs.failAll(ErrUpstreamClosed)
