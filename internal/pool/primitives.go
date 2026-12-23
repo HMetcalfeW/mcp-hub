@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"maps"
 	"slices"
 	"strings"
@@ -321,24 +322,29 @@ func listToolsAgain(
 // emptyServers holds the servers that were still empty after a second read, so
 // that connecting again soon does not wait again. It is shared by all pools: one
 // program may connect through a short-lived pool first and then through another.
-// An entry lasts emptyRemembered. A server with its own RoundTripper is never
-// held: that value can keep the whole of its owner in memory.
+// An entry lasts emptyRemembered, and holds the address of a RoundTripper, not
+// the value: that can keep the whole of its owner in memory.
 var emptyServers sync.Map // emptyKey to time.Time
 
 const emptyRemembered = time.Minute
 
 type emptyKey struct {
 	name, url, command string
+	roundTripper       uintptr
 }
 
 type emptyContextKey struct{}
 
 func withEmptyKey(ctx context.Context, spec UpstreamSpec) context.Context {
-	if spec.RoundTripper != nil {
-		return ctx
+	var transport uintptr
+	if v := reflect.ValueOf(spec.RoundTripper); spec.RoundTripper != nil {
+		if k := v.Kind(); k != reflect.Pointer && k != reflect.Func && k != reflect.Map {
+			return ctx // no address to know it by
+		}
+		transport = v.Pointer()
 	}
 	return context.WithValue(ctx, emptyContextKey{}, emptyKey{
-		name: spec.Name, url: spec.URL,
+		name: spec.Name, url: spec.URL, roundTripper: transport,
 		command: strings.Join(append([]string{spec.Command}, spec.Args...), "\x00"),
 	})
 }
