@@ -311,4 +311,9 @@ func TestRecordSaysWhy(t *testing.T) {
 	_, err = call(t, h, "fake__a", "")
 	require.Error(t, err)
 	assert.Equal(t, "the policy refused it", rec.last(t).Reason)
+
+	verdict = hub.Verdict{Action: hub.Ask, Reason: "it writes"}
+	_, err = call(t, h, "fake__a", "")
+	require.Error(t, err)
+	assert.Equal(t, "it writes", rec.last(t).Reason)
 }
