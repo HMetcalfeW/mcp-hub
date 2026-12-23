@@ -28,6 +28,26 @@ func markRequests(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
+// watchListen is EventStreamLost for 2026-07-28, where notices arrive on a
+// subscriptions/listen request: go-sdk does not open another when one ends.
+func (o *httpStatusObserver) watchListen(logger *slog.Logger) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if method != methodSubscriptionsListen || ctx.Err() != nil || !mcp.HasParams(req) {
+				return res, err
+			}
+			params, ok := req.GetParams().(*mcp.SubscriptionsListenParams)
+			if ok && params.Notifications != nil && params.Notifications.ToolsListChanged &&
+				o.streamLost.CompareAndSwap(false, true) {
+				logger.Warn("event stream ended: list changes will not arrive",
+					"func", "pool.watchListen", "server", o.server)
+			}
+			return res, err
+		}
+	}
+}
+
 func isStandaloneStream(req *http.Request) bool {
 	ctx := req.Context()
 	return req.Method == http.MethodGet && ctx.Value(connectionKey{}) != nil && ctx.Value(requestKey{}) == nil

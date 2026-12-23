@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -258,10 +259,13 @@ func introspectUpstream(
 	if err != nil {
 		return upstreamSnapshot{}, "list tools", err
 	}
-	if len(tools) == 0 && offersTools(sessionCapabilities(session)) {
+	if len(tools) == 0 && offersTools(sessionCapabilities(session)) && !knownEmpty(ctx) {
 		tools, err = listToolsAgain(ctx, session, serverName, timeout, logger)
 		if err != nil {
 			return upstreamSnapshot{}, "list tools", err
+		}
+		if len(tools) == 0 {
+			rememberEmpty(ctx)
 		}
 	}
 	resources, err := listResources(ctx, session, serverName, timeout, logger)
@@ -308,6 +312,38 @@ func listToolsAgain(
 		return []*mcp.Tool{}, ctx.Err()
 	}
 	return tools, nil
+}
+
+// emptyServers holds the servers that were still empty after a second read, so
+// that connecting again soon does not wait again. It is shared by all pools: one
+// program may connect through a short-lived pool first and then through another.
+var emptyServers sync.Map // emptyKey to time.Time
+
+const emptyRemembered = time.Minute
+
+type emptyKey struct {
+	name, url, command string
+	roundTripper       any
+}
+
+type emptyContextKey struct{}
+
+func withEmptyKey(ctx context.Context, spec UpstreamSpec) context.Context {
+	return context.WithValue(ctx, emptyContextKey{}, emptyKey{
+		name: spec.Name, url: spec.URL, roundTripper: spec.RoundTripper,
+		command: strings.Join(append([]string{spec.Command}, spec.Args...), "\x00"),
+	})
+}
+
+func knownEmpty(ctx context.Context) bool {
+	at, ok := emptyServers.Load(ctx.Value(emptyContextKey{}))
+	return ok && time.Since(at.(time.Time)) < emptyRemembered
+}
+
+func rememberEmpty(ctx context.Context) {
+	if key := ctx.Value(emptyContextKey{}); key != nil {
+		emptyServers.Store(key, time.Now())
+	}
 }
 
 func offersTools(caps *mcp.ServerCapabilities) bool {
@@ -496,14 +532,9 @@ func (u *Upstream) RefreshResources(ctx context.Context) ([]*mcp.Resource, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx, end, err := u.gate.begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer end()
 	resources, err := listResources(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
-		err = u.gate.explain(u.classifyCallError(ctx, err))
+		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh resources for upstream %q: %w", u.spec.Name, err)
 	}
 	u.resourcesMu.Lock()
@@ -521,14 +552,9 @@ func (u *Upstream) RefreshResourceTemplates(ctx context.Context) ([]*mcp.Resourc
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx, end, err := u.gate.begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer end()
 	templates, err := listResourceTemplates(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
-		err = u.gate.explain(u.classifyCallError(ctx, err))
+		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh resource templates for upstream %q: %w", u.spec.Name, err)
 	}
 	u.resourcesMu.Lock()
@@ -545,14 +571,9 @@ func (u *Upstream) RefreshPrompts(ctx context.Context) ([]*mcp.Prompt, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx, end, err := u.gate.begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer end()
 	prompts, err := listPrompts(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
-		err = u.gate.explain(u.classifyCallError(ctx, err))
+		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh prompts for upstream %q: %w", u.spec.Name, err)
 	}
 	u.promptsMu.Lock()
@@ -579,7 +600,7 @@ func (u *Upstream) ReadResourceWithOptions(
 	uri string,
 	opts CallOptions,
 ) (*mcp.ReadResourceResult, error) {
-	ctx, release, err := u.startCall(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +620,7 @@ func (u *Upstream) ReadResourceWithOptions(
 
 	res, err := u.session.ReadResource(ctx, params)
 	if err != nil {
-		return nil, u.gate.explain(u.classifyCallError(ctx, err))
+		return nil, u.classifyCallError(ctx, err)
 	}
 	return res, nil
 }
@@ -624,7 +645,7 @@ func (u *Upstream) GetPromptWithOptions(
 	args map[string]string,
 	opts CallOptions,
 ) (*mcp.GetPromptResult, error) {
-	ctx, release, err := u.startCall(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -645,14 +666,14 @@ func (u *Upstream) GetPromptWithOptions(
 
 	res, err := u.session.GetPrompt(ctx, params)
 	if err != nil {
-		return nil, u.gate.explain(u.classifyCallError(ctx, err))
+		return nil, u.classifyCallError(ctx, err)
 	}
 	return res, nil
 }
 
 // Complete requests argument autocompletion suggestions with bounded concurrency.
 func (u *Upstream) Complete(ctx context.Context, params *mcp.CompleteParams) (*mcp.CompleteResult, error) {
-	ctx, release, err := u.startCall(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -660,7 +681,7 @@ func (u *Upstream) Complete(ctx context.Context, params *mcp.CompleteParams) (*m
 
 	res, err := u.session.Complete(ctx, params)
 	if err != nil {
-		return nil, u.gate.explain(u.classifyCallError(ctx, err))
+		return nil, u.classifyCallError(ctx, err)
 	}
 	return res, nil
 }

@@ -40,11 +40,15 @@ func (g *workGate) begin(ctx context.Context) (context.Context, func(), error) {
 		return ctx, func() {}, nil
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closed {
+	closed := g.closed
+	if !closed {
+		g.active++
+	}
+	g.mu.Unlock()
+	if closed {
 		return ctx, nil, ErrPoolClosed
 	}
-	g.active++
+	// The context is the caller's own code, so it is not touched under the lock.
 	ctx, cancel := context.WithCancel(ctx)
 	unhook := context.AfterFunc(g.abort, cancel)
 	return ctx, func() {
@@ -157,9 +161,7 @@ func isClosed(ch <-chan struct{}) bool {
 }
 
 func (p *Pool) trackLocked(u *Upstream) {
-	if p.opts.drain {
-		p.tracked = append(slices.DeleteFunc(p.tracked, (*Upstream).quiet), u)
-	}
+	p.tracked = append(slices.DeleteFunc(p.tracked, (*Upstream).quiet), u)
 }
 
 // drainAndClose is Close with DrainOnClose: live are the upstreams to close, and

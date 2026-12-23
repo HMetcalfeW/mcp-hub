@@ -50,21 +50,22 @@ type Upstream struct {
 
 	toolsMu sync.RWMutex
 	tools   []*mcp.Tool
-	// Guarded by toolsMu: when tools was read, the change count it covers, and
-	// how many times it was read again.
+	// Guarded by toolsMu: when tools was read, as wall time, and the change count
+	// it covers.
 	listedAt  time.Time
 	listedGen uint64
-	reads     uint64
 
-	fresh    time.Duration
-	now      func() time.Time
-	marks    *listMarks
-	listLock chan struct{}
+	fresh   time.Duration
+	now     func() time.Time
+	marks   *listMarks
+	readMu  sync.Mutex
+	reading *listRead // the read FreshTools callers are waiting for
 
 	gate       *workGate     // nil without DrainOnClose
 	failClosed chan struct{} // closed once fail has closed the session
 	failOnce   sync.Once
 	failed     atomic.Bool
+	countPanic func() int
 
 	resourcesMu       sync.RWMutex
 	resources         []*mcp.Resource
@@ -108,6 +109,7 @@ func connectUpstreamWithSession(
 	opts resolvedOptions,
 ) (*Upstream, error) {
 	spec = spec.Normalized()
+	ctx = withEmptyKey(ctx, spec)
 	subTracker := newResourceSubTracker()
 	opts.subTracker = subTracker
 	if opts.fresh > 0 {
@@ -287,7 +289,6 @@ func newMCPClient(
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
 	}
-	client.AddSendingMiddleware(uncachedLists(opts.marks != nil))
 	if installRoots {
 		rs := &rootsState{}
 		if bridgeDisp != nil {
@@ -459,37 +460,72 @@ func (u *Upstream) Tools() []*mcp.Tool {
 }
 
 // FreshTools returns the cached tool definitions, reading them again first when
-// Options.Fresh says they are too old, the server reported a change, or the
-// server offers tools and listed none. Concurrent callers share one read.
+// Options.Fresh says they are too old or a change may have been missed.
+// Concurrent callers share one read and its result, but none takes a read that
+// began before a change it was already told of.
 func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
-	stale, reads := u.listStale()
-	if !stale {
+	if !u.listStale() {
 		return u.Tools(), nil
 	}
-	select {
-	case u.listLock <- struct{}{}:
-		defer func() { <-u.listLock }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-u.done:
-		return nil, ErrUpstreamClosed
+	want := u.marks.count()
+	for {
+		u.readMu.Lock()
+		r := u.reading
+		lead := r == nil
+		if lead {
+			r = &listRead{gen: u.marks.count(), done: make(chan struct{})}
+			u.reading = r
+		}
+		u.readMu.Unlock()
+
+		if lead {
+			u.read(ctx, r)
+			return slices.Clone(r.tools), r.err
+		}
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if r.gen >= want && !r.abandoned {
+			return slices.Clone(r.tools), r.err
+		}
 	}
-	if stale, now := u.listStale(); !stale || now != reads {
-		return u.Tools(), nil
-	}
-	return u.RefreshTools(ctx)
 }
 
-func (u *Upstream) listStale() (stale bool, reads uint64) {
+type listRead struct {
+	gen       uint64 // changes reported before it began
+	done      chan struct{}
+	tools     []*mcp.Tool
+	err       error
+	abandoned bool // its caller gave up, so the others have no answer yet
+}
+
+func (u *Upstream) read(ctx context.Context, r *listRead) {
+	r.abandoned = true // unless RefreshTools returns
+	defer func() {
+		u.readMu.Lock()
+		u.reading = nil
+		u.readMu.Unlock()
+		close(r.done)
+	}()
+	r.tools, r.err = u.RefreshTools(ctx)
+	r.abandoned = r.err != nil && ctx.Err() != nil
+}
+
+// listStale compares wall times, which also count the time a machine sleeps. A
+// clock that shows no time or negative time passed cannot be trusted.
+func (u *Upstream) listStale() bool {
 	if u.fresh <= 0 {
-		return false, 0
+		return false
 	}
+	now := u.clock().Round(0)
+	// Without its event stream, a server that reports changes may not be heard.
+	unheard := u.EventStreamLost() && offersTools(u.capabilities) && u.capabilities.Tools.ListChanged
 	u.toolsMu.RLock()
 	defer u.toolsMu.RUnlock()
-	stale = u.now().Sub(u.listedAt) >= u.fresh ||
-		u.marks.changed.Load() != u.listedGen ||
-		(len(u.tools) == 0 && offersTools(u.capabilities))
-	return stale, u.reads
+	age := now.Sub(u.listedAt)
+	return unheard || age <= 0 || age >= u.fresh || u.marks.count() != u.listedGen
 }
 
 // Listed is when the tool list was last read.
@@ -510,7 +546,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	}
 	defer end()
 	// Read before listing, so a change reported during the read stays unseen.
-	gen, started := u.marks.count(), u.clock()
+	gen, started := u.marks.count(), u.clock().Round(0)
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout)
 	if err != nil {
 		err = u.gate.explain(u.classifyCallError(ctx, err))
@@ -519,7 +555,6 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	u.toolsMu.Lock()
 	u.tools = tools
 	u.listedAt, u.listedGen = started, gen
-	u.reads++
 	u.toolsMu.Unlock()
 	return slices.Clone(tools), nil
 }

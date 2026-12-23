@@ -453,7 +453,7 @@ func connectStreamableHTTP(
 
 	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, observer, false)
-	client.AddSendingMiddleware(markRequests)
+	client.AddSendingMiddleware(markRequests, observer.watchListen(opts.logger))
 	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
 	if err != nil {
 		err = quoteOrigin(observer.markTooLarge(err))

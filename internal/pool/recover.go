@@ -12,32 +12,35 @@ import (
 var errPanicked = errors.New("internal error: a goroutine panicked")
 
 // goSafe runs fn on its own goroutine. A panic there is logged and reported to
-// onPanic instead of ending the process. fn's deferred calls run first.
-func goSafe(logger *slog.Logger, server, task string, onPanic, fn func()) {
+// onPanic instead of ending the process. fn's deferred calls run first. The stack
+// is logged unless onPanic says this server has panicked before.
+func goSafe(logger *slog.Logger, server, task string, onPanic func() (earlier int), fn func()) {
 	go func() {
 		defer func() {
 			r := recover()
 			if r == nil {
 				return
 			}
-			if logger != nil {
-				// Only the runtime's own messages: any other panic value may
-				// hold what a server sent.
-				reason := fmt.Sprintf("%T", r)
-				if err, ok := r.(runtime.Error); ok {
-					reason = err.Error()
-				}
-				logger.Error("recovered from a panic",
-					"func", "pool.goSafe",
-					"server", server,
-					"task", task,
-					"panic", reason,
-					"stack", string(debug.Stack()),
-				)
-			}
+			earlier := 0
 			if onPanic != nil {
-				onPanic()
+				earlier = onPanic()
 			}
+			if logger == nil {
+				return
+			}
+			// Only the runtime's own messages: any other panic value may hold
+			// what a server sent.
+			reason := fmt.Sprintf("%T", r)
+			if err, ok := r.(runtime.Error); ok {
+				reason = err.Error()
+			}
+			attrs := []any{"func", "pool.goSafe", "server", server, "task", task, "panic", reason}
+			if earlier == 0 {
+				attrs = append(attrs, "stack", string(debug.Stack()))
+			} else {
+				attrs = append(attrs, "earlier", earlier)
+			}
+			logger.Error("recovered from a panic", attrs...)
 		}()
 		fn()
 	}()
@@ -47,17 +50,18 @@ func goSafe(logger *slog.Logger, server, task string, onPanic, fn func()) {
 // panic to it.
 type panicHook struct {
 	fired atomic.Bool
-	fn    atomic.Pointer[func()]
+	fn    atomic.Pointer[func() int]
 }
 
-func (h *panicHook) fire() {
+func (h *panicHook) fire() (earlier int) {
 	h.fired.Store(true)
 	if fn := h.fn.Load(); fn != nil {
-		(*fn)()
+		return (*fn)()
 	}
+	return 0
 }
 
-func (h *panicHook) set(fn func()) {
+func (h *panicHook) set(fn func() int) {
 	h.fn.Store(&fn)
 	if h.fired.Load() {
 		fn()
@@ -67,8 +71,10 @@ func (h *panicHook) set(fn func()) {
 // adopt connects a new upstream to the settings and goroutines of its connection.
 func (u *Upstream) adopt(opts resolvedOptions) {
 	u.fresh, u.now, u.marks = opts.fresh, opts.now, opts.marks
-	u.listLock = make(chan struct{}, 1)
-	u.listedAt = u.clock()
+	u.listedAt = u.clock().Round(0)
+	if count := opts.countPanic; count != nil {
+		u.countPanic = func() int { return count(u.spec.Name) }
+	}
 	u.failClosed = make(chan struct{})
 	if opts.drain {
 		u.gate = newWorkGate()
@@ -89,9 +95,22 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 	}
 }
 
+// retire closes an upstream that is being replaced. One that failed is already
+// closing, and waiting for its calls would hold up the connection replacing it.
+func (u *Upstream) retire() {
+	if u.failed.Load() && u.monDone != nil {
+		return
+	}
+	_ = u.Close()
+}
+
 // fail takes the upstream out of use after a panic, so the next Acquire connects
-// again. Calls already running are left to finish.
-func (u *Upstream) fail() {
+// again. Calls already running are left to finish. It returns how many panics
+// the server had before this one.
+func (u *Upstream) fail() (earlier int) {
+	if u.countPanic != nil {
+		earlier = u.countPanic()
+	}
 	u.failOnce.Do(func() {
 		u.failed.Store(true)
 		u.healthy.Store(false)
@@ -107,6 +126,7 @@ func (u *Upstream) fail() {
 			}
 		})
 	})
+	return earlier
 }
 
 func (u *Upstream) namedLogger() *slog.Logger {

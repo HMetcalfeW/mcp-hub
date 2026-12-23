@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,13 +36,32 @@ type memServer struct {
 	empty      atomic.Int64 // tools/list answers that are still empty
 	hidden     atomic.Bool  // hide "late" from tools/list
 
-	release chan struct{} // closed: "hold" answers
+	release chan struct{}         // closed: "hold" answers
+	stall   atomic.Pointer[stall] // holds back tools/list answers
+	drop    func()                // cuts every connection
+}
+
+type stall struct {
+	open chan struct{}
+	err  error
 }
 
 type memListener struct {
 	conns chan net.Conn
 	done  chan struct{}
 	once  sync.Once
+
+	mu       sync.Mutex
+	accepted []net.Conn
+}
+
+func (l *memListener) drop() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.accepted {
+		_ = c.Close()
+	}
+	l.accepted = nil
 }
 
 func (l *memListener) Accept() (net.Conn, error) {
@@ -60,6 +80,9 @@ func (l *memListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	client, server := net.Pipe()
 	select {
 	case l.conns <- server:
+		l.mu.Lock()
+		l.accepted = append(l.accepted, server)
+		l.mu.Unlock()
 		return client, nil
 	case <-l.done:
 		return nil, errors.New("server gone")
@@ -95,6 +118,13 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 				return res, err
 			}
 			m.lists.Add(1)
+			// The answer is already made: what changes from here on is not in it.
+			if st := m.stall.Load(); st != nil {
+				<-st.open
+				if st.err != nil {
+					return nil, st.err
+				}
+			}
 			cp := *list
 			// An hour in go-sdk's own cache, unless the pool turns it off.
 			cp.TTLMs = int(time.Hour / time.Millisecond)
@@ -127,6 +157,7 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 		handler.ServeHTTP(w, r)
 	})}
 	go func() { _ = server.Serve(listener) }()
+	m.drop = listener.drop
 	transport := &http.Transport{DialContext: listener.dial}
 	t.Cleanup(func() {
 		transport.CloseIdleConnections()
@@ -167,11 +198,26 @@ func toolNames(t *testing.T, u *Upstream) []string {
 	t.Helper()
 	tools, err := u.FreshTools(t.Context())
 	require.NoError(t, err)
-	names := []string{}
+	return names(tools)
+}
+
+func names(tools []*mcp.Tool) []string {
+	out := []string{}
 	for _, tool := range tools {
-		names = append(names, tool.Name)
+		out = append(out, tool.Name)
 	}
-	return names
+	return out
+}
+
+func freshAsync(t *testing.T, u *Upstream) <-chan []string {
+	t.Helper()
+	out := make(chan []string, 1)
+	go func() {
+		tools, err := u.FreshTools(context.Background())
+		assert.NoError(t, err)
+		out <- names(tools)
+	}()
+	return out
 }
 
 var protocols = map[string]bool{"2025-11-25": false, "2026-07-28": true}
@@ -199,9 +245,18 @@ func testOldListIsReadAgain(t *testing.T, version string, stateless bool) {
 
 		time.Sleep(time.Second)
 		var wg sync.WaitGroup
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
 		for range 20 {
-			wg.Go(func() { assert.Contains(t, toolNames(t, u), "late") })
+			wg.Go(func() {
+				tools, err := u.FreshTools(context.Background())
+				if assert.NoError(t, err) {
+					assert.Contains(t, names(tools), "late")
+				}
+			})
 		}
+		synctest.Wait() // all of them are waiting on the one read
+		close(st.open)
 		wg.Wait()
 		assert.EqualValues(t, 2, m.lists.Load(), "one read for all callers, past go-sdk's cache")
 		assert.Equal(t, 10*time.Minute, u.Listed().Sub(first))
@@ -234,6 +289,7 @@ func testListChanged(t *testing.T, stateless bool) {
 			}
 			assert.Contains(t, toolNames(t, u), "late")
 			assert.EqualValues(t, 2, m.lists.Load())
+			time.Sleep(time.Second)
 			toolNames(t, u)
 			assert.EqualValues(t, 2, m.lists.Load(), "one notice is one read")
 		})
@@ -252,17 +308,34 @@ func TestEmptyFirstListIsReadAgain(t *testing.T) {
 	})
 }
 
-func TestEmptyListIsNeverFresh(t *testing.T) {
+func TestEmptyListIsBelievedAfterTwoReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
-		m.empty.Store(3)
+		m.empty.Store(2)
 		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m)
-		assert.Empty(t, u.Tools(), "believed after two reads")
+		time.Sleep(time.Second)
 		assert.Empty(t, toolNames(t, u))
-		assert.Contains(t, toolNames(t, u), "echo")
-		assert.EqualValues(t, 4, m.lists.Load())
-		toolNames(t, u)
-		assert.EqualValues(t, 4, m.lists.Load())
+		assert.EqualValues(t, 2, m.lists.Load())
+	})
+}
+
+// The daemon lists a server through a pool of its own before the first call.
+func TestAnEmptyServerIsWaitedForOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.empty.Store(100)
+		start := time.Now()
+		first := newMemPool(t, Options{})
+		acquire(t, first, m)
+		require.NoError(t, first.Close(t.Context()))
+		acquire(t, newMemPool(t, Options{}), m)
+		assert.Equal(t, emptyListWait, time.Since(start))
+		assert.EqualValues(t, 3, m.lists.Load())
+
+		time.Sleep(emptyRemembered)
+		start = time.Now()
+		acquire(t, newMemPool(t, Options{}), m)
+		assert.Equal(t, emptyListWait, time.Since(start), "not remembered for ever")
 	})
 }
 
@@ -302,16 +375,16 @@ func TestFailedConnectsBackOff(t *testing.T) {
 		require.Error(t, try())
 		assert.LessOrEqual(t, time.Until(p.NextTry("a")), time.Second)
 
-		// So does another spec, and eviction.
+		// So does another spec; eviction keeps the wait.
 		other := m.spec
 		other.MaxInflight = 2
 		_, err := p.Acquire(t.Context(), "", "", other)
 		require.NotErrorIs(t, err, ErrBackingOff)
+		require.Error(t, err)
 		require.NoError(t, p.EvictSharedIfSpec(t.Context(), "a", other))
-		assert.Zero(t, p.NextTry("a"))
-		require.Error(t, try())
+		assert.NotZero(t, p.NextTry("a"))
 		require.NoError(t, p.EvictShared(t.Context(), "a"))
-		assert.Zero(t, p.NextTry("a"))
+		assert.NotZero(t, p.NextTry("a"))
 	})
 }
 
@@ -325,8 +398,8 @@ func TestBackOffHonoursRetryAfter(t *testing.T) {
 			_, err := p.Acquire(t.Context(), "", "", m.spec)
 			require.Error(t, err)
 			wait := time.Until(p.NextTry("a"))
-			assert.GreaterOrEqual(t, wait, 120*time.Second)
-			assert.LessOrEqual(t, wait, 150*time.Second)
+			assert.GreaterOrEqual(t, wait, 4*time.Second, "as long as RetryMax allows")
+			assert.LessOrEqual(t, wait, 5*time.Second)
 		})
 	}
 }
@@ -362,9 +435,10 @@ func TestRetryWait(t *testing.T) {
 	seen := map[time.Duration]bool{}
 	for range 50 {
 		seen[retryWait(4, time.Minute, 0)] = true
-		long := retryWait(1, time.Second, 48*time.Hour)
-		assert.GreaterOrEqual(t, long, maxAskedWait)
-		assert.LessOrEqual(t, long, maxAskedWait*5/4)
+		asked := retryWait(1, time.Hour, 2*time.Minute)
+		assert.GreaterOrEqual(t, asked, 2*time.Minute)
+		assert.LessOrEqual(t, asked, 150*time.Second)
+		assert.LessOrEqual(t, retryWait(1, 5*time.Minute, 70*time.Minute), 5*time.Minute)
 	}
 	assert.Greater(t, len(seen), 40, "waits are spread")
 	assert.LessOrEqual(t, retryWait(1000, time.Minute, 0), time.Minute)
@@ -372,7 +446,261 @@ func TestRetryWait(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	assert.Equal(t, 30*time.Second, retryAfter(now.Add(30*time.Second).Format(http.TimeFormat), now))
 	assert.Equal(t, 7*time.Second, retryAfter("7", now))
+	assert.Greater(t, retryAfter("2147483648", now), 24*time.Hour)
+	assert.Greater(t, retryAfter("99999999999999999999", now), 24*time.Hour)
+	assert.Zero(t, retryAfter("-99999999999999999999", now))
 	assert.Zero(t, retryAfter("soon", now))
+}
+
+// 1: the older read began before the notice, so its list is not for this caller.
+func TestFreshToolsAfterANoticeDoesNotTakeAnOlderRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		synctest.Wait()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
+		first := freshAsync(t, u)
+		synctest.Wait()
+
+		m.stall.Store(nil)
+		m.addTool("late")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		second := freshAsync(t, u)
+		synctest.Wait()
+
+		close(st.open)
+		assert.NotContains(t, <-first, "late")
+		assert.Contains(t, <-second, "late")
+	})
+}
+
+// 4: one read at a time, and everyone who waited gets its failure.
+func TestFreshToolsSharesAFailedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		time.Sleep(time.Hour)
+		st := &stall{open: make(chan struct{}), err: errors.New("broken")}
+		m.stall.Store(st)
+
+		var failed atomic.Int64
+		var wg sync.WaitGroup
+		for range 50 {
+			wg.Go(func() {
+				if _, err := u.FreshTools(t.Context()); err != nil {
+					failed.Add(1)
+				}
+			})
+		}
+		synctest.Wait()
+		close(st.open)
+		wg.Wait()
+		assert.EqualValues(t, 50, failed.Load())
+		assert.EqualValues(t, 2, m.lists.Load())
+	})
+}
+
+// 4: a caller that gives up does not fail the others.
+func TestFreshToolsReadOutlivesTheCallerThatStartedIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		time.Sleep(time.Hour)
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		first := make(chan error, 1)
+		go func() {
+			_, err := u.FreshTools(ctx)
+			first <- err
+		}()
+		synctest.Wait()
+		second := freshAsync(t, u)
+		synctest.Wait()
+
+		m.stall.Store(nil)
+		cancel()
+		require.ErrorIs(t, <-first, context.Canceled)
+		assert.Contains(t, <-second, "echo")
+		close(st.open)
+	})
+}
+
+// 5: the age is taken from wall time, and a clock that went back is not trusted.
+func TestListAgeUsesWallTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		var offset atomic.Int64
+		u := acquire(t, newMemPool(t, Options{
+			Fresh: time.Hour,
+			Now:   func() time.Time { return time.Now().Add(time.Duration(offset.Load())) },
+		}), m)
+		time.Sleep(time.Second)
+		toolNames(t, u)
+		require.EqualValues(t, 1, m.lists.Load())
+
+		offset.Store(int64(-24 * time.Hour))
+		toolNames(t, u)
+		assert.EqualValues(t, 2, m.lists.Load())
+	})
+
+	// Outside the bubble time.Now has a monotonic reading, which stops in sleep.
+	m := newMemServer(t, "wall")
+	listed := acquire(t, newMemPool(t, Options{Fresh: time.Hour}), m).Listed()
+	assert.Equal(t, listed.Round(0), listed)
+}
+
+// 6: on 2026-07-28 the notices end with the request that carries them.
+func TestALostListenStreamIsNotTrusted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a", true)
+		logs := &syncBuffer{}
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Hour, Logger: slog.New(slog.NewTextHandler(logs, nil))}), m)
+		synctest.Wait()
+		require.False(t, u.EventStreamLost())
+
+		m.drop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		m.addTool("late")
+		assert.True(t, u.EventStreamLost())
+		assert.Contains(t, toolNames(t, u), "late")
+		assert.Contains(t, logs.String(), "event stream ended")
+	})
+}
+
+// 2: the connection that replaces a failed one does not wait for its calls.
+func TestAfterAPanicReconnectingDoesNotWaitForRunningCalls(t *testing.T) {
+	for _, drain := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m := newMemServer(t, "a")
+			p := newMemPool(t, Options{DrainOnClose: drain})
+			first := acquire(t, p, m)
+			running := callAsync(first, nil)
+			panicked := callAsync(first, func(context.Context, ProgressUpdate) { panic("boom") })
+			synctest.Wait()
+			require.False(t, first.Healthy())
+
+			next := make(chan *Upstream, 1)
+			go func() {
+				u, err := p.Acquire(t.Context(), "", "", m.spec)
+				assert.NoError(t, err)
+				next <- u
+			}()
+			synctest.Wait()
+			assert.Len(t, next, 1, "waits for the old connection's calls")
+
+			close(m.release)
+			assert.Len(t, []error{<-running, <-panicked}, 2) // how they end is not the point
+			<-next
+		})
+	}
+}
+
+// 3: nothing of the caller's runs while the pool holds a lock.
+func TestCallersCodeRunsOutsideTheLocks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		var p *Pool
+		var locked atomic.Int64
+		check := func() {
+			if !p.mu.TryLock() {
+				locked.Add(1)
+				return
+			}
+			p.mu.Unlock()
+		}
+		p = newMemPool(t, Options{
+			RetryMax: time.Minute,
+			Logger:   slog.New(slog.NewTextHandler(writerFunc(check), nil)),
+			Now:      func() time.Time { check(); return time.Now() },
+		})
+		m.status.Store(http.StatusInternalServerError)
+		_, err := p.Acquire(t.Context(), "", "", m.spec)
+		require.Error(t, err)
+		synctest.Wait()
+		_, err = p.Acquire(t.Context(), "", "", m.spec)
+		require.ErrorIs(t, err, ErrBackingOff)
+		p.NextTry("a")
+		assert.Zero(t, locked.Load())
+	})
+}
+
+type writerFunc func()
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	f()
+	return len(p), nil
+}
+
+// 8: a clock set back a day does not stop the retries for a day.
+func TestBackOffEndsWhenTheClockGoesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.status.Store(http.StatusInternalServerError)
+		var offset atomic.Int64
+		p := newMemPool(t, Options{
+			RetryMax: time.Minute,
+			Now:      func() time.Time { return time.Now().Add(time.Duration(offset.Load())) },
+		})
+		_, err := p.Acquire(t.Context(), "", "", m.spec)
+		require.Error(t, err)
+		offset.Store(int64(-24 * time.Hour))
+		assert.Zero(t, p.NextTry("a"))
+		_, err = p.Acquire(t.Context(), "", "", m.spec)
+		require.NotErrorIs(t, err, ErrBackingOff)
+	})
+}
+
+// 8: a callback that panics on every connection logs its stack once.
+func TestAPanicLogsItsStackOncePerServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newMemServer(t, "a"), newMemServer(t, "b")
+		close(a.release)
+		close(b.release)
+		logs := &syncBuffer{}
+		p := newMemPool(t, Options{Logger: slog.New(slog.NewTextHandler(logs, nil))})
+		for _, m := range []*memServer{a, a, a, b} {
+			require.NoError(t, <-callAsync(acquire(t, p, m), func(context.Context, ProgressUpdate) { panic("boom") }))
+			synctest.Wait()
+		}
+		out := logs.String()
+		assert.Equal(t, 4, strings.Count(out, "recovered from a panic"))
+		assert.Equal(t, 2, strings.Count(out, "stack="))
+		assert.Contains(t, out, "earlier=2")
+	})
+}
+
+// 7: a second Close waits like the first and returns the same.
+func TestASecondCloseWaitsForTheFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		p := newMemPool(t, Options{DrainOnClose: true})
+		stuck := make(chan struct{})
+		call := callAsync(acquire(t, p, m), func(context.Context, ProgressUpdate) { <-stuck })
+		synctest.Wait()
+
+		first := closeAsync(p, 10*time.Second)
+		synctest.Wait()
+		short := <-closeAsync(p, time.Second)
+		require.ErrorIs(t, short.err, context.DeadlineExceeded)
+		assert.Equal(t, time.Second, short.took)
+		second := closeAsync(p, time.Hour)
+		synctest.Wait()
+		assert.Empty(t, second)
+
+		a, b := <-first, <-second
+		require.Error(t, a.err)
+		assert.Equal(t, a.err, b.err)
+		require.ErrorIs(t, <-call, ErrPoolClosed)
+		close(stuck)
+	})
 }
 
 type closeResult struct {
