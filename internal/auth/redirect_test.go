@@ -78,6 +78,24 @@ var redirectCases = map[string]bool{
 	"another port": false, "https to http": false, "away and back": false,
 }
 
+// These turn a POST into a GET, so no token request follows them.
+func TestTokenRefreshKeepsItsMethod(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		s := newTokenServers(t, status, "another path")
+		source, err := NewPersistingTokenSource(nil, TokenRecord{
+			Server: "srv", TokenURL: s.endpoint.URL + "/token", ClientID: "client",
+			Token: &oauth2.Token{AccessToken: "old", RefreshToken: "r", Expiry: time.Now().Add(-time.Hour)},
+		}, s.client, nil)
+		require.NoError(t, err)
+
+		_, err = source.Token()
+		require.ErrorIs(t, err, ErrAuthRequired)
+		s.mu.Lock()
+		assert.Empty(t, s.received, status)
+		s.mu.Unlock()
+	}
+}
+
 func TestTokenRefreshRedirects(t *testing.T) {
 	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		for target, followed := range redirectCases {

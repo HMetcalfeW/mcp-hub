@@ -428,10 +428,11 @@ func (rt *refreshResourceRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 }
 
 // followWithinOrigin is a CheckRedirect that stays on the scheme, host and port
-// of the first request. A redirect elsewhere is returned as the answer, so a 307
-// or 308 cannot send a token request's secrets on to wherever it names.
+// of the first request and keeps its method, so a POST follows a 307 or 308
+// only. Any other redirect is returned as the answer, and a token request's
+// secrets go no further.
 func followWithinOrigin(next *http.Request, via []*http.Request) error {
-	if len(via) >= 10 || !sameOrigin(via[0].URL, next.URL) {
+	if len(via) >= 10 || next.Method != via[0].Method || !sameOrigin(via[0].URL, next.URL) {
 		return http.ErrUseLastResponse
 	}
 	return nil

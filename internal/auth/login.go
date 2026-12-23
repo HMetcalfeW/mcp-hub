@@ -508,6 +508,9 @@ func (rt *loginProbeRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	return resp, nil
 }
 
+// errSignedIn stops the probe once the token is saved. Login does not report it.
+var errSignedIn = errors.New("signed in")
+
 type loginOAuthHandler struct {
 	inner       *mcpauth.AuthorizationCodeHandler
 	server      string
@@ -531,18 +534,21 @@ func (h *loginOAuthHandler) Authorize(ctx context.Context, req *http.Request, re
 		return err
 	}
 
-	err := h.inner.Authorize(ctx, req, resp)
-	if err != nil {
-		h.recordErr(err)
-		h.cancelProbe()
-		return err
+	if !h.hasSaved() {
+		if err := h.inner.Authorize(ctx, req, resp); err != nil {
+			h.recordErr(err)
+			h.cancelProbe()
+			return err
+		}
 	}
-	if h.hasSaved() {
-		// Cancel the probe context once the token is persisted so StreamableClientTransport
-		// does not perform a follow-up MCP initialize handshake during `hub login`.
-		h.cancelProbe()
+	if !h.hasSaved() {
+		return nil
 	}
-	return nil
+	// The sign-in is over. A nil return would have go-sdk send the request
+	// again, and a second 401 would start another authorization, under the
+	// redirect rule meant for token requests.
+	h.cancelProbe()
+	return errSignedIn
 }
 
 func (h *loginOAuthHandler) recordErr(err error) {
