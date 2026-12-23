@@ -179,6 +179,8 @@ export interface SearchResponse {
   tools?: ToolDetail[];
   not_found?: string[];
   total_matches?: number;
+  /** What to try next, when nothing matched or the matches were cut off. */
+  hint?: string;
 }
 
 export interface TextContent {
