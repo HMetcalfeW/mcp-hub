@@ -17,6 +17,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -50,19 +51,12 @@ type metaCallInput struct {
 	MaxBytes int             `json:"max_bytes"`
 }
 
-type resolvedCatalogTool struct {
-	srvName     string
-	toolName    string
-	canonicalID string
-	srvCfg      config.ServerConfig
-	entry       catalog.ToolEntry
-	upstream    *pool.Upstream
-}
-
 type toolCallError struct {
 	status int
 	msg    string
 }
+
+func (e *toolCallError) Error() string { return e.msg }
 
 func (d *Daemon) buildMetaMCPServer(
 	sessionID string,
@@ -361,45 +355,54 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 	cwd := strings.TrimSpace(req.Cwd)
 	profile := strings.TrimSpace(req.Profile)
 	view := d.resolveEffectiveView(cwd)
-	rt, callErr := d.resolveCatalogTool(ctx, view, sessionID, profile, cwd, strings.TrimSpace(req.ID))
+	host, target, callErr := d.callTarget(view, sessionID, profile, cwd, strings.TrimSpace(req.ID))
 	if callErr != nil {
 		return nil, callErr.status, callErr.msg
 	}
 
-	actualTier, cachedHash, dec, coercedArgs, callErr := d.classifyAndPrepareCall(view.cfg, rt, rawArgs, calledTier, explicitTier)
-	if callErr != nil {
-		return nil, callErr.status, callErr.msg
+	var as guard.Tier
+	if explicitTier {
+		as = calledTier
 	}
-	if dec.Action == guard.ActionAsk {
-		msg := fmt.Sprintf(
-			"%s; HTTP /v1/tools/call has no interactive confirmation channel (use MCP meta-mode or set %q = \"allow\" under [policy.tools])",
-			dec.Reason, rt.canonicalID,
-		)
-		return nil, http.StatusForbidden, msg
-	}
-
-	u, finalTier, finalArgs, callErr := d.acquireAndCheckRugPull(
-		ctx, view, sessionID, cwd, rt,
-		actualTier, cachedHash, rawArgs, coercedArgs, calledTier, explicitTier, false,
-	)
-	if callErr != nil {
-		return nil, callErr.status, callErr.msg
-	}
-
-	guarded, resultID, invokeErr, ctxErr := d.invokeUpstreamAndGuard(ctx, view, u, rt, finalArgs, req.MaxBytes, nil)
-	if ctxErr != nil {
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
-			return nil, http.StatusGatewayTimeout, ctxErr.Error()
+	reply, err := engine.Run(ctx, host, engine.Request{
+		Tool: target,
+		As:   as,
+		Args: rawArgs,
+		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
+			if p.Decision.Action != guard.ActionAsk {
+				return engine.Confirmation{}, nil
+			}
+			return engine.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: fmt.Sprintf(
+				"%s; HTTP /v1/tools/call has no interactive confirmation channel (use MCP meta-mode or set %q = \"allow\" under [policy.tools])",
+				p.Decision.Reason, target.ID,
+			)}
+		},
+		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
+			meta := mrtrCallMeta{
+				method:     mcpMethodCallTool,
+				poolKey:    poolServerKey(view, target.Server),
+				serverName: target.Server,
+				targetKey:  target.ID,
+				argsHash:   canonicalJSONHash(a.Args),
+			}
+			return d.execToolCallWithMRTRConfirmed(ctx, "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil)
+		},
+	})
+	if err != nil {
+		failed, ctxErr := host.callFailure(ctx, target, err)
+		if ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return nil, http.StatusGatewayTimeout, ctxErr.Error()
+			}
+			return nil, http.StatusBadGateway, ctxErr.Error()
 		}
-		return nil, http.StatusBadGateway, ctxErr.Error()
+		return nil, failed.status, failed.msg
 	}
-	if invokeErr != nil {
-		return nil, invokeErr.status, invokeErr.msg
-	}
+	guarded, resultID := d.guardReply(view, target, reply, req.MaxBytes)
 
 	return &ToolCallResponse{
-		ToolID:            rt.canonicalID,
-		Tier:              string(finalTier),
+		ToolID:            target.ID,
+		Tier:              string(reply.Tier),
 		IsError:           guarded.IsError,
 		Content:           encodeMCPContent(guarded.Content),
 		StructuredContent: guarded.StructuredContent,
@@ -649,15 +652,6 @@ func findCatalogTool(entries []catalog.ToolEntry, name string) (catalog.ToolEntr
 		}
 	}
 	return catalog.ToolEntry{}, false
-}
-
-func findLiveTool(tools []*mcp.Tool, name string) *mcp.Tool {
-	for _, t := range tools {
-		if t != nil && t.Name == name {
-			return t
-		}
-	}
-	return nil
 }
 
 func encodeMCPContent(blocks []mcp.Content) []any {
