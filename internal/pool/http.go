@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -29,6 +30,7 @@ type httpStatusObserver struct {
 	authEnv  string
 
 	neutralHints bool
+	logger       *slog.Logger
 
 	connected    atomic.Bool
 	sessionReset atomic.Bool
@@ -392,6 +394,7 @@ func connectStreamableHTTP(
 
 	observer := newHTTPStatusObserver(spec, cancelProbe)
 	observer.neutralHints = opts.neutralHints
+	observer.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, observer)
 
 	innerRT := baseRT
@@ -459,6 +462,7 @@ func connectLegacySSE(
 
 	sseObserver := newHTTPStatusObserver(spec, cancelSSE)
 	sseObserver.neutralHints = opts.neutralHints
+	sseObserver.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, sseObserver)
 
 	innerRT := baseRT
