@@ -148,6 +148,14 @@ func TestNearMissNamesTheListedOne(t *testing.T) {
 	assert.Contains(t, got.Note, `"x".`)
 }
 
+func TestNearMissIsNotCut(t *testing.T) {
+	args := `{"dry_run":true,"a1":1,"a2":1,"a3":1,"a4":1,"a5":1,"a6":1,"a7":1,"a8":1,"a9":1,"b1":1}`
+	got := unlisted(toolID, schemaTool(`{"properties":{"dryRun":{}}}`), json.RawMessage(args))
+	assert.Contains(t, got.Note, `: "dry_run" (listed as "dryRun"), "a1"`)
+	assert.Contains(t, got.Note, ` and 1 more`)
+	assert.Equal(t, "a1", got.Names[0], "the names stay sorted")
+}
+
 // takes is a tool that lists these arguments and, whatever its schema says, is
 // called with whatever arrives.
 func takes(h *host, names ...string) *[]string {

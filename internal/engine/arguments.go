@@ -96,17 +96,21 @@ func unlisted(id string, def *mcp.Tool, args json.RawMessage) Unlisted {
 		return Unlisted{}
 	}
 	slices.Sort(u.Names)
-	sent := make([]string, len(u.Names))
-	for i, name := range u.Names {
-		sent[i] = quote(name, maxNameBytes)
-		if near, ok := spelled[fold(name)]; ok {
-			if u.ListedAs == nil {
-				u.ListedAs = map[string]string{}
-			}
-			u.ListedAs[name] = near
-			sent[i] += " (listed as " + quote(near, maxNameBytes) + ")"
+	// Near-misses lead, so that the limit drops the others first.
+	var sent, others []string
+	for _, name := range u.Names {
+		near, ok := spelled[fold(name)]
+		if !ok {
+			others = append(others, quote(name, maxNameBytes))
+			continue
 		}
+		if u.ListedAs == nil {
+			u.ListedAs = map[string]string{}
+		}
+		u.ListedAs[name] = near
+		sent = append(sent, quote(name, maxNameBytes)+" (listed as "+quote(near, maxNameBytes)+")")
 	}
+	sent = append(sent, others...)
 	for i, name := range listed {
 		listed[i] = quote(name, maxNameBytes)
 	}
