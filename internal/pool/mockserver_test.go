@@ -156,6 +156,8 @@ func runMockServer(mode string, extra []string) int {
 	case "hang-handshake":
 		time.Sleep(30 * time.Second)
 		return 1
+	case "helper", "helper-hang-handshake":
+		return runHelperMockServer(mode, extra)
 	case "progress":
 		return runProgressMockServer()
 	case "full":
@@ -166,6 +168,29 @@ func runMockServer(mode string, extra []string) int {
 		fmt.Fprintf(os.Stderr, "unknown mock mode: %s\n", mode)
 		return 2
 	}
+}
+
+// runHelperMockServer starts a process in its own group that holds stderr and
+// ignores SIGTERM, and exits itself once its input is closed.
+func runHelperMockServer(mode string, extra []string) int {
+	flags := parseMockFlags(extra)
+	ready := flags["--pid-file"] + ".ready"
+	child := exec.CommandContext(context.Background(), os.Args[0], mockServerFlag, "ignore-term", "--ready", ready)
+	child.Stderr = os.Stderr
+	if err := child.Start(); err != nil {
+		return 1
+	}
+	for _, err := os.Stat(ready); err != nil; _, err = os.Stat(ready) {
+		time.Sleep(time.Millisecond)
+	}
+	if err := appendLineFile(flags["--pid-file"], strconv.Itoa(child.Process.Pid)); err != nil {
+		return 1
+	}
+	if mode == "helper" {
+		return runNormalMockServer(extra)
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	return 0
 }
 
 func parseMockFlags(args []string) map[string]string {

@@ -8,8 +8,8 @@ import (
 
 // abortRoundTripper cuts a server's requests, and the reading of their answers,
 // when abort ends. go-sdk sends some with a context of its own, which the end of
-// a session would otherwise wait for. A connect that the pool's closing has
-// ended has no session to end, so nothing more is sent for it.
+// a session would otherwise wait for. Once the pool's closing has ended a
+// connect, only the end of a session the server had already opened is sent.
 type abortRoundTripper struct {
 	base       http.RoundTripper
 	abort      context.Context
@@ -22,7 +22,8 @@ func newAbortRoundTripper(base http.RoundTripper, observer *httpStatusObserver, 
 }
 
 func (rt *abortRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if rt.abort.Err() != nil || rt.connecting() && rt.closing.Err() != nil {
+	abandoned := req.Method != http.MethodDelete && rt.connecting() && rt.closing.Err() != nil
+	if abandoned {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}

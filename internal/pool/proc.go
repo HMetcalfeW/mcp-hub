@@ -77,18 +77,15 @@ func buildEnv(spec UpstreamSpec, lookup func(string) (string, bool)) []string {
 }
 
 // newCommand prepares an exec.Cmd in its own process group (Unix) or for its own
-// job object (Windows) so teardown can terminate grandchildren. They are killed
-// at once when abort ends.
+// job object (Windows) so teardown can terminate grandchildren.
 func newCommand(
-	abort context.Context,
 	spec UpstreamSpec,
 	cwd string,
 	envLookup func(string) (string, bool),
 	stderr io.Writer,
 ) *exec.Cmd {
 	//nolint:gosec // G204: command and args come from configured upstream spec
-	cmd := exec.CommandContext(abort, spec.Command, spec.Args...)
-	cmd.Cancel = func() error { return killNow(cmd) }
+	cmd := exec.CommandContext(context.Background(), spec.Command, spec.Args...)
 	setProcessAttr(cmd)
 	if spec.Scope == ScopeSession && cwd != "" {
 		cmd.Dir = cwd
@@ -96,6 +93,35 @@ func newCommand(
 	cmd.Env = buildEnv(spec, envLookup)
 	cmd.Stderr = stderr
 	return cmd
+}
+
+// killers holds, by PID, what stops the kill of a started server's group.
+var killers sync.Map
+
+// abortable kills the server's process group when abort ends, from its start
+// until killProcessGroup has ended it. exec's own cancel is not enough: it stops
+// once the server has exited, though what the server started may live on.
+type abortable struct {
+	mcp.Transport
+	cmd   *exec.Cmd
+	abort context.Context
+}
+
+func (t abortable) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err == nil {
+		killers.Store(t.cmd.Process.Pid, context.AfterFunc(t.abort, func() { killNow(t.cmd) }))
+	}
+	return conn, err
+}
+
+// release is called once a group has ended: its ID may then be given to another.
+func release(pgid int) {
+	if stop, ok := killers.LoadAndDelete(pgid); ok {
+		if stop, ok := stop.(func() bool); ok {
+			stop()
+		}
+	}
 }
 
 type stderrCollector struct {

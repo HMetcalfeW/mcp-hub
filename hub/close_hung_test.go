@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -117,11 +118,12 @@ func closeSoon(t *testing.T, h *hub.Hub) error {
 	return err
 }
 
-// noneOpen waits for the client to give up every connection.
+// noneOpen waits for the client to give up every connection, for less long than
+// a request that nothing cancels takes to give up on its own.
 func noneOpen(t *testing.T, servers ...*hanging) {
 	t.Helper()
 	for _, s := range servers {
-		assert.Eventually(t, func() bool { return s.open() == 0 }, 5*time.Second, 10*time.Millisecond,
+		assert.Eventually(t, func() bool { return s.open() == 0 }, 2*time.Second, 10*time.Millisecond,
 			"a connection stayed open")
 	}
 }
@@ -204,6 +206,78 @@ func TestCloseKeepsToItsContext(t *testing.T) {
 		cancel()
 		require.NoError(t, h.Close(ctx), "even with a context that has ended")
 		assert.Equal(t, int32(1), ended.Load(), "the server is told that the session is over")
+		noneOpen(t, s)
+	})
+
+	t.Run("a connect cut after the server opened a session", func(t *testing.T) {
+		s := newHanging(t)
+		handshake := make(chan struct{}, 8)
+		var ended atomic.Int32
+		s.hangOn(func(r *http.Request) bool {
+			if deletes(r) {
+				ended.Add(1)
+				return false
+			}
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if !bytes.Contains(body, []byte(`"notifications/initialized"`)) {
+				return false
+			}
+			handshake <- struct{}{}
+			return true
+		})
+		hubtest.CheckLeaks(t)
+		h, err := hub.New(hub.Options{Name: "test", Version: "1"})
+		require.NoError(t, err)
+		require.NoError(t, h.SetServers([]hub.Server{{Name: "slow", URL: s.url}}))
+		_, err = h.Search(t.Context(), hub.SearchRequest{Wait: -1})
+		require.NoError(t, err)
+		<-handshake
+		_ = closeSoon(t, h)
+		assert.Equal(t, int32(1), ended.Load(), "the server is told that the session is over")
+		noneOpen(t, s)
+	})
+
+	t.Run("a connect with no answer and a context that never ends", func(t *testing.T) {
+		s := newHanging(t)
+		s.hangOn(every)
+		hubtest.CheckLeaks(t)
+		h, err := hub.New(hub.Options{Name: "test", Version: "1"})
+		require.NoError(t, err)
+		require.NoError(t, h.SetServers([]hub.Server{{Name: "stuck", URL: s.url}}))
+		_, err = h.Search(t.Context(), hub.SearchRequest{Wait: 100 * time.Millisecond})
+		require.NoError(t, err)
+		start := time.Now()
+		require.NoError(t, h.Close(context.Background()))
+		assert.Less(t, time.Since(start), 2*time.Second, "nothing is sent that would be waited for")
+		noneOpen(t, s)
+	})
+
+	t.Run("a replaced server that is slow to end its session", func(t *testing.T) {
+		s := newHanging(t)
+		h := listedHub(t, map[string]*hanging{"old": s})
+		var ended atomic.Int32
+		s.hangOn(func(r *http.Request) bool {
+			if deletes(r) {
+				time.Sleep(1500 * time.Millisecond)
+				ended.Add(1)
+			}
+			return false
+		})
+		require.NoError(t, h.SetServers(nil))
+		require.NoError(t, h.Close(context.Background()))
+		assert.Equal(t, int32(1), ended.Load())
+		noneOpen(t, s)
+	})
+
+	t.Run("a replaced server that does not answer", func(t *testing.T) {
+		s := newHanging(t)
+		h := listedHub(t, map[string]*hanging{"old": s})
+		s.hangOn(every)
+		require.NoError(t, h.SetServers(nil))
+		err := closeSoon(t, h)
+		require.ErrorContains(t, err, "hub: not closed in time: old")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		noneOpen(t, s)
 	})
 }

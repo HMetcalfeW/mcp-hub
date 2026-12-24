@@ -253,10 +253,10 @@ func connectOnce(
 		extra = opts.stderrWriter(spec.Name)
 	}
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
-	cmd := newCommand(opts.abort, spec, cwd, opts.envLookup, stderrCol)
+	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
 	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	transport := newStdioTransport(cmd, opts.terminateDuration)
+	transport := abortable{newStdioTransport(cmd, opts.terminateDuration), cmd, opts.abort}
 
 	session, err = client.Connect(ctx, tracker.tap(transport), sessionOpts)
 	if cmd.Process != nil {

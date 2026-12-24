@@ -2,6 +2,10 @@ package pool
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +33,10 @@ func TestCloseKillsAChildThatOutlastsItsContext(t *testing.T) {
 			assert.Less(t, took, 1700*time.Millisecond)
 			require.ErrorContains(t, err, "not closed in time: stuck")
 			require.ErrorIs(t, err, context.DeadlineExceeded)
-			assert.Eventually(t, func() bool { return testutil.ProcessGone(u.pgid) }, 5*time.Second, 10*time.Millisecond)
+			// Well before the group would be ended without Close's context.
+			assert.Eventually(t, func() bool { return testutil.ProcessGone(u.pgid) }, 2*time.Second, 10*time.Millisecond)
+			_, held := killers.Load(u.pgid)
+			assert.False(t, held, "nothing can signal the ID of an ended group")
 		})
 	}
 }
@@ -46,4 +53,36 @@ func TestCloseKillsAChildStillConnecting(t *testing.T) {
 	took := time.Since(start)
 	t.Logf("Close took %v: %v", took.Round(time.Millisecond), err)
 	assert.Less(t, took, 1500*time.Millisecond)
+}
+
+// What a server started can outlive it, and is killed with it all the same.
+func TestCloseKillsWhatAServerLeftBehind(t *testing.T) {
+	for name, mode := range map[string]string{"connected": "helper", "still connecting": "helper-hang-handshake"} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPool(t, Options{TerminateDuration: 3 * time.Second})
+			pidFile := filepath.Join(t.TempDir(), "pid")
+			acquired, stopWaiting := context.WithTimeout(t.Context(), time.Second)
+			defer stopWaiting()
+			_, _ = p.Acquire(acquired, "", "", mockSpec(t, "left", ScopeShared, mode, "--pid-file", pidFile))
+			var helper int
+			require.Eventually(t, func() bool {
+				raw, err := os.ReadFile(pidFile)
+				helper, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+				return err == nil && helper > 0
+			}, 5*time.Second, 10*time.Millisecond)
+			t.Cleanup(func() { testutil.KillProcess(helper) })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_ = p.Close(ctx)
+
+			assert.Eventually(t, func() bool { return testutil.ProcessGone(helper) }, 2*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestNotClosedNamesEachServerOnce(t *testing.T) {
+	err := NotClosed(t.Context(), []string{"b", "a", "b"})
+	require.ErrorIs(t, err, ErrNotClosed)
+	assert.EqualError(t, err, "not closed in time: a, b")
 }

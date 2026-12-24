@@ -64,7 +64,12 @@ type Hub struct {
 	servers  map[string]*server
 	done     chan struct{} // closed once the first Close has its answer
 	closeErr error         // that answer
-	unclosed []string      // the servers not closed in time, once closed is set
+	unclosed []string      // the servers not closed in time
+
+	// retired ends the closing of replaced connections, when the context given to
+	// Close ends. ctx cannot: Close cancels it before that.
+	retired    context.Context
+	endRetired context.CancelFunc
 
 	ops        tracker // Search, Tool and Call in flight
 	background tracker // goroutines and the program's functions, by kind
@@ -79,6 +84,7 @@ func New(o Options) (*Hub, error) {
 		o.Policy = DefaultPolicy
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	retired, endRetired := context.WithCancel(context.Background())
 	h := &Hub{
 		opts:    o,
 		confirm: guard.NewConfirmer(guard.ConfirmerOptions{TTL: approvalTTL}),
@@ -86,6 +92,9 @@ func New(o Options) (*Hub, error) {
 		cancel:  cancel,
 		servers: map[string]*server{},
 		done:    make(chan struct{}),
+
+		retired:    retired,
+		endRetired: endRetired,
 	}
 	h.logger = slog.New(&logHandler{log: h.log, closing: h.isClosed})
 	return h, nil
@@ -161,7 +170,7 @@ func (h *Hub) retire(l *link) {
 	if l.retireUnused() {
 		return
 	}
-	h.spawn("disconnect", func() { h.disconnect(h.ctx, l) })
+	h.spawn("disconnect", func() { h.disconnect(h.retired, l) })
 }
 
 // disconnect closes a connection, and keeps the name of one that Close could not
@@ -174,7 +183,7 @@ func (h *Hub) disconnect(ctx context.Context, l *link) {
 	h.log(LevelWarn, "a server did not close cleanly", "server", l.name)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed && errors.Is(err, pool.ErrNotClosed) {
+	if errors.Is(err, pool.ErrNotClosed) {
 		h.unclosed = append(h.unclosed, l.name)
 	}
 }
@@ -255,9 +264,9 @@ func (h *Hub) inScope(names []string) []*server {
 // ctx is how long Close may take. It returns once every connection is closed,
 // every goroutine the hub started has ended and the last record has been
 // observed, or else soon after ctx ends: about a second is left for an orderly
-// close, also when ctx had ended before. The requests of a server not closed by
-// then are cancelled, so that nothing is left that would not end by itself, and
-// the error names it and wraps the error of ctx. With a context that never ends,
+// close, also when ctx had ended before. A server not closed by then has its
+// requests cancelled and its processes killed, and the error names it and wraps
+// the error of ctx. With a context that never ends,
 // Close waits for the calls in flight however long they take, and then a few
 // seconds for the servers. When a function the program supplied does not return,
 // the error names its kind. A later Close waits for the first and returns its
@@ -279,6 +288,8 @@ func (h *Hub) Close(ctx context.Context) error {
 	h.mu.Unlock()
 	late, stop := pool.Outlast(ctx, overrun)
 	defer stop()
+	defer context.AfterFunc(ctx, h.endRetired)()
+	defer h.endRetired()
 
 	h.ops.stop()
 	select {
@@ -315,22 +326,15 @@ func (h *Hub) Close(ctx context.Context) error {
 // closeReport says what Close left unfinished.
 func (h *Hub) closeReport(ctx context.Context) error {
 	h.mu.Lock()
-	unclosed := slices.Sorted(slices.Values(h.unclosed))
+	unclosed := slices.Clone(h.unclosed)
 	h.mu.Unlock()
 	var errs []error
 	if len(unclosed) > 0 {
-		err := fmt.Errorf("hub: %w: %s", pool.ErrNotClosed, strings.Join(unclosed, ", "))
-		if ctx.Err() != nil {
-			err = fmt.Errorf("%w: %w", err, ctx.Err())
-		}
-		errs = append(errs, err)
+		errs = append(errs, fmt.Errorf("hub: %w", pool.NotClosed(ctx, unclosed)))
 	}
 	if stuck := append(h.background.running(), h.ops.running()...); len(stuck) > 0 {
 		errs = append(errs, fmt.Errorf("hub: still running after Close: %s; make the program's functions return when their context ends",
 			strings.Join(stuck, ", ")))
-	}
-	if len(errs) == 1 {
-		return errs[0]
 	}
 	return errors.Join(errs...)
 }

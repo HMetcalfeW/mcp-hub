@@ -30,6 +30,17 @@ const (
 // ErrNotClosed reports servers that Close could not close in time.
 var ErrNotClosed = errors.New("not closed in time")
 
+// NotClosed is ErrNotClosed naming the servers, which it sorts. It wraps the
+// error of ctx, if ctx has ended.
+func NotClosed(ctx context.Context, servers []string) error {
+	slices.Sort(servers)
+	err := fmt.Errorf("%w: %s", ErrNotClosed, strings.Join(slices.Compact(servers), ", "))
+	if ctx.Err() != nil {
+		err = fmt.Errorf("%w: %w", err, ctx.Err())
+	}
+	return err
+}
+
 // Outlast returns a context that ends d after ctx has ended. It has the values
 // of ctx.
 func Outlast(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
@@ -150,12 +161,7 @@ func (p *Pool) closeAll(ctx context.Context, live, tracked []*Upstream, waits []
 	}
 
 	if len(names) > 0 {
-		slices.Sort(names)
-		err := fmt.Errorf("%w: %s", ErrNotClosed, strings.Join(slices.Compact(names), ", "))
-		if ctx.Err() != nil {
-			err = fmt.Errorf("%w: %w", err, ctx.Err())
-		}
-		errs = append(errs, err)
+		errs = append(errs, NotClosed(ctx, names))
 	}
 	var stuck []string
 	for _, w := range left {

@@ -349,7 +349,7 @@ func waitExit(t *testing.T, done <-chan struct{}) {
 // pool starts a server. done closes once the process has been reaped.
 func startHelperServer(t *testing.T, mode string, extraArgs ...string) (pid int, done <-chan struct{}) {
 	t.Helper()
-	cmd := newCommand(context.Background(), mockSpec(t, "helper", ScopeShared, mode, extraArgs...), "", nil, io.Discard)
+	cmd := newCommand(mockSpec(t, "helper", ScopeShared, mode, extraArgs...), "", nil, io.Discard)
 	_, err := newStdioTransport(cmd, time.Second).Connect(context.Background())
 	require.NoError(t, err)
 	exited := make(chan struct{})
