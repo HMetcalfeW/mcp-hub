@@ -93,10 +93,10 @@ type Decision struct {
 // does not watch config.toml, so it names the command that has it read again.
 func (p Policy) override(toolID, serverName string) string {
 	if _, ok := p.RepoServers[serverName]; ok {
-		// A server of config.toml serves every folder, and a relative command
-		// would run what the folder of the day has at that path.
-		return fmt.Sprintf("to override, declare server %q in config.toml instead of the repository's file, with absolute paths because it then serves every folder, "+
-			"set %q = \"allow\" under [policy.tools] there, run hub sync and connect again", serverName, toolID)
+		// A server of config.toml starts in whatever folder a client is in, also
+		// one that was never trusted.
+		return fmt.Sprintf("to override, also declare server %q in config.toml, set %q = \"allow\" under [policy.tools] there, run hub sync and connect again; "+
+			"it then runs in every folder, so its command must take nothing from the current one (absolute paths, no npx or python -m)", serverName, toolID)
 	}
 	return fmt.Sprintf("to override, set %q = \"allow\" under [policy.tools] in config.toml, then run hub sync", toolID)
 }

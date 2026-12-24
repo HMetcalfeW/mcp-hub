@@ -314,13 +314,19 @@ func TestPassthroughRuleAddedByReloadReachesAnOpenSession(t *testing.T) {
 	assert.Len(t, f.server.received(), 1)
 }
 
-// The refusal says how to lift it, and doing what it says does, here and for hub call.
+// The refusal says how to lift it, and doing what it says does, whichever way
+// the call comes in and in a session that is already open.
 func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 	t.Parallel()
 	const advice = `set "srv__drop" = "allow" under [policy.tools] in config.toml, then run hub sync`
 	f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyAsk })
 	sess, _ := f.session(t, modernProtocolVersion, "")
 	res := callTool(t, sess, "srv__drop", `{}`)
+	require.True(t, res.IsError)
+	require.Contains(t, extractResultText(t, res), advice)
+	meta := f.repoSession(t, "", ModeMeta)
+	const metaCall = `{"id":"srv__drop","args":{}}`
+	res = callTool(t, meta, "call_destructive", metaCall)
 	require.True(t, res.IsError)
 	require.Contains(t, extractResultText(t, res), advice)
 	hubCall := ToolCallRequest{ID: "srv__drop", Args: json.RawMessage(`{}`), Tier: "destructive"}
@@ -345,9 +351,11 @@ func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 
 	res = callTool(t, sess, "srv__drop", `{}`)
 	assert.False(t, res.IsError, extractResultText(t, res))
+	res = callTool(t, meta, "call_destructive", metaCall)
+	assert.False(t, res.IsError, extractResultText(t, res))
 	_, err = client.CallTool(ctx, hubCall)
 	require.NoError(t, err)
-	assert.Len(t, f.server.received(), 2)
+	assert.Len(t, f.server.received(), 3)
 }
 
 // A rule that names a repository's server hides it, so the refusal has to say
@@ -355,7 +363,7 @@ func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 // call comes in.
 func TestRefusalForARepositorysServerIsLiftedAsItSays(t *testing.T) {
 	t.Parallel()
-	const advice = `; to override, declare server "local" in config.toml instead of the repository's file, with absolute paths because it then serves every folder, set "local__drop" = "allow" under [policy.tools] there, run hub sync and connect again`
+	const advice = `; to override, also declare server "local" in config.toml, set "local__drop" = "allow" under [policy.tools] there, run hub sync and connect again; it then runs in every folder, so its command must take nothing from the current one (absolute paths, no npx or python -m)`
 	for _, action := range []string{config.PolicyDeny, config.PolicyAsk} {
 		t.Run(action, func(t *testing.T) {
 			t.Parallel()

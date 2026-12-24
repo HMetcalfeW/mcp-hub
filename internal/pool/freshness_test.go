@@ -96,7 +96,7 @@ func (l *memListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	}
 }
 
-var memServers atomic.Int64 // made so far
+var memServers atomic.Int64
 
 // newMemServer must be called inside the synctest bubble, before the pool.
 // A stateless one speaks 2026-07-28; the other keeps a session, as before it.
@@ -187,9 +187,9 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 			_ = session.Close()
 		}
 	})
-	// A URL of its own: the pool remembers empty servers by name, URL and the
-	// transport's address, which may be used again once a test is over.
-	url := fmt.Sprintf("http://127.0.0.1/%d/mcp", memServers.Add(1))
+	// Its own URL: a transport can get the address of an earlier test's, and
+	// emptyServers would take the one server for the other.
+	url := fmt.Sprintf("http://127.0.0.1/mcp/%d", memServers.Add(1))
 	m.spec = UpstreamSpec{Name: name, Transport: TransportHTTP, URL: url, RoundTripper: transport}
 	return m
 }
