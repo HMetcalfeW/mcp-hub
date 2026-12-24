@@ -69,6 +69,9 @@ type Policy struct {
 	StrictDestructive  bool
 	Servers            map[string]ServerRule
 	Tools              map[string]Action // canonical "<server>__<tool>"
+	// RepoServers come from a repository's own file, and a rule in config.toml
+	// that names one hides it.
+	RepoServers map[string]struct{}
 }
 
 // Decision captures the result of evaluating a tool call against Policy.
@@ -80,14 +83,19 @@ type Decision struct {
 	Reason         string
 	Rule           string // the setting that gave Action, as it is logged
 	Setting        string // the same, in the words of config.toml
+	Override       string // how to allow the tool alone, unless it is allowed
 	// BuiltInDefault says that no default_write or default_destructive is
 	// written for the call, and the built-in one gave Action.
 	BuiltInDefault bool
 }
 
-// Override says how to allow toolID alone, whatever else is set. The daemon
+// override says how to allow toolID alone, whatever else is set. The daemon
 // does not watch config.toml, so it names the command that has it read again.
-func Override(toolID string) string {
+func (p Policy) override(toolID, serverName string) string {
+	if _, ok := p.RepoServers[serverName]; ok {
+		return fmt.Sprintf("to override, copy server %q from the repository's file to config.toml, set %q = \"allow\" under [policy.tools] there, then run hub sync",
+			serverName, toolID)
+	}
 	return fmt.Sprintf("to override, set %q = \"allow\" under [policy.tools] in config.toml, then run hub sync", toolID)
 }
 
@@ -126,8 +134,14 @@ func (p Policy) Evaluate(toolID, serverName string, actualTier, calledTier Tier)
 	}
 
 	action, from := p.resolveAction(toolID, serverName, actualTier)
-	dec := decide(toolID, actualTier, action, from.setting)
+	dec := decide(toolID, actualTier, action)
 	dec.Rule, dec.Setting, dec.BuiltInDefault = from.rule, from.setting, from.builtInDefault
+	if !dec.Allowed {
+		dec.Override = p.override(toolID, serverName)
+	}
+	if action == ActionDeny {
+		dec.Reason += ": " + dec.Setting + "; " + dec.Override
+	}
 	return dec
 }
 
@@ -139,7 +153,7 @@ func toolName(toolID string, tier Tier) string {
 	return fmt.Sprintf("tool %q (%s)", toolID, tier)
 }
 
-func decide(toolID string, actualTier Tier, action Action, setting string) Decision {
+func decide(toolID string, actualTier Tier, action Action) Decision {
 	switch action {
 	case ActionAllow:
 		return Decision{Allowed: true, Action: ActionAllow}
@@ -153,7 +167,7 @@ func decide(toolID string, actualTier Tier, action Action, setting string) Decis
 		return Decision{
 			Allowed: false,
 			Action:  ActionDeny,
-			Reason:  fmt.Sprintf("%s is denied by policy: %s; %s", toolName(toolID, actualTier), setting, Override(toolID)),
+			Reason:  toolName(toolID, actualTier) + " is denied by policy",
 		}
 	default:
 		return Decision{
@@ -295,7 +309,9 @@ type Subject struct {
 	Hash   string // of the tool's definition
 	Tier   Tier
 	Args   json.RawMessage
-	Note   string // shown under the question; no part of the approval
+	// Shown to the user, and no part of the approval.
+	Note     string // under the question
+	Override string // of the Decision, when the client cannot be asked
 }
 
 // Mint returns a state that approves s once, until it expires. It is signed
@@ -354,7 +370,7 @@ func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, s Subject, canonicalA
 	if !SupportsFormElicitation(req) {
 		return deniedOutcome(fmt.Sprintf(
 			"tool %q (%s) requires confirmation via MCP form elicitation, which this client does not support; %s",
-			toolID, tier, Override(toolID),
+			toolID, tier, s.Override,
 		))
 	}
 

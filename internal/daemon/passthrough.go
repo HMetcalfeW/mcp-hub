@@ -608,7 +608,7 @@ func (d *Daemon) execPassthroughToolCall(
 		clientCaps = req.ClientCapabilities()
 	}
 
-	approved, reply, err := d.applyWrittenPolicy(rec, req, handle.sessionID, curView.cfg.Policy, curSrvCfg, upstream,
+	approved, reply, err := d.applyWrittenPolicy(rec, req, handle.sessionID, curView, curSrvCfg, upstream,
 		origName, &meta, rawArgs, reqState, inResp)
 	if err != nil {
 		return nil, err

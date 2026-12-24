@@ -140,6 +140,35 @@ func (f *policyFixture) session(t *testing.T, protocol, answer string) (*mcp.Cli
 	}
 }
 
+// trustedRepo is a repository whose file, trusted by the user, declares the
+// fixture's server as "local".
+func (f *policyFixture) trustedRepo(t *testing.T, extra string) string {
+	t.Helper()
+	repo := shortTempDir(t)
+	require.NoError(t, os.Mkdir(filepath.Join(repo, ".git"), 0o700))
+	content := []byte("[servers.local]\ntransport = \"http\"\nurl = \"" + f.server.url + "\"\n" + extra)
+	path := filepath.Join(repo, ".mcp-hub.toml")
+	require.NoError(t, os.WriteFile(path, content, 0o600))
+	sum := sha256.Sum256(content)
+	_, err := config.NewTrustStore(config.TrustedPath(f.dir)).Trust(path, hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	return repo
+}
+
+// repoSession is a client in repo that cannot be asked.
+func (f *policyFixture) repoSession(t *testing.T, repo, mode string) *mcp.ClientSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := DialMCP(ctx, DialMCPOptions{SocketPath: f.sock, Mode: mode, Cwd: repo})
+	require.NoError(t, err)
+	client := mcp.NewClient(&mcp.Implementation{Name: "repo", Version: "1"}, nil)
+	sess, err := client.Connect(ctx, &mcp.IOTransport{Reader: io.NopCloser(conn), Writer: conn}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sess.Close() })
+	return sess
+}
+
 func callTool(t *testing.T, sess *mcp.ClientSession, name, args string) *mcp.CallToolResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -321,6 +350,43 @@ func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 	assert.Len(t, f.server.received(), 2)
 }
 
+// A rule that names a repository's server hides it, so the refusal has to say
+// more there. Doing what it says lifts it, whichever way the call comes in.
+func TestRefusalForARepositorysServerIsLiftedAsItSays(t *testing.T) {
+	t.Parallel()
+	const advice = `; to override, copy server "local" from the repository's file to config.toml, set "local__drop" = "allow" under [policy.tools] there, then run hub sync`
+	for _, action := range []string{config.PolicyDeny, config.PolicyAsk} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = action })
+			repo := f.trustedRepo(t, "")
+			answers := func() []string {
+				passthrough := callTool(t, f.repoSession(t, repo, ModePassthrough), "local__drop", `{}`)
+				meta := callTool(t, f.repoSession(t, repo, ModeMeta), "call_destructive", `{"id":"local__drop","args":{}}`)
+				_, err := NewClient(f.sock).CallTool(t.Context(),
+					ToolCallRequest{ID: "local__drop", Args: json.RawMessage(`{}`), Tier: "destructive", Cwd: repo})
+				out := []string{extractResultText(t, passthrough), extractResultText(t, meta), ""}
+				if err != nil {
+					out[2] = err.Error()
+				}
+				return out
+			}
+			for i, refusal := range answers() {
+				assert.Contains(t, refusal, advice, "way %d", i)
+			}
+			require.Empty(t, f.server.received())
+
+			f.cfg.Servers["local"] = config.ServerConfig{Transport: config.TransportHTTP, URL: f.server.url}
+			f.cfg.Policy.Tools = map[string]string{"local__drop": config.PolicyAllow}
+			f.reload(t)
+			for i, answer := range answers() {
+				assert.NotContains(t, answer, "local__drop", "way %d", i)
+			}
+			assert.Len(t, f.server.received(), 3)
+		})
+	}
+}
+
 // A call refused when its answer comes back gives up the slot it held while the
 // server waited for that answer.
 func TestPassthroughRefusedAnswerFreesItsSlot(t *testing.T) {
@@ -415,24 +481,9 @@ func TestPassthroughRepoFileCannotLoosenWrittenRules(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny })
-			repo := shortTempDir(t)
-			require.NoError(t, os.Mkdir(filepath.Join(repo, ".git"), 0o700))
-			content := []byte("[servers.local]\ntransport = \"http\"\nurl = \"" + f.server.url + "\"\n" + tc.extra)
-			path := filepath.Join(repo, ".mcp-hub.toml")
-			require.NoError(t, os.WriteFile(path, content, 0o600))
-			sum := sha256.Sum256(content)
-			_, err := config.NewTrustStore(config.TrustedPath(f.dir)).Trust(path, hex.EncodeToString(sum[:]))
-			require.NoError(t, err)
-
+			sess := f.repoSession(t, f.trustedRepo(t, tc.extra), ModePassthrough)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			conn, err := DialMCP(ctx, DialMCPOptions{SocketPath: f.sock, Mode: ModePassthrough, Cwd: repo})
-			require.NoError(t, err)
-			client := mcp.NewClient(&mcp.Implementation{Name: "repo", Version: "1"}, nil)
-			sess, err := client.Connect(ctx, &mcp.IOTransport{Reader: io.NopCloser(conn), Writer: conn}, nil)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = sess.Close() })
-
 			res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "local__drop"})
 			if !tc.offered {
 				require.ErrorContains(t, err, "unknown tool")

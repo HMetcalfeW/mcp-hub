@@ -22,7 +22,7 @@ func (d *Daemon) applyWrittenPolicy(
 	rec *callRecord,
 	req *mcp.CallToolRequest,
 	sessionID string,
-	policy config.PolicyConfig,
+	view effectiveView,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
 	toolName string,
@@ -31,10 +31,11 @@ func (d *Daemon) applyWrittenPolicy(
 	reqState string,
 	inResp mcp.InputResponseMap,
 ) (approved bool, reply *mcp.CallToolResult, protoErr error) {
+	policy := view.cfg.Policy
 	if !policy.HasToolRulesFor(meta.targetKey, meta.serverName) {
 		return false, nil, nil
 	}
-	rules := configPolicyToGuard(policy)
+	rules := view.rules()
 
 	tools := u.Tools()
 	i := slices.IndexFunc(tools, func(t *mcp.Tool) bool { return t != nil && t.Name == toolName })
@@ -64,7 +65,7 @@ func (d *Daemon) applyWrittenPolicy(
 	}
 
 	meta.defHash = class.Hash
-	subject := guard.Subject{Caller: sessionID, Tool: meta.targetKey, Hash: class.Hash, Tier: class.Tier, Args: args}
+	subject := guard.Subject{Caller: sessionID, Tool: meta.targetKey, Hash: class.Hash, Tier: class.Tier, Args: args, Override: dec.Override}
 	return d.confirmCall(rec, req, sessionID, dec, subject, *meta, reqState, inResp)
 }
 
@@ -82,16 +83,19 @@ func applyToUnlisted(rec *callRecord, rules guard.Policy, toolID, serverName str
 		case guard.ActionAsk:
 			rec.refuse(refusalReasons[engine.NotFound])
 			return toolErrorResult(fmt.Sprintf("tool %q is refused: %s, so the hub cannot ask about it as %s requires; %s",
-				toolID, gone, dec.Setting, guard.Override(toolID)))
+				toolID, gone, dec.Setting, dec.Override))
 		}
 		rec.refuse(refusalReasons[engine.Denied])
 		return toolErrorResult(dec.Reason)
 	}
 
-	var needed []string
+	var (
+		needed   []string
+		override string
+	)
 	for _, tier := range []guard.Tier{guard.TierWrite, guard.TierDestructive} {
 		if dec := rules.Evaluate(toolID, serverName, tier, tier); !dec.BuiltInDefault && dec.Action != guard.ActionAllow {
-			needed = append(needed, dec.Setting)
+			needed, override = append(needed, dec.Setting), dec.Override
 		}
 	}
 	if len(needed) == 0 {
@@ -99,5 +103,5 @@ func applyToUnlisted(rec *callRecord, rules guard.Policy, toolID, serverName str
 	}
 	rec.refuse(refusalReasons[engine.NotFound])
 	return toolErrorResult(fmt.Sprintf("tool %q is refused: %s, so its tier is unknown and %s cannot be applied; %s",
-		toolID, gone, strings.Join(needed, " and "), guard.Override(toolID)))
+		toolID, gone, strings.Join(needed, " and "), override))
 }

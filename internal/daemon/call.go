@@ -70,7 +70,7 @@ func (d *Daemon) execMetaToolCall(
 		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
 			mrtrMeta.argsHash = canonicalJSONHash(p.Args)
 			mrtrMeta.defHash = p.Hash
-			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note}
+			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note, Override: p.Decision.Override}
 			confirmedViaAsk, confirmRes, protoErr := d.confirmCall(
 				rec, req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
@@ -374,7 +374,7 @@ func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool
 }
 
 func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
-	dec := configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
+	dec := h.view.rules().Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
 	h.rec.decided(c.Tier, dec)
 	return dec
 }
