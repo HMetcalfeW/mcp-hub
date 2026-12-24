@@ -85,9 +85,10 @@ type Decision struct {
 	BuiltInDefault bool
 }
 
-// Override says how to allow toolID alone, whatever else is set.
+// Override says how to allow toolID alone, whatever else is set. The daemon
+// does not watch config.toml, so it names the command that has it read again.
 func Override(toolID string) string {
-	return fmt.Sprintf("to override, set %q = \"allow\" under [policy.tools] in config.toml", toolID)
+	return fmt.Sprintf("to override, set %q = \"allow\" under [policy.tools] in config.toml, then run hub sync", toolID)
 }
 
 // CallerForTier returns the meta-mode caller tool name for the given Tier.

@@ -868,4 +868,8 @@ func TestPolicyRule(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, tc.policy.Evaluate(tc.tool, tc.server, tc.tier, tc.as).Rule, "%s %s", tc.tool, tc.tier)
 	}
+
+	dotted := Policy{Servers: map[string]ServerRule{"my.srv": {DefaultWrite: ActionDeny}}}
+	assert.Equal(t, `default_write under [policy.servers."my.srv"] in config.toml`,
+		dotted.Evaluate("my.srv__a", "my.srv", TierWrite, TierWrite).Setting)
 }

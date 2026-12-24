@@ -171,7 +171,7 @@ func TestPassthroughHoldsWrittenRules(t *testing.T) {
 			rules: func(p *config.PolicyConfig) { p.StrictDestructive = true }},
 		{name: "denied by default, written as the built-in is", tool: "drop",
 			rules:   func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny },
-			refusal: `tool "srv__drop" (destructive) is denied by policy: default_destructive under [policy] in config.toml; to override, set "srv__drop" = "allow" under [policy.tools] in config.toml`,
+			refusal: `tool "srv__drop" (destructive) is denied by policy: default_destructive under [policy] in config.toml; to override, set "srv__drop" = "allow" under [policy.tools] in config.toml, then run hub sync`,
 			tier:    "destructive", policy: "deny", rule: "policy.default_destructive"},
 		{name: "allowed by default, written as the built-in is", tool: "write",
 			rules: func(p *config.PolicyConfig) { p.DefaultWrite = config.PolicyAllow },
@@ -183,11 +183,11 @@ func TestPassthroughHoldsWrittenRules(t *testing.T) {
 			rules: func(p *config.PolicyConfig) {
 				p.Servers = map[string]config.ServerPolicy{"srv": {DefaultWrite: config.PolicyDeny}}
 			},
-			refusal: `tool "srv__write" (write) is denied by policy: default_write under [policy.servers.srv] in config.toml; to override, set "srv__write" = "allow" under [policy.tools] in config.toml`,
+			refusal: `tool "srv__write" (write) is denied by policy: default_write under [policy.servers.srv] in config.toml; to override, set "srv__write" = "allow" under [policy.tools] in config.toml, then run hub sync`,
 			tier:    "write", policy: "deny", rule: "policy.servers.default_write"},
 		{name: "denied for the tool, a read", tool: "read",
 			rules:   func(p *config.PolicyConfig) { p.Tools = map[string]string{"srv__read": config.PolicyDeny} },
-			refusal: `tool "srv__read" (read) is denied by policy: the "srv__read" entry under [policy.tools] in config.toml; to override, set "srv__read" = "allow" under [policy.tools] in config.toml`,
+			refusal: `tool "srv__read" (read) is denied by policy: the "srv__read" entry under [policy.tools] in config.toml; to override, set "srv__read" = "allow" under [policy.tools] in config.toml, then run hub sync`,
 			tier:    "read", policy: "deny", rule: "policy.tools"},
 		{name: "allowed for the tool over the default", tool: "drop",
 			rules: func(p *config.PolicyConfig) {
@@ -199,7 +199,7 @@ func TestPassthroughHoldsWrittenRules(t *testing.T) {
 			rules: func(p *config.PolicyConfig) {
 				p.StrictDestructive, p.DefaultDestructive = true, config.PolicyDeny
 			},
-			refusal: `tool "srv__plain" (destructive) is denied by policy: default_destructive under [policy] in config.toml; to override, set "srv__plain" = "allow" under [policy.tools] in config.toml`,
+			refusal: `tool "srv__plain" (destructive) is denied by policy: default_destructive under [policy] in config.toml; to override, set "srv__plain" = "allow" under [policy.tools] in config.toml, then run hub sync`,
 			tier:    "destructive", policy: "deny", rule: "policy.default_destructive"},
 		{name: "ask, accepted", tool: "drop", rules: ask, answer: elicitActionAccept, asked: 1,
 			tier: "destructive", policy: "ask", rule: "policy.default_destructive"},
@@ -276,6 +276,70 @@ func TestPassthroughRuleAddedByReloadReachesAnOpenSession(t *testing.T) {
 
 	assert.True(t, callTool(t, sess, "srv__drop", `{}`).IsError)
 	assert.Len(t, f.server.received(), 1)
+}
+
+// The refusal says how to lift it, and doing what it says does.
+func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny })
+	sess, _ := f.session(t, modernProtocolVersion, "")
+	res := callTool(t, sess, "srv__drop", `{}`)
+	require.True(t, res.IsError)
+	require.Contains(t, extractResultText(t, res),
+		`set "srv__drop" = "allow" under [policy.tools] in config.toml, then run hub sync`)
+
+	file, err := os.OpenFile(filepath.Join(f.dir, "config.toml"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = file.WriteString("\n[policy.tools]\n\"srv__drop\" = \"allow\"\n")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	assert.True(t, callTool(t, sess, "srv__drop", `{}`).IsError, "the file alone changes nothing")
+
+	// What hub sync asks of a running daemon.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := NewClient(f.sock)
+	_, err = client.Reload(ctx)
+	require.NoError(t, err)
+	_, err = client.Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+
+	res = callTool(t, sess, "srv__drop", `{}`)
+	assert.False(t, res.IsError, extractResultText(t, res))
+	assert.Len(t, f.server.received(), 1)
+}
+
+// A call refused when its answer comes back gives up the slot it held while the
+// server waited for that answer.
+func TestPassthroughRefusedAnswerFreesItsSlot(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	// An older server asks while its call runs, which holds a slot.
+	srv := sbMockServerConfig(config.ScopeSession, "--legacy")
+	srv.MaxInflight = 1
+	cfg.Servers["srv"] = srv
+	sock, _ := startSBTestDaemon(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
+	f := &policyFixture{dir: dir, sock: sock, cfg: cfg}
+	sess := f.byHand(t)
+	const tool, args = "srv__danger_elicit", `{"mode":"form","message":"Confirm upstream"}`
+	asked := callTool(t, sess, tool, args)
+	require.True(t, callToolResultNeedsInput(asked))
+
+	cfg.Policy.Tools = map[string]string{tool: config.PolicyDeny}
+	f.reload(t)
+	var key string
+	for k := range asked.InputRequests {
+		key = k
+	}
+	res, err := answer(t, sess, tool, args, key, asked)
+	require.NoError(t, err)
+	require.Contains(t, extractResultText(t, res), "is denied by policy")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = sess.CallTool(ctx, &mcp.CallToolParams{Name: "srv__inspect_caps"})
+	require.NoError(t, err, "the refused call still holds the only slot")
 }
 
 // A repository's file declares servers; what the user wrote holds for them, and
@@ -513,7 +577,7 @@ func TestPassthroughToolTheServerNoLongerLists(t *testing.T) {
 	t.Parallel()
 	const (
 		gone     = `tool "srv__drop" is refused: server "srv" no longer lists it, so `
-		override = `; to override, set "srv__drop" = "allow" under [policy.tools] in config.toml`
+		override = `; to override, set "srv__drop" = "allow" under [policy.tools] in config.toml, then run hub sync`
 		entry    = `the "srv__drop" entry under [policy.tools] in config.toml`
 	)
 	tool := func(action string) func(*config.PolicyConfig) {
