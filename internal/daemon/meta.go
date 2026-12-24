@@ -301,15 +301,18 @@ func (d *Daemon) handleMetaCallRead(
 ) (*mcp.CallToolResult, error) {
 	var in callReadInput
 	if err := decodeToolArguments(req, &in, false); err != nil {
+		d.logBadRequest(callCtx, doorMeta, "")
 		return toolErrorResult(err.Error()), nil
 	}
 
 	id := strings.TrimSpace(in.ID)
 	resultID := strings.TrimSpace(in.ResultID)
 	if id != "" && resultID != "" {
+		d.logBadRequest(callCtx, doorMeta, id)
 		return toolErrorResult("call_read accepts either id or result_id, not both"), nil
 	}
 	if id == "" && resultID == "" {
+		d.logBadRequest(callCtx, doorMeta, id)
 		return toolErrorResult("call_read requires either id or result_id"), nil
 	}
 
@@ -317,6 +320,7 @@ func (d *Daemon) handleMetaCallRead(
 		return d.handleMetaResultSlice(callCtx, resultID, in.Select, in.Offset, in.MaxBytes)
 	}
 	if in.Select != "" || in.Offset != 0 {
+		d.logBadRequest(callCtx, doorMeta, id)
 		return toolErrorResult("select and offset are only supported when slicing a result_id"), nil
 	}
 	return d.execMetaToolCall(callCtx, req, sessionID, params, guard.TierRead, metaCallInput{
@@ -351,19 +355,25 @@ func (d *Daemon) handleMetaCallTier(
 ) (*mcp.CallToolResult, error) {
 	var in metaCallInput
 	if err := decodeToolArguments(req, &in, false); err != nil {
+		d.logBadRequest(callCtx, doorMeta, "")
 		return toolErrorResult(err.Error()), nil
 	}
 	return d.execMetaToolCall(callCtx, req, sessionID, params, tier, in)
 }
 
 func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*ToolCallResponse, int, string) {
+	ctx, rec := newCallRecord(ctx, doorHTTP, strings.TrimSpace(req.ID), req.Args)
+	defer d.logCall(rec)
+
 	rawArgs, callErr := validateCallInput(req.ID, req.Args, req.MaxBytes)
 	if callErr != nil {
+		rec.refuse(reasonBadRequest)
 		return nil, callErr.status, callErr.msg
 	}
 
 	calledTier, explicitTier, tierErr := parseOptionalTier(req.Tier)
 	if tierErr != nil {
+		rec.refuse(reasonBadRequest)
 		return nil, http.StatusBadRequest, tierErr.Error()
 	}
 
@@ -375,8 +385,12 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 	view := d.resolveEffectiveView(cwd)
 	host, target, callErr := d.callTarget(view, sessionID, profile, cwd, strings.TrimSpace(req.ID))
 	if callErr != nil {
+		rec.refuse(targetRefusal(callErr))
 		return nil, callErr.status, callErr.msg
 	}
+	rec.named(target.Server, target.Name)
+	rec.stdio = host.srvCfg.Transport != config.TransportHTTP
+	host.rec = rec
 
 	var as guard.Tier
 	if explicitTier {
@@ -397,6 +411,7 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 			if p.Unlisted.Note != "" {
 				msg += "\n" + p.Unlisted.Note
 			}
+			rec.refuse(reasonCannotAsk)
 			return engine.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: msg}
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
@@ -408,11 +423,12 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				argsHash:   canonicalJSONHash(a.Args),
 			}
 			return d.execToolCallWithMRTRConfirmed(
-				ctx, "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil, d.beforeSend(host.view.isRepoServer(target.Server), host.cwd, target),
+				rec.sending(ctx), "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil, d.beforeSend(host.view.isRepoServer(target.Server), host.cwd, target),
 			)
 		},
 	})
 	if err != nil {
+		rec.engineError(ctx, err)
 		failed, ctxErr := host.callFailure(ctx, target, err)
 		if ctxErr != nil {
 			if errors.Is(ctxErr, context.DeadlineExceeded) {
@@ -423,7 +439,9 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 		// A response with an error holds only the error's code.
 		return &ToolCallResponse{errorCode: failed.code}, failed.status, failed.msg
 	}
+	rec.answered(reply)
 	guarded, resultID := d.guardReply(view, target, reply, req.MaxBytes)
+	rec.resultBytes = resultSize(guarded)
 
 	return &ToolCallResponse{
 		ToolID:            target.ID,

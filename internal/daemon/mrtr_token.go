@@ -45,8 +45,15 @@ type mrtrCallMeta struct {
 	defHash    string // of the tool's definition, held to it only when confirmed
 }
 
+// continuationError refuses what a caller sent to continue a call. A server's
+// request that is not valid is invalid params too, and is not marked.
+func continuationError(msg string) error {
+	return &mrtrProtocolError{rpcErr: &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: msg}, continuation: true}
+}
+
 type mrtrProtocolError struct {
-	rpcErr *jsonrpc.Error
+	rpcErr       *jsonrpc.Error
+	continuation bool
 }
 
 func (e *mrtrProtocolError) Error() string { return e.rpcErr.Error() }
@@ -356,7 +363,7 @@ func validateSingleSuspendedResponse(
 ) (mcp.InputResponse, error) {
 	raw, ok := inResp[mrtrSuspendedInputKey]
 	if !ok || !matchesInputResponseKind(raw, want) {
-		return nil, invalidParamsError("missing or invalid MRTR input response")
+		return nil, continuationError("missing or invalid MRTR input response")
 	}
 	return raw, nil
 }
@@ -372,7 +379,7 @@ func validateNativeResponses(
 	for _, id := range slices.Sorted(maps.Keys(expectedKinds)) {
 		raw, ok := inResp[id]
 		if !ok || !matchesInputResponseKind(raw, expectedKinds[id]) {
-			return nil, invalidParamsError(fmt.Sprintf("missing or invalid MRTR input response for %q", id))
+			return nil, continuationError(fmt.Sprintf("missing or invalid MRTR input response for %q", id))
 		}
 		out[id] = raw
 	}

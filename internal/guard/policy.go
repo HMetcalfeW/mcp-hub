@@ -78,6 +78,7 @@ type Decision struct {
 	TierMismatch   bool
 	RequiredCaller string
 	Reason         string
+	Rule           string // the setting that gave Action
 }
 
 // CallerForTier returns the meta-mode caller tool name for the given Tier.
@@ -106,12 +107,19 @@ func (p Policy) Evaluate(toolID, serverName string, actualTier, calledTier Tier)
 			Allowed:        false,
 			Action:         ActionDeny,
 			TierMismatch:   true,
+			Rule:           "tier",
 			RequiredCaller: reqCaller,
 			Reason:         fmt.Sprintf("tool %q is classified as %q; use %s instead of %s", toolID, actualTier, reqCaller, calledCaller),
 		}
 	}
 
-	action := p.resolveAction(toolID, serverName, actualTier)
+	action, rule := p.resolveAction(toolID, serverName, actualTier)
+	dec := decide(toolID, actualTier, action)
+	dec.Rule = rule
+	return dec
+}
+
+func decide(toolID string, actualTier Tier, action Action) Decision {
 	switch action {
 	case ActionAllow:
 		return Decision{Allowed: true, Action: ActionAllow}
@@ -136,33 +144,29 @@ func (p Policy) Evaluate(toolID, serverName string, actualTier, calledTier Tier)
 	}
 }
 
-func (p Policy) resolveAction(toolID, serverName string, tier Tier) Action {
+func (p Policy) resolveAction(toolID, serverName string, tier Tier) (Action, string) {
 	if act, ok := p.Tools[toolID]; ok && act != "" {
-		return act
+		return act, "policy.tools"
 	}
-	if tier == TierRead {
-		return ActionAllow
-	}
+	var server, all, fallback Action
+	var key string
 	switch tier {
+	case TierRead:
+		return ActionAllow, "read"
 	case TierWrite:
-		if rule, ok := p.Servers[serverName]; ok && rule.DefaultWrite != "" {
-			return rule.DefaultWrite
-		}
-		if p.DefaultWrite != "" {
-			return p.DefaultWrite
-		}
-		return ActionAllow
+		server, all, fallback, key = p.Servers[serverName].DefaultWrite, p.DefaultWrite, ActionAllow, "default_write"
 	case TierDestructive:
-		if rule, ok := p.Servers[serverName]; ok && rule.DefaultDestructive != "" {
-			return rule.DefaultDestructive
-		}
-		if p.DefaultDestructive != "" {
-			return p.DefaultDestructive
-		}
-		return ActionDeny
+		server, all, fallback, key = p.Servers[serverName].DefaultDestructive, p.DefaultDestructive, ActionDeny, "default_destructive"
 	default:
-		return ActionDeny
+		return ActionDeny, "tier"
 	}
+	switch {
+	case server != "":
+		return server, "policy.servers." + key
+	case all != "":
+		return all, "policy." + key
+	}
+	return fallback, "built_in." + key
 }
 
 // ConfirmStatus describes the outcome of an elicitation confirmation check.

@@ -908,6 +908,7 @@ func (d *Daemon) handleToolsCall(w http.ResponseWriter, r *http.Request) {
 	}
 	var req ToolCallRequest
 	if err := decodeJSONBody(r, &req, false); err != nil {
+		d.logBadRequest(r.Context(), doorHTTP, "")
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
