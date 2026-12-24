@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -56,12 +57,28 @@ func (c *cappedFile) Write(p []byte) (int, error) {
 	return c.file.Write(p)
 }
 
-// cut keeps the file as it is when it cannot be copied.
+// cut empties the file, keeping its end in the older file. It empties it also
+// when that cannot be written: the limit holds.
 func (c *cappedFile) cut() {
-	old, err := os.ReadFile(c.path)
-	//nolint:gosec // G703: the path is the daemon's own log
-	if err != nil || os.WriteFile(c.path+".1", old, 0o600) != nil {
+	c.keepOlder()
+	_ = os.Truncate(c.path, 0)
+}
+
+// keepOlder copies the last limit bytes of the file, or nothing.
+func (c *cappedFile) keepOlder() {
+	src, err := os.Open(c.path)
+	if err != nil {
 		return
 	}
-	_ = os.Truncate(c.path, 0)
+	defer func() { _ = src.Close() }()
+	// A file that is no longer than the limit is copied from its start.
+	_, _ = src.Seek(-c.limit, io.SeekEnd)
+	dst, err := os.OpenFile(c.path+".1", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	_, err = io.Copy(dst, src)
+	if errors.Join(err, dst.Close()) != nil {
+		_ = os.Remove(c.path + ".1")
+	}
 }

@@ -25,8 +25,26 @@ func WithTrace(ctx context.Context) (context.Context, *Trace) {
 	return context.WithValue(ctx, traceKey{}, t), t
 }
 
-// Result says whether a request may have reached the server, the last status
-// that was not a success, and the last failure to get an answer.
+// CopyTrace returns ctx with the Trace of from, for a request made on another
+// context than its caller's.
+func CopyTrace(ctx, from context.Context) context.Context {
+	if t, ok := from.Value(traceKey{}).(*Trace); ok {
+		return context.WithValue(ctx, traceKey{}, t)
+	}
+	return ctx
+}
+
+// MarkSent records that the server already has what ctx goes on with.
+func MarkSent(ctx context.Context) {
+	if t, ok := ctx.Value(traceKey{}).(*Trace); ok {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.posted = true
+	}
+}
+
+// Result says whether a request may have reached the server, the status of the
+// last answer if it was not a success, and the last failure to get an answer.
 func (t *Trace) Result() (posted bool, status int, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -48,7 +66,8 @@ func (t *Trace) record(resp *http.Response, err error) {
 		}
 		return
 	}
-	t.posted = true
+	// An answer replaces what an earlier request met.
+	t.posted, t.err, t.status = true, nil, 0
 	if resp.StatusCode >= http.StatusMultipleChoices {
 		t.status = resp.StatusCode
 	}

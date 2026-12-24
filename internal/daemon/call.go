@@ -41,7 +41,7 @@ func (d *Daemon) execMetaToolCall(
 	rawArgs, callErr := validateCallInput(in.ID, in.Args, in.MaxBytes)
 	if callErr != nil {
 		abortMRTR()
-		rec.refuse(callErr.msg)
+		rec.refuse(reasonBadRequest)
 		return toolErrorResult(callErr.msg), nil
 	}
 
@@ -49,7 +49,7 @@ func (d *Daemon) execMetaToolCall(
 	host, target, callErr := d.callTarget(view, sessionID, params.profile, params.cwd, strings.TrimSpace(in.ID))
 	if callErr != nil {
 		abortMRTR()
-		rec.refuse(callErr.msg)
+		rec.refuse(targetRefusal(callErr))
 		return toolErrorResult(callErr.msg), nil
 	}
 	rec.named(target.Server, target.Name)
@@ -76,11 +76,11 @@ func (d *Daemon) execMetaToolCall(
 			)
 			switch {
 			case protoErr != nil:
-				rec.refuse("the continuation is not valid")
-			case confirmRes != nil && confirmRes.NeedsInput():
-				rec.outcome, rec.reason = outcomeAsked, p.Decision.Reason
+				rec.refuse(reasonContinuation)
+			case callToolResultNeedsInput(confirmRes):
+				rec.outcome, rec.reason = outcomeAsked, "the policy asks for approval"
 			case confirmRes != nil:
-				rec.refuse(p.Decision.Reason)
+				rec.refuse(whyNotApproved(req, inResp))
 			}
 			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},

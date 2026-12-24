@@ -584,6 +584,9 @@ func (d *Daemon) execPassthroughToolCall(
 		if rec.cause == "sign_in" {
 			rec.outcome = outcomeSignIn
 		}
+		if curView.cfg == nil {
+			rec.refuse("the server is no longer configured or trusted")
+		}
 		abortMRTR()
 		return toolErrorResult(errMsg), nil
 	}
@@ -610,7 +613,7 @@ func (d *Daemon) execPassthroughToolCall(
 		d.beforeSend(handle.isRepo, handle.cwd, engine.Target{ID: toolID, Server: handle.serverName, Name: origName}),
 	)
 	if err != nil {
-		rec.failed(callCtx, err, false)
+		rec.engineError(callCtx, err)
 		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
 	}
 	d.clearServerError(poolKey)

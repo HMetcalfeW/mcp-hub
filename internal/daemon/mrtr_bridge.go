@@ -585,6 +585,7 @@ func resumeMRTR[R any](
 		if step != nil {
 			step.respCh <- mrtrStepResponse{resp: resp}
 		}
+		pool.MarkSent(callCtx) // the server has had the call since it asked
 		return waitSuspendedMRTR(callCtx, broker, entry.call, clientCaps, makeNeedsInput, extractNeedsInput)
 	}
 
@@ -933,7 +934,8 @@ func (d *Daemon) execToolCallWithMRTRConfirmed(
 		callCtx, broker, u, meta, hubConfirmed, reqState, inResp, baseOpts, clientCaps,
 		func(ctx context.Context, opts pool.CallOptions) (*mcp.CallToolResult, error) {
 			opts.Before = before
-			return u.CallToolWithOptions(ctx, toolName, rawArgs, opts)
+			// A server of its own session is called on the suspended call's context.
+			return u.CallToolWithOptions(pool.CopyTrace(ctx, callCtx), toolName, rawArgs, opts)
 		},
 		func(reqs mcp.InputRequestMap, state string) *mcp.CallToolResult {
 			return &mcp.CallToolResult{InputRequests: reqs, RequestState: state}

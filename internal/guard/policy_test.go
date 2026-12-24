@@ -841,3 +841,31 @@ func syntheticElicitReq(t *testing.T, state string, responses mcp.InputResponseM
 		},
 	}
 }
+
+// The log of a daemon names the setting that gave a decision.
+func TestPolicyRule(t *testing.T) {
+	t.Parallel()
+	p := Policy{
+		Tools:   map[string]Action{"s__named": ActionDeny},
+		Servers: map[string]ServerRule{"own": {DefaultWrite: ActionAsk, DefaultDestructive: ActionAsk}},
+	}
+	all := Policy{DefaultWrite: ActionAsk, DefaultDestructive: ActionAsk}
+	for _, tc := range []struct {
+		policy       Policy
+		server, tool string
+		tier, as     Tier
+		want         string
+	}{
+		{p, "s", "s__named", TierRead, TierRead, "policy.tools"},
+		{p, "s", "s__a", TierRead, TierWrite, "tier"},
+		{p, "s", "s__a", TierRead, TierRead, "read"},
+		{p, "own", "own__a", TierWrite, TierWrite, "policy.servers.default_write"},
+		{p, "own", "own__a", TierDestructive, TierDestructive, "policy.servers.default_destructive"},
+		{all, "s", "s__a", TierWrite, TierWrite, "policy.default_write"},
+		{all, "s", "s__a", TierDestructive, TierDestructive, "policy.default_destructive"},
+		{p, "s", "s__a", TierWrite, TierWrite, "built_in.default_write"},
+		{p, "s", "s__a", TierDestructive, TierDestructive, "built_in.default_destructive"},
+	} {
+		assert.Equal(t, tc.want, tc.policy.Evaluate(tc.tool, tc.server, tc.tier, tc.as).Rule, "%s %s", tc.tool, tc.tier)
+	}
+}

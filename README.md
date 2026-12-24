@@ -49,11 +49,26 @@ $RUNTIME_DIR/api.sock (0600 inside 0700 directory)    │
 | Purpose | Override Env Var | Default Location |
 |---|---|---|
 | Config file & repo trust store (`config.toml`, `trusted.json`) | `MCP_HUB_CONFIG` (`trusted.json` sits beside `config.toml`) | `$XDG_CONFIG_HOME/mcp-hub/` or `~/.config/mcp-hub/` |
-| Runtime dir (`api.sock`, `hubd.lock`, `hubd.log`, optional `http.token` `0600`) | `MCP_HUB_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `$TMPDIR/mcp-hub-<uid>` |
+| Runtime dir (`api.sock`, `hubd.lock`, `hubd.log` and `hubd.log.1`, optional `http.token` `0600`) | `MCP_HUB_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `$TMPDIR/mcp-hub-<uid>` |
 | Cache dir (`catalog.json`, `0600` in `0700` dir) | `MCP_HUB_CACHE_DIR` | `$XDG_CACHE_HOME/mcp-hub`, `~/Library/Caches/mcp-hub` (macOS), or `~/.cache/mcp-hub` |
 | Auth dir (`tokens.json`, `0600` in `0700` dir) | `MCP_HUB_AUTH_DIR` | `$XDG_DATA_HOME/mcp-hub`, `~/Library/Application Support/mcp-hub` (macOS), or `~/.local/share/mcp-hub` |
 
 On Windows the defaults are `%APPDATA%\mcp-hub\` for config and `%LOCALAPPDATA%\mcp-hub\` `run\`, `cache\` and `data\` for the runtime, cache and auth directories. The `XDG_*` and `MCP_HUB_*` variables override them on every platform.
+
+### The daemon's log
+
+The daemon writes one `tool call` line to `hubd.log` for every tool call, also for one it refuses. So the log names every tool that was called. It holds no arguments, results, tokens, addresses or text from a server. At 10 MiB `hubd.log` starts again, and its last 10 MiB replace `hubd.log.1`.
+
+| Field | What it holds |
+|---|---|
+| `door` | How the call came in: `meta`, `http` (`/v1/tools/call`) or `passthrough` |
+| `server`, `tool` | The names the caller asked for, each cut at 128 bytes |
+| `outcome` | `ok`, `tool_error`, `refused`, `asked` (waiting for a person's answer), `unavailable`, `sign_in_required`, `timeout`, `cancelled` or `failed` |
+| `sent` | Whether the server may have run the call |
+| `cause`, `http_status` | What a failed request met, such as `dns`, `tls`, `forbidden` or `http`, and the status of the answer |
+| `tier`, `policy`, `rule` | The tool's tier, the policy's answer and the setting that gave it |
+| `reason` | Why the call was refused, asked about or cut short, in fixed words |
+| `duration_ms`, `args_bytes`, `result_bytes` | The time the call took and the sizes of its arguments and result |
 
 ## Platform Notes
 

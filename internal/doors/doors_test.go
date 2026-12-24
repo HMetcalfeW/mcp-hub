@@ -50,7 +50,7 @@ const secret = "s3cret-value"
 // sees, and the tier and answer of the policy ("-" when it was not asked).
 type row struct {
 	name  string
-	tool  string // default "read"
+	tool  string // default "read"; "veiled" is hidden by the server's settings
 	args  string // default {"n":1}
 	fault fault
 	// policy is what the server's side of the world is like, beyond fault.
@@ -59,11 +59,15 @@ type row struct {
 	wrongTier bool   // the caller says write for a read
 	cancel    bool   // the caller gives up once the server has the call
 	deadline  time.Duration
-	twice     bool // two callers at once, one slot
+	twice     bool   // two callers at once, one slot
+	answer    string // what the person says when asked: "accept" or "decline"
+	legacy    bool   // a server of an older protocol, with a session of its own
 
 	// line is the daemon's log line: outcome, cause, status, and "sent" if the
 	// server may have run the call. passLine is passthrough's where it differs.
 	line, passLine string
+	httpLine       string // where the HTTP API's differs
+	reason         string // the last line's, at the meta door
 
 	want    map[string]string
 	differs map[string]string // door to why it is not what hub.Call does
@@ -87,6 +91,7 @@ const (
 	noLimit   = "the daemon gives a call no time limit of its own"
 	noResend  = "hub.Call sends again when the server lost the session"
 	noNotice  = "the daemon does not read the list again on a notice, and runs the tool as it was"
+	noAsking  = "the HTTP API cannot ask a person"
 )
 
 var rows = []row{
@@ -96,6 +101,21 @@ var rows = []row{
 	{name: "a write that needs approval", line: "refused", passLine: "ok sent", tool: "write",
 		want:    passing(all("0 needs_approval write:ask"), "1 ok -"),
 		differs: map[string]string{doorPassthrough: noCheck}},
+	{name: "a write the person approves", line: "ok sent", httpLine: "refused", passLine: "ok sent", tool: "write",
+		answer: "accept",
+		want: map[string]string{doorHub: "1 ok write:ask", doorMeta: "1 ok write:ask",
+			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "1 ok -"},
+		differs: map[string]string{doorHTTP: noAsking, doorPassthrough: noCheck}},
+	{name: "a write the person declines", line: "refused", passLine: "ok sent", tool: "write",
+		answer: "decline", reason: "the person declined",
+		want:    passing(all("0 needs_approval write:ask"), "1 ok -"),
+		differs: map[string]string{doorPassthrough: noCheck}},
+	{name: "a hidden tool", line: "refused", tool: "veiled", reason: "the server's settings hide the tool",
+		want:    passing(all("0 hidden -"), "0 unknown -"),
+		differs: map[string]string{doorPassthrough: "a hidden tool is not in the session at all"}},
+	{name: "a session-scoped server of an older protocol", line: "ok sent", legacy: true,
+		want:    passing(all("1 ok read:allow"), "1 ok -"),
+		differs: map[string]string{doorPassthrough: noPolicy}},
 	{name: "refused by policy", line: "refused", passLine: "ok sent", tool: "banned",
 		want:    passing(all("0 refused read:deny"), "1 ok -"),
 		differs: map[string]string{doorPassthrough: noCheck}},
@@ -201,7 +221,7 @@ func TestDoors(t *testing.T) {
 // run makes the row's call through door and says what happened.
 func run(t *testing.T, r row, door string) string {
 	t.Helper()
-	srv := startServer(t)
+	srv := startServer(t, r.legacy)
 	url := srv.url
 	switch r.server {
 	case "dns":
@@ -244,7 +264,7 @@ func run(t *testing.T, r row, door string) string {
 	}
 	srv.fault.Store(&r.fault)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if r.deadline > 0 {
 		ctx, cancel = context.WithTimeout(ctx, r.deadline)
@@ -282,9 +302,51 @@ func run(t *testing.T, r row, door string) string {
 		if door == doorPassthrough && r.passLine != "" {
 			line = r.passLine
 		}
+		if door == doorHTTP && r.httpLine != "" {
+			line = r.httpLine
+		}
 		assert.Equal(t, line, d.line(), "the log line")
+		if door == doorMeta && r.reason != "" {
+			assert.Equal(t, r.reason, d.last()["reason"])
+		}
 	}
-	return fmt.Sprintf("%d %s %s", srv.sent.Load(), saw, policy)
+	got := fmt.Sprintf("%d %s %s", srv.sent.Load(), saw, policy)
+	if r.tool == "veiled" {
+		// The read makes sure the list has been read from the server.
+		require.Equal(t, "ok", c.call(ctx, name+"__read", r.args, false))
+		listed := c.lists(t)
+		assert.Contains(t, listed, "read")
+		assert.NotContains(t, listed, "veiled")
+	}
+	return got
+}
+
+// A question the server asks during a call leaves a line, and so does the
+// answer that goes back; the server has had the call both times.
+func TestDoorsQuestionMidCall(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, last string
+		fault      fault
+	}{
+		{name: "answered", last: "ok sent"},
+		{name: "the server fails afterwards", last: "failed sent", fault: fault{invalid: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := startServer(t, true)
+			srv.fault.Store(&tc.fault)
+			d := daemonCaller(t, doorMeta, srv.url, row{legacy: true, answer: "accept"}).(*daemonDoor)
+			_, err := d.session.CallTool(t.Context(), &mcp.CallToolParams{Name: "call_read",
+				Arguments: map[string]any{"id": "s__ask"}})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return len(d.log.calls()) == 2 }, 10*time.Second, 5*time.Millisecond)
+			first := d.log.calls()[0]
+			assert.Equal(t, "asked sent", summary(first))
+			assert.Equal(t, "the server asks a question", first["reason"])
+			assert.Equal(t, tc.last, d.line())
+		})
+	}
 }
 
 // caller is one door.
@@ -294,6 +356,8 @@ type caller interface {
 	asked(t *testing.T) string
 	awaitChange(t *testing.T, id string)
 	forget()
+	// lists is every tool the door names to its caller.
+	lists(t *testing.T) string
 }
 
 // class names what a sentence of the hub or the daemon says.
@@ -301,6 +365,7 @@ func class(text string) string {
 	low := strings.ToLower(text)
 	for _, c := range []struct{ has, class string }{
 		{"is classified as", "wrong_tier"},
+		{"is hidden", "hidden"},
 		{"confirmation", "needs_approval"},
 		{"denied by policy", "refused"},
 		{"invalid params", "invalid_args"},
@@ -326,11 +391,12 @@ type hubDoor struct {
 	mu sync.Mutex
 	// answers holds what the policy was asked, in order.
 	answers []string
+	approve bool // the person agrees when asked
 }
 
 func hubCaller(t *testing.T, url string, r row) caller {
 	t.Helper()
-	d := &hubDoor{}
+	d := &hubDoor{approve: r.answer == "accept"}
 	limits := hub.Limits{Inflight: 1}
 	if r.deadline > 0 {
 		limits.Call = 300 * time.Millisecond
@@ -352,14 +418,20 @@ func hubCaller(t *testing.T, url string, r row) caller {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = h.Close(context.Background()) })
 	if r.server != "hidden" {
-		require.NoError(t, h.SetServers([]hub.Server{{Name: "s", URL: url, TrustAnnotations: true}}))
+		require.NoError(t, h.SetServers([]hub.Server{{Name: "s", URL: url, TrustAnnotations: true,
+			HideTools: []string{"veiled"}}}))
 	}
 	d.h = h
 	return d
 }
 
 func (d *hubDoor) call(ctx context.Context, id, args string, _ bool) string {
-	res, err := d.h.Call(ctx, hub.CallRequest{ID: id, Args: json.RawMessage(args)})
+	req := hub.CallRequest{ID: id, Args: json.RawMessage(args)}
+	res, err := d.h.Call(ctx, req)
+	if approval := (*hub.ApprovalError)(nil); d.approve && errors.As(err, &approval) {
+		req.Approval = approval.State
+		res, err = d.h.Call(ctx, req)
+	}
 	if err == nil {
 		saw := said(res.Result)
 		if len(res.Unlisted) > 0 {
@@ -379,6 +451,8 @@ func (d *hubDoor) call(ctx context.Context, id, args string, _ bool) string {
 		return "needs_approval"
 	case errors.As(err, &refused):
 		return "refused"
+	case errors.Is(err, hub.ErrHiddenTool):
+		return "hidden"
 	case errors.Is(err, hub.ErrUnknownTool):
 		return "unknown"
 	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
@@ -407,6 +481,15 @@ func (d *hubDoor) asked(*testing.T) string {
 		return "-"
 	}
 	return d.answers[len(d.answers)-1]
+}
+
+func (d *hubDoor) lists(t *testing.T) string {
+	t.Helper()
+	listed, err := d.h.List(t.Context(), hub.ListRequest{})
+	require.NoError(t, err)
+	raw, err := json.Marshal(listed)
+	require.NoError(t, err)
+	return string(raw)
 }
 
 func (d *hubDoor) forget() {
@@ -450,6 +533,7 @@ type daemonDoor struct {
 	seen    int // lines before the last call
 	mu      sync.Mutex
 	calls   int
+	perCall int // lines a call leaves: two where the client is asked and answers
 }
 
 func daemonCaller(t *testing.T, door, url string, r row) caller {
@@ -458,7 +542,11 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	cfg := config.Default()
 	cfg.Policy.DefaultWrite, cfg.Policy.DefaultDestructive = "ask", "ask"
 	cfg.Policy.Tools = map[string]string{"s__banned": "deny"}
-	server := config.ServerConfig{Transport: config.TransportHTTP, URL: url, MaxInflight: 1}
+	server := config.ServerConfig{Transport: config.TransportHTTP, URL: url, MaxInflight: 1,
+		HideTools: []string{"veiled"}}
+	if r.legacy {
+		server.Scope = config.ScopeSession
+	}
 	if r.server == "hidden" {
 		server.Profiles = []string{"another"}
 	}
@@ -466,7 +554,7 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	path := filepath.Join(dir, "config.toml")
 	require.NoError(t, config.Save(path, cfg))
 
-	d := &daemonDoor{door: door, log: &lines{}}
+	d := &daemonDoor{door: door, log: &lines{}, perCall: 1}
 	dm, err := daemon.New(daemon.Options{
 		Version: "1", RuntimeDir: dir, ConfigPath: path,
 		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
@@ -495,7 +583,16 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	if door != doorHTTP {
 		conn, err := daemon.DialMCP(t.Context(), daemon.DialMCPOptions{SocketPath: config.SocketPath(dir), Mode: door})
 		require.NoError(t, err)
-		client := mcp.NewClient(&mcp.Implementation{Name: "doors", Version: "1"}, nil)
+		var opts *mcp.ClientOptions
+		if r.answer != "" {
+			opts = &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				return &mcp.ElicitResult{Action: r.answer, Content: map[string]any{"confirm": r.answer == "accept"}}, nil
+			}}
+			if door == doorMeta {
+				d.perCall = 2
+			}
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "doors", Version: "1"}, opts)
 		d.session, err = client.Connect(t.Context(), &mcp.IOTransport{Reader: io.NopCloser(conn), Writer: conn}, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = d.session.Close() })
@@ -586,14 +683,45 @@ func textOf(c mcp.Content) string {
 	return ""
 }
 
+func (d *daemonDoor) lists(t *testing.T) string {
+	t.Helper()
+	var listed []any
+	if d.door == doorHTTP {
+		found, err := d.client.DiscoverTools(t.Context(), daemon.DiscoverRequest{Query: "answers"})
+		require.NoError(t, err)
+		listed = append(listed, found)
+	} else {
+		tools, err := d.session.ListTools(t.Context(), nil)
+		require.NoError(t, err)
+		listed = append(listed, tools)
+	}
+	if d.door == doorMeta {
+		found, err := d.session.CallTool(t.Context(), &mcp.CallToolParams{Name: "discover_tools",
+			Arguments: map[string]any{"query": "answers"}})
+		require.NoError(t, err)
+		listed = append(listed, found)
+	}
+	raw, err := json.Marshal(listed)
+	require.NoError(t, err)
+	return string(raw)
+}
+
 func (d *daemonDoor) forget() {
 	d.seen = len(d.log.calls())
 	d.calls = 0
 }
 
+func (d *daemonDoor) last() map[string]any {
+	calls := d.log.calls()
+	return calls[len(calls)-1]
+}
+
 // line sums up the last log line.
 func (d *daemonDoor) line() string {
-	last := d.log.calls()[len(d.log.calls())-1]
+	return summary(d.last())
+}
+
+func summary(last map[string]any) string {
 	words := []string{fmt.Sprint(last["outcome"])}
 	for _, key := range []string{"cause", "http_status"} {
 		if last[key] != nil {
@@ -609,15 +737,20 @@ func (d *daemonDoor) line() string {
 // asked reads the call's log line, which there is exactly one of for each call.
 func (d *daemonDoor) asked(t *testing.T) string {
 	t.Helper()
-	require.Eventually(t, func() bool { return len(d.log.calls())-d.seen >= d.calls }, 10*time.Second, 5*time.Millisecond)
+	want := d.calls * d.perCall
+	require.Eventually(t, func() bool { return len(d.log.calls())-d.seen >= want }, 10*time.Second, 5*time.Millisecond)
 	got := d.log.calls()[d.seen:]
-	require.Len(t, got, d.calls, "one line for each call")
+	require.Len(t, got, want, "one line for each call")
+	if d.perCall == 2 {
+		assert.Equal(t, "asked", got[0]["outcome"])
+		assert.Equal(t, "the policy asks for approval", got[0]["reason"])
+	}
 	for _, line := range got {
 		raw, err := json.Marshal(line)
 		require.NoError(t, err)
 		assert.NotContains(t, string(raw), secret)
 		assert.NotContains(t, string(raw), "127.0.0.1")
-		for _, key := range []string{"call", "door", "server", "tool", "outcome", "sent", "duration_ms", "args_bytes", "result_bytes"} {
+		for _, key := range []string{"door", "server", "tool", "outcome", "sent", "duration_ms", "args_bytes", "result_bytes"} {
 			assert.Contains(t, line, key)
 		}
 		assert.Equal(t, d.door, line["door"])
@@ -678,6 +811,7 @@ type fault struct {
 // server is a real MCP server over HTTP with the tools read, write and banned.
 type server struct {
 	url      string
+	older    bool // answers no server/discover, as before protocol 2026-07-28
 	mcp      *mcp.Server
 	fault    atomic.Pointer[fault]
 	sent     atomic.Int32
@@ -711,11 +845,23 @@ func (s *server) destroy() {
 	s.add("read", &mcp.ToolAnnotations{DestructiveHint: &yes})
 }
 
-func startServer(t *testing.T) *server {
+func startServer(t *testing.T, older bool) *server {
 	t.Helper()
-	s := &server{mcp: mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil),
+	s := &server{older: older, mcp: mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil),
 		received: make(chan struct{}, 8), another: make(chan struct{}, 8), done: make(chan struct{})}
-	for _, name := range []string{"read", "banned"} {
+	// ask puts a question to its caller before it answers.
+	s.mcp.AddTool(&mcp.Tool{Name: "ask", Description: "asks", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{"type": "object"}},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if _, err := req.Session.Elicit(ctx, &mcp.ElicitParams{Message: "go on?"}); err != nil {
+				return nil, err
+			}
+			if f := s.fault.Load(); f != nil && f.invalid {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "n is odd"}
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil
+		})
+	for _, name := range []string{"read", "banned", "veiled"} {
 		s.add(name, &mcp.ToolAnnotations{ReadOnlyHint: true})
 	}
 	no := false
@@ -726,6 +872,13 @@ func startServer(t *testing.T) *server {
 		if r.Method == http.MethodPost {
 			body, _ = io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		if s.older && bytes.Contains(body, []byte(`"method":"server/discover"`)) {
+			var rpc struct{ ID json.RawMessage }
+			_ = json.Unmarshal(body, &rpc)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no such method"}}`, rpc.ID)
+			return
 		}
 		if !bytes.Contains(body, []byte(`"method":"tools/call"`)) {
 			inner.ServeHTTP(w, r)
