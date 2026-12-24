@@ -264,8 +264,9 @@ func TestCloseKeepsTheURLOutOfItsErrorAndTheLog(t *testing.T) {
 func TestCloseDoesNotRepeatAnEvictionsError(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	// The close fails because its request is cut off. A closed listener would
-	// free the port, and whoever took it could answer the request.
+	// The close fails because its request is cut off. Closing the listener is not
+	// enough: a connection it has just accepted can still answer the request, and
+	// so can whoever takes the freed port.
 	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			panic(http.ErrAbortHandler)
