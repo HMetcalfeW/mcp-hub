@@ -5,6 +5,7 @@ linters:
   enable:
     - bodyclose # unclosed HTTP response bodies leak connections
     - copyloopvar # redundant loop-variable copies
+    - depguard # the package never depends on the daemon
     - errcheck # unchecked errors
     - errorlint # errors.Is/As and %w instead of == and type asserts
     - gocritic # common bug and style checks, default set
@@ -22,6 +23,23 @@ linters:
     - unparam # unused params and constant returns
     - usestdlibvars # http.MethodGet over "GET"
   settings:
+    depguard:
+      rules:
+        package: # tests too: what they import lands in the go.sum of every program that uses the package
+          list-mode: lax
+          files:
+            - "!**/cmd/**"
+            - "!**/internal/config/**"
+            - "!**/internal/daemon/**"
+            - "!**/internal/doors/**" # tests only: one call through every way in
+            - "!**/internal/testutil/**"
+          deny:
+            - pkg: github.com/BurntSushi/toml
+              desc: only the daemon reads TOML
+            - pkg: github.com/HMetcalfeW/mcp-hub/internal/config
+              desc: use internal/servercfg
+            - pkg: github.com/HMetcalfeW/mcp-hub/internal/daemon
+              desc: the daemon is built on the package, not the other way round
     gosec:
       config:
         global:
