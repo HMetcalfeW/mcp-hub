@@ -38,7 +38,7 @@ func runDaemon(ctx context.Context, args []string, streams appIO) int {
 		Logger:             logger,
 	})
 	if err != nil {
-		logger.Error("failed to initialize daemon", "func", "main.runDaemon", "error", err)
+		daemon.LogFailure(logger, err)
 		return exitError
 	}
 
@@ -50,7 +50,7 @@ func runDaemon(ctx context.Context, args []string, streams appIO) int {
 			logger.Error("daemon already running", "func", "main.runDaemon", "error", err)
 			return exitError
 		}
-		logger.Error("daemon exited with error", "func", "main.runDaemon", "error", err)
+		daemon.LogFailure(logger, err)
 		return exitError
 	}
 

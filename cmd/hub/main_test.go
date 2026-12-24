@@ -1484,7 +1484,7 @@ func TestRunDaemon(t *testing.T) {
 		stdout, stderr, code = invokeRun(context.Background(), []string{"daemon"})
 		assert.Equal(t, exitError, code)
 		assert.Empty(t, stdout)
-		assert.Contains(t, stderr, "failed to initialize daemon")
+		assert.Contains(t, stderr, "the daemon failed")
 	})
 }
 
