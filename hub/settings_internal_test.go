@@ -2,15 +2,20 @@ package hub
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 type roundTripper func(*http.Request) (*http.Response, error)
@@ -46,8 +51,75 @@ func TestReplacedServerIsNotConnected(t *testing.T) {
 	assert.Empty(t, s.Requests())
 
 	err := h.unusable(t.Context(), old, ld.err)
-	require.ErrorIs(t, err, ErrUnavailable)
-	assert.NotErrorIs(t, err, ErrClosed, "the hub is open")
+	require.ErrorIs(t, err, ErrUnknownTool, "the server was removed")
+	require.NotErrorIs(t, err, ErrClosed, "the hub is open")
+
+	require.NoError(t, h.SetServers([]Server{{Name: "fake", URL: s.URL(), Transport: s.Transport()}}))
+	require.ErrorIs(t, h.unusable(t.Context(), old, ld.err), ErrUnavailable, "it is there with new settings")
+}
+
+// What a closed connection answers depends on the moment, and the reason must
+// not.
+func TestARemovedServerIsNamedBeforeAnyOtherReason(t *testing.T) {
+	s := hubtest.NewServer(t, hubtest.ServerOptions{})
+	set := Server{Name: "fake", URL: s.URL(), Transport: s.Transport()}
+	other := set
+	other.Limits.Call = time.Hour
+	met := map[string]error{
+		"pool closed":     pool.ErrPoolClosed,
+		"upstream closed": pool.ErrUpstreamClosed,
+		"network":         &net.OpError{Op: "dial", Err: errors.New("refused")},
+		"sign-in":         auth.ErrAuthRequired,
+	}
+	for name, err := range met {
+		t.Run(name, func(t *testing.T) {
+			h := internalHub(t, Options{}, set)
+			held := h.server("fake")
+			assert.NotContains(t, h.unusable(t.Context(), held, pool.ErrUpstreamClosed).Error(), "removed", "it is there")
+
+			for _, tc := range []struct {
+				servers []Server
+				is      error
+				says    string
+			}{
+				{nil, ErrUnknownTool, "it was removed"},
+				{[]Server{other}, ErrUnavailable, "its settings were replaced"},
+			} {
+				require.NoError(t, h.SetServers(tc.servers))
+				got := h.unusable(t.Context(), held, err)
+				require.ErrorIs(t, got, tc.is)
+				require.ErrorIs(t, got, err, "the first cause is kept")
+				require.ErrorContains(t, got, tc.says)
+				var failure *ServerError
+				require.ErrorAs(t, got, &failure)
+				assert.Equal(t, CauseClosed, failure.Cause)
+			}
+
+			ended, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, h.unusable(ended, held, err), context.Canceled, "the caller's own end comes first")
+			require.NoError(t, h.Close(t.Context()))
+			require.ErrorIs(t, h.unusable(t.Context(), held, err), ErrClosed)
+		})
+	}
+}
+
+// The list is fresh, so nothing meets the closed connection before the call is
+// sent.
+func TestACallHoldingARemovedServerIsNotSent(t *testing.T) {
+	s := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{{Definition: &mcp.Tool{Name: "change"}}}})
+	set := Server{Name: "fake", URL: s.URL(), Transport: s.Transport()}
+	h := internalHub(t, Options{}, set)
+	c := &call{h: h, server: h.server("fake"), record: CallRecord{Tool: "change"}}
+	ld := h.load(c.server.link)
+	<-ld.done
+	require.NoError(t, ld.err)
+
+	require.NoError(t, h.SetServers(nil))
+	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, ""), ErrUnknownTool)
+	set.Limits.Call = time.Hour
+	require.NoError(t, h.SetServers([]Server{set}))
+	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, ""), ErrUnavailable)
 }
 
 func TestWhichSettingsKeepTheConnection(t *testing.T) {
