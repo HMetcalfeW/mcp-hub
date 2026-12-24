@@ -13,6 +13,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -108,6 +109,7 @@ func (d *Daemon) buildPassthroughMCPServerForSession(
 	// Install protocolBridgeMiddleware BEFORE addShutdownCancelMiddleware so
 	// daemon shutdown cancels callCtx outermost (go-sdk wraps right-to-left).
 	d.attachProtocolBridge(mcpServer, sess)
+	d.logPassthroughCalls(mcpServer)
 	addShutdownCancelMiddleware(d.sessionCtx, mcpServer)
 
 	toolCount := 0
@@ -304,20 +306,22 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 }
 
 // resolveForUse is resolvePassthroughUpstream for a request to the server,
-// which must not go out on lists a change may be missing from.
+// which must not go out on lists a change may be missing from. errMsg is what
+// the caller is told, and err what caused it, if a request did; err alone means
+// the call's context ended.
 func (d *Daemon) resolveForUse(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
-) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
-	view, srvCfg, u, errMsg, ctxErr = d.resolvePassthroughUpstream(callCtx, handle)
-	if u == nil || errMsg != "" || ctxErr != nil {
-		return view, srvCfg, u, errMsg, ctxErr
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
+	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
+	if u == nil || errMsg != "" || err != nil {
+		return view, srvCfg, u, errMsg, err
 	}
 	if err := d.relistMissed(callCtx, view, handle.serverName, srvCfg, u); err != nil {
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
-		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), nil
+		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), err
 	}
 	return view, srvCfg, u, "", nil
 }
@@ -325,7 +329,7 @@ func (d *Daemon) resolveForUse(
 func (d *Daemon) resolvePassthroughUpstream(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
-) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
 	if handle.isRepo {
 		curView := d.resolveEffectiveView(handle.cwd)
 		curSrv, ok := curView.cfg.Servers[handle.serverName]
@@ -374,18 +378,18 @@ func (d *Daemon) resolvePassthroughUpstream(
 	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
 	if err != nil {
 		if errors.Is(err, auth.ErrAuthRequired) {
-			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), nil
+			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
 		}
 		if errors.Is(err, errRepoUntrusted) {
-			return view, srvCfg, nil, err.Error(), nil
+			return view, srvCfg, nil, err.Error(), err
 		}
 		if errors.Is(err, pool.ErrSessionReset) {
-			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), nil
+			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
 		}
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
-		return view, srvCfg, nil, fmt.Sprintf("failed to reconnect to server %q: %v", handle.serverName, err), nil
+		return view, srvCfg, nil, fmt.Sprintf("failed to reconnect to server %q: %v", handle.serverName, err), err
 	}
 
 	handle.mu.Lock()
@@ -517,6 +521,36 @@ func (d *Daemon) offerChangedTools() {
 	}
 }
 
+type callRecordKey struct{}
+
+// logPassthroughCalls writes the line for every tools/call of a passthrough
+// session, those of a tool the session does not have among them.
+func (d *Daemon) logPassthroughCalls(mcpServer *mcp.Server) {
+	mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			call, ok := req.(*mcp.CallToolRequest)
+			if !ok || call.Params == nil {
+				return next(ctx, method, req)
+			}
+			ctx, rec := newCallRecord(ctx, doorPassthrough, call.Params.Name, call.Params.Arguments)
+			rec.server, rec.tool, _ = strings.Cut(rec.tool, "__")
+			defer d.logCall(rec)
+			res, err := next(context.WithValue(ctx, callRecordKey{}, rec), method, req)
+			switch out, _ := res.(*mcp.CallToolResult); {
+			case rec.outcome != "":
+			case err != nil:
+				rec.refuse("the session has no such tool")
+			default:
+				rec.result(out, false)
+			}
+			if out, ok := res.(*mcp.CallToolResult); ok {
+				rec.resultBytes = resultSize(out)
+			}
+			return res, err
+		}
+	})
+}
+
 func (d *Daemon) execPassthroughToolCall(
 	callCtx context.Context,
 	req *mcp.CallToolRequest,
@@ -536,12 +570,22 @@ func (d *Daemon) execPassthroughToolCall(
 		}
 	}
 
-	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolveForUse(callCtx, handle)
-	if ctxErr != nil {
+	rec, _ := callCtx.Value(callRecordKey{}).(*callRecord)
+	if rec == nil { // called without the server's middleware
+		callCtx, rec = newCallRecord(callCtx, doorPassthrough, toolID, rawArgs)
+	}
+	rec.named(handle.serverName, origName)
+	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle)
+	if errMsg == "" && err != nil {
+		rec.failed(callCtx, err, true)
 		abortMRTR()
-		return nil, ctxErr
+		return nil, err
 	}
 	if errMsg != "" {
+		rec.failed(callCtx, err, true)
+		if curView.cfg == nil {
+			rec.refuse("the server is no longer configured or trusted")
+		}
 		abortMRTR()
 		return toolErrorResult(errMsg), nil
 	}
@@ -561,15 +605,18 @@ func (d *Daemon) execPassthroughToolCall(
 		clientCaps = req.ClientCapabilities()
 	}
 
+	rec.stdio = curSrvCfg.Transport != config.TransportHTTP
 	res, needsInput, err := d.execToolCallWithMRTR(
-		callCtx, handle.sessionID, upstream, meta, origName, rawArgs,
+		rec.sending(callCtx), handle.sessionID, upstream, meta, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
 		d.beforeSend(handle.isRepo, handle.cwd, engine.Target{ID: toolID, Server: handle.serverName, Name: origName}),
 	)
 	if err != nil {
+		rec.engineError(callCtx, err)
 		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
 	}
 	d.clearServerError(poolKey)
+	rec.result(res, needsInput)
 	if needsInput {
 		return res, nil
 	}

@@ -119,6 +119,7 @@ func (d *Daemon) dispatchProtocolBridge(
 	bridge.observeRequest(req)
 
 	if _, err := extractAndValidateMetaLogLevel(req); err != nil {
+		d.logRejectedCall(ctx, req)
 		return nil, err
 	}
 
@@ -763,12 +764,12 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 	authz authorizedBridgeServer,
 ) (authorizedBridgeServer, error) {
 	if authz.handle != nil {
-		curView, curSrvCfg, u, errMsg, ctxErr := d.resolveForUse(ctx, authz.handle)
-		if ctxErr != nil {
-			return authorizedBridgeServer{}, ctxErr
-		}
+		curView, curSrvCfg, u, errMsg, err := d.resolveForUse(ctx, authz.handle)
 		if errMsg != "" {
 			return authorizedBridgeServer{}, invalidParamsError(errMsg)
+		}
+		if err != nil {
+			return authorizedBridgeServer{}, err
 		}
 		authz.view = curView
 		authz.srvCfg = curSrvCfg

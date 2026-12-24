@@ -465,7 +465,7 @@ func execMRTR[R any](
 	var zero R
 	if reqState != "" || len(inResp) > 0 {
 		if broker == nil || !isMRTRToken(reqState) {
-			return zero, false, wrapMRTRRPCError(invalidParamsError("invalid MRTR continuation state"))
+			return zero, false, continuationError("invalid MRTR continuation state")
 		}
 		return resumeMRTR(callCtx, broker, meta, reqState, inResp, baseOpts, clientCaps, invoke, makeNeedsInput, extractNeedsInput)
 	}
@@ -573,7 +573,7 @@ func resumeMRTR[R any](
 	var zero R
 	entry, step, err := broker.consumeToken(reqState, meta)
 	if err != nil {
-		return zero, false, wrapMRTRRPCError(invalidParamsError("invalid MRTR continuation: " + err.Error()))
+		return zero, false, continuationError("invalid MRTR continuation: " + err.Error())
 	}
 
 	if entry.kind == mrtrKindSuspended {
@@ -585,6 +585,7 @@ func resumeMRTR[R any](
 		if step != nil {
 			step.respCh <- mrtrStepResponse{resp: resp}
 		}
+		pool.MarkSent(callCtx) // the server has had the call since it asked
 		return waitSuspendedMRTR(callCtx, broker, entry.call, clientCaps, makeNeedsInput, extractNeedsInput)
 	}
 
@@ -933,7 +934,8 @@ func (d *Daemon) execToolCallWithMRTRConfirmed(
 		callCtx, broker, u, meta, hubConfirmed, reqState, inResp, baseOpts, clientCaps,
 		func(ctx context.Context, opts pool.CallOptions) (*mcp.CallToolResult, error) {
 			opts.Before = before
-			return u.CallToolWithOptions(ctx, toolName, rawArgs, opts)
+			// A server of its own session is called on the suspended call's context.
+			return u.CallToolWithOptions(pool.CopyTrace(ctx, callCtx), toolName, rawArgs, opts)
 		},
 		func(reqs mcp.InputRequestMap, state string) *mcp.CallToolResult {
 			return &mcp.CallToolResult{InputRequests: reqs, RequestState: state}
