@@ -40,29 +40,26 @@ func syncTestDaemon(t *testing.T, names ...string) (*Daemon, map[string]config.S
 	return d, d.configSnapshot().Servers
 }
 
-func TestSyncDoesNotStoreAnOlderListOverANewerOne(t *testing.T) {
+// A server was updated, and while the sync started it a session stored the list of
+// the old process, which is still running. Its later time does not make it newer.
+func TestSyncStoresItsListOverOneStoredMeanwhile(t *testing.T) {
 	t.Parallel()
 
 	d, servers := syncTestDaemon(t, "a")
 	view := d.resolveEffectiveView("")
 	at := time.Now().UTC()
-	existing := catalog.NewCatalog()
-	existing.Servers["a"] = syncedEntry("a", servers["a"], at.Add(-time.Hour), "old_tool")
 	synced := catalog.NewCatalog()
-	synced.Servers["a"] = syncedEntry("a", servers["a"], at, "old_tool")
-	// A session listed the server after the sync had.
-	d.commitServerCatalogEntry(view, "a", syncedEntry("a", servers["a"], at.Add(time.Second), "old_tool", "new_tool"), "", false)
+	synced.Servers["a"] = syncedEntry("a", servers["a"], at, "old_tool", "new_tool")
+	d.commitServerCatalogEntry(view, "a", syncedEntry("a", servers["a"], at.Add(time.Second), "old_tool"), "", false)
 
-	report := &catalog.SyncReport{Servers: []catalog.ServerSyncReport{{Server: "a", Status: catalog.SyncStatusOK, ToolCount: 1}}}
-	require.NoError(t, d.applySyncResult(context.Background(), view, "", existing, synced, report))
+	report := &catalog.SyncReport{Servers: []catalog.ServerSyncReport{{Server: "a", Status: catalog.SyncStatusOK, ToolCount: 2}}}
+	require.NoError(t, d.applySyncResult(context.Background(), view, "", synced, report))
 
 	stored, err := catalog.Load(config.CatalogPath(d.cacheDir))
 	require.NoError(t, err)
-	assert.Len(t, stored.Servers["a"].Tools, 2, "the newer list is gone")
+	assert.Len(t, stored.Servers["a"].Tools, 2, "the updated server's list is not stored")
 	assert.Len(t, d.catalogSnapshot().Servers["a"].Tools, 2)
-	require.Len(t, report.Servers, 1)
-	assert.Equal(t, 2, report.Servers[0].ToolCount, "the report is not of the list that is stored")
-	assert.Equal(t, 1, report.Servers[0].Added)
+	assert.Equal(t, 2, report.Servers[0].ToolCount)
 }
 
 func TestSyncsThatEndTogetherKeepEveryServer(t *testing.T) {
@@ -90,7 +87,7 @@ func TestSyncsThatEndTogetherKeepEveryServer(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				assert.NoError(t, d.applySyncResult(context.Background(), view, name, nil, synced, report))
+				assert.NoError(t, d.applySyncResult(context.Background(), view, name, synced, report))
 			}()
 		}
 		close(start)

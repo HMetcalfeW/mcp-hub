@@ -4232,7 +4232,7 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 	report := &catalog.SyncReport{
 		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
 	}
-	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", nil, syncedCat, report))
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", syncedCat, report))
 
 	d.catMu.RLock()
 	afterCat := d.repoCats[viewUpdated.repoPath].Clone()
@@ -4258,7 +4258,7 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 	staleReport := &catalog.SyncReport{
 		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
 	}
-	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", nil, staleSyncedCat, staleReport))
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", staleSyncedCat, staleReport))
 
 	d.catMu.RLock()
 	afterConcurrentAdd := d.repoCats[viewUpdated.repoPath].Clone()
@@ -4274,7 +4274,7 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 		"repo_keep": srvKeep,
 	})
 	trustRepoConfig(t, trustPath, repoCfgPath)
-	require.NoError(t, d.applySyncResult(context.Background(), viewWithNew, "", nil, staleSyncedCat, staleReport))
+	require.NoError(t, d.applySyncResult(context.Background(), viewWithNew, "", staleSyncedCat, staleReport))
 
 	d.catMu.RLock()
 	afterConcurrentRemove := d.repoCats[viewUpdated.repoPath].Clone()
@@ -4295,7 +4295,7 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 	removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
 	require.NoError(t, err)
 	require.True(t, removed)
-	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", nil, catalog.NewCatalog(), &catalog.SyncReport{}))
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", catalog.NewCatalog(), &catalog.SyncReport{}))
 
 	d.catMu.RLock()
 	_, stillExists := d.repoCats[viewUpdated.repoPath]
