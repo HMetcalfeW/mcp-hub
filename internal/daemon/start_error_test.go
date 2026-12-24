@@ -120,5 +120,13 @@ func TestADaemonThatNeverAnswersIsGivenUp(t *testing.T) {
 	_, err = EnsureRunning(ctx, EnsureOptions{RuntimeDir: runtimeDir, StartTimeout: 100 * time.Millisecond})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "timed out after 100ms")
-	assert.NoError(t, ctx.Err())
+	require.NoError(t, ctx.Err())
+
+	// Ctrl-C ends the command during that first question too.
+	stopped, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	asked := time.Now()
+	_, err = EnsureRunning(stopped, EnsureOptions{RuntimeDir: runtimeDir, StartTimeout: 10 * time.Second})
+	require.Error(t, err)
+	assert.Less(t, time.Since(asked), 5*time.Second, "it went on after the caller had stopped")
 }
