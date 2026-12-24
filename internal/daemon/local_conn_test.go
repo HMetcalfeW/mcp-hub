@@ -19,10 +19,13 @@ type lateEnd struct {
 	ended atomic.Bool
 	reads atomic.Int32
 	late  string // comes in the moment the wait is given up
+	fail  error  // what the read that starts first after a given-up wait gets
 }
 
 func (c *lateEnd) Read(p []byte) (int, error) {
-	c.reads.Add(1)
+	if c.reads.Add(1) == 2 && c.fail != nil {
+		return 0, c.fail
+	}
 	if c.ended.Load() {
 		return 0, io.EOF
 	}
@@ -97,6 +100,19 @@ func TestALocalReadKeepsWhatCameAsTheWaitWasGivenUp(t *testing.T) {
 		conn, inner, _ := newRereadPair(t)
 		inner.late = "hello"
 		(<-startRead(conn)).check(t, "hello", nil, 2*time.Second)
+	})
+}
+
+func TestALocalReadGoesOnAfterAnAbortNobodyAskedFor(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		conn, inner, other := newRereadPair(t)
+		inner.fail = &net.OpError{Op: "read", Net: "unix", Err: os.NewSyscallError("wsarecv", errAborted)}
+		read := startRead(conn)
+		time.Sleep(3 * time.Second)
+		_, err := other.Write([]byte("hello"))
+		require.NoError(t, err)
+		(<-read).check(t, "hello", nil, 3*time.Second)
 	})
 }
 

@@ -6,11 +6,15 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 )
 
 // windowsRereadEvery is how long a read of a local connection waits on Windows before it is started again.
 const windowsRereadEvery = 2 * time.Second
+
+// errAborted is Windows' ERROR_OPERATION_ABORTED. A read can get it for a wait that was given up before that read.
+const errAborted = syscall.Errno(995)
 
 // localConn is one end of a local connection. Windows can leave a read of it waiting for ever after the other side
 // ended the connection. A read that starts after the end always sees it, so there a waiting read is started again.
@@ -46,7 +50,8 @@ func (c *rereadConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		n, err := c.Conn.Read(p)
-		if !errors.Is(err, os.ErrDeadlineExceeded) || c.deadlinePassed() {
+		gaveUp := errors.Is(err, os.ErrDeadlineExceeded) && !c.deadlinePassed()
+		if !gaveUp && !errors.Is(err, errAborted) {
 			return n, err
 		}
 		if n > 0 {

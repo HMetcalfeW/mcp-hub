@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,7 +42,7 @@ func TestBothEndsOfALocalConnectionStartReadsAgain(t *testing.T) {
 	require.NoError(t, conn.Close())
 }
 
-// Reads that are given up all the time still get every byte, in order, and the end.
+// Reads that are given up all the time still get every byte, in order, and the end, and no write is hurt by them.
 func TestReadsStartedAgainLoseNothing(t *testing.T) {
 	t.Parallel()
 
@@ -48,29 +50,39 @@ func TestReadsStartedAgainLoseNothing(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = ln.Close() }()
 
-	for range 40 {
-		dialed, err := (&net.Dialer{}).DialContext(t.Context(), "unix", ln.Addr().String())
-		require.NoError(t, err)
-		accepted, err := ln.Accept()
-		require.NoError(t, err)
-
-		sent := make([]byte, 100_000)
-		for i := range sent {
-			sent[i] = byte(rand.Uint32())
+	for range 10 {
+		var ends [2]*rereadConn
+		for i, open := range []func() (net.Conn, error){
+			func() (net.Conn, error) { return (&net.Dialer{}).DialContext(t.Context(), "unix", ln.Addr().String()) },
+			ln.Accept,
+		} {
+			conn, err := open()
+			require.NoError(t, err)
+			ends[i] = &rereadConn{Conn: conn, every: time.Millisecond}
 		}
-		go func() {
-			for rest := sent; len(rest) > 0; {
-				n := min(len(rest), 1+rand.IntN(2000))
-				_, _ = dialed.Write(rest[:n])
-				rest = rest[n:]
-				time.Sleep(time.Duration(rand.IntN(3000)) * time.Microsecond)
+		var wg sync.WaitGroup
+		for i, from := range ends {
+			sent := make([]byte, 100_000)
+			for i := range sent {
+				sent[i] = byte(rand.Uint32())
 			}
-			_ = dialed.(closeWriter).CloseWrite()
-		}()
-		got, err := io.ReadAll(&rereadConn{Conn: accepted, every: time.Millisecond})
-		require.NoError(t, err)
-		require.True(t, bytes.Equal(sent, got), "sent %d bytes, got %d", len(sent), len(got))
-		require.NoError(t, accepted.Close())
-		require.NoError(t, dialed.Close())
+			wg.Go(func() {
+				for rest := sent; len(rest) > 0; {
+					n := min(len(rest), 1+rand.IntN(2000))
+					_, err := from.Write(rest[:n])
+					assert.NoError(t, err)
+					rest = rest[n:]
+					time.Sleep(time.Duration(rand.IntN(3000)) * time.Microsecond)
+				}
+				assert.NoError(t, from.CloseWrite())
+			})
+			wg.Go(func() {
+				got, err := io.ReadAll(ends[1-i])
+				assert.NoError(t, err)
+				assert.True(t, bytes.Equal(sent, got), "sent %d bytes, got %d", len(sent), len(got))
+			})
+		}
+		wg.Wait()
+		assert.NoError(t, errors.Join(ends[0].Close(), ends[1].Close()))
 	}
 }
