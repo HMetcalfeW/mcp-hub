@@ -7,12 +7,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-
-	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
 // sizeWatch follows one outgoing request, to tell its caller that the answer was
@@ -25,19 +22,14 @@ type sizeWatch struct {
 type sizeWatchKey struct{}
 
 // explainErrors makes a request whose answer passed the limit fail with
-// ErrResponseTooLarge, and cuts the address in a refusal. A legacy SSE
-// connection answers everything on one stream, so there the limit ends every
-// request that is waiting.
+// ErrResponseTooLarge. A legacy SSE connection answers everything on one stream,
+// so there the limit ends every request that is waiting.
 func explainErrors(client *mcp.Client, spec UpstreamSpec, observer *httpStatusObserver, legacy bool) {
 	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		if spec.ResponseBytes <= 0 {
+			return next
+		}
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if spec.ResponseBytes <= 0 {
-				res, err := next(ctx, method, req)
-				if err != nil {
-					err = quoteOrigin(err)
-				}
-				return res, err
-			}
 			watched, cancel := context.WithCancel(ctx)
 			defer cancel()
 			watch := &sizeWatch{cancel: cancel}
@@ -52,7 +44,7 @@ func explainErrors(client *mcp.Client, spec UpstreamSpec, observer *httpStatusOb
 			case watch.exceeded.Load() || (legacy && observer.tooLarge.Load()):
 				err = fmt.Errorf("%s: %w: %w", method, ErrResponseTooLarge, err)
 			}
-			return res, quoteOrigin(err)
+			return res, err
 		}
 	})
 }
@@ -152,29 +144,6 @@ func (b *silentBody) Close() error {
 	b.stop()
 	return b.PipeReader.Close()
 }
-
-// refusedURL is the address http.Client puts around a refusal, ours or go-sdk's
-// of a redirect. It is matched as text because go-sdk drops the error chain of a
-// stream it could not open.
-var refusedURL = regexp.MustCompile(`( "[a-zA-Z]+://)(?:[^/"?#@]*@)?([^/"?#\\]*)(?:[^"\\]|\\.)*(": (?:redirect not followed|` +
-	regexp.QuoteMeta(auth.ErrOffOrigin.Error()) + `))`)
-
-// quoteOrigin cuts the address of a refusal down to scheme, host and port.
-func quoteOrigin(err error) error {
-	msg := refusedURL.ReplaceAllString(err.Error(), "$1$2$3")
-	if msg == err.Error() {
-		return err
-	}
-	return &rewordedError{msg: msg, err: err}
-}
-
-type rewordedError struct {
-	msg string
-	err error
-}
-
-func (e *rewordedError) Error() string { return e.msg }
-func (e *rewordedError) Unwrap() error { return e.err }
 
 // limitedBody fails the read that passes limit. With events, the count starts
 // again at each blank line, so a long stream of small events is not cut off.

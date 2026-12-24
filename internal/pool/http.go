@@ -334,7 +334,8 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 	if err != nil {
 		bridgeDisp.close()
 		events.close()
-		return nil, err
+		// Not every failure here has passed quoteErrors, such as a failed sign-in.
+		return nil, cleanError(err, spec.URL)
 	}
 
 	res.observer.markConnected()
@@ -500,12 +501,12 @@ func connectStreamableHTTP(
 		MaxEventSize: sdkMaxEventSize(spec),
 	}
 
-	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, observer, false)
 	client.AddSendingMiddleware(markRequests(observer, opts.logger))
 	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
 	if err != nil {
-		err = quoteOrigin(observer.markTooLarge(err))
+		err = observer.markTooLarge(err)
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
@@ -571,7 +572,7 @@ func connectLegacySSE(
 		MaxEventSize: sdkMaxEventSize(spec),
 	}
 
-	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, sseObserver, true)
 	session, err := client.Connect(sseCtx, tracker.tap(transport), &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,
@@ -580,7 +581,7 @@ func connectLegacySSE(
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
-		err = quoteOrigin(sseObserver.markTooLarge(err))
+		err = sseObserver.markTooLarge(err)
 		if authErr := resolveAuthError(sseObserver.AuthErr(), err); authErr != nil {
 			return nil, authErr
 		}

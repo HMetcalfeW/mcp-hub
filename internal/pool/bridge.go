@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const (
@@ -221,17 +223,17 @@ func (d *bridgeDispatcher) close() {
 // configureBridgeClientOptions wires capabilities, handlers, and MRTR settings onto clientOpts.
 // It returns true when the dynamic "roots/list" receiving middleware should be installed on the client.
 func configureBridgeClientOptions(
-	serverName string,
+	serverName, address string,
 	bridge *SessionBridge,
 	bridgeDisp *bridgeDispatcher,
 	logger *slog.Logger,
 	clientOpts *mcp.ClientOptions,
 ) bool {
+	if logger != nil {
+		//nolint:staticcheck // SA1019: route upstream logs to slog, unless a bridge takes them, during SEP-2577 deprecation window
+		clientOpts.LoggingMessageHandler = sharedLoggingHandler(serverName, address, logger)
+	}
 	if bridge == nil {
-		if logger != nil {
-			//nolint:staticcheck // SA1019: route ScopeShared upstream logs to slog during SEP-2577 deprecation window
-			clientOpts.LoggingMessageHandler = sharedLoggingHandler(serverName, logger)
-		}
 		return false
 	}
 
@@ -243,7 +245,7 @@ func configureBridgeClientOptions(
 	}
 
 	installRoots := configureBridgeCapabilities(serverName, bridge, clientOpts)
-	configureBridgeNotifications(serverName, bridgeDisp, logger, clientOpts)
+	configureBridgeNotifications(bridgeDisp, clientOpts)
 	return installRoots
 }
 
@@ -319,12 +321,7 @@ func setElicitationHandler(
 	}
 }
 
-func configureBridgeNotifications(
-	serverName string,
-	bridgeDisp *bridgeDispatcher,
-	logger *slog.Logger,
-	clientOpts *mcp.ClientOptions,
-) {
+func configureBridgeNotifications(bridgeDisp *bridgeDispatcher, clientOpts *mcp.ClientOptions) {
 	if bridgeDisp != nil && bridgeDisp.elicitCompleteQueue != nil {
 		q := bridgeDisp.elicitCompleteQueue
 		clientOpts.ElicitationCompleteHandler = func(_ context.Context, req *mcp.ElicitationCompleteNotificationRequest) {
@@ -344,12 +341,6 @@ func configureBridgeNotifications(
 			}
 			q.enqueue(req.Params)
 		}
-		return
-	}
-
-	if logger != nil {
-		//nolint:staticcheck // SA1019: route unbridged upstream logs to slog during SEP-2577 deprecation window
-		clientOpts.LoggingMessageHandler = sharedLoggingHandler(serverName, logger)
 	}
 }
 
@@ -422,8 +413,10 @@ func cloneClientCapabilities(in *mcp.ClientCapabilities) *mcp.ClientCapabilities
 	return &out
 }
 
+// sharedLoggingHandler logs what a server sends to its log. The server's own
+// address is cut out first: cutting to length could leave part of a key.
 func sharedLoggingHandler(
-	serverName string,
+	serverName, address string,
 	logger *slog.Logger,
 ) func(context.Context, *mcp.LoggingMessageRequest) {
 	cleanServer := sanitizeLogString(serverName, maxSharedLogMeta)
@@ -439,9 +432,9 @@ func sharedLoggingHandler(
 		logger.Log(ctx, lvl, "upstream log message",
 			"func", "pool.sharedLoggingHandler",
 			"server", cleanServer,
-			"mcp_logger", sanitizeLogString(params.Logger, maxSharedLogMeta),
-			"mcp_level", sanitizeLogString(string(params.Level), 32),
-			"data", formatLogData(params.Data, maxSharedLogData),
+			"mcp_logger", sanitizeLogString(netutil.CutAddress(params.Logger, address), maxSharedLogMeta),
+			"mcp_level", sanitizeLogString(netutil.CutAddress(string(params.Level), address), 32),
+			"data", sanitizeLogString(netutil.CutAddress(logDataText(params.Data), address), maxSharedLogData),
 		)
 	}
 }
@@ -462,21 +455,24 @@ func mcpLevelToSlogLevel(level mcp.LoggingLevel) slog.Level {
 	}
 }
 
-func formatLogData(data any, maxLen int) string {
-	if data == nil {
-		return ""
-	}
+// logDataText is data as text. Its JSON keeps "&" as it is, so that an address
+// in it reads as it was written.
+func logDataText(data any) string {
 	switch v := data.(type) {
+	case nil:
+		return ""
 	case string:
-		return sanitizeLogString(v, maxLen)
+		return v
 	case json.RawMessage:
-		return sanitizeLogString(string(v), maxLen)
+		return string(v)
 	default:
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return sanitizeLogString(fmt.Sprint(v), maxLen)
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			return fmt.Sprint(v)
 		}
-		return sanitizeLogString(string(raw), maxLen)
+		return strings.TrimSuffix(b.String(), "\n") // the encoder ends a line
 	}
 }
 

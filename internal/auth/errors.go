@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
+	"regexp"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 var (
@@ -207,51 +209,40 @@ func redactEndpointURL(raw string) string {
 	return u.String()
 }
 
-type redactedURLError struct {
-	msg string
-	err error
+// originURL is redactEndpointURL without the path, which can hold a secret too.
+func originURL(raw string) string {
+	redacted := redactEndpointURL(raw)
+	u, err := url.Parse(redacted)
+	if err != nil || u.Host == "" {
+		return redacted
+	}
+	return originOf(u)
 }
 
-func (e *redactedURLError) Error() string {
-	return e.msg
-}
-
-func (e *redactedURLError) Unwrap() error {
-	return e.err
-}
-
-// redactErrorURLs scrubs sensitive URL components embedded in err (such as
-// net/http *url.Error wrappers) while preserving error-chain unwrapping.
+// redactErrorURLs cuts the request addresses in err, and any other mention of
+// the endpoints, down to scheme, host and port. errors.Is and errors.As see
+// through the result.
 func redactErrorURLs(err error, endpoints ...string) error {
 	if err == nil {
 		return nil
 	}
-	orig := err.Error()
-	msg := orig
-
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		msg = replaceEndpointInMessage(msg, urlErr.URL)
-	}
+	msg := netutil.QuoteText(err.Error())
 	for _, ep := range endpoints {
-		if ep != "" {
-			msg = replaceEndpointInMessage(msg, ep)
+		msg = netutil.CutAddress(msg, ep)
+	}
+	msg = mismatch.ReplaceAllStringFunc(msg, func(found string) string {
+		parts := mismatch.FindStringSubmatch(found)
+		if parts[1] != parts[2] {
+			return found
 		}
-	}
-	if msg == orig {
-		return err
-	}
-	return &redactedURLError{msg: msg, err: err}
+		return "metadata issuer " + parts[1] + " differs from the expected one after the host"
+	})
+	return netutil.Reword(err, msg)
 }
 
-func replaceEndpointInMessage(msg, rawURL string) string {
-	redacted := redactEndpointURL(rawURL)
-	if redacted == rawURL {
-		return msg
-	}
-	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(redacted))
-	return strings.ReplaceAll(msg, rawURL, redacted)
-}
+// mismatch is go-sdk naming two issuers that differ. Cut to their hosts, they
+// can read the same.
+var mismatch = regexp.MustCompile(`metadata issuer ("[^"]*") does not match issuer URL ("[^"]*")`)
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,
 // whose text may quote a secret.

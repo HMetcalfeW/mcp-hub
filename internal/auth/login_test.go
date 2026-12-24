@@ -1873,7 +1873,8 @@ func TestRedactEndpointURLAndLoginErrorRedaction(t *testing.T) {
 		require.ErrorIs(t, redacted, sentinel)
 		assert.NotContains(t, redacted.Error(), "secret123")
 		assert.NotContains(t, redacted.Error(), "pass")
-		assert.Contains(t, redacted.Error(), "https://api.example.com/mcp")
+		assert.Contains(t, redacted.Error(), "https://api.example.com")
+		assert.NotContains(t, redacted.Error(), "/mcp")
 		assert.NoError(t, redactErrorURLs(nil, "https://example.com?token=x"))
 	})
 

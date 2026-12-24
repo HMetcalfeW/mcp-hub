@@ -709,7 +709,14 @@ func (d *Daemon) discardUntrustedUpstream(
 	defer cancel()
 
 	if spec.Normalized().Scope == config.ScopeShared {
-		_ = d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec)
+		// Close will not report this error again.
+		if err := d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec); err != nil {
+			d.logger.Warn("failed to evict an untrusted shared repo upstream",
+				"func", "daemon.discardUntrustedUpstream",
+				"server", srvName,
+				"error", err,
+			)
+		}
 	} else {
 		var detached []repoSessionEntry
 		if cur.repoTrusted {

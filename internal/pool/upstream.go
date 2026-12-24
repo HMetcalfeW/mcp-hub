@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -84,6 +83,7 @@ type Upstream struct {
 	healthy    atomic.Bool
 	closed     atomic.Bool
 	closeEnded atomic.Bool // the first Close has returned
+	reported   atomic.Bool // a caller has the error of Close
 
 	doneOnce sync.Once
 	done     chan struct{}
@@ -257,7 +257,7 @@ func connectOnce(
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
-	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	client = newMCPClient(spec.Name, "", opts, tracker, events, bridgeDisp)
 	transport := abortable{newStdioTransport(cmd, opts.terminateDuration), cmd, opts.abort}
 
 	session, err = client.Connect(ctx, tracker.tap(transport), sessionOpts)
@@ -272,7 +272,7 @@ func connectOnce(
 }
 
 func newMCPClient(
-	serverName string,
+	serverName, address string,
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
@@ -288,11 +288,15 @@ func newMCPClient(
 	}
 	events.configureClientOptions(clientOpts)
 	opts.marks.watch(clientOpts)
-	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
+	installRoots := configureBridgeClientOptions(serverName, address, opts.bridge, bridgeDisp, opts.logger, clientOpts)
 	if opts.noInputRounds {
 		clientOpts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
 	}
+	if address != "" {
+		clientOpts.Logger = slog.New(quotingHandler{opts.logger.Handler(), address})
+	}
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
+	client.AddSendingMiddleware(quoteErrors(address))
 	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
@@ -363,10 +367,7 @@ func (u *Upstream) startMonitor(onExit func(*Upstream)) {
 func (u *Upstream) monitor() {
 	defer close(u.monDone)
 
-	err := u.session.Wait()
-	if err != nil {
-		err = quoteOrigin(err)
-	}
+	err := cleanError(u.session.Wait(), u.spec.URL)
 	u.healthy.Store(false)
 	if u.subs != nil {
 		u.subs.failAll(ErrUpstreamClosed)
@@ -707,10 +708,8 @@ func (u *Upstream) Close() error {
 		u.closeDone()
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
-		// The text of a *url.Error has the whole URL, which may hold a secret.
-		var sent *url.Error
-		if errors.As(u.closeErr, &sent) {
-			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, sent.Err)
+		if u.closeErr != nil {
+			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, cleanError(u.closeErr, u.spec.URL))
 		}
 		if u.monDone != nil {
 			<-u.monDone
