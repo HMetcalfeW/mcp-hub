@@ -125,7 +125,12 @@ func TestCloseEndsWhatAnEvictionIsStillClosing(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			require.ErrorContains(t, p.Close(ctx), "not closed in time: left")
+			// Windows ends the group soon enough for Close to have nothing to report.
+			if err := p.Close(ctx); err == nil {
+				require.True(t, testutil.ProcessGone(helper), "Close returned while the group was still running")
+			} else {
+				require.ErrorContains(t, err, "not closed in time: left")
+			}
 			assert.Eventually(t, func() bool { return testutil.ProcessGone(helper) }, time.Second, 10*time.Millisecond)
 		})
 	}
