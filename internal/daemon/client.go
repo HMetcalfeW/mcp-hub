@@ -36,7 +36,11 @@ func NewClient(socketPath string) *Client {
 	dialer := &net.Dialer{Timeout: defaultDialTimeout}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socketPath)
+			conn, err := dialer.DialContext(ctx, "unix", socketPath)
+			if err != nil {
+				return nil, err
+			}
+			return localConn(conn), nil
 		},
 		DisableCompression: true,
 		// Close local UDS connections after each request so ephemeral callers
@@ -233,6 +237,7 @@ func DialMCP(ctx context.Context, opts DialMCPOptions) (*MCPConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dial mcp socket %s: %w", opts.SocketPath, err)
 	}
+	conn = localConn(conn)
 
 	br, err := upgradeMCPConn(ctx, conn, opts)
 	if err != nil {
