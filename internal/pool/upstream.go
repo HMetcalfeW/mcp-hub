@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -80,8 +81,9 @@ type Upstream struct {
 	lastErrMu sync.RWMutex
 	lastErr   string
 
-	healthy atomic.Bool
-	closed  atomic.Bool
+	healthy    atomic.Bool
+	closed     atomic.Bool
+	closeEnded atomic.Bool // the first Close has returned
 
 	doneOnce sync.Once
 	done     chan struct{}
@@ -256,7 +258,7 @@ func connectOnce(
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
 	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
-	transport := newStdioTransport(cmd, opts.terminateDuration)
+	transport := abortable{newStdioTransport(cmd, opts.terminateDuration), cmd, opts.abort}
 
 	session, err = client.Connect(ctx, tracker.tap(transport), sessionOpts)
 	if cmd.Process != nil {
@@ -696,6 +698,7 @@ func (u *Upstream) Healthy() bool {
 // waits for the monitor goroutine to exit. Close is idempotent.
 func (u *Upstream) Close() error {
 	u.closeOnce.Do(func() {
+		defer u.closeEnded.Store(true)
 		u.closed.Store(true)
 		u.healthy.Store(false)
 		if u.subs != nil {
@@ -704,6 +707,11 @@ func (u *Upstream) Close() error {
 		u.closeDone()
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
+		// The text of a *url.Error has the whole URL, which may hold a secret.
+		var sent *url.Error
+		if errors.As(u.closeErr, &sent) {
+			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, sent.Err)
+		}
 		if u.monDone != nil {
 			<-u.monDone
 		}

@@ -110,6 +110,7 @@ func (h *Hub) newLink(s Server, limits Limits) *link {
 		RetryMax:         limits.RetryMax,
 		MaxTools:         readBound(limits.Tools),
 		DrainOnClose:     true,
+		CloseGrace:       h.closeGrace,
 		NeutralHints:     true,
 		ToolsOnly:        true,
 		NoInputRounds:    true,

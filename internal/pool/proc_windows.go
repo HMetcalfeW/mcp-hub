@@ -173,10 +173,18 @@ func resumeProcess(pid uint32) error {
 	return nil
 }
 
+// killNow ends the job of a started command, or the process alone when it has
+// none yet.
+func killNow(cmd *exec.Cmd) {
+	killProcessGroup(cmd.Process.Pid, time.Nanosecond, slog.New(slog.DiscardHandler))
+	_ = cmd.Process.Kill()
+}
+
 // killProcessGroup ends the server's job. Windows has no SIGTERM: closing stdin,
 // which the caller's session close does first, is the polite request. Survivors
 // get a short moment to act on it before the job is terminated.
 func killProcessGroup(pgid int, terminateDuration time.Duration, logger *slog.Logger) {
+	defer release(pgid)
 	value, ok := jobs.LoadAndDelete(pgid)
 	if !ok {
 		return
