@@ -28,6 +28,23 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type failingPutStore struct {
 	Store
 	putErr error
@@ -225,9 +242,8 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		// Warnings only: a later try to save may log at Info while logBuf is read.
-		var logBuf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		var logBuf lockedBuffer // a later try to save may log while it is read
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		files := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		rec := TokenRecord{
 			Server:   "github",
@@ -737,9 +753,8 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		storedRec, err := store.Get("linear")
 		require.NoError(t, err)
 
-		// Warnings only: a later try to save may log at Info while logBuf is read.
-		var logBuf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		var logBuf lockedBuffer // a later try to save may log while it is read
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		ts, err := NewPersistingTokenSource(store, *storedRec, tokenSrv.Client(), logger)
 		require.NoError(t, err)
 
