@@ -76,6 +76,14 @@ func TestLoginKeepsTheKeyInAnAddressOutOfItsError(t *testing.T) {
 	}
 }
 
+func TestIssuersOnDifferentHostsAreBothShown(t *testing.T) {
+	const says = `metadata issuer "http://other.test" does not match issuer URL "http://h.test"`
+
+	got := redactErrorURLs(errors.New(says[:len(says)-1]+`/p/K3y"`), "http://h.test/p/K3y")
+
+	assert.EqualError(t, got, says)
+}
+
 func TestATokenEndpointsErrorKeepsTheKeyOut(t *testing.T) {
 	sent := &url.Error{Op: "Post", URL: "http://h/K3y", Err: errors.New(
 		`failed to parse Location header "/K3y%zz": parse "/K3y%zz": invalid URL escape "%zz"`)}
