@@ -144,7 +144,8 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*HealthResponse, er
 	client := NewClient(sockPath)
 
 	// Fast path: daemon already running and reachable.
-	if health, err := client.Health(ctx); err == nil {
+	health, err := healthWithin(ctx, client, startTimeout)
+	if err == nil {
 		if err := checkDaemonVersion(health, opts.ClientVersion); err != nil {
 			return nil, err
 		}
@@ -171,6 +172,13 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*HealthResponse, er
 		timeout:  startTimeout,
 		interval: pollInterval,
 	})
+}
+
+// healthWithin asks the daemon once. A daemon that is stopped or stuck takes the connection and never answers.
+func healthWithin(ctx context.Context, client *Client, timeout time.Duration) (*HealthResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return client.Health(ctx)
 }
 
 type healthPollConfig struct {

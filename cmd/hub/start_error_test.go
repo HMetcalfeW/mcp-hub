@@ -17,7 +17,7 @@ func TestAWrongConfigIsNamedByTheCommandThatStartsTheDaemon(t *testing.T) {
 	h := newE2EHarness(t, buildHubBinary(t, e2eVersion))
 	require.NoError(t, os.WriteFile(h.cfgPath, []byte("[servers.a]\ncommand = [\"x\"]\n"), 0o600))
 
-	for _, args := range [][]string{{"tools", "list"}, {"stdio"}} {
+	for _, args := range [][]string{{"tools"}, {"stdio"}} {
 		_, stderr, code := h.runHub(t, args...)
 		assert.Equal(t, 1, code, args)
 		assert.Contains(t, stderr, "the daemon did not start: load initial config: invalid config", args)
