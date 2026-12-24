@@ -95,6 +95,10 @@ func parseSyncArgs(args []string, streams appIO) (syncArgs, int, bool) {
 
 const tokenFlushTimeout = 5 * time.Second
 
+// daemonReloadTimeout is how long a daemon has to answer before the sync goes on
+// without it. A reload can take a while: it closes the upstreams that changed.
+var daemonReloadTimeout = 15 * time.Second
+
 func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -123,6 +127,16 @@ func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport,
 		if _, isUntrusted := merged.UntrustedServers[serverFilter]; isUntrusted {
 			return nil, false, errors.New(daemon.UntrustedServerMessage(serverFilter, merged.TrustStatus))
 		}
+		if _, known := merged.Config.Servers[serverFilter]; !known {
+			return nil, false, fmt.Errorf("%w: %q", catalog.ErrServerNotFound, serverFilter)
+		}
+	}
+
+	// A running daemon writes its whole catalog over catalog.json, so the sync is its
+	// to do: what is saved here beside it can be lost.
+	report, ok, err := tryDaemonSync(ctx, serverFilter, cwd)
+	if err != nil || ok {
+		return report, ok, err
 	}
 
 	tokens := auth.NewFileStore(config.TokensPath(authDir))
@@ -138,8 +152,13 @@ func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport,
 		TokenStore: tokens,
 	}
 
-	if len(merged.RepoServers) > 0 && (serverFilter == "" || slices.Contains(merged.RepoServers, serverFilter)) {
-		return executeRepoAwareSync(ctx, cfg, merged, existing, catPath, serverFilter, cwd, poolOpts)
+	if len(merged.RepoServers) > 0 {
+		if serverFilter == "" {
+			return executeOfflineMergedSync(ctx, cfg, merged, existing, catPath, cwd, poolOpts)
+		}
+		if slices.Contains(merged.RepoServers, serverFilter) {
+			return executeOfflineRepoServerSync(ctx, merged.Config, merged.RepoPath, serverFilter, cwd, poolOpts)
+		}
 	}
 
 	nextCat, report, err := catalog.SyncAll(ctx, cfg, existing, serverFilter, cwd, poolOpts)
@@ -189,28 +208,6 @@ func resolveSyncRepoView(global *config.Config, cwd, serverFilter string) (*conf
 	return config.MergeRepoConfig(global, nil, ""), nil
 }
 
-func executeRepoAwareSync(
-	ctx context.Context,
-	globalCfg *config.Config,
-	merged *config.MergedConfig,
-	existing *catalog.Catalog,
-	catPath, serverFilter, cwd string,
-	poolOpts pool.Options,
-) (*catalog.SyncReport, bool, error) {
-	report, ok, err := tryDaemonSync(ctx, serverFilter, cwd)
-	if err != nil {
-		return nil, false, err
-	}
-	if ok {
-		return report, true, nil
-	}
-
-	if serverFilter != "" {
-		return executeOfflineRepoServerSync(ctx, merged.Config, merged.RepoPath, serverFilter, cwd, poolOpts)
-	}
-	return executeOfflineMergedSync(ctx, globalCfg, merged, existing, catPath, cwd, poolOpts)
-}
-
 func tryDaemonSync(ctx context.Context, serverFilter, cwd string) (*catalog.SyncReport, bool, error) {
 	runtimeDir, err := config.RuntimeDir()
 	if err != nil {
@@ -222,11 +219,13 @@ func tryDaemonSync(ctx context.Context, serverFilter, cwd string) (*catalog.Sync
 	}
 	client := daemon.NewClient(sockPath)
 	// Reload first so the daemon syncs against fresh on-disk config.toml edits.
-	if _, err := client.Reload(ctx); err != nil {
+	reloadCtx, cancel := context.WithTimeout(ctx, daemonReloadTimeout)
+	defer cancel()
+	if _, err := client.Reload(reloadCtx); err != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if isDaemonUnreachable(err) {
+		if isDaemonUnreachable(err) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("reload daemon before sync: %w", err)

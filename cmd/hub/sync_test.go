@@ -125,19 +125,20 @@ func TestRunSync(t *testing.T) {
 		assert.Contains(t, stdout, "[read_only_override invalidated]")
 	})
 
-	t.Run("best-effort reload notifies running daemon and warns on HTTP error", func(t *testing.T) {
+	t.Run("a running daemon does the sync, and a reload it refuses fails it", func(t *testing.T) {
 		runtimeDir, _ := setupIsolatedEnv(t)
 		_, stderr, code := invokeRun(context.Background(), []string{
 			"add", "srv", "--", mockBin, e2eMockFlag, "echo",
 		})
 		require.Equal(t, exitOK, code, "stderr: %s", stderr)
 
-		var reloadCalls atomic.Int32
+		var reloadCalls, syncCalls atomic.Int32
 		var reloadStatus atomic.Int32
 		reloadStatus.Store(http.StatusOK)
 
 		startStubUnixHTTPServer(t, config.SocketPath(runtimeDir), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/reload" && r.Method == http.MethodPost {
+			switch r.URL.Path {
+			case "/v1/reload":
 				reloadCalls.Add(1)
 				st := int(reloadStatus.Load())
 				w.WriteHeader(st)
@@ -146,26 +147,30 @@ func TestRunSync(t *testing.T) {
 				} else {
 					_, _ = w.Write([]byte(`{"error":"simulated reload error"}`))
 				}
-				return
+			case "/v1/sync":
+				syncCalls.Add(1)
+				_, _ = w.Write([]byte(`{"servers":[{"server":"srv","status":"ok","tool_count":1}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
 			}
-			w.WriteHeader(http.StatusNotFound)
 		}))
 
 		stdout, stderr, code := invokeRun(context.Background(), []string{"sync"})
 		assert.Equal(t, exitOK, code)
 		assert.Empty(t, stderr)
 		assert.Contains(t, stdout, "srv")
-		assert.Equal(t, int32(1), reloadCalls.Load())
+		assert.Equal(t, int32(1), syncCalls.Load())
+		assert.Equal(t, int32(1), reloadCalls.Load(), "no second reload after the daemon's own sync")
 
 		reloadStatus.Store(http.StatusInternalServerError)
 		stdout, stderr, code = invokeRun(context.Background(), []string{"sync", "--json"})
-		assert.Equal(t, exitOK, code)
-		assert.Contains(t, stderr, "warning: daemon reload failed")
+		assert.Equal(t, exitError, code)
+		assert.Empty(t, stdout)
 		assert.Contains(t, stderr, "simulated reload error")
-		var report catalog.SyncReport
-		require.NoError(t, json.Unmarshal([]byte(stdout), &report))
-		assert.Equal(t, 0, report.Failed)
-		assert.Equal(t, int32(2), reloadCalls.Load())
+		assert.Equal(t, int32(1), syncCalls.Load())
+
+		_, statErr := os.Stat(config.CatalogPath(filepath.Join(runtimeDir, "cache")))
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "the command wrote the catalog beside a daemon")
 	})
 
 	t.Run("partial failure persists healthy servers and exits 1", func(t *testing.T) {
@@ -231,24 +236,13 @@ func TestRunSync(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, string(beforeBytes), `"healthy"`)
 
-		// Stub daemon to assert POST /v1/reload is skipped when sync is canceled.
-		var reloadCalls atomic.Int32
-		startStubUnixHTTPServer(t, config.SocketPath(runtimeDir), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/reload" {
-				reloadCalls.Add(1)
-			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok","server_count":2}`))
-		}))
-
-		// Pre-canceled context returns exit 1 immediately without touching catalog.json or reloading.
+		// Pre-canceled context returns exit 1 immediately without touching catalog.json.
 		preCanceled, preCancel := context.WithCancel(context.Background())
 		preCancel()
 		preOut, preErr, preCode := invokeRun(preCanceled, []string{"sync"})
 		assert.Equal(t, exitError, preCode)
 		assert.Empty(t, preOut)
 		assert.Contains(t, preErr, context.Canceled.Error())
-		assert.Equal(t, int32(0), reloadCalls.Load())
 
 		afterPreBytes, err := os.ReadFile(catPath)
 		require.NoError(t, err)
@@ -260,8 +254,6 @@ func TestRunSync(t *testing.T) {
 			"add", "slow", "--", os.Args[0], e2eMockFlag, "ready-sleep", readyFile,
 		})
 		require.Equal(t, exitOK, code, "stderr: %s", stderr)
-		// Reset reload counter after `hub add` triggered its own best-effort reload.
-		reloadCalls.Store(0)
 
 		syncCtx, cancelSync := context.WithCancel(context.Background())
 		defer cancelSync()
@@ -281,6 +273,13 @@ func TestRunSync(t *testing.T) {
 			_, statErr := os.Stat(readyFile)
 			return statErr == nil
 		}, 5*time.Second, 20*time.Millisecond, "slow upstream did not start during sync")
+
+		// A daemon that appears during the sync must not be told to reload once it is canceled.
+		var reloadCalls atomic.Int32
+		startStubUnixHTTPServer(t, config.SocketPath(runtimeDir), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reloadCalls.Add(1)
+			_, _ = w.Write([]byte(`{"status":"ok","server_count":2}`))
+		}))
 
 		cancelSync()
 
