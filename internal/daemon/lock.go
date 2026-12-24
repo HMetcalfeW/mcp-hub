@@ -154,6 +154,7 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*HealthResponse, er
 		return nil, err
 	}
 
+	log := daemonLogNow(opts.RuntimeDir)
 	// Slow path: coordinate stale-socket cleanup and spawning using hubd.lock.
 	spawned, err := maybeSpawnDaemon(ctx, opts, sockPath, logger)
 	if err != nil {
@@ -164,6 +165,7 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (*HealthResponse, er
 		opts:     opts,
 		client:   client,
 		sockPath: sockPath,
+		log:      log,
 		logger:   logger,
 		spawned:  spawned,
 		timeout:  startTimeout,
@@ -175,6 +177,7 @@ type healthPollConfig struct {
 	opts     EnsureOptions
 	client   *Client
 	sockPath string
+	log      daemonLog
 	logger   *slog.Logger
 	spawned  bool
 	timeout  time.Duration
@@ -249,7 +252,7 @@ func pollDaemonHealth(ctx context.Context, cfg healthPollConfig) (*HealthRespons
 
 		select {
 		case <-pollCtx.Done():
-			return nil, pollTimeoutErr(ctx, cfg.sockPath, cfg.timeout, lastErr)
+			return nil, pollTimeoutErr(ctx, cfg, lastErr)
 		case <-ticker.C:
 		}
 
@@ -264,7 +267,7 @@ func pollDaemonHealth(ctx context.Context, cfg healthPollConfig) (*HealthRespons
 		reSpawned, spawnErr := maybeSpawnDaemon(pollCtx, cfg.opts, cfg.sockPath, cfg.logger)
 		if spawnErr != nil {
 			if pollCtx.Err() != nil {
-				return nil, pollTimeoutErr(ctx, cfg.sockPath, cfg.timeout, lastErr)
+				return nil, pollTimeoutErr(ctx, cfg, lastErr)
 			}
 			return nil, spawnErr
 		}
@@ -275,11 +278,11 @@ func pollDaemonHealth(ctx context.Context, cfg healthPollConfig) (*HealthRespons
 	}
 }
 
-func pollTimeoutErr(parentCtx context.Context, sockPath string, timeout time.Duration, lastErr error) error {
+func pollTimeoutErr(parentCtx context.Context, cfg healthPollConfig, lastErr error) error {
 	if parentCtx.Err() != nil {
 		return parentCtx.Err()
 	}
-	return fmt.Errorf("daemon health check at %s timed out after %s: %w", sockPath, timeout, lastErr)
+	return cfg.log.timeoutError(cfg.sockPath, cfg.timeout, lastErr)
 }
 
 func isUnreachableSocketErr(err error) bool {
