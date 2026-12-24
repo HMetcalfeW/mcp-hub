@@ -17,7 +17,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 // Upstream wraps a live stdio or HTTP/SSE MCP client session, its optional process group,
@@ -258,7 +257,7 @@ func connectOnce(
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
 	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
 
-	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	client = newMCPClient(spec.Name, "", opts, tracker, events, bridgeDisp)
 	transport := abortable{newStdioTransport(cmd, opts.terminateDuration), cmd, opts.abort}
 
 	session, err = client.Connect(ctx, tracker.tap(transport), sessionOpts)
@@ -273,14 +272,14 @@ func connectOnce(
 }
 
 func newMCPClient(
-	serverName string,
+	serverName, address string,
 	opts resolvedOptions,
 	tracker *progressTracker,
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
 ) *mcp.Client {
 	clientOpts := &mcp.ClientOptions{
-		Logger: slog.New(quotingHandler{opts.logger.Handler()}),
+		Logger: opts.logger,
 		// Explicitly pass empty capabilities so go-sdk does not advertise roots by default.
 		Capabilities: &mcp.ClientCapabilities{},
 	}
@@ -293,8 +292,11 @@ func newMCPClient(
 	if opts.noInputRounds {
 		clientOpts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
 	}
+	if address != "" {
+		clientOpts.Logger = slog.New(quotingHandler{opts.logger.Handler(), address})
+	}
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
-	client.AddSendingMiddleware(quoteErrors)
+	client.AddSendingMiddleware(quoteErrors(address))
 	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
@@ -365,7 +367,7 @@ func (u *Upstream) startMonitor(onExit func(*Upstream)) {
 func (u *Upstream) monitor() {
 	defer close(u.monDone)
 
-	err := netutil.QuoteOrigin(u.session.Wait())
+	err := cleanError(u.session.Wait(), u.spec.URL)
 	u.healthy.Store(false)
 	if u.subs != nil {
 		u.subs.failAll(ErrUpstreamClosed)
@@ -707,7 +709,7 @@ func (u *Upstream) Close() error {
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
 		if u.closeErr != nil {
-			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, netutil.QuoteOrigin(u.closeErr))
+			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, cleanError(u.closeErr, u.spec.URL))
 		}
 		if u.monDone != nil {
 			<-u.monDone

@@ -3,7 +3,6 @@ package netutil
 import (
 	"context"
 	"errors"
-	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,22 +18,39 @@ func TestQuoteText(t *testing.T) {
 		`missing endpoint: parse "/K3y%zz": invalid URL escape "%zz"`: `missing endpoint: parse: not a valid URL`,
 		`Post "http://h/K3y": failed to parse Location header "/K3y%zz": parse "/K3y%zz": ` +
 			`invalid URL escape "%zz": rejected`: `Post "http://h": failed to parse the Location header: rejected`,
-		`Post "/K3y?k=K3y": stopped after 10 redirects`: `Post "(relative address)": stopped after 10 redirects`,
-		`Get "//u:K3y@host/K3y": redirect not followed`: `Get "//host": redirect not followed`,
-		`nothing to "cut": here`:                        `nothing to "cut": here`,
+		`Post "/K3y?k=K3y": stopped after 10 redirects`:                         `Post "(relative address)": stopped after 10 redirects`,
+		`Get "//u:K3y@host/K3y": redirect not followed`:                         `Get "//host": redirect not followed`,
+		`Get "http://u:K3y@K3y@host/a": EOF`:                                    `Get "http://host": EOF`,
+		`x: malformed MIME header line: "Location: http://h/K3y\x01": rejected`: `x: malformed MIME header line: rejected`,
+		`nothing to "cut": here`:                                                `nothing to "cut": here`,
 	} {
 		assert.Equal(t, want, QuoteText(in), in)
 	}
 }
 
-func TestQuoteOrigin(t *testing.T) {
-	require.NoError(t, QuoteOrigin(nil))
-	plain := errors.New("plain")
-	assert.Same(t, plain, QuoteOrigin(plain))
+func TestCutAddress(t *testing.T) {
+	const keyed = "http://h:8/p-K3y/mcp?k=K3y"
+	for in, want := range map[string]string{
+		"no page at " + keyed:                   "no page at http://h:8",
+		`resource "` + keyed + `" is not there`: `resource "http://h:8" is not there`,
+		"Cannot POST /p-K3y/mcp?k=K3y":          "Cannot POST (relative address)",
+		"Cannot POST /p-K3y/mcp":                "Cannot POST (relative address)",
+		`issuer URL "http://h:8?k=K3y"`:         `issuer URL "http://h:8"`,
+	} {
+		assert.Equal(t, want, CutAddress(in, keyed), in)
+	}
+	// Such an address holds nothing to cut.
+	for _, address := range []string{"", "%zz", "http://h/", "http://h/mcp", "http://h/sse/"} {
+		const text = "see http://h/mcp and http://h/help"
+		assert.Equal(t, text, CutAddress(text, address), address)
+	}
+}
 
-	clean := QuoteOrigin(&url.Error{Op: "Get", URL: "http://h/K3y", Err: context.Canceled})
-	require.EqualError(t, clean, `Get "http://h": context canceled`)
-	require.ErrorIs(t, clean, context.Canceled)
-	var sent *url.Error
-	require.ErrorAs(t, clean, &sent)
+func TestReword(t *testing.T) {
+	plain := errors.New("plain")
+	assert.Same(t, plain, Reword(plain, "plain"))
+
+	reworded := Reword(context.Canceled, "gone")
+	require.EqualError(t, reworded, "gone")
+	require.ErrorIs(t, reworded, context.Canceled)
 }

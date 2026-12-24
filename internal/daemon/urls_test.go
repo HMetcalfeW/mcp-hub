@@ -147,6 +147,49 @@ func TestAServersAddressKeepsItsKeyOutOfErrors(t *testing.T) {
 				return response && redirectTo(w, "/%zz"+r.URL.RequestURI())
 			})
 		}},
+		"a 400 that echoes the address": {cause: "no page at", fail: func(s *keyedServer) {
+			s.failWith(func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+				var call struct {
+					ID any `json:"id"`
+				}
+				_ = json.Unmarshal(body, &call)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				at := s.ts.URL + r.URL.RequestURI()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": call.ID,
+					"error": map[string]any{"code": -32000, "message": "no page at " + at, "data": at},
+				})
+				return true
+			})
+		}},
+		"a 400 that echoes the address, after connect": {connected: true, noHost: true, cause: "no page at", fail: func(s *keyedServer) {
+			s.failWith(func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+				var call struct {
+					ID any `json:"id"`
+				}
+				_ = json.Unmarshal(body, &call)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": call.ID,
+					"error": map[string]any{"code": -32000, "message": "no page at " + r.URL.RequestURI()},
+				})
+				return true
+			})
+		}},
+		"a control character in a Location": {cause: "MIME header", fail: func(s *keyedServer) {
+			s.failWith(func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				conn, buf, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					return false
+				}
+				_, _ = fmt.Fprintf(buf, "HTTP/1.1 307 Temporary Redirect\r\nLocation: %s\x01\r\n\r\n", r.URL.RequestURI())
+				_ = buf.Flush()
+				_ = conn.Close()
+				return true
+			})
+		}},
 		"an endpoint event that does not parse": {legacySSE: true, noHost: true, cause: "not a valid URL", fail: func(s *keyedServer) {
 			s.failWith(func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
 				if r.Method != http.MethodGet {

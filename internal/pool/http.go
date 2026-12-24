@@ -335,7 +335,7 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 		bridgeDisp.close()
 		events.close()
 		// Not every failure here has passed quoteErrors, such as a failed sign-in.
-		return nil, netutil.QuoteOrigin(err)
+		return nil, cleanError(err, spec.URL)
 	}
 
 	res.observer.markConnected()
@@ -407,6 +407,7 @@ func connectHTTPSession(
 		succeeded = true
 		return res, nil
 	}
+	err = cleanError(err, spec.URL) // it is logged below
 	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.Name, observer, err); nonFallbackErr != nil {
 		return nil, nonFallbackErr
 	}
@@ -501,7 +502,7 @@ func connectStreamableHTTP(
 		MaxEventSize: sdkMaxEventSize(spec),
 	}
 
-	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, observer, false)
 	client.AddSendingMiddleware(markRequests(observer, opts.logger))
 	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
@@ -572,7 +573,7 @@ func connectLegacySSE(
 		MaxEventSize: sdkMaxEventSize(spec),
 	}
 
-	client := newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
+	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
 	explainErrors(client, spec, sseObserver, true)
 	session, err := client.Connect(sseCtx, tracker.tap(transport), &mcp.ClientSessionOptions{
 		ProtocolVersion: LegacyProtocolVersion,

@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -228,20 +227,9 @@ func redactErrorURLs(err error, endpoints ...string) error {
 	}
 	msg := netutil.QuoteText(err.Error())
 	for _, ep := range endpoints {
-		if ep != "" {
-			msg = replaceEndpointInMessage(msg, ep)
-		}
+		msg = netutil.CutAddress(msg, ep)
 	}
 	return netutil.Reword(err, msg)
-}
-
-func replaceEndpointInMessage(msg, rawURL string) string {
-	origin := originURL(rawURL)
-	if origin == rawURL {
-		return msg
-	}
-	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(origin))
-	return strings.ReplaceAll(msg, rawURL, origin)
 }
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,

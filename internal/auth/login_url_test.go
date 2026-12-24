@@ -1,8 +1,11 @@
 package auth
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,7 +37,26 @@ func TestLoginKeepsTheKeyInAnAddressOutOfItsError(t *testing.T) {
 	}))
 	t.Cleanup(looping.Close)
 
+	// With no resource metadata, the issuer is looked for at the server's own
+	// address, query and all.
+	var issuer *httptest.Server
+	issuer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,`+
+				`"code_challenge_methods_supported":["S256"]}`, issuer.URL, issuer.URL+"/a", issuer.URL+"/t")
+		case "/p-K3yPath/mcp":
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(issuer.Close)
+
 	for name, c := range map[string]struct{ base, says string }{
+		"an issuer that does not match":  {issuer.URL, "does not match issuer URL"},
 		"refused":                        {refused.URL, refused.URL},
 		"a Location that does not parse": {redirecting.URL, "Location header"},
 		"redirects for ever, to a path":  {looping.URL, "redirects"},
@@ -52,4 +74,13 @@ func TestLoginKeepsTheKeyInAnAddressOutOfItsError(t *testing.T) {
 			assert.Contains(t, err.Error(), c.says)
 		})
 	}
+}
+
+func TestATokenEndpointsErrorKeepsTheKeyOut(t *testing.T) {
+	sent := &url.Error{Op: "Post", URL: "http://h/K3y", Err: errors.New(
+		`failed to parse Location header "/K3y%zz": parse "/K3y%zz": invalid URL escape "%zz"`)}
+
+	got := classifyRefresh(sent, Credential{})
+
+	assert.Equal(t, "no answer from the token endpoint: failed to parse the Location header", got.reason)
 }
