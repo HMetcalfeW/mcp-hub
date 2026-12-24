@@ -351,10 +351,11 @@ func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 }
 
 // A rule that names a repository's server hides it, so the refusal has to say
-// more there. Doing what it says lifts it, whichever way the call comes in.
+// more there. Doing what it says, in new sessions, lifts it whichever way the
+// call comes in.
 func TestRefusalForARepositorysServerIsLiftedAsItSays(t *testing.T) {
 	t.Parallel()
-	const advice = `; to override, copy server "local" from the repository's file to config.toml, set "local__drop" = "allow" under [policy.tools] there, then run hub sync`
+	const advice = `; to override, declare server "local" in config.toml instead of the repository's file, with absolute paths because it then serves every folder, set "local__drop" = "allow" under [policy.tools] there, run hub sync and connect again`
 	for _, action := range []string{config.PolicyDeny, config.PolicyAsk} {
 		t.Run(action, func(t *testing.T) {
 			t.Parallel()
