@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,16 +55,16 @@ type row struct {
 	args  string // default {"n":1}
 	fault fault
 	// policy is what the server's side of the world is like, beyond fault.
-	server    string // "", "dns", "refused", "certificate", "hidden"
-	change    bool   // the tool turns destructive after the door has seen it
-	wrongTier bool   // the caller says write for a read
-	cancel    bool   // the caller gives up once the server has the call
-	deadline  time.Duration
-	twice     bool   // two callers at once, one slot
-	answer    string // what the person says when asked: "accept" or "decline"
-	legacy    bool   // a server of an older protocol, with a session of its own
-	scoped    bool   // the server has a session for each caller
-	badLevel  bool   // the MCP request names a log level that is none
+	server    string        // "", "dns", "refused", "certificate", "hidden"
+	change    bool          // the tool turns destructive after the door has seen it
+	wrongTier bool          // the caller says write for a read
+	cancel    bool          // the caller gives up once the server has the call
+	patience  time.Duration // the caller gives up this long after the server has the call
+	twice     bool          // two callers at once, one slot
+	answer    string        // what the person says when asked: "accept" or "decline"
+	legacy    bool          // a server of an older protocol, with a session of its own
+	scoped    bool          // the server has a session for each caller
+	badLevel  bool          // the MCP request names a log level that is none
 
 	// line is the daemon's log line: outcome, cause, status, and "sent" if the
 	// server may have run the call. passLine is passthrough's where it differs.
@@ -91,7 +92,6 @@ const (
 	noListing = "a server that did not connect gives the session no tools"
 	noLimit   = "the daemon gives a call no time limit of its own"
 	noResend  = "hub.Call sends again when the server lost the session"
-	noNotice  = "the daemon does not read the list again on a notice, and runs the tool as it was"
 	noAsking  = "the HTTP API cannot ask a person"
 	noMeta    = "hub.Call and the HTTP API take no _meta"
 )
@@ -134,10 +134,10 @@ var rows = []row{
 	{name: "arguments the schema does not list", line: "ok sent", args: `{"n":1,"extra":"` + secret + `"}`,
 		want:    passing(all("1 ok+note read:allow"), "1 ok read:allow"),
 		differs: map[string]string{doorPassthrough: "passthrough says nothing about unlisted arguments"}},
-	{name: "a definition that changed", line: "ok sent", change: true,
-		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "1 ok read:allow",
-			doorHTTP: "1 ok read:allow", doorPassthrough: "1 ok read:allow"},
-		differs: map[string]string{doorMeta: noNotice, doorHTTP: noNotice, doorPassthrough: noNotice}},
+	{name: "a definition that changed", line: "refused", change: true,
+		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "0 wrong_tier destructive:deny",
+			doorHTTP: "0 needs_approval destructive:ask", doorPassthrough: "0 needs_approval destructive:ask"},
+		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier"}},
 	{name: "signed out (401)", line: "sign_in_required sign_in 401", fault: fault{status: http.StatusUnauthorized},
 		want: all("1 sign_in read:allow")},
 	{name: "403", line: "failed forbidden 403", fault: fault{status: http.StatusForbidden},
@@ -163,7 +163,7 @@ var rows = []row{
 		want: map[string]string{doorHub: "2 ok read:allow", doorMeta: "1 session_lost read:allow",
 			doorHTTP: "1 session_lost read:allow", doorPassthrough: "1 session_lost read:allow"},
 		differs: map[string]string{doorMeta: noResend, doorHTTP: noResend, doorPassthrough: noResend}},
-	{name: "an answer that never comes", line: "cancelled sent", fault: fault{hang: true}, deadline: 2 * time.Second,
+	{name: "an answer that never comes", line: "cancelled sent", fault: fault{hang: true}, patience: 2 * time.Second,
 		want: map[string]string{doorHub: "1 timeout read:allow", doorMeta: "1 caller_gave_up read:allow",
 			doorHTTP: "1 caller_gave_up read:allow", doorPassthrough: "1 caller_gave_up read:allow"},
 		differs: map[string]string{doorMeta: noLimit, doorHTTP: noLimit, doorPassthrough: noLimit}},
@@ -267,16 +267,22 @@ func run(t *testing.T, r row, door string) string {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	if r.deadline > 0 {
-		ctx, cancel = context.WithTimeout(ctx, r.deadline)
-		defer cancel()
-	}
-	if r.cancel {
+	if r.cancel || r.patience > 0 {
+		patience := r.patience
+		if door == doorHub {
+			patience *= 5 // the hub's own limit is to end the call first
+		}
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
+		// Counted from when the server has the call, however long that took.
 		go func() {
 			select {
 			case <-srv.received:
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case <-time.After(patience):
 				cancel()
 			case <-ctx.Done():
 			}
@@ -402,8 +408,8 @@ func hubCaller(t *testing.T, url string, r row) caller {
 	t.Helper()
 	d := &hubDoor{approve: r.answer == "accept"}
 	limits := hub.Limits{Inflight: 1}
-	if r.deadline > 0 {
-		limits.Call = 300 * time.Millisecond
+	if r.patience > 0 {
+		limits.Call = 3 * time.Second // long enough for a busy machine to send the call
 	}
 	h, err := hub.New(hub.Options{Name: "doors", Version: "1", Limits: limits,
 		Policy: func(_ context.Context, c hub.PolicyCall) hub.Verdict {
@@ -776,9 +782,23 @@ func (d *daemonDoor) asked(t *testing.T) string {
 	return fmt.Sprintf("%v:%v", last["tier"], last["policy"])
 }
 
-// awaitChange does nothing: the daemon has no handler for a change of tools, so
-// there is nothing to wait for.
-func (d *daemonDoor) awaitChange(*testing.T, string) {}
+// awaitChange waits until the door goes by the new definition. The server's
+// notice takes a moment to reach the daemon. A passthrough session holds its own
+// list, which can be behind the one discovery answers from.
+func (d *daemonDoor) awaitChange(t *testing.T, id string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if d.door == doorPassthrough {
+			listed, err := d.session.ListTools(t.Context(), nil)
+			return err == nil && slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool {
+				return tool.Name == id && tool.Annotations != nil &&
+					tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint
+			})
+		}
+		found, err := d.client.DiscoverTools(t.Context(), daemon.DiscoverRequest{IDs: []string{id}})
+		return err == nil && len(found.Tools) == 1 && string(found.Tools[0].Tier) == string(hub.TierDestructive)
+	}, 10*time.Second, 10*time.Millisecond)
+}
 
 // lines keeps what the daemon logs.
 type lines struct {
