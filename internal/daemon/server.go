@@ -635,7 +635,7 @@ func listenUnixSocket(ctx context.Context, sockPath string) (net.Listener, error
 		_ = removeStaleSocket(sockPath)
 		return nil, fmt.Errorf("chmod unix socket %q: %w", sockPath, err)
 	}
-	return ln, nil
+	return localListener{ln}, nil
 }
 
 func (d *Daemon) newHTTPServer() *http.Server {
