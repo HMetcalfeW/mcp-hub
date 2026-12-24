@@ -201,6 +201,13 @@ func TestPassthroughHoldsWrittenRules(t *testing.T) {
 			},
 			refusal: `tool "srv__plain" (destructive) is denied by policy: default_destructive under [policy] in config.toml; to override, set "srv__plain" = "allow" under [policy.tools] in config.toml, then run hub sync`,
 			tier:    "destructive", policy: "deny", rule: "policy.default_destructive"},
+		{name: "strict_destructive of the server classifies", tool: "plain",
+			rules: func(p *config.PolicyConfig) {
+				p.DefaultDestructive = config.PolicyDeny
+				p.Servers = map[string]config.ServerPolicy{"srv": {StrictDestructive: new(true)}}
+			},
+			refusal: `tool "srv__plain" (destructive) is denied by policy: default_destructive under [policy] in config.toml`,
+			tier:    "destructive", policy: "deny", rule: "policy.default_destructive"},
 		{name: "ask, accepted", tool: "drop", rules: ask, answer: elicitActionAccept, asked: 1,
 			tier: "destructive", policy: "ask", rule: "policy.default_destructive"},
 		{name: "ask, declined", tool: "drop", rules: ask, answer: "decline", asked: 1,
@@ -278,15 +285,18 @@ func TestPassthroughRuleAddedByReloadReachesAnOpenSession(t *testing.T) {
 	assert.Len(t, f.server.received(), 1)
 }
 
-// The refusal says how to lift it, and doing what it says does.
+// The refusal says how to lift it, and doing what it says does, here and for hub call.
 func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 	t.Parallel()
-	f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny })
+	const advice = `set "srv__drop" = "allow" under [policy.tools] in config.toml, then run hub sync`
+	f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyAsk })
 	sess, _ := f.session(t, modernProtocolVersion, "")
 	res := callTool(t, sess, "srv__drop", `{}`)
 	require.True(t, res.IsError)
-	require.Contains(t, extractResultText(t, res),
-		`set "srv__drop" = "allow" under [policy.tools] in config.toml, then run hub sync`)
+	require.Contains(t, extractResultText(t, res), advice)
+	hubCall := ToolCallRequest{ID: "srv__drop", Args: json.RawMessage(`{}`), Tier: "destructive"}
+	_, err := NewClient(f.sock).CallTool(t.Context(), hubCall)
+	require.ErrorContains(t, err, advice)
 
 	file, err := os.OpenFile(filepath.Join(f.dir, "config.toml"), os.O_APPEND|os.O_WRONLY, 0)
 	require.NoError(t, err)
@@ -306,7 +316,9 @@ func TestPassthroughRefusalIsLiftedAsItSays(t *testing.T) {
 
 	res = callTool(t, sess, "srv__drop", `{}`)
 	assert.False(t, res.IsError, extractResultText(t, res))
-	assert.Len(t, f.server.received(), 1)
+	_, err = client.CallTool(ctx, hubCall)
+	require.NoError(t, err)
+	assert.Len(t, f.server.received(), 2)
 }
 
 // A call refused when its answer comes back gives up the slot it held while the

@@ -405,8 +405,8 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				return engine.Confirmation{}, nil
 			}
 			msg := fmt.Sprintf(
-				"%s; HTTP /v1/tools/call has no interactive confirmation channel (use MCP meta-mode or set %q = \"allow\" under [policy.tools])",
-				p.Decision.Reason, target.ID,
+				"%s; HTTP /v1/tools/call has no interactive confirmation channel, an MCP client has; %s",
+				p.Decision.Reason, guard.Override(target.ID),
 			)
 			if p.Unlisted.Note != "" {
 				msg += "\n" + p.Unlisted.Note
