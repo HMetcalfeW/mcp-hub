@@ -84,6 +84,7 @@ type Upstream struct {
 	healthy    atomic.Bool
 	closed     atomic.Bool
 	closeEnded atomic.Bool // the first Close has returned
+	reported   atomic.Bool // a caller has the error of Close
 
 	doneOnce sync.Once
 	done     chan struct{}

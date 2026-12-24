@@ -87,9 +87,9 @@ func (p *Pool) Close(ctx context.Context) error {
 	for _, u := range tracked {
 		// One that failed left the maps with its calls still running, and one
 		// that was evicted may not have ended yet, or begun to close. Closing
-		// it a second time waits for the first. What a Close that has returned
-		// failed with is its caller's already.
-		if (u.failed.Load() || !u.quiet()) && !u.closeEnded.Load() && !slices.Contains(upstreams, u) {
+		// it a second time waits for the first. An error a caller already has is
+		// not reported again.
+		if (u.failed.Load() || !u.quiet()) && !u.reported.Load() && !slices.Contains(upstreams, u) {
 			upstreams = append(upstreams, u)
 		}
 	}
@@ -253,11 +253,12 @@ func startClosing(upstreams []*Upstream) []*upstreamClose {
 	return out
 }
 
-// closeErrors returns the errors of the closes that have ended.
+// closeErrors returns the errors of the closes that have ended, for a caller.
 func closeErrors(closes []*upstreamClose) []error {
 	var errs []error
 	for _, c := range closes {
 		if isClosed(c.done) && c.err != nil {
+			c.u.reported.Store(true)
 			errs = append(errs, c.err)
 		}
 	}
