@@ -45,9 +45,14 @@ func TestAnEmptyServersAddressIsNotRemembered(t *testing.T) {
 	require.Positive(t, again, "no address came back, so this shows nothing")
 }
 
-// A function has no identity, so nothing is remembered of a server behind one.
-func TestAnEmptyServerBehindAFunctionIsNotRemembered(t *testing.T) {
-	ctx := withEmptyKey(t.Context(), UpstreamSpec{Name: "func", RoundTripper: funcRoundTripper(nil)})
+// A struct has no address to be known by, so nothing is remembered of a server behind one.
+func TestAnEmptyServerBehindAStructIsNotRemembered(t *testing.T) {
+	spec := UpstreamSpec{
+		Name: "struct", Transport: TransportHTTP, URL: "https://example.com",
+		RoundTripper: wrappedRoundTripper{http.DefaultTransport},
+	}
+	require.NoError(t, spec.Validate())
+	ctx := withEmptyKey(t.Context(), spec)
 	rememberEmpty(ctx)
 	assert.False(t, knownEmpty(ctx))
 }
