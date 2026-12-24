@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -39,6 +40,11 @@ func TestBothEndsOfALocalConnectionStartReadsAgain(t *testing.T) {
 	require.NoError(t, err)
 	conn := <-dialed
 	require.IsType(t, &rereadConn{}, conn)
+	require.NoError(t, conn.Close())
+
+	conn, err = NewClient(ln.Addr().String()).httpClient.Transport.(*http.Transport).DialContext(t.Context(), "", "")
+	require.NoError(t, err)
+	assert.IsType(t, &rereadConn{}, conn)
 	require.NoError(t, conn.Close())
 }
 
