@@ -147,6 +147,12 @@ func runMockServer(mode string, extra []string) int {
 		}
 		time.Sleep(30 * time.Second)
 		return 0
+	case "linger":
+		// Serves as usual, then ignores its closed input and SIGTERM.
+		signal.Ignore(syscall.SIGTERM)
+		runNormalMockServer(extra)
+		time.Sleep(30 * time.Second)
+		return 0
 	case "hang-handshake":
 		time.Sleep(30 * time.Second)
 		return 1

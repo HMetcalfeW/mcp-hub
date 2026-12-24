@@ -253,7 +253,7 @@ func connectOnce(
 		extra = opts.stderrWriter(spec.Name)
 	}
 	stderrCol = newStderrCollector(spec.Name, opts.logger, extra)
-	cmd := newCommand(spec, cwd, opts.envLookup, stderrCol)
+	cmd := newCommand(opts.abort, spec, cwd, opts.envLookup, stderrCol)
 
 	client = newMCPClient(spec.Name, opts, tracker, events, bridgeDisp)
 	transport := newStdioTransport(cmd, opts.terminateDuration)

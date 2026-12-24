@@ -82,6 +82,8 @@ type resolvedOptions struct {
 	toolsOnly           bool
 	maxTools            int
 	noInputRounds       bool
+	abort               context.Context // ends to cut requests and processes
+	closing             context.Context // ends when the pool begins to close
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -142,6 +144,8 @@ func resolveOptions(opts Options) resolvedOptions {
 		fresh:               opts.Fresh,
 		retryMax:            opts.RetryMax,
 		drain:               opts.DrainOnClose,
+		abort:               context.Background(),
+		closing:             context.Background(),
 		now:                 now,
 	}
 }
@@ -179,6 +183,8 @@ type Pool struct {
 	poolCtx    context.Context
 	poolCancel context.CancelFunc
 	startWG    sync.WaitGroup
+	// abort cuts every request and child process, for what did not close in time.
+	abort context.CancelFunc
 
 	mu             sync.Mutex
 	closed         bool
@@ -200,7 +206,9 @@ type Pool struct {
 // New constructs a Pool with the provided options and defaults.
 func New(opts Options) *Pool {
 	poolCtx, poolCancel := context.WithCancel(context.Background())
+	abortCtx, abort := context.WithCancel(context.Background())
 	p := &Pool{
+		abort:          abort,
 		opts:           resolveOptions(opts),
 		poolCtx:        poolCtx,
 		poolCancel:     poolCancel,
@@ -214,6 +222,7 @@ func New(opts Options) *Pool {
 		panics:         make(map[string]int),
 	}
 	p.opts.countPanic = p.countPanic
+	p.opts.abort, p.opts.closing = abortCtx, poolCtx
 	return p
 }
 
@@ -797,86 +806,4 @@ func (p *Pool) Status() []UpstreamStatus {
 		return cmp.Compare(a.Scope, b.Scope)
 	})
 	return out
-}
-
-// Close marks the pool closed, cancels in-flight starts, and closes all active
-// upstreams. A later call waits for the first and returns its result.
-func (p *Pool) Close(ctx context.Context) error {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		select {
-		case <-p.closeDone:
-			return p.closeErr
-		default:
-		}
-		select {
-		case <-p.closeDone:
-			return p.closeErr
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	p.closed = true
-	upstreams := p.collectAllLocked()
-	tracked := p.tracked
-	p.tracked = nil
-	for _, u := range tracked {
-		// One that failed left the maps with its calls still running.
-		if u.failed.Load() {
-			upstreams = append(upstreams, u)
-		}
-	}
-	clear(p.shared)
-	clear(p.sessions)
-	clear(p.sessionBridges)
-	p.poolCancel()
-	p.mu.Unlock()
-	defer close(p.closeDone)
-
-	if p.opts.drain {
-		p.closeErr = p.drainAndClose(ctx, upstreams, tracked)
-		return p.closeErr
-	}
-	p.closeErr = closeUpstreams(ctx, upstreams)
-	p.startWG.Wait()
-	return p.closeErr
-}
-
-func closeUpstreams(ctx context.Context, upstreams []*Upstream) error {
-	if len(upstreams) == 0 {
-		return nil
-	}
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
-	)
-	for _, u := range upstreams {
-		wg.Add(1)
-		goSafe(u.logger, u.spec.Name, "close", nil, func() {
-			defer wg.Done()
-			if err := u.Close(); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			}
-		})
-	}
-
-	done := make(chan struct{})
-	goSafe(nil, "", "close", nil, func() {
-		wg.Wait()
-		close(done)
-	})
-
-	select {
-	case <-done:
-		return errors.Join(errs...)
-	case <-ctx.Done():
-		mu.Lock()
-		copied := append(slices.Clone(errs), ctx.Err())
-		mu.Unlock()
-		return errors.Join(copied...)
-	}
 }

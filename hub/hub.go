@@ -15,6 +15,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
@@ -22,6 +23,9 @@ const (
 	approvalTTL = 5 * time.Minute
 	// closeGrace is how long Close waits for what it has cancelled.
 	closeGrace = 6 * time.Second
+	// overrun is how long past its context Close waits: what the connections
+	// take to be cut, and a moment for the calls they held to end.
+	overrun = pool.CloseOverrun + 200*time.Millisecond
 )
 
 // Options are plain values.
@@ -60,6 +64,7 @@ type Hub struct {
 	servers  map[string]*server
 	done     chan struct{} // closed once the first Close has its answer
 	closeErr error         // that answer
+	unclosed []string      // the servers not closed in time, once closed is set
 
 	ops        tracker // Search, Tool and Call in flight
 	background tracker // goroutines and the program's functions, by kind
@@ -156,11 +161,22 @@ func (h *Hub) retire(l *link) {
 	if l.retireUnused() {
 		return
 	}
-	h.spawn("disconnect", func() {
-		if l.close(h.ctx) != nil {
-			h.log(LevelWarn, "a replaced server did not close cleanly", "server", l.name)
-		}
-	})
+	h.spawn("disconnect", func() { h.disconnect(h.ctx, l) })
+}
+
+// disconnect closes a connection, and keeps the name of one that Close could not
+// close in time.
+func (h *Hub) disconnect(ctx context.Context, l *link) {
+	err := l.close(ctx)
+	if err == nil {
+		return
+	}
+	h.log(LevelWarn, "a server did not close cleanly", "server", l.name)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed && errors.Is(err, pool.ErrNotClosed) {
+		h.unclosed = append(h.unclosed, l.name)
+	}
 }
 
 // changed tells Options.Changed. It does not wait, so a caller may hold a lock.
@@ -234,10 +250,18 @@ func (h *Hub) inScope(names []string) []*server {
 }
 
 // Close refuses new work, lets calls in flight run until ctx ends, then cancels
-// them. It returns once every goroutine the hub started has ended and the last
-// record has been observed. When a function the program supplied does not
-// return, the error names its kind. A later Close waits for the first and
-// returns its error.
+// them and closes the connections.
+//
+// ctx is how long Close may take. It returns once every connection is closed,
+// every goroutine the hub started has ended and the last record has been
+// observed, or else soon after ctx ends: about a second is left for an orderly
+// close, also when ctx had ended before. The requests of a server not closed by
+// then are cancelled, so that nothing is left that would not end by itself, and
+// the error names it and wraps the error of ctx. With a context that never ends,
+// Close waits for the calls in flight however long they take, and then a few
+// seconds for the servers. When a function the program supplied does not return,
+// the error names its kind. A later Close waits for the first and returns its
+// error.
 func (h *Hub) Close(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closed {
@@ -253,6 +277,8 @@ func (h *Hub) Close(ctx context.Context) error {
 	defer close(h.done)
 	servers := h.servers
 	h.mu.Unlock()
+	late, stop := pool.Outlast(ctx, overrun)
+	defer stop()
 
 	h.ops.stop()
 	select {
@@ -267,16 +293,14 @@ func (h *Hub) Close(ctx context.Context) error {
 		goroutine.Do(h.ctx, func(context.Context) {
 			go func() {
 				defer wg.Done()
-				if s.link.close(ctx) != nil {
-					h.log(LevelWarn, "a server did not close cleanly", "server", s.link.name)
-				}
+				h.disconnect(ctx, s.link)
 			}()
 		})
 	}
 	wg.Wait()
 
 	h.background.stop()
-	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeGrace)
+	grace, cancel := context.WithTimeout(late, closeGrace)
 	defer cancel()
 	for _, t := range []*tracker{&h.ops, &h.background} {
 		select {
@@ -284,9 +308,29 @@ func (h *Hub) Close(ctx context.Context) error {
 		case <-grace.Done():
 		}
 	}
-	if stuck := append(h.background.running(), h.ops.running()...); len(stuck) > 0 {
-		h.closeErr = fmt.Errorf("hub: still running after Close: %s; make the program's functions return when their context ends",
-			strings.Join(stuck, ", "))
-	}
+	h.closeErr = h.closeReport(ctx)
 	return h.closeErr
+}
+
+// closeReport says what Close left unfinished.
+func (h *Hub) closeReport(ctx context.Context) error {
+	h.mu.Lock()
+	unclosed := slices.Sorted(slices.Values(h.unclosed))
+	h.mu.Unlock()
+	var errs []error
+	if len(unclosed) > 0 {
+		err := fmt.Errorf("hub: %w: %s", pool.ErrNotClosed, strings.Join(unclosed, ", "))
+		if ctx.Err() != nil {
+			err = fmt.Errorf("%w: %w", err, ctx.Err())
+		}
+		errs = append(errs, err)
+	}
+	if stuck := append(h.background.running(), h.ops.running()...); len(stuck) > 0 {
+		errs = append(errs, fmt.Errorf("hub: still running after Close: %s; make the program's functions return when their context ends",
+			strings.Join(stuck, ", ")))
+	}
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
 }

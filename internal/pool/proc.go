@@ -77,15 +77,18 @@ func buildEnv(spec UpstreamSpec, lookup func(string) (string, bool)) []string {
 }
 
 // newCommand prepares an exec.Cmd in its own process group (Unix) or for its own
-// job object (Windows) so teardown can terminate grandchildren.
+// job object (Windows) so teardown can terminate grandchildren. They are killed
+// at once when abort ends.
 func newCommand(
+	abort context.Context,
 	spec UpstreamSpec,
 	cwd string,
 	envLookup func(string) (string, bool),
 	stderr io.Writer,
 ) *exec.Cmd {
 	//nolint:gosec // G204: command and args come from configured upstream spec
-	cmd := exec.CommandContext(context.Background(), spec.Command, spec.Args...)
+	cmd := exec.CommandContext(abort, spec.Command, spec.Args...)
+	cmd.Cancel = func() error { return killNow(cmd) }
 	setProcessAttr(cmd)
 	if spec.Scope == ScopeSession && cwd != "" {
 		cmd.Dir = cwd

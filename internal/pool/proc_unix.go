@@ -5,6 +5,7 @@ package pool
 import (
 	"errors"
 	"log/slog"
+	"os"
 	"os/exec"
 	"syscall"
 	"time"
@@ -21,6 +22,15 @@ func setProcessAttr(cmd *exec.Cmd) {
 
 func newStdioTransport(cmd *exec.Cmd, terminateDuration time.Duration) mcp.Transport {
 	return &mcp.CommandTransport{Command: cmd, TerminateDuration: terminateDuration}
+}
+
+// killNow sends SIGKILL to the group of a started command.
+func killNow(cmd *exec.Cmd) error {
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	return err
 }
 
 // killProcessGroup sends SIGTERM to -pgid, polls until all processes exit or

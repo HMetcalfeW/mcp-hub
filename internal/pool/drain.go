@@ -2,21 +2,10 @@ package pool
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
-	"time"
 )
-
-// closeGrace is how long a draining Close waits for goroutines after it has
-// cancelled the calls. It is over go-sdk's 5s limit on ending a session.
-const closeGrace = 6 * time.Second
-
-// cancelFlush lets go-sdk send notifications/cancelled, which it does from its
-// own goroutine after the call has returned, before the session refuses writes.
-const cancelFlush = 100 * time.Millisecond
 
 // workGate tracks one upstream's requests so Close can wait for them. Its
 // methods do nothing on a nil gate.
@@ -154,67 +143,4 @@ func isClosed(ch <-chan struct{}) bool {
 
 func (p *Pool) trackLocked(u *Upstream) {
 	p.tracked = append(slices.DeleteFunc(p.tracked, (*Upstream).quiet), u)
-}
-
-// drainAndClose is Close with DrainOnClose: live are the upstreams to close, and
-// tracked also holds those that left the pool earlier.
-func (p *Pool) drainAndClose(ctx context.Context, live, tracked []*Upstream) error {
-	for _, u := range tracked {
-		u.gate.drain()
-	}
-	for _, u := range tracked {
-		select {
-		case <-u.gate.idle:
-		case <-ctx.Done():
-		}
-	}
-	cancelled := false
-	for _, u := range tracked {
-		cancelled = !isClosed(u.gate.idle) || cancelled
-		u.gate.cancel()
-	}
-
-	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeGrace)
-	defer cancel()
-	starts := make(chan struct{})
-	goSafe(p.opts.logger, "", "close", nil, func() {
-		p.startWG.Wait()
-		close(starts)
-	})
-	// A cancelled call still tells its server so, which a closing session refuses.
-	for _, u := range tracked {
-		select {
-		case <-u.gate.idle:
-		case <-grace.Done():
-		}
-	}
-	if cancelled {
-		select {
-		case <-time.After(cancelFlush):
-		case <-grace.Done():
-		}
-	}
-	err := closeUpstreams(grace, live)
-
-	var stuck []string
-	wait := func(kind, server string, done <-chan struct{}) {
-		select {
-		case <-done:
-		case <-grace.Done():
-			if !isClosed(done) {
-				stuck = append(stuck, kind+server)
-			}
-		}
-	}
-	wait("connect", "", starts)
-	for _, u := range tracked {
-		for _, t := range u.tasks() {
-			wait(t.kind, " of "+u.spec.Name, t.done)
-		}
-	}
-	if len(stuck) > 0 {
-		slices.Sort(stuck)
-		err = errors.Join(err, fmt.Errorf("still running after close: %s", strings.Join(slices.Compact(stuck), ", ")))
-	}
-	return err
 }
