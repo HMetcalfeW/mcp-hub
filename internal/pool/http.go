@@ -407,7 +407,6 @@ func connectHTTPSession(
 		succeeded = true
 		return res, nil
 	}
-	err = cleanError(err, spec.URL) // it is logged below
 	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.Name, observer, err); nonFallbackErr != nil {
 		return nil, nonFallbackErr
 	}

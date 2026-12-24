@@ -338,3 +338,33 @@ func TestATokenRequestsAddressKeepsItsKeyOutOfErrors(t *testing.T) {
 func expiredToken() *oauth2.Token {
 	return &oauth2.Token{AccessToken: "old", RefreshToken: "spent", Expiry: time.Now().Add(-time.Hour)}
 }
+
+// Close does not report the error of an eviction again, so it is logged here.
+func TestAFailedEvictionOfAnUntrustedServerIsLogged(t *testing.T) {
+	t.Parallel()
+	srv := startKeyedServer(t, false)
+	srv.failWith(func(_ http.ResponseWriter, r *http.Request, _ []byte) bool {
+		if r.Method == http.MethodDelete {
+			panic(http.ErrAbortHandler)
+		}
+		return false
+	})
+	runtimeDir := shortTempDir(t)
+	var logged lockedBuffer
+	d := newTestDaemonDirect(t, Options{
+		RuntimeDir: runtimeDir,
+		ConfigPath: writeTestConfig(t, runtimeDir, config.Default()),
+		CacheDir:   filepath.Join(runtimeDir, "cache"),
+		AuthDir:    filepath.Join(runtimeDir, "auth"),
+		Logger:     slog.New(slog.NewTextHandler(&logged, nil)),
+	})
+	srvCfg := config.ServerConfig{Transport: config.TransportHTTP, URL: srv.ts.URL + keyedPath}
+	spec := serverConfigToSpec("gone", srvCfg)
+	u, err := d.pool.Acquire(t.Context(), "", "", spec)
+	require.NoError(t, err)
+
+	d.discardUntrustedUpstream(d.resolveEffectiveView(""), "gone", srvCfg, "gone", spec, u)
+
+	assert.Contains(t, logged.String(), "failed to evict an untrusted shared repo upstream")
+	assert.NotContains(t, logged.String(), "K3y")
+}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -229,8 +230,20 @@ func redactErrorURLs(err error, endpoints ...string) error {
 	for _, ep := range endpoints {
 		msg = netutil.CutAddress(msg, ep)
 	}
+	msg = mismatch.ReplaceAllStringFunc(msg, func(found string) string {
+		parts := mismatch.FindStringSubmatch(found)
+		if parts[2] != parts[3] {
+			return found
+		}
+		return parts[1] + " " + parts[2] + " differs from the expected one after the host"
+	})
 	return netutil.Reword(err, msg)
 }
+
+// mismatch is go-sdk naming two addresses that differ. Cut to their hosts, they
+// can read the same.
+var mismatch = regexp.MustCompile(`(metadata issuer|got metadata resource) ("[^"]*")` +
+	`(?: does not match issuer URL|, want) ("[^"]*")`)
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,
 // whose text may quote a secret.

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -50,8 +51,28 @@ func TestCleanErrorCutsTheAddressAServerEchoes(t *testing.T) {
 	var found *jsonrpc.Error
 	require.ErrorAs(t, fmt.Errorf("list: %w", clean), &found)
 	assert.Equal(t, want, found.Message)
-	assert.JSONEq(t, `{"at":"(relative address)"}`, string(found.Data))
+	assert.Equal(t, answered.Data, found.Data, "the data is for the caller")
 	assert.Contains(t, answered.Message, "K3y", "the server's error itself is not written to")
+}
+
+// The data of this error holds the link a person opens to sign in.
+func TestCleanErrorKeepsTheLinksToOpen(t *testing.T) {
+	for _, link := range []string{
+		"http://host/github/connect?user=1",
+		"https://login.test/oauth/github/authorize",
+	} {
+		answered := &jsonrpc.Error{
+			Code:    mcp.CodeURLElicitationRequired,
+			Message: "sign in at http://host/github/connect",
+			Data:    json.RawMessage(`{"elicitations":[{"mode":"url","url":"` + link + `"}]}`),
+		}
+
+		var found *jsonrpc.Error
+		require.ErrorAs(t, cleanError(fmt.Errorf("call: %w", answered), "http://host/github"), &found)
+
+		assert.Equal(t, answered.Data, found.Data)
+		assert.Equal(t, "sign in at http://host", found.Message)
+	}
 }
 
 func TestCleanErrorOfACommandChangesNothing(t *testing.T) {

@@ -56,7 +56,7 @@ func TestLoginKeepsTheKeyInAnAddressOutOfItsError(t *testing.T) {
 	t.Cleanup(issuer.Close)
 
 	for name, c := range map[string]struct{ base, says string }{
-		"an issuer that does not match":  {issuer.URL, "does not match issuer URL"},
+		"an issuer that does not match":  {issuer.URL, "differs from the expected one after the host"},
 		"refused":                        {refused.URL, refused.URL},
 		"a Location that does not parse": {redirecting.URL, "Location header"},
 		"redirects for ever, to a path":  {looping.URL, "redirects"},

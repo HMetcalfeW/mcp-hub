@@ -1,9 +1,7 @@
 package pool
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -14,29 +12,27 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
-// cleanError keeps a server's address out of an error of its session. What the
-// server wrote in a JSON-RPC error stays as it is, apart from that address. A
-// server started by a command has none, and its errors are not changed.
+// cleanError keeps a server's address out of the text of an error of its
+// session. What the server wrote in a JSON-RPC error stays as it is, apart from
+// that address in its message. The data is never changed: it is for the caller,
+// and can hold links that a person has to open. A server started by a command
+// has no address, and its errors are not changed.
 func cleanError(err error, address string) error {
 	if err == nil || address == "" {
 		return err
 	}
-	clean := netutil.Reword(err, netutil.CutAddress(quoteAround(err.Error(), answers(err)), address))
 	var rpc *jsonrpc.Error
-	if !errors.As(err, &rpc) {
+	said := ""
+	if errors.As(err, &rpc) {
+		said = rpc.Message
+	}
+	clean := netutil.Reword(err, netutil.CutAddress(quoteAround(err.Error(), said), address))
+	message := netutil.CutAddress(said, address)
+	if message == said {
 		return clean
 	}
 	answer := *rpc
-	answer.Message = netutil.CutAddress(rpc.Message, address)
-	if data := netutil.CutAddress(string(rpc.Data), address); data != string(rpc.Data) {
-		answer.Data = nil
-		if json.Valid([]byte(data)) {
-			answer.Data = json.RawMessage(data)
-		}
-	}
-	if answer.Message == rpc.Message && bytes.Equal(answer.Data, rpc.Data) {
-		return clean
-	}
+	answer.Message = message
 	return &cleanedAnswer{error: clean, answer: &answer}
 }
 
@@ -56,33 +52,13 @@ func (e *cleanedAnswer) As(target any) bool {
 	return ok
 }
 
-// answers are the messages of the JSON-RPC errors in err.
-func answers(err error) []string {
-	switch e := err.(type) { //nolint:errorlint // every error of the tree is visited
-	case *jsonrpc.Error:
-		return []string{e.Message}
-	case *cleanedAnswer:
-		return []string{e.answer.Message}
-	case interface{ Unwrap() error }:
-		return answers(e.Unwrap())
-	case interface{ Unwrap() []error }:
-		var found []string
-		for _, inner := range e.Unwrap() {
-			found = append(found, answers(inner)...)
-		}
-		return found
+// quoteAround is netutil.QuoteText of everything in text but what a server said.
+func quoteAround(text, said string) string {
+	before, after, found := strings.Cut(text, said)
+	if !found || said == "" {
+		return netutil.QuoteText(text)
 	}
-	return nil
-}
-
-// quoteAround is netutil.QuoteText of everything in text but the kept parts.
-func quoteAround(text string, kept []string) string {
-	for i, part := range kept {
-		if before, after, found := strings.Cut(text, part); found && part != "" {
-			return quoteAround(before, kept[i+1:]) + part + quoteAround(after, kept[i+1:])
-		}
-	}
-	return netutil.QuoteText(text)
+	return netutil.QuoteText(before) + said + netutil.QuoteText(after)
 }
 
 // quoteErrors cleans what a request fails with. It is the first middleware of a

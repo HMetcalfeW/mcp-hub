@@ -333,3 +333,23 @@ func TestCloseReportsAnErrorNobodyWasTold(t *testing.T) {
 		})
 	}
 }
+
+// A server that panicked stays in the pool until it is evicted, which is told
+// what closing it failed with.
+func TestCloseDoesNotRepeatTheErrorOfAServerThatPanicked(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			panic(http.ErrAbortHandler)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	p := newTestPool(t, Options{})
+	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "a", Transport: TransportHTTP, URL: ts.URL, Scope: ScopeShared})
+	require.NoError(t, err)
+	u.fail()
+	require.ErrorContains(t, p.EvictShared(t.Context(), "a"), `close server "a"`)
+
+	require.NoError(t, p.Close(t.Context()))
+}
