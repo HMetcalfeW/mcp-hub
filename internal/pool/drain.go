@@ -7,8 +7,7 @@ import (
 	"sync"
 )
 
-// workGate tracks one upstream's requests so Close can wait for them. Its
-// methods do nothing on a nil gate.
+// workGate tracks one upstream's requests so Close can wait for them.
 type workGate struct {
 	mu     sync.Mutex
 	active int
@@ -25,9 +24,6 @@ func newWorkGate() *workGate {
 }
 
 func (g *workGate) begin(ctx context.Context) (context.Context, func(), error) {
-	if g == nil {
-		return ctx, func() {}, nil
-	}
 	g.mu.Lock()
 	closed := g.closed
 	if !closed {
@@ -52,13 +48,6 @@ func (g *workGate) begin(ctx context.Context) (context.Context, func(), error) {
 	}, nil
 }
 
-func (g *workGate) draining() <-chan struct{} {
-	if g == nil {
-		return nil
-	}
-	return g.stop
-}
-
 func (g *workGate) drain() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -74,7 +63,7 @@ func (g *workGate) drain() {
 
 // explain tells a caller that Close, not the caller, cancelled its request.
 func (g *workGate) explain(err error) error {
-	if g == nil || g.abort.Err() == nil {
+	if g.abort.Err() == nil {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrPoolClosed, err)

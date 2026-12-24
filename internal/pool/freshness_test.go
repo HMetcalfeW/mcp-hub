@@ -694,11 +694,11 @@ func TestUsesOnOneClockTickReadOnce(t *testing.T) {
 	})
 }
 
-func TestDrainingCloseRefusesACallStillWaitingForASlot(t *testing.T) {
+func TestCloseRefusesACallStillWaitingForASlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
 		m.spec.MaxInflight = 1
-		p := newMemPool(t, Options{DrainOnClose: true})
+		p := newMemPool(t, Options{})
 		u := acquire(t, p, m)
 		running := callAsync(u, nil)
 		synctest.Wait()
@@ -813,10 +813,10 @@ func TestAFailedUpstreamIsClosed(t *testing.T) {
 		_ = acquire(t, p, m)
 		closed := closeAsync(p, time.Second)
 		synctest.Wait()
-		assert.True(t, u.closed.Load())
 		close(m.release)
 		assert.Len(t, []error{<-running}, 1) // how it ends is not the point
 		<-closed
+		assert.True(t, u.closed.Load())
 		require.Error(t, u.session.Ping(t.Context(), nil), "the session is closed")
 	})
 }
@@ -869,11 +869,11 @@ func TestAPanicInABridgeCallbackFailsTheUpstream(t *testing.T) {
 	})
 }
 
-func TestDrainingCloseWaitsForASessionUpstream(t *testing.T) {
+func TestCloseWaitsForASessionUpstream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
 		m.spec.Scope = ScopeSession
-		p := newMemPool(t, Options{DrainOnClose: true})
+		p := newMemPool(t, Options{})
 		u, err := p.Acquire(t.Context(), "s1", "", m.spec)
 		require.NoError(t, err)
 		call := callAsync(u, nil)
@@ -1053,30 +1053,28 @@ func TestAFailedSecondReadIsNotRememberedAsEmpty(t *testing.T) {
 
 // 2: the connection that replaces a failed one does not wait for its calls.
 func TestAfterAPanicReconnectingDoesNotWaitForRunningCalls(t *testing.T) {
-	for _, drain := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			m := newMemServer(t, "a")
-			p := newMemPool(t, Options{DrainOnClose: drain})
-			first := acquire(t, p, m)
-			running := callAsync(first, nil)
-			panicked := callAsync(first, func(context.Context, ProgressUpdate) { panic("boom") })
-			synctest.Wait()
-			require.False(t, first.Healthy())
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		p := newMemPool(t, Options{})
+		first := acquire(t, p, m)
+		running := callAsync(first, nil)
+		panicked := callAsync(first, func(context.Context, ProgressUpdate) { panic("boom") })
+		synctest.Wait()
+		require.False(t, first.Healthy())
 
-			next := make(chan *Upstream, 1)
-			go func() {
-				u, err := p.Acquire(t.Context(), "", "", m.spec)
-				assert.NoError(t, err)
-				next <- u
-			}()
-			synctest.Wait()
-			assert.Len(t, next, 1, "waits for the old connection's calls")
+		next := make(chan *Upstream, 1)
+		go func() {
+			u, err := p.Acquire(t.Context(), "", "", m.spec)
+			assert.NoError(t, err)
+			next <- u
+		}()
+		synctest.Wait()
+		assert.Len(t, next, 1, "waits for the old connection's calls")
 
-			close(m.release)
-			assert.Len(t, []error{<-running, <-panicked}, 2) // how they end is not the point
-			<-next
-		})
-	}
+		close(m.release)
+		assert.Len(t, []error{<-running, <-panicked}, 2) // how they end is not the point
+		<-next
+	})
 }
 
 // 3: nothing of the caller's runs while the pool holds a lock.
@@ -1157,7 +1155,7 @@ func TestAPanicLogsItsStackOncePerServer(t *testing.T) {
 func TestASecondCloseWaitsForTheFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
-		p := newMemPool(t, Options{DrainOnClose: true})
+		p := newMemPool(t, Options{})
 		stuck := make(chan struct{})
 		call := callAsync(acquire(t, p, m), func(context.Context, ProgressUpdate) { <-stuck })
 		synctest.Wait()
@@ -1205,10 +1203,10 @@ func callAsync(u *Upstream, sink ProgressSink) <-chan error {
 	return out
 }
 
-func TestDrainingCloseLetsACallFinish(t *testing.T) {
+func TestCloseLetsACallFinish(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
-		p := newMemPool(t, Options{DrainOnClose: true})
+		p := newMemPool(t, Options{})
 		u := acquire(t, p, m)
 		call := callAsync(u, nil)
 		synctest.Wait()
@@ -1232,10 +1230,10 @@ func TestDrainingCloseLetsACallFinish(t *testing.T) {
 	})
 }
 
-func TestDrainingCloseCancelsAtItsLimit(t *testing.T) {
+func TestCloseCancelsAtItsLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
-		p := newMemPool(t, Options{DrainOnClose: true})
+		p := newMemPool(t, Options{})
 		u := acquire(t, p, m)
 		call := callAsync(u, nil)
 		synctest.Wait()
@@ -1248,10 +1246,10 @@ func TestDrainingCloseCancelsAtItsLimit(t *testing.T) {
 	})
 }
 
-func TestDrainingCloseNamesAStuckCallback(t *testing.T) {
+func TestCloseNamesAStuckCallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
-		p := newMemPool(t, Options{DrainOnClose: true})
+		p := newMemPool(t, Options{})
 		u := acquire(t, p, m)
 		stuck := make(chan struct{})
 		call := callAsync(u, func(context.Context, ProgressUpdate) { <-stuck })

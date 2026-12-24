@@ -43,9 +43,6 @@ type Options struct {
 	// RetryMax is the longest pause after failed connects to a shared server.
 	// Zero tries again on every Acquire.
 	RetryMax time.Duration
-	// DrainOnClose makes Close let calls in flight finish until its context
-	// ends, then cancel them, and report what is still running.
-	DrainOnClose bool
 	// CloseGrace is DefaultCloseGrace when zero.
 	CloseGrace time.Duration
 	Now        func() time.Time // default: time.Now
@@ -77,7 +74,6 @@ type resolvedOptions struct {
 	neutralHints        bool
 	fresh               time.Duration
 	retryMax            time.Duration
-	drain               bool
 	closeGrace          time.Duration
 	now                 func() time.Time
 	marks               *listMarks
@@ -146,7 +142,6 @@ func resolveOptions(opts Options) resolvedOptions {
 		noInputRounds:       opts.NoInputRounds,
 		fresh:               opts.Fresh,
 		retryMax:            opts.RetryMax,
-		drain:               opts.DrainOnClose,
 		closeGrace:          cmp.Or(opts.CloseGrace, DefaultCloseGrace),
 		abort:               context.Background(),
 		closing:             context.Background(),

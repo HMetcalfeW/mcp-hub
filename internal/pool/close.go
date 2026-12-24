@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// DefaultCloseGrace is how long a draining Close waits for goroutines after
+	// DefaultCloseGrace is how long Close waits for goroutines after
 	// it has cancelled the calls. It is over go-sdk's 5s limit on ending a session.
 	DefaultCloseGrace = 6 * time.Second
 
@@ -58,9 +58,9 @@ func Outlast(ctx context.Context, d time.Duration) (context.Context, context.Can
 	}
 }
 
-// Close marks the pool closed, cancels in-flight starts, and closes all active
-// upstreams. With DrainOnClose it first lets calls in flight finish until ctx
-// ends. It returns once everything is closed, or else at most CloseOverrun after
+// Close marks the pool closed, cancels in-flight starts, lets calls in flight
+// finish until ctx ends, then cancels them, and closes all active upstreams. A
+// ctx that never ends waits for them for ever. It returns once everything is closed, or else at most CloseOverrun after
 // ctx has ended: what is left then has its requests cancelled and its processes
 // killed, so that it ends on its own, and the error names the servers with
 // ErrNotClosed. A later call waits for the first and returns its result.
@@ -120,11 +120,8 @@ type pendingClose struct {
 func (p *Pool) closeAll(ctx context.Context, live, tracked []*Upstream, waits []pendingClose) error {
 	late, stop := Outlast(ctx, lateGrace)
 	defer stop()
-	if p.opts.drain {
-		var cancel context.CancelFunc
-		late, cancel = drainCalls(ctx, late, p.opts.closeGrace, tracked)
-		defer cancel()
-	}
+	late, cancel := drainCalls(ctx, late, p.opts.closeGrace, tracked)
+	defer cancel()
 
 	closes := startClosing(live)
 	starts := make(chan struct{})
@@ -138,12 +135,11 @@ func (p *Pool) closeAll(ctx context.Context, live, tracked []*Upstream, waits []
 	waits = append(waits, pendingClose{done: starts})
 	for _, u := range tracked {
 		for _, t := range u.tasks() {
-			switch {
-			case t.kind == "monitor" || t.kind == "session close":
-				waits = append(waits, pendingClose{server: u.spec.Name, done: t.done})
-			case p.opts.drain:
-				waits = append(waits, pendingClose{kind: t.kind, server: u.spec.Name, done: t.done})
+			w := pendingClose{server: u.spec.Name, done: t.done}
+			if t.kind != "monitor" && t.kind != "session close" {
+				w.kind = t.kind // a goroutine of the program's functions
 			}
+			waits = append(waits, w)
 		}
 	}
 
@@ -158,8 +154,8 @@ func (p *Pool) closeAll(ctx context.Context, live, tracked []*Upstream, waits []
 	errs := closeErrors(closes)
 	if len(left) > 0 {
 		p.abort()
-		cut, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
-		defer cancel()
+		cut, stopCut := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
+		defer stopCut()
 		left = unfinished(cut, left)
 	}
 

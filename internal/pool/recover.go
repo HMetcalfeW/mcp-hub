@@ -78,9 +78,7 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 		u.countPanic = func() int { return count(u.spec.Name) }
 	}
 	u.failClosed = make(chan struct{})
-	if opts.drain {
-		u.gate = newWorkGate()
-	}
+	u.gate = newWorkGate()
 	if u.progress != nil {
 		u.progress.hook.set(u.fail)
 	}

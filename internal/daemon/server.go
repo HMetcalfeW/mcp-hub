@@ -579,7 +579,10 @@ func (d *Daemon) abortStartup() {
 	d.markSyncShuttingDown()
 	bridges := d.bridges.beginCloseAll()
 	d.subHub.close()
-	_ = d.pool.Close(context.Background())
+	// Nothing has served a call yet, and nothing may wait here for ever.
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	_ = d.pool.Close(ctx)
 	waitClosedBridges(bridges)
 	d.closeAllOAuthHandlers()
 	d.cleanupHTTPToken()
