@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -358,26 +359,27 @@ func listToolsAgain(
 // emptyServers holds the servers that were still empty after a second read, so
 // that connecting again soon does not wait again. It is shared by all pools: one
 // program may connect through a short-lived pool first and then through another.
-// An entry lasts emptyRemembered, and holds the address of a RoundTripper, not
-// the value: that can keep the whole of its owner in memory.
+// An entry lasts emptyRemembered, and holds a RoundTripper weakly: the value can
+// keep the whole of its owner in memory, and an address can be another's soon after.
 var emptyServers sync.Map // emptyKey to time.Time
 
 const emptyRemembered = time.Minute
 
 type emptyKey struct {
 	name, url, command string
-	roundTripper       uintptr
+	roundTripper       weak.Pointer[byte]
 }
 
 type emptyContextKey struct{}
 
 func withEmptyKey(ctx context.Context, spec UpstreamSpec) context.Context {
-	var transport uintptr
-	if v := reflect.ValueOf(spec.RoundTripper); spec.RoundTripper != nil {
-		if k := v.Kind(); k != reflect.Pointer && k != reflect.Func && k != reflect.Map {
-			return ctx // no address to know it by
+	var transport weak.Pointer[byte]
+	if spec.RoundTripper != nil {
+		v := reflect.ValueOf(spec.RoundTripper)
+		if v.Kind() != reflect.Pointer {
+			return ctx // nothing to know it by
 		}
-		transport = v.Pointer()
+		transport = weak.Make((*byte)(v.UnsafePointer()))
 	}
 	return context.WithValue(ctx, emptyContextKey{}, emptyKey{
 		name: spec.Name, url: spec.URL, roundTripper: transport,
