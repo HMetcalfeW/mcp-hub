@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -704,7 +705,7 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	cacheDir := filepath.Join(runtimeDir, "cache")
 	initialCfg := config.Default()
 	initialCfg.Policy.ResultCacheTTL = "5m"
-	initialCfg.Servers["a_slow"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "slow-v1", "--close-delay-ms", "400")
+	initialCfg.Servers["a_slow"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "slow-v1", "--close-delay-ms", "2000")
 	initialCfg.Servers["b_target"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "target-v1")
 	cfgPath := writeTestConfig(t, runtimeDir, initialCfg)
 
@@ -713,9 +714,12 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 		ConfigPath: cfgPath,
 		CacheDir:   cacheDir,
 		Version:    "1.0.0",
+		// Long enough for a_slow to take its 2s to end. The helper's 300ms would
+		// cut that short, and the call during the eviction could miss it.
+		PoolOpts: pool.Options{TerminateDuration: 10 * time.Second},
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	// Start v1 shared upstreams for both a_slow and b_target.
@@ -725,9 +729,10 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	assert.Equal(t, "target-v1", targetV1.Tag)
 	require.NoError(t, sess1.Close())
 
-	// Update both servers to v2 and shorten result_cache_ttl to 150ms.
+	// Update both servers to v2 and shorten result_cache_ttl to 3s, which a
+	// busy machine needs for the first read of a result.
 	updatedCfg := config.Default()
-	updatedCfg.Policy.ResultCacheTTL = "150ms"
+	updatedCfg.Policy.ResultCacheTTL = "3s"
 	updatedCfg.Policy.MaxOutputBytes = 300
 	updatedCfg.Servers["a_slow"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "slow-v2")
 	updatedCfg.Servers["b_target"] = mockUpstreamConfig(config.ScopeShared, "rich", "--tag", "target-v2")
@@ -747,7 +752,7 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 
 	apiClient := NewClient(sockPath)
 
-	// Start POST /v1/reload concurrently; while it spends ~400ms evicting a_slow(v1),
+	// Start POST /v1/reload concurrently; while it spends ~2s evicting a_slow(v1),
 	// immediately open a new session to spawn b_target(v2) BEFORE eviction reaches b_target.
 	reloadDone := make(chan error, 1)
 	go func() {
@@ -755,11 +760,16 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 		reloadDone <- err
 	}()
 
-	// Wait until updatedCfg is visible on /v1/servers (proving d.cfg has swapped while a_slow eviction runs).
+	// Wait until the reload has taken a_slow out of the pool: it has then read
+	// catalog.json and is closing a_slow, with b_target still to come. Waiting only
+	// for the new config would let the call below list b_target itself and write
+	// over the catalog that the reload has yet to read.
 	require.Eventually(t, func() bool {
 		resp, err := apiClient.Servers(ctx, "")
-		return err == nil && len(resp.Servers) == 3
-	}, 2*time.Second, 15*time.Millisecond)
+		return err == nil && slices.ContainsFunc(resp.Servers, func(s ServerStatus) bool {
+			return s.Name == "a_slow" && s.ToolCount == 0
+		})
+	}, 10*time.Second, 15*time.Millisecond)
 
 	sess2 := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "1.0.0"})
 	targetV2DuringReload := decodeRichPayload(t, mustCallTool(ctx, t, sess2, "b_target__valid_tool"))
@@ -773,11 +783,9 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	waitForProcessGone(t, targetV1.PID)
 	require.True(t, testutil.ProcessAlive(targetV2DuringReload.PID), "F10 must preserve newly started v2 shared upstream")
 
-	sess3 := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "1.0.0"})
-	targetV2AfterReload := decodeRichPayload(t, mustCallTool(ctx, t, sess3, "b_target__valid_tool"))
-	assert.Equal(t, targetV2DuringReload.PID, targetV2AfterReload.PID)
-
-	// Verify externally written catalog.json was reloaded by POST /v1/reload.
+	// Verify externally written catalog.json was reloaded by POST /v1/reload. These two checks
+	// come before the next call: one made long enough after b_target started lists
+	// it again and writes its own tools over that catalog.
 	disc, err := apiClient.DiscoverTools(ctx, DiscoverRequest{Server: "b_target", Query: "reloaded_external_tool"})
 	require.NoError(t, err)
 	require.NotEmpty(t, disc.Matches)
@@ -792,7 +800,11 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	require.NotEmpty(t, discStill.Matches)
 	assert.Equal(t, "b_target__reloaded_external_tool", discStill.Matches[0].ID)
 
-	// Verify updated ResultCacheTTL (150ms) expires newly cached overflow results.
+	sess3 := dialTestMCPClient(t, DialMCPOptions{SocketPath: sockPath, Version: "1.0.0"})
+	targetV2AfterReload := decodeRichPayload(t, mustCallTool(ctx, t, sess3, "b_target__valid_tool"))
+	assert.Equal(t, targetV2DuringReload.PID, targetV2AfterReload.PID)
+
+	// Verify updated ResultCacheTTL (3s, was 5m) expires newly cached overflow results.
 	callResp, err := apiClient.CallTool(ctx, ToolCallRequest{
 		ID:   "meta__get_items",
 		Args: json.RawMessage(`{"count":40}`),
@@ -803,10 +815,10 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	_, err = apiClient.GetResult(ctx, callResp.ResultID, ".items | length", 0, 0)
 	require.NoError(t, err)
 
-	time.Sleep(220 * time.Millisecond)
-	_, err = apiClient.GetResult(ctx, callResp.ResultID, "", 0, 0)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "404")
+	require.Eventually(t, func() bool {
+		_, err := apiClient.GetResult(ctx, callResp.ResultID, "", 0, 0)
+		return err != nil && strings.Contains(err.Error(), "404")
+	}, 20*time.Second, 50*time.Millisecond)
 }
 
 func TestHTTPNewAPIsSyncDiscoverCallResults(t *testing.T) {

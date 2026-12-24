@@ -263,7 +263,15 @@ func TestCloseKeepsTheURLOutOfItsErrorAndTheLog(t *testing.T) {
 // The eviction has been told what its close failed with.
 func TestCloseDoesNotRepeatAnEvictionsError(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
-	ts := newTestHTTPServer(t, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	// The close fails because its request is cut off. A closed listener would
+	// free the port, and whoever took it could answer the request.
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			panic(http.ErrAbortHandler)
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	entered, release := make(chan struct{}), make(chan struct{})
 	p := newTestPool(t, Options{Events: &UpstreamEventCallbacks{
 		OnToolListChanged: func(string, string) {
@@ -276,8 +284,6 @@ func TestCloseDoesNotRepeatAnEvictionsError(t *testing.T) {
 	require.NoError(t, err)
 	u.events.handleToolListChanged(t.Context(), &mcp.ToolListChangedRequest{})
 	<-entered
-	require.NoError(t, ts.Listener.Close())
-	ts.CloseClientConnections()
 	require.ErrorContains(t, p.EvictShared(t.Context(), "a"), `close server "a"`)
 
 	require.NoError(t, p.Close(t.Context()))
