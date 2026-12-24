@@ -342,6 +342,53 @@ func TestPassthroughRefusedAnswerFreesItsSlot(t *testing.T) {
 	require.NoError(t, err, "the refused call still holds the only slot")
 }
 
+// A refusal waits for nothing that closes the server it is about.
+func TestPassthroughRefusesWhileTheServerIsEvicted(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny })
+	ending, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	serve := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return f.server.srv }, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete { // the end of a session is never answered
+			once.Do(func() { close(ending) })
+			<-release
+		}
+		serve.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	f.cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
+	f.reload(t)
+	sess, _ := f.session(t, modernProtocolVersion, "")
+	// Connects the server, so that the reload has a session to end.
+	require.False(t, callTool(t, sess, "srv__read", `{}`).IsError)
+
+	f.cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, MaxInflight: 1}
+	writeTestConfig(t, f.dir, f.cfg)
+	reloaded := make(chan error, 1)
+	go func() {
+		_, err := NewClient(f.sock).Reload(context.Background())
+		reloaded <- err
+	}()
+	select {
+	case <-ending:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reload ended no session")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "srv__drop"})
+	require.NoError(t, err)
+	assert.Contains(t, extractResultText(t, res), "is denied by policy")
+	assert.Empty(t, reloaded, "the eviction was over before the call")
+	require.NoError(t, <-reloaded)
+}
+
 // A repository's file declares servers; what the user wrote holds for them, and
 // a file that brings rules of its own is not used at all.
 func TestPassthroughRepoFileCannotLoosenWrittenRules(t *testing.T) {
