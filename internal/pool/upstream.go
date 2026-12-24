@@ -80,8 +80,9 @@ type Upstream struct {
 	lastErrMu sync.RWMutex
 	lastErr   string
 
-	healthy atomic.Bool
-	closed  atomic.Bool
+	healthy    atomic.Bool
+	closed     atomic.Bool
+	closeEnded atomic.Bool // the first Close has returned
 
 	doneOnce sync.Once
 	done     chan struct{}
@@ -696,6 +697,7 @@ func (u *Upstream) Healthy() bool {
 // waits for the monitor goroutine to exit. Close is idempotent.
 func (u *Upstream) Close() error {
 	u.closeOnce.Do(func() {
+		defer u.closeEnded.Store(true)
 		u.closed.Store(true)
 		u.healthy.Store(false)
 		if u.subs != nil {

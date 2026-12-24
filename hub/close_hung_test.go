@@ -281,3 +281,77 @@ func TestCloseKeepsToItsContext(t *testing.T) {
 		noneOpen(t, s)
 	})
 }
+
+// shortGraceHub waits briefly for a server that does not answer, and has read
+// the list of the one given.
+func shortGraceHub(t *testing.T, o hub.Options, name string, s *hanging) *hub.Hub {
+	t.Helper()
+	hubtest.CheckLeaks(t)
+	o.Name, o.Version, o.Policy = "test", "1", allow
+	h, err := hub.New(o)
+	require.NoError(t, err)
+	hub.SetCloseGrace(h, 300*time.Millisecond)
+	require.NoError(t, h.SetServers([]hub.Server{{Name: name, URL: s.url}}))
+	_, err = h.Search(t.Context(), hub.SearchRequest{})
+	require.NoError(t, err)
+	return h
+}
+
+func TestCloseReportsOnlyWhatItDidNotClose(t *testing.T) {
+	old := newHanging(t)
+	failed := make(chan struct{}, 1)
+	h := shortGraceHub(t, hub.Options{Log: func(_ hub.Level, msg string, _ ...any) {
+		if msg == "a server did not close cleanly" {
+			failed <- struct{}{}
+		}
+	}}, "old", old)
+	old.hangOn(every)
+	require.NoError(t, h.SetServers(nil))
+	<-failed
+	old.hangOn(func(*http.Request) bool { return false })
+	require.NoError(t, h.SetServers([]hub.Server{{Name: "old", URL: old.url}}))
+	_, err := h.Search(t.Context(), hub.SearchRequest{})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, h.Close(ctx))
+}
+
+// With time to spare, it is the connection that gives up, and says which server.
+func TestCloseNamesTheServerWhenItsContextLeavesTime(t *testing.T) {
+	for name, replaced := range map[string]bool{"in the set": false, "replaced": true} {
+		t.Run(name, func(t *testing.T) {
+			s := newHanging(t)
+			h := shortGraceHub(t, hub.Options{}, "old", s)
+			s.hangOn(every)
+			if replaced {
+				require.NoError(t, h.SetServers(nil))
+			}
+			err := h.Close(context.Background())
+			require.EqualError(t, err, "hub: not closed in time: old")
+		})
+	}
+}
+
+func TestCloseKeepsToItsContextWhenTheLogDoesNotReturn(t *testing.T) {
+	s := newHanging(t)
+	release := make(chan struct{})
+	h := shortGraceHub(t, hub.Options{Log: func(level hub.Level, _ string, _ ...any) {
+		if level >= hub.LevelWarn {
+			<-release
+		}
+	}}, "stuck", s)
+	t.Cleanup(func() { close(release) }) // before the check for leaks
+	s.hangOn(every)
+
+	closed := make(chan error, 1)
+	go func() { closed <- closeSoon(t, h) }()
+	select {
+	case err := <-closed:
+		require.ErrorContains(t, err, "not closed in time: stuck")
+		require.ErrorContains(t, err, "still running after Close: disconnect;")
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return")
+	}
+}

@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	// closeGrace is how long a draining Close waits for goroutines after it has
-	// cancelled the calls. It is over go-sdk's 5s limit on ending a session.
-	closeGrace = 6 * time.Second
+	// DefaultCloseGrace is how long a draining Close waits for goroutines after
+	// it has cancelled the calls. It is over go-sdk's 5s limit on ending a session.
+	DefaultCloseGrace = 6 * time.Second
 
 	// cancelFlush lets go-sdk send notifications/cancelled, which it does from its
 	// own goroutine after the call has returned, before the session refuses writes.
@@ -85,8 +85,9 @@ func (p *Pool) Close(ctx context.Context) error {
 	tracked := p.tracked
 	p.tracked = nil
 	for _, u := range tracked {
-		// One that failed left the maps with its calls still running.
-		if u.failed.Load() {
+		// One that failed left the maps with its calls still running, and one
+		// that was evicted may not have ended yet.
+		if u.failed.Load() || u.stillClosing() {
 			upstreams = append(upstreams, u)
 		}
 	}
@@ -119,7 +120,7 @@ func (p *Pool) closeAll(ctx context.Context, live, tracked []*Upstream, waits []
 	defer stop()
 	if p.opts.drain {
 		var cancel context.CancelFunc
-		late, cancel = drainCalls(ctx, late, tracked)
+		late, cancel = drainCalls(ctx, late, p.opts.closeGrace, tracked)
 		defer cancel()
 	}
 
@@ -181,7 +182,9 @@ func (p *Pool) closeAll(ctx context.Context, live, tracked []*Upstream, waits []
 
 // drainCalls lets the calls in flight finish until ctx ends, and cancels the
 // rest. It returns the limit of what follows.
-func drainCalls(ctx, late context.Context, tracked []*Upstream) (context.Context, context.CancelFunc) {
+func drainCalls(
+	ctx, late context.Context, closeGrace time.Duration, tracked []*Upstream,
+) (context.Context, context.CancelFunc) {
 	for _, u := range tracked {
 		u.gate.drain()
 	}

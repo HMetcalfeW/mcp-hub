@@ -123,7 +123,15 @@ func (u *Upstream) tasks() []task {
 	return out
 }
 
+// stillClosing reports a Close that has begun and not returned.
+func (u *Upstream) stillClosing() bool {
+	return u.closed.Load() && !u.closeEnded.Load()
+}
+
 func (u *Upstream) quiet() bool {
+	if u.stillClosing() {
+		return false
+	}
 	for _, t := range u.tasks() {
 		if !isClosed(t.done) {
 			return false

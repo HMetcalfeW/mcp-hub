@@ -21,8 +21,6 @@ import (
 
 const (
 	approvalTTL = 5 * time.Minute
-	// closeGrace is how long Close waits for what it has cancelled.
-	closeGrace = 6 * time.Second
 	// overrun is how long past its context Close waits: what the connections
 	// take to be cut, and a moment for the calls they held to end.
 	overrun = pool.CloseOverrun + 200*time.Millisecond
@@ -59,6 +57,8 @@ type Hub struct {
 
 	gens atomic.Uint64 // the generations given out
 
+	closeGrace time.Duration // of each connection's pool
+
 	mu       sync.Mutex
 	closed   bool
 	servers  map[string]*server
@@ -92,6 +92,8 @@ func New(o Options) (*Hub, error) {
 		cancel:  cancel,
 		servers: map[string]*server{},
 		done:    make(chan struct{}),
+
+		closeGrace: pool.DefaultCloseGrace,
 
 		retired:    retired,
 		endRetired: endRetired,
@@ -180,11 +182,20 @@ func (h *Hub) disconnect(ctx context.Context, l *link) {
 	if err == nil {
 		return
 	}
+	if errors.Is(err, pool.ErrNotClosed) {
+		h.keepUnclosed(l.name)
+	}
+	// Last: the program's logger may not return.
 	h.log(LevelWarn, "a server did not close cleanly", "server", l.name)
+}
+
+// keepUnclosed adds to what Close reports. A replaced connection that failed to
+// close before Close began is not part of that.
+func (h *Hub) keepUnclosed(name string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if errors.Is(err, pool.ErrNotClosed) {
-		h.unclosed = append(h.unclosed, l.name)
+	if h.closed {
+		h.unclosed = append(h.unclosed, name)
 	}
 }
 
@@ -269,8 +280,8 @@ func (h *Hub) inScope(names []string) []*server {
 // the error of ctx. With a context that never ends,
 // Close waits for the calls in flight however long they take, and then a few
 // seconds for the servers. When a function the program supplied does not return,
-// the error names its kind. A later Close waits for the first and returns its
-// error.
+// the error names the kind of work it holds up. A later Close waits for the first
+// and returns its error.
 func (h *Hub) Close(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closed {
@@ -298,20 +309,12 @@ func (h *Hub) Close(ctx context.Context) error {
 	}
 	h.cancel()
 
-	var wg sync.WaitGroup
 	for _, s := range servers {
-		wg.Add(1)
-		goroutine.Do(h.ctx, func(context.Context) {
-			go func() {
-				defer wg.Done()
-				h.disconnect(ctx, s.link)
-			}()
-		})
+		h.spawn("disconnect", func() { h.disconnect(ctx, s.link) })
 	}
-	wg.Wait()
-
 	h.background.stop()
-	grace, cancel := context.WithTimeout(late, closeGrace)
+	// Longer than a pool waits, so that a pool names its server first.
+	grace, cancel := context.WithTimeout(late, h.closeGrace+overrun)
 	defer cancel()
 	for _, t := range []*tracker{&h.ops, &h.background} {
 		select {
