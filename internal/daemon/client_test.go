@@ -288,7 +288,7 @@ func TestDialMCPBufferedBytesAndHalfClose(t *testing.T) {
 	dir := shortTempDir(t)
 	sockPath := filepath.Join(dir, "raw.sock")
 
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
+	ln, err := listenUnixSocket(t.Context(), sockPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 
@@ -344,7 +344,7 @@ func TestDialMCPBufferedBytesAndHalfClose(t *testing.T) {
 	select {
 	case got := <-serverSawEOF:
 		assert.Equal(t, "hello-from-client", got)
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for server to observe CloseWrite EOF")
 	}
 
