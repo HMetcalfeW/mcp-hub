@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -66,6 +68,8 @@ func TestCallRecord(t *testing.T) {
 			map[string]any{"outcome": "failed", "reason": "the call did not finish"}},
 		{"a long name", func(r *callRecord) { r.named(long, long); r.refuse("no") },
 			map[string]any{"server": long[:128], "tool": long[:128], "outcome": "refused", "reason": "no"}},
+		{"a name that is not one", func(r *callRecord) { r.named("s", "read token=abc"); r.refuse("no") },
+			map[string]any{"server": "s", "tool": "(other)", "outcome": "refused", "reason": "no"}},
 		{"allowed, with its setting", func(r *callRecord) {
 			r.decided(guard.TierRead, guard.Decision{Action: guard.ActionAllow, Rule: "read"})
 			r.result(&mcp.CallToolResult{}, false)
@@ -225,4 +229,59 @@ func TestCallLogContinuationAndRemovedServer(t *testing.T) {
 	line := call(through, &mcp.CallToolParams{Name: "srv__unannotated_get"})
 	assert.Equal(t, "refused", line["outcome"])
 	assert.Equal(t, "the server is no longer configured or trusted", line["reason"])
+}
+
+// A passthrough session whose server has to be connected again logs what the
+// connection met.
+func TestCallLogReconnect(t *testing.T) {
+	t.Parallel()
+	signedOut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(signedOut.Close)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, tc := range []struct {
+		name, url string
+		want      map[string]any
+	}{
+		{"a 401", signedOut.URL, map[string]any{"outcome": "sign_in_required", "cause": "sign_in"}},
+		{"a refused connection", gone.URL, map[string]any{"outcome": "unavailable", "cause": "unreachable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil)
+			upstream.AddTool(&mcp.Tool{Name: "read", InputSchema: map[string]any{"type": "object"}},
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{}, nil
+				})
+			ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upstream }, nil))
+			t.Cleanup(func() { ts.CloseClientConnections(); ts.Close() })
+
+			dir := shortTempDir(t)
+			cfg := config.Default()
+			cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
+			out := &callLines{}
+			sock, _, _ := startTestDaemon(t, Options{
+				RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), CacheDir: filepath.Join(dir, "cache"),
+				Version: "1.0.0", Logger: slog.New(slog.NewJSONHandler(out, nil)),
+			})
+			_, sess := connectUDSMCPClient(t, sock, ModePassthrough, modernProtocolVersion, nil)
+
+			// The server moves, so the session connects again.
+			cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: tc.url}
+			writeTestConfig(t, dir, cfg)
+			_, err := NewClient(sock).Reload(context.Background())
+			require.NoError(t, err)
+			_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
+
+			want := map[string]any{"door": "passthrough", "server": "srv", "tool": "read", "sent": false}
+			maps.Copy(want, tc.want)
+			lines := out.calls(t)
+			require.Len(t, lines, 1)
+			delete(lines[0], "args_bytes")
+			delete(lines[0], "result_bytes")
+			assert.Equal(t, want, lines[0])
+		})
+	}
 }

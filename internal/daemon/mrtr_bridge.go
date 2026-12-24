@@ -465,7 +465,7 @@ func execMRTR[R any](
 	var zero R
 	if reqState != "" || len(inResp) > 0 {
 		if broker == nil || !isMRTRToken(reqState) {
-			return zero, false, wrapMRTRRPCError(invalidParamsError("invalid MRTR continuation state"))
+			return zero, false, continuationError("invalid MRTR continuation state")
 		}
 		return resumeMRTR(callCtx, broker, meta, reqState, inResp, baseOpts, clientCaps, invoke, makeNeedsInput, extractNeedsInput)
 	}
@@ -573,7 +573,7 @@ func resumeMRTR[R any](
 	var zero R
 	entry, step, err := broker.consumeToken(reqState, meta)
 	if err != nil {
-		return zero, false, wrapMRTRRPCError(invalidParamsError("invalid MRTR continuation: " + err.Error()))
+		return zero, false, continuationError("invalid MRTR continuation: " + err.Error())
 	}
 
 	if entry.kind == mrtrKindSuspended {

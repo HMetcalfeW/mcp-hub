@@ -306,20 +306,22 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 }
 
 // resolveForUse is resolvePassthroughUpstream for a request to the server,
-// which must not go out on lists a change may be missing from.
+// which must not go out on lists a change may be missing from. errMsg is what
+// the caller is told, and err what caused it, if a request did; err alone means
+// the call's context ended.
 func (d *Daemon) resolveForUse(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
-) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
-	view, srvCfg, u, errMsg, ctxErr = d.resolvePassthroughUpstream(callCtx, handle)
-	if u == nil || errMsg != "" || ctxErr != nil {
-		return view, srvCfg, u, errMsg, ctxErr
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
+	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
+	if u == nil || errMsg != "" || err != nil {
+		return view, srvCfg, u, errMsg, err
 	}
 	if err := d.relistMissed(callCtx, view, handle.serverName, srvCfg, u); err != nil {
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
-		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), nil
+		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), err
 	}
 	return view, srvCfg, u, "", nil
 }
@@ -327,7 +329,7 @@ func (d *Daemon) resolveForUse(
 func (d *Daemon) resolvePassthroughUpstream(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
-) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, ctxErr error) {
+) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
 	if handle.isRepo {
 		curView := d.resolveEffectiveView(handle.cwd)
 		curSrv, ok := curView.cfg.Servers[handle.serverName]
@@ -376,18 +378,18 @@ func (d *Daemon) resolvePassthroughUpstream(
 	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
 	if err != nil {
 		if errors.Is(err, auth.ErrAuthRequired) {
-			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), nil
+			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
 		}
 		if errors.Is(err, errRepoUntrusted) {
-			return view, srvCfg, nil, err.Error(), nil
+			return view, srvCfg, nil, err.Error(), err
 		}
 		if errors.Is(err, pool.ErrSessionReset) {
-			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), nil
+			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
 		}
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
-		return view, srvCfg, nil, fmt.Sprintf("failed to reconnect to server %q: %v", handle.serverName, err), nil
+		return view, srvCfg, nil, fmt.Sprintf("failed to reconnect to server %q: %v", handle.serverName, err), err
 	}
 
 	handle.mu.Lock()
@@ -573,17 +575,14 @@ func (d *Daemon) execPassthroughToolCall(
 		callCtx, rec = newCallRecord(callCtx, doorPassthrough, toolID, rawArgs)
 	}
 	rec.named(handle.serverName, origName)
-	curView, curSrvCfg, upstream, errMsg, ctxErr := d.resolveForUse(callCtx, handle)
-	if ctxErr != nil {
-		rec.failed(callCtx, ctxErr, true)
+	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle)
+	if errMsg == "" && err != nil {
+		rec.failed(callCtx, err, true)
 		abortMRTR()
-		return nil, ctxErr
+		return nil, err
 	}
 	if errMsg != "" {
-		rec.failed(callCtx, nil, true)
-		if rec.cause == "sign_in" {
-			rec.outcome = outcomeSignIn
-		}
+		rec.failed(callCtx, err, true)
 		if curView.cfg == nil {
 			rec.refuse("the server is no longer configured or trusted")
 		}

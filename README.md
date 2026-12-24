@@ -62,7 +62,7 @@ The daemon writes one `tool call` line to `hubd.log` for every tool call, also f
 | Field | What it holds |
 |---|---|
 | `door` | How the call came in: `meta`, `http` (`/v1/tools/call`) or `passthrough` |
-| `server`, `tool` | The names the caller asked for, each cut at 128 bytes |
+| `server`, `tool` | The names the caller asked for, each cut at 128 bytes. A name with characters other than letters, digits, `_`, `-`, `.` and `/` is logged as `(other)` |
 | `outcome` | `ok`, `tool_error`, `refused`, `asked` (waiting for a person's answer), `unavailable`, `sign_in_required`, `timeout`, `cancelled` or `failed` |
 | `sent` | Whether the server may have run the call |
 | `cause`, `http_status` | What a failed request met, such as `dns`, `tls`, `forbidden` or `http`, and the status of the answer |

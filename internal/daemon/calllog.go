@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -106,7 +107,15 @@ func newCallRecord(ctx context.Context, door, toolID string, args json.RawMessag
 	return ctx, r
 }
 
+// notInName is what no server or tool name has in it.
+var notInName = regexp.MustCompile(`[^A-Za-z0-9_./-]`)
+
+// clip is a name as it is logged. A caller chooses it, so other text put in its
+// place is not repeated.
 func clip(s string) string {
+	if notInName.MatchString(s) {
+		return "(other)"
+	}
 	if len(s) > maxLoggedName {
 		return s[:maxLoggedName]
 	}
@@ -146,6 +155,24 @@ func (d *Daemon) logBadRequest(ctx context.Context, door, toolID string) {
 	d.logCall(r)
 }
 
+// logRejectedCall records a tools/call that is refused before its tool runs.
+func (d *Daemon) logRejectedCall(ctx context.Context, req mcp.Request) {
+	if rec, ok := ctx.Value(callRecordKey{}).(*callRecord); ok { // passthrough's
+		rec.refuse(reasonBadRequest)
+		return
+	}
+	call, ok := req.(*mcp.CallToolRequest)
+	if !ok || call.Params == nil {
+		return
+	}
+	switch call.Params.Name {
+	case metaToolCallRead, metaToolCallWrite, metaToolCallDestructive:
+		var in metaCallInput
+		_ = json.Unmarshal(call.Params.Arguments, &in) // the line has no id then
+		d.logBadRequest(ctx, doorMeta, strings.TrimSpace(in.ID))
+	}
+}
+
 // failed records a request to the server that did not succeed. ctx is the
 // call's, and unready says nothing of the call had been handed over.
 func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
@@ -160,8 +187,8 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		cause = ""
 	}
 	r.cause, r.status = cause, status
-	var rpc *jsonrpc.Error
-	if wrapped, ok := unwrapMRTRProtocolError(err); ok && errors.As(wrapped, &rpc) && rpc.Code == jsonrpc.CodeInvalidParams {
+	var rpc *mrtrProtocolError
+	if errors.As(err, &rpc) && rpc.continuation {
 		r.refuse(reasonContinuation)
 		return
 	}
