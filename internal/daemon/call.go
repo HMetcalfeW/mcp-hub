@@ -70,18 +70,10 @@ func (d *Daemon) execMetaToolCall(
 		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
 			mrtrMeta.argsHash = canonicalJSONHash(p.Args)
 			mrtrMeta.defHash = p.Hash
-			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note}
-			confirmedViaAsk, confirmRes, protoErr := d.checkMetaToolConfirmation(
-				req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
+			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note, Override: p.Decision.Override}
+			confirmedViaAsk, confirmRes, protoErr := d.confirmCall(
+				rec, req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
-			switch {
-			case protoErr != nil:
-				rec.refuse(reasonContinuation)
-			case callToolResultNeedsInput(confirmRes):
-				rec.outcome, rec.reason = outcomeAsked, "the policy asks for approval"
-			case confirmRes != nil:
-				rec.refuse(whyNotApproved(req, inResp))
-			}
 			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},
 		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
@@ -175,7 +167,31 @@ func extractCallToolMRTRParams(req *mcp.CallToolRequest) (string, mcp.InputRespo
 	return req.Params.RequestState, req.Params.InputResponses
 }
 
-func (d *Daemon) checkMetaToolConfirmation(
+// confirmCall is the person's part in a call the policy has not refused, for
+// the meta tools and passthrough. A reply or an error answers the call.
+func (d *Daemon) confirmCall(
+	rec *callRecord,
+	req *mcp.CallToolRequest,
+	sessionID string,
+	dec guard.Decision,
+	subject guard.Subject,
+	mrtrMeta mrtrCallMeta,
+	reqState string,
+	inResp mcp.InputResponseMap,
+) (approved bool, reply *mcp.CallToolResult, protoErr error) {
+	approved, reply, protoErr = d.checkToolConfirmation(req, sessionID, dec, subject, mrtrMeta, reqState, inResp)
+	switch {
+	case protoErr != nil:
+		rec.refuse(reasonContinuation)
+	case callToolResultNeedsInput(reply):
+		rec.outcome, rec.reason = outcomeAsked, "the policy asks for approval"
+	case reply != nil:
+		rec.refuse(whyNotApproved(req, inResp))
+	}
+	return approved, reply, protoErr
+}
+
+func (d *Daemon) checkToolConfirmation(
 	req *mcp.CallToolRequest,
 	sessionID string,
 	dec guard.Decision,
@@ -358,7 +374,7 @@ func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool
 }
 
 func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
-	dec := configPolicyToGuard(h.view.cfg.Policy).Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
+	dec := h.view.rules().Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
 	h.rec.decided(c.Tier, dec)
 	return dec
 }

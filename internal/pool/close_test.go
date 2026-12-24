@@ -251,10 +251,105 @@ func TestCloseKeepsTheURLOutOfItsErrorAndTheLog(t *testing.T) {
 			err = p.Close(context.Background())
 
 			require.ErrorContains(t, err, `close server "a": `)
+			assert.Equal(t, 1, strings.Count(err.Error(), `close server "a"`), err)
 			for _, text := range []string{err.Error(), logged.String()} {
 				assert.NotContains(t, text, "SECRET")
 				assert.NotContains(t, text, "api_key")
 			}
 		})
 	}
+}
+
+// The eviction has been told what its close failed with.
+func TestCloseDoesNotRepeatAnEvictionsError(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
+	ts := newTestHTTPServer(t, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := newTestPool(t, Options{Events: &UpstreamEventCallbacks{
+		OnToolListChanged: func(string, string) {
+			close(entered)
+			<-release
+		},
+	}})
+	t.Cleanup(func() { close(release) })
+	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "a", Transport: TransportHTTP, URL: ts.URL, Scope: ScopeShared})
+	require.NoError(t, err)
+	u.events.handleToolListChanged(t.Context(), &mcp.ToolListChangedRequest{})
+	<-entered
+	require.NoError(t, ts.Listener.Close())
+	ts.CloseClientConnections()
+	require.ErrorContains(t, p.EvictShared(t.Context(), "a"), `close server "a"`)
+
+	require.NoError(t, p.Close(t.Context()))
+}
+
+// A close can fail after the one who asked for it has stopped listening. Close
+// still reports it, as long as the server's callback is running.
+func TestCloseReportsAnErrorNobodyWasTold(t *testing.T) {
+	for name, leave := range map[string]func(*testing.T, *Pool, *Upstream, chan struct{}){
+		"the eviction's context ended": func(t *testing.T, p *Pool, u *Upstream, fail chan struct{}) {
+			t.Helper()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, p.EvictShared(ctx, "a"), context.Canceled)
+			close(fail)
+			require.Eventually(t, u.closeEnded.Load, 5*time.Second, time.Millisecond)
+		},
+		"retired": func(t *testing.T, _ *Pool, u *Upstream, fail chan struct{}) {
+			t.Helper()
+			close(fail)
+			u.retire()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
+			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+			fail := make(chan struct{})
+			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					<-fail
+					panic(http.ErrAbortHandler)
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			entered, release := make(chan struct{}), make(chan struct{})
+			p := newTestPool(t, Options{Events: &UpstreamEventCallbacks{
+				OnToolListChanged: func(string, string) {
+					close(entered)
+					<-release
+				},
+			}})
+			t.Cleanup(func() { close(release) })
+			u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "a", Transport: TransportHTTP, URL: ts.URL, Scope: ScopeShared})
+			require.NoError(t, err)
+			u.events.handleToolListChanged(t.Context(), &mcp.ToolListChangedRequest{})
+			<-entered
+
+			leave(t, p, u, fail)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			require.ErrorContains(t, p.Close(ctx), `close server "a"`)
+		})
+	}
+}
+
+// A server that panicked stays in the pool until it is evicted, which is told
+// what closing it failed with.
+func TestCloseDoesNotRepeatTheErrorOfAServerThatPanicked(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			panic(http.ErrAbortHandler)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	p := newTestPool(t, Options{})
+	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "a", Transport: TransportHTTP, URL: ts.URL, Scope: ScopeShared})
+	require.NoError(t, err)
+	u.fail()
+	require.ErrorContains(t, p.EvictShared(t.Context(), "a"), `close server "a"`)
+
+	require.NoError(t, p.Close(t.Context()))
 }

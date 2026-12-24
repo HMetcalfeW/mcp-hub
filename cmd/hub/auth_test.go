@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,21 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
+
+// A path can decode to bytes that are not UTF-8.
+func TestRunLoginAtAPathThatIsNotUTF8(t *testing.T) {
+	setupIsolatedEnv(t)
+	ts := httptest.NewServer(http.NotFoundHandler())
+	ts.Close() // signing in fails, and says why
+	_, stderr, code := invokeRun(t.Context(), []string{"add", "latin", "--url", ts.URL + "/caf%E9/mcp", "--auth", "oauth"})
+	require.Equal(t, exitOK, code, "stderr: %s", stderr)
+
+	_, stderr, code = invokeRun(t.Context(), []string{"login", "latin", "--no-browser"})
+
+	assert.Equal(t, exitError, code)
+	assert.Contains(t, stderr, "login failed")
+	assert.NotContains(t, stderr, "caf")
+}
 
 func TestRunLoginAndLogout(t *testing.T) {
 	t.Run("full loopback login with --no-browser, reload, no token leak, and logout", func(t *testing.T) {

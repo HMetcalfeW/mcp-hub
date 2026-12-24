@@ -1049,7 +1049,6 @@ func TestSyncErrorScrubsQueryBearingURLs(t *testing.T) {
 		closedTS.Close()
 
 		rawURL := closedBase + "/mcp?api_key=supersecret"
-		redactedURL := closedBase + "/mcp"
 
 		var logBuf bytes.Buffer
 		opts := fastPoolOpts()
@@ -1069,7 +1068,7 @@ func TestSyncErrorScrubsQueryBearingURLs(t *testing.T) {
 		sr := report.Servers[0]
 		assert.Equal(t, SyncStatusError, sr.Status)
 		assert.NotEmpty(t, sr.Error)
-		assert.Contains(t, sr.Error, redactedURL)
+		assert.Contains(t, sr.Error, closedBase+`": `)
 		assert.NotContains(t, sr.Error, "supersecret")
 		assert.NotContains(t, sr.Error, "api_key")
 
@@ -1084,7 +1083,8 @@ func TestSyncErrorScrubsQueryBearingURLs(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, string(rawCatalog), "supersecret")
 		assert.NotContains(t, string(rawCatalog), "api_key")
-		assert.Contains(t, string(rawCatalog), redactedURL)
+		assert.Contains(t, string(rawCatalog), closedBase)
+		assert.NotContains(t, string(rawCatalog), closedBase+"/mcp")
 	})
 
 	t.Run("HTTP 500 failure redacts query string from report, catalog.json, and logs", func(t *testing.T) {

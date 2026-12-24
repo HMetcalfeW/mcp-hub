@@ -405,8 +405,8 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				return engine.Confirmation{}, nil
 			}
 			msg := fmt.Sprintf(
-				"%s; HTTP /v1/tools/call has no interactive confirmation channel (use MCP meta-mode or set %q = \"allow\" under [policy.tools])",
-				p.Decision.Reason, target.ID,
+				"%s; HTTP /v1/tools/call has no interactive confirmation channel, an MCP client has; %s",
+				p.Decision.Reason, p.Decision.Override,
 			)
 			if p.Unlisted.Note != "" {
 				msg += "\n" + p.Unlisted.Note
@@ -709,7 +709,14 @@ func (d *Daemon) discardUntrustedUpstream(
 	defer cancel()
 
 	if spec.Normalized().Scope == config.ScopeShared {
-		_ = d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec)
+		// Close will not report this error again.
+		if err := d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec); err != nil {
+			d.logger.Warn("failed to evict an untrusted shared repo upstream",
+				"func", "daemon.discardUntrustedUpstream",
+				"server", srvName,
+				"error", err,
+			)
+		}
 	} else {
 		var detached []repoSessionEntry
 		if cur.repoTrusted {

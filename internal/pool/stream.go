@@ -10,7 +10,6 @@ import (
 	"math/rand/v2"
 	"mime"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -261,6 +260,7 @@ func (g *standaloneStreamGuard) fill(
 		attemptCtx, cancel := context.WithCancel(ctx)
 		asking := time.Now()
 		resp, status, reason := g.open(attemptCtx, cancel, client, req, lastID, t.header)
+		reason = netutil.CutAddress(reason, req.URL.String())
 		if ctx.Err() != nil {
 			cancel()
 			return
@@ -362,7 +362,7 @@ func (g *standaloneStreamGuard) open(
 		req.Header.Del("Authorization")
 		token, err := g.token(ctx)
 		if err != nil {
-			return nil, 0, err.Error()
+			return nil, 0, netutil.QuoteText(err.Error())
 		}
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -372,11 +372,7 @@ func (g *standaloneStreamGuard) open(
 	defer unanswered.Stop()
 	resp, err := client.Do(req)
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err // the address can hold a secret
-		}
-		return nil, 0, err.Error()
+		return nil, 0, netutil.QuoteText(err.Error())
 	}
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && mediaType == "text/event-stream" {

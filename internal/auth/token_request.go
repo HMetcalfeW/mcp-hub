@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 const maxTokenAnswerBytes = 1 << 20
@@ -162,7 +164,7 @@ func classifyRefresh(err error, cred Credential) refreshFailure {
 	}
 	var sent *url.Error
 	if errors.As(err, &sent) {
-		return refreshFailure{refreshUnavailable, "no answer from the token endpoint: " + scrubSecrets(sent.Err.Error(), cred)}
+		return refreshFailure{refreshUnavailable, "no answer from the token endpoint: " + scrubSecrets(netutil.QuoteText(sent.Err.Error()), cred)}
 	}
 	return refreshFailure{refreshUnavailable, "the token endpoint's answer could not be read"}
 }
