@@ -92,13 +92,17 @@ func TestCutAddress(t *testing.T) {
 				"é /p/" + key + "! Why /p/" + key + "?":      "é (relative address)! Why (relative address)?",
 				"It is /p/" + key + ". Or /p/" + key + "...": "It is (relative address). Or (relative address)...",
 				"path=/p/" + key + ";url:/p/" + key:          "path=(relative address)",
+				"[POST]/p/" + key + " (GET)/p/" + key:        "[POST](relative address) (GET)(relative address)",
+				"找不到/p/" + key + "，请重试":                      "找不到(relative address)",
+				"é/p/" + key + "é":                           "é(relative address)",
+				"http://[::1]/p/" + key:                      "http://[::1](relative address)",
+				"/p/" + key + "?x=é&k=K3y here":              "(relative address) here",
 			},
 			kept: []string{
 				"/repos/p/" + key,
-				"a/p/" + key + " 1/p/" + key + " é/p/" + key,
+				"a/p/" + key + " 1/p/" + key,
 				"./p/" + key + " -/p/" + key + " +/p/" + key + " @/p/" + key,
 				"~/p/" + key + " %/p/" + key + " _/p/" + key + " //p/" + key,
-				"http://[::1]/p/" + key,
 				"/P/" + key,
 			},
 		},
@@ -123,13 +127,24 @@ func TestCutAddress(t *testing.T) {
 			cut:     map[string]string{"in /a/b or http://h/a/b": "in (relative address) or http://h"},
 			kept:    []string{"/etc/a/b"},
 		},
+		"a host as short as what stands before the path": {
+			address: "http://h/a/b",
+			kept:    []string{"h/a/b", "/h/a/b", "//hh/a/b"},
+		},
+		"a query with a quote": {
+			address: "http://h/p/" + key + `?k=ab"K3y`,
+			cut: map[string]string{
+				"at http://h/p/" + key + `?k=ab"K3y: no`: "at http://h: no",
+				"no /p/" + key + `?k=ab"K3y&x=1 here`:    "no (relative address) here",
+			},
+		},
 		"an IPv6 host": {
 			address: "http://[FE80::1]:8/" + key,
 			cut: map[string]string{
 				`Cannot reach "http://[fe80::1]:8/` + key + `".`: `Cannot reach "http://[fe80::1]:8".`,
 				"at http://[fe80::1]/" + key:                     "at http://[fe80::1]",
+				"at http://[fe80::2]/" + key:                     "at http://[fe80::2](relative address)",
 			},
-			kept: []string{"http://[fe80::2]/" + key},
 		},
 		"escaped characters": {
 			address: "http://h/long%20" + key,
@@ -201,6 +216,7 @@ func FuzzCutAddress(f *testing.F) {
 	} {
 		f.Add("at http://h/a/b?c \"", address)
 	}
+	f.Add("0", "//0//0\xd8#\xd80") // What stands on both sides of a cut can read as the path.
 	f.Fuzz(func(t *testing.T, text, address string) {
 		u, err := url.Parse(strings.TrimSpace(address))
 		if err != nil || u.Host == "" {
@@ -230,21 +246,28 @@ func TestCutAddressOfAVeryLongText(t *testing.T) {
 	const path, size = "/p/k3y-0123456789abcdef", 16 << 20
 	of := func(part string) string { return strings.Repeat(part, size/len(part)) }
 	for name, text := range map[string]string{
-		"dots":            path + of("."),
-		"slashes":         path + of("/"),
-		"the path":        of(path),
-		"the path, kept":  of("x" + path),
-		"the path, cut":   of(path + " "),
-		"the host":        of("//h"),
-		"the host, cut":   of("//h:8" + path + " "),
-		"digits and path": of("1") + path,
+		"dots":               path + of("."),
+		"slashes":            path + of("/"),
+		"the path":           of(path),
+		"the path, kept":     of("x" + path),
+		"the path, cut":      of(path + " "),
+		"the host":           of("//h"),
+		"the host, cut":      of("//h:8" + path + " "),
+		"digits and path":    of("1") + path,
+		"closing marks":      of("?"),
+		"closing marks, cut": path + of("?)"),
 	} {
-		for _, address := range []string{"http://h/v1", "http://h" + path + "?k=1", "http://h/a/a/a/a/a/a/a/a"} {
-			start := time.Now()
-			CutAddress(text, address)
-			took := time.Since(start)
-			t.Logf("%s, %s: %v", name, address, took)
-			assert.Less(t, took, 30*time.Second, name)
+		for _, address := range []string{"http://h/v1", "http://h" + path + "?k=1", "http://h/a/a/a/a/a/a/a/a", "http://h/mcp??", "http://h/mcp?)"} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				CutAddress(text, address)
+			}()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("%s, %s: still cutting", name, address)
+			}
 		}
 	}
 }

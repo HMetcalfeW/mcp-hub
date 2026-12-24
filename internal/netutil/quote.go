@@ -64,6 +64,10 @@ func CutAddress(text, address string) string {
 	if err != nil || u.Host == "" {
 		return text
 	}
+	// Before the path, whose cut takes a query only as far as an address can go.
+	if u.RawQuery != "" {
+		text = cutEach(text, "?"+u.RawQuery, func(string) (string, bool) { return "", true })
+	}
 	// A server may repeat the path as it is written, or decoded.
 	written := strings.TrimRight(u.EscapedPath(), "/")
 	decoded := strings.TrimRight(u.Path, "/")
@@ -73,19 +77,16 @@ func CutAddress(text, address string) string {
 			if afterHost(before, host) {
 				return "", true
 			}
-			// What stands before a path tells whether it is part of another address.
-			last, _ := utf8.DecodeLastRuneInString(before)
-			part := unicode.IsLetter(last) || unicode.IsDigit(last) || strings.ContainsRune("-._~%+@/]", last)
-			return "(relative address)", !part
+			return "(relative address)", before == "" || !strings.Contains(inAddress, before[len(before)-1:])
 		}
 		text = cutEach(text, written, instead)
 		text = cutEach(text, decoded, instead)
 	}
-	if u.RawQuery != "" {
-		text = cutEach(text, "?"+u.RawQuery, func(string) (string, bool) { return "", true })
-	}
 	return text
 }
+
+// inAddress is what makes a path that follows it part of another address.
+const inAddress = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~%+@/"
 
 // afterHost says whether before ends in "//" and host, with or without a port.
 func afterHost(before, host string) bool {
@@ -105,6 +106,9 @@ func cutEach(text, find string, instead func(before string) (string, bool)) stri
 	}
 	var out strings.Builder
 	done := 0
+	// Where the address cut last ends, without and with its closing marks. What stands in those marks ends
+	// there too, so no part of a text is searched for an end twice.
+	end, closed := 0, 0
 	for from := 0; ; {
 		i := strings.Index(text[from:], find)
 		if i < 0 {
@@ -118,20 +122,24 @@ func cutEach(text, find string, instead func(before string) (string, bool)) stri
 		}
 		out.WriteString(text[done:at])
 		out.WriteString(with)
-		done = addressEnd(text, at+len(find))
+		done = at + len(find)
+		if done > closed {
+			end, closed = addressEnd(text, done)
+		}
+		done = max(done, end)
 		from = done
 	}
 }
 
 // addressEnd is where the address that reaches at ends: at a space, a quote or
-// a mark that no address is written with, less the punctuation that ends a
-// sentence or closes a bracket.
-func addressEnd(text string, at int) int {
+// another mark that no address is written with. end leaves out the
+// punctuation that ends a sentence or closes a bracket, and closed does not.
+func addressEnd(text string, at int) (end, closed int) {
 	rest := text[at:]
 	if n := strings.IndexFunc(rest, endsAddress); n >= 0 {
 		rest = rest[:n]
 	}
-	return at + len(strings.TrimRight(rest, ".,;:!?)]}'"))
+	return at + len(strings.TrimRight(rest, ".,;:!?)]}'")), at + len(rest)
 }
 
 func endsAddress(r rune) bool {
