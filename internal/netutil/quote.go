@@ -47,9 +47,9 @@ func QuoteText(text string) string {
 }
 
 // CutAddress cuts a server's own address, where a text repeats it, down to
-// scheme, host and port. Only the address as a whole is matched, so that other
-// addresses and file names that share a part of it stay as they are. An address
-// with no query, no user info and only the usual path /mcp or /sse holds no key.
+// scheme, host and port. It searches for the text of the address, not for a
+// pattern built from it, so no address can make it fail. An address with no
+// query, no user info and only the usual path /mcp or /sse holds no key.
 func CutAddress(text, address string) string {
 	u, err := url.Parse(strings.TrimSpace(address))
 	if err != nil || u.Host == "" {
@@ -61,53 +61,129 @@ func CutAddress(text, address string) string {
 		return text
 	}
 	// A server may repeat the path as it is written, or decoded.
-	paths := "(?:" + regexp.QuoteMeta(path) + "|" + regexp.QuoteMeta(strings.TrimRight(u.Path, "/")) + ")"
+	paths := []string{path}
+	if decoded := strings.TrimRight(u.Path, "/"); decoded != "" {
+		paths = append(paths, decoded)
+	}
 
-	after := `([/?#]` + rest + `)?`
-	if path == "" && u.User == nil {
-		// Only the query tells this address from any other on its host.
-		after = `(/?\?` + rest + `)`
-	}
-	whole := `(?i:` + regexp.QuoteMeta(u.Scheme) + `://)(?:[^/?#\s"]*@)?(?i:` + regexp.QuoteMeta(u.Host) + `)`
-	text = replaceAlone(text, whole+paths+after, "", u.Scheme+"://"+u.Host)
+	scheme := u.Scheme + "://"
+	text = replaceEach(text, scheme+u.Host, func(at int) int {
+		i := at + len(scheme)
+		if !hasFold(text[at:], scheme) {
+			return -1
+		}
+		authority := text[i:]
+		if n := strings.IndexAny(authority, "/?#\" \t\n\f\r"); n >= 0 {
+			authority = authority[:n]
+		}
+		i += strings.LastIndexByte(authority, '@') + 1
+		if !hasFold(text[i:], u.Host) {
+			return -1
+		}
+		i += len(u.Host)
+		for _, p := range paths {
+			after, found := strings.CutPrefix(text[i:], p)
+			if !found {
+				continue
+			}
+			end := len(text) - len(after)
+			switch {
+			case path == "" && u.User == nil:
+				// Only the query tells this address from any other on its host.
+				if strings.HasPrefix(strings.TrimPrefix(after, "/"), "?") {
+					return addressEnd(text, end)
+				}
+			case manySegments(p):
+				return addressEnd(text, end)
+			case after != "" && strings.IndexByte("/?#", after[0]) >= 0:
+				if further := addressEnd(text, end); further > end || !goesOn(after) {
+					return further
+				}
+			case !goesOn(after):
+				return end
+			}
+		}
+		return -1
+	})
 	if !plain {
-		// What stands before a path tells whether it is part of another address.
-		text = replaceAlone(text, paths+`/*(\?`+rest+`)?`, "-._~%+@/]", "(relative address)")
+		text = replaceEach(text, "(relative address)", func(at int) int {
+			// What stands before a path tells whether it is part of another address.
+			before, _ := utf8.DecodeLastRuneInString(text[:at])
+			if isWord(before) || strings.ContainsRune("-._~%+@/]", before) {
+				return -1
+			}
+			for _, p := range paths {
+				rest, found := strings.CutPrefix(text[at:], p)
+				if !found {
+					continue
+				}
+				if manySegments(p) {
+					return addressEnd(text, at+len(p))
+				}
+				// One segment is a common word, so it has to stand alone.
+				after := strings.TrimLeft(rest, "/")
+				end := len(text) - len(after)
+				if strings.HasPrefix(after, "?") {
+					return addressEnd(text, end)
+				}
+				// A "<" after a slash can start a placeholder, as in /v1/<id>.
+				if endsPhrase(after) && (after == rest || !strings.HasPrefix(after, "<") || strings.HasPrefix(after, "</")) {
+					return end
+				}
+			}
+			return -1
+		})
 	}
-	if u.RawQuery != "" {
-		text = replaceAlone(text, `\?`+regexp.QuoteMeta(u.RawQuery), "", "")
+	if query := "?" + u.RawQuery; u.RawQuery != "" {
+		text = replaceEach(text, "", func(at int) int {
+			if after, found := strings.CutPrefix(text[at:], query); found && !goesOn(after) {
+				return at + len(query)
+			}
+			return -1
+		})
 	}
 	return text
 }
 
-// rest is what can follow in an address, up to a space or a quote.
-const rest = "[^\\s\"<>`\\\\]*"
-
-// replaceAlone puts with in place of each match of pattern that does not go on
-// into a longer word, and has no letter, digit or one of joined before it. The
-// group of pattern, if it matched, took all that followed, and gives back the
-// punctuation that ends a sentence or closes a bracket.
-func replaceAlone(text, pattern, joined, with string) string {
+// replaceEach puts with in place of each stretch of text that match finds:
+// match gives the end of the stretch that starts at a position, or -1.
+func replaceEach(text, with string, match func(at int) int) string {
 	var out strings.Builder
 	done := 0
-	for _, m := range regexp.MustCompile(pattern).FindAllStringSubmatchIndex(text, -1) {
-		start, end := m[0], m[1]
-		if joined != "" {
-			before, _ := utf8.DecodeLastRuneInString(text[:start])
-			if isWord(before) || strings.ContainsRune(joined, before) {
-				continue
-			}
+	for at := 0; at < len(text); at++ {
+		if end := match(at); end > at {
+			out.WriteString(text[done:at] + with)
+			done, at = end, end-1
 		}
-		if len(m) > 2 && m[2] >= 0 {
-			end = m[2] + len(strings.TrimRight(text[m[2]:end], ".,;:!?)]}'"))
-		}
-		if (len(m) <= 2 || m[2] < 0 || end == m[2]) && goesOn(text[end:]) {
-			continue
-		}
-		out.WriteString(text[done:start] + with)
-		done = end
 	}
 	return out.String() + text[done:]
+}
+
+func hasFold(text, prefix string) bool {
+	return len(text) >= len(prefix) && strings.EqualFold(text[:len(prefix)], prefix)
+}
+
+func manySegments(path string) bool { return strings.Count(path, "/") > 1 }
+
+// addressEnd is where the address that reaches at ends: at a space or a quote,
+// less the punctuation that ends a sentence or closes a bracket.
+func addressEnd(text string, at int) int {
+	rest := text[at:]
+	if n := strings.IndexAny(rest, " \t\n\f\r\"<>`\\"); n >= 0 {
+		rest = rest[:n]
+	}
+	return at + len(strings.TrimRight(rest, ".,;:!?)]}'"))
+}
+
+// endsPhrase says whether after ends what stands before it: it is the end, or
+// begins with a space, a quote or punctuation that closes a phrase. A full
+// stop, colon or exclamation mark does only if what follows it does too.
+func endsPhrase(after string) bool {
+	r, size := utf8.DecodeRuneInString(after)
+	if r == '.' || r == ':' || r == '!' {
+		return endsPhrase(after[size:])
+	}
+	return after == "" || unicode.IsSpace(r) || strings.ContainsRune("\"'`\\,;)]}<>", r)
 }
 
 // goesOn says whether after continues the host name or path segment before it.

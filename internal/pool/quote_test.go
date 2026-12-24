@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +54,35 @@ func TestCleanErrorCutsTheAddressAServerEchoes(t *testing.T) {
 	assert.Equal(t, want, found.Message)
 	assert.Equal(t, answered.Data, found.Data, "the data is for the caller")
 	assert.Contains(t, answered.Message, "K3y", "the server's error itself is not written to")
+}
+
+func TestCleanErrorCutsWhatStandsBeforeAServersWords(t *testing.T) {
+	answered := &jsonrpc.Error{Code: -32000, Message: itsOwnWords}
+
+	clean := cleanError(fmt.Errorf(`Post "http://elsewhere/K3y": %w`, answered), keyedAddress)
+
+	require.EqualError(t, clean, `Post "http://elsewhere": `+itsOwnWords)
+}
+
+// A path can decode to bytes that are not UTF-8. Connecting to an older server
+// has an error on the way, which the address is cut from.
+func TestConnectToAnAddressWhosePathIsNotUTF8(t *testing.T) {
+	server := newTestHTTPMCPServer(new(atomic.Int32))
+	inner := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(`"server/discover"`)) {
+			http.Error(w, "no such method", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		inner.ServeHTTP(w, r)
+	}))
+
+	_, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "",
+		UpstreamSpec{Name: "latin", Transport: "http", URL: ts.URL + "/caf%E9/mcp", Scope: ScopeShared})
+
+	require.NoError(t, err)
 }
 
 // The data of this error holds the link a person opens to sign in.

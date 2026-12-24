@@ -56,6 +56,11 @@ func TestCutAddress(t *testing.T) {
 				"path=/p-K3y/mcp, or '/p-K3y/mcp'":               "path=(relative address), or '(relative address)'",
 				"[/p-K3y/mcp]":                                   "[(relative address)]",
 				"no /other?k=K3y here":                           "no /other here",
+				"no /p-K3y/mcp/messages?x=1 here":                "no (relative address) here",
+				"no /p-K3y/mcp_ or /p-K3y/mcp%20.":               "no (relative address) or (relative address).",
+				"/p-K3y/mcp-tools /p-K3y/mcp.json":               "(relative address) (relative address)",
+				"/p-K3y/mcp//tools/{id}":                         "(relative address)}",
+				"http://h:8/p-K3y/mcp_ and " + keyed + "%20":     "http://h:8 and http://h:8",
 				"no /other?k=K3y&x=1 here":                       "no /other&x=1 here",
 				`issuer URL "http://h:8/p-K3y/mcp?k=K3y" is bad`: `issuer URL "http://h:8" is bad`,
 			},
@@ -63,8 +68,8 @@ func TestCutAddress(t *testing.T) {
 				"http://h:80/p-K3y/mcpx",
 				"/repos/p-K3y/mcp",
 				"https://other.test/p-K3y/mcp",
+				"./p-K3y/mcp -/p-K3y/mcp +/p-K3y/mcp @/p-K3y/mcp ~/p-K3y/mcp %/p-K3y/mcp _/p-K3y/mcp",
 				"http://[::1]/p-K3y/mcp",
-				"/p-K3y/mcp-tools and /p-K3y/mcp.json and /p-K3y/mcp/tools and /p-K3y/mcp//tools",
 				"?k=K3yz",
 			},
 		},
@@ -81,10 +86,23 @@ func TestCutAddress(t *testing.T) {
 		},
 		"a short path": {
 			address: "http://127.0.0.1:38211/v1",
-			cut:     map[string]string{"POST /v1: no": "POST (relative address): no"},
-			kept:    []string{"http://127.0.0.1:38211/v1beta/models", "http://127.0.0.1:3821/v1beta", "/v1.2", "/etc/v1x"},
+			cut: map[string]string{
+				"POST /v1: no":                 "POST (relative address): no",
+				"/v1, /v1/; (/v1) [/v1]!":      "(relative address), (relative address); ((relative address)) [(relative address)]!",
+				"/v1\n'/v1' `/v1` \\\"/v1\\\"": "(relative address)\n'(relative address)' `(relative address)` \\\"(relative address)\\\"",
+				"<pre>POST /v1</pre> /v1<br>":  "<pre>POST (relative address)</pre> (relative address)<br>",
+				"Is it /v1? Or /v1...":         "Is it (relative address)? Or (relative address)...",
+				"/v1/?x=1":                     "(relative address)",
+			},
+			kept: []string{
+				"http://127.0.0.1:38211/v1beta/models", "http://127.0.0.1:3821/v1beta", "/v1.2", "/etc/v1x",
+				"/v1/{id} /v1/$id /v1/<id> /v1/* /v1/users",
+				"/v1:batch /v1_x /v1~x /v1%20 /v1@x /v1-x /v1+x /v1=x",
+				"http://127.0.0.1:38211/v1:batch http://127.0.0.1:38211/v1_ http://127.0.0.1:38211/v1~",
+				"http://127.0.0.1:38211/v1% http://127.0.0.1:38211/v1@ http://127.0.0.1:38211/v1-x",
+			},
 		},
-		"one letter": {address: "http://h/a/", cut: map[string]string{"in /a or /a/": "in (relative address) or (relative address)"}, kept: []string{"/etc/apps", "and/a"}},
+		"one letter": {address: "http://h/a/", cut: map[string]string{"in /a or /a/": "in (relative address) or (relative address)"}, kept: []string{"/etc/apps", "and/a", "/a/*", "/a/b"}},
 		"an IPv6 host": {
 			address: "http://[::1]:8/K3y",
 			cut:     map[string]string{`Cannot reach "http://[::1]:8/K3y".`: `Cannot reach "http://[::1]:8".`},
@@ -112,6 +130,18 @@ func TestCutAddress(t *testing.T) {
 			cut:     map[string]string{"at http://h?k=K3y and http://h/?k=K3y&x": "at http://h and http://h"},
 			kept:    []string{"http://h/help", "http://h:8"},
 		},
+		"a path that is not UTF-8": {
+			address: "http://h/caf%E9/mcp",
+			cut: map[string]string{
+				"at http://h/caf%E9/mcp": "at http://h",
+				"no /caf\xe9/mcp":        "no (relative address)",
+			},
+			kept: []string{"no /caf\ufffd/mcp"},
+		},
+		"a host and a query that are not UTF-8": {
+			address: "http://h%E9/K3y?k=\xe9",
+			cut:     map[string]string{"at http://h\xe9/K3y and ?k=\xe9": "at http://h\xe9 and "},
+		},
 		// Such an address holds nothing to cut.
 		"no address": {address: "", kept: []string{"see http://h/mcp"}},
 		"not one":    {address: "%zz", kept: []string{"see %zz"}},
@@ -130,6 +160,21 @@ func TestCutAddress(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An address can hold any bytes, also once it is decoded.
+func FuzzCutAddress(f *testing.F) {
+	for _, address := range []string{
+		"http://h/caf%E9/mcp", "http://h%E9/a?b", "http://h/\xff\xfe?\xc3", "http://u@h?\x80", "http://h/%2F", "//h/(?i)[",
+	} {
+		f.Add("at http://h/a?b", address)
+	}
+	f.Fuzz(func(t *testing.T, text, address string) {
+		assert.NotPanics(t, func() {
+			CutAddress(text, address)
+			CutAddress(address+" "+text, address)
+		})
+	})
 }
 
 func TestReword(t *testing.T) {
