@@ -1431,6 +1431,12 @@ func resolveMaxOutputBytes(requested, policyCap int) int {
 	return capBytes
 }
 
+func (v effectiveView) rules() guard.Policy {
+	out := configPolicyToGuard(v.cfg.Policy)
+	out.RepoServers = v.repoServers
+	return out
+}
+
 func configPolicyToGuard(p config.PolicyConfig) guard.Policy {
 	out := guard.Policy{
 		DefaultWrite:       guard.Action(p.DefaultWrite),

@@ -470,7 +470,8 @@ func TestConfirmerRoundTripBothProtocols(t *testing.T) {
 					var captured *mcp.ElicitParams
 
 					cs := connectConfirmServer(t, proto, tc.clientOpts(&captured), func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-						outcome := confirmer.CheckOrPrompt(req, Subject{Tier: TierDestructive, Tool: "db__drop_table", Args: req.Params.Arguments})
+						dec := Policy{DefaultDestructive: ActionAsk}.Evaluate("db__drop_table", "db", TierDestructive, TierDestructive)
+						outcome := confirmer.CheckOrPrompt(req, Subject{Tier: TierDestructive, Tool: "db__drop_table", Args: req.Params.Arguments, Override: dec.Override})
 						switch outcome.Status {
 						case ConfirmNeedsInput:
 							// Verify critical MRTR invariant before returning to SDK.
@@ -868,4 +869,8 @@ func TestPolicyRule(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, tc.policy.Evaluate(tc.tool, tc.server, tc.tier, tc.as).Rule, "%s %s", tc.tool, tc.tier)
 	}
+
+	dotted := Policy{Servers: map[string]ServerRule{"my.srv": {DefaultWrite: ActionDeny}}}
+	assert.Equal(t, `default_write under [policy.servers."my.srv"] in config.toml`,
+		dotted.Evaluate("my.srv__a", "my.srv", TierWrite, TierWrite).Setting)
 }

@@ -167,8 +167,9 @@ func TestValidateDaemon(t *testing.T) {
 func TestDefaultPolicy(t *testing.T) {
 	p := DefaultPolicy()
 	assert.Equal(t, PolicyAsk, DefaultPolicySampling)
-	assert.Equal(t, DefaultPolicyWrite, p.DefaultWrite)
-	assert.Equal(t, DefaultPolicyDestructive, p.DefaultDestructive)
+	assert.Empty(t, p.DefaultWrite, "a default must not look written")
+	assert.Empty(t, p.DefaultDestructive, "a default must not look written")
+	assert.False(t, p.HasToolRulesFor("srv__tool", "srv"))
 	assert.Equal(t, DefaultPolicySampling, p.DefaultSampling)
 	assert.False(t, p.StrictDestructive)
 	assert.Equal(t, DefaultMaxOutputBytes, p.MaxOutputBytes)
@@ -476,12 +477,10 @@ func TestPolicyConfigNormalizedAndClone(t *testing.T) {
 			name: "preserves negative byte budgets for validation",
 			in:   PolicyConfig{MaxOutputBytes: -10, MaxErrorBytes: -20},
 			want: PolicyConfig{
-				DefaultWrite:       DefaultPolicyWrite,
-				DefaultDestructive: DefaultPolicyDestructive,
-				DefaultSampling:    DefaultPolicySampling,
-				MaxOutputBytes:     -10,
-				MaxErrorBytes:      -20,
-				ResultCacheTTL:     DefaultResultCacheTTL,
+				DefaultSampling: DefaultPolicySampling,
+				MaxOutputBytes:  -10,
+				MaxErrorBytes:   -20,
+				ResultCacheTTL:  DefaultResultCacheTTL,
 			},
 		},
 	}

@@ -681,6 +681,7 @@ func TestUsesOnOneClockTickReadOnce(t *testing.T) {
 		toolNames(t, u)
 		assert.EqualValues(t, 1, m.lists.Load())
 
+		synctest.Wait() // for the event stream to be open
 		m.drop()
 		time.Sleep(time.Second)
 		synctest.Wait()
