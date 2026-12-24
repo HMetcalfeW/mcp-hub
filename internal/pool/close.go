@@ -86,8 +86,9 @@ func (p *Pool) Close(ctx context.Context) error {
 	p.tracked = nil
 	for _, u := range tracked {
 		// One that failed left the maps with its calls still running, and one
-		// that was evicted may not have ended yet.
-		if u.failed.Load() || u.stillClosing() {
+		// that was evicted may not have ended yet, or begun to close. Closing
+		// it a second time waits for the first.
+		if (u.failed.Load() || !u.quiet()) && !slices.Contains(upstreams, u) {
 			upstreams = append(upstreams, u)
 		}
 	}

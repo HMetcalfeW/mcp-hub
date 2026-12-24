@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -706,6 +707,11 @@ func (u *Upstream) Close() error {
 		u.closeDone()
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
+		// The text of a *url.Error has the whole URL, which may hold a secret.
+		var sent *url.Error
+		if errors.As(u.closeErr, &sent) {
+			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, sent.Err)
+		}
 		if u.monDone != nil {
 			<-u.monDone
 		}

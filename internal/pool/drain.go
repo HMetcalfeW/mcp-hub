@@ -123,13 +123,9 @@ func (u *Upstream) tasks() []task {
 	return out
 }
 
-// stillClosing reports a Close that has begun and not returned.
-func (u *Upstream) stillClosing() bool {
-	return u.closed.Load() && !u.closeEnded.Load()
-}
-
+// quiet reports that no Close is running and no goroutine of u is left.
 func (u *Upstream) quiet() bool {
-	if u.stillClosing() {
+	if u.closed.Load() && !u.closeEnded.Load() {
 		return false
 	}
 	for _, t := range u.tasks() {

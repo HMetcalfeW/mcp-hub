@@ -2,6 +2,8 @@ package pool
 
 import (
 	"context"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -155,4 +158,103 @@ func TestNotClosedNamesEachServerOnce(t *testing.T) {
 	err := NotClosed(t.Context(), []string{"b", "a", "b"})
 	require.ErrorIs(t, err, ErrNotClosed)
 	assert.EqualError(t, err, "not closed in time: a, b")
+}
+
+// An evicted upstream has left the maps before its close begins on another
+// goroutine. Here it begins only once Close has seen what there is to close.
+func TestCloseEndsAnUpstreamWhoseEvictionHasNotBegunToCloseIt(t *testing.T) {
+	for name, c := range map[string]struct {
+		scope, session string
+		leave          func(*Pool) // what the eviction does under the lock
+	}{
+		"evicted":          {scope: ScopeShared, leave: func(p *Pool) { delete(p.shared, "left") }},
+		"session released": {scope: ScopeSession, session: "s", leave: func(p *Pool) { p.detachSessionLocked("s") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPool(t, Options{TerminateDuration: 2 * time.Second})
+			pidFile := filepath.Join(t.TempDir(), "pid")
+			spec := mockSpec(t, "left", c.scope, "helper-quiet", "--pid-file", pidFile)
+			u, err := p.Acquire(t.Context(), c.session, t.TempDir(), spec)
+			require.NoError(t, err)
+			helper := helperPID(t, pidFile)
+			p.mu.Lock()
+			c.leave(p)
+			p.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			closed := make(chan error, 1)
+			go func() { closed <- p.Close(ctx) }()
+			require.Eventually(t, func() bool {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.closed
+			}, 2*time.Second, time.Millisecond)
+			evicted := make(chan struct{})
+			go func() {
+				defer close(evicted)
+				_ = u.Close()
+			}()
+			t.Cleanup(func() { <-evicted })
+
+			require.NoError(t, <-closed)
+			assert.True(t, testutil.ProcessGone(helper), "Close returned while the group was still running")
+		})
+	}
+}
+
+func TestEvictedUpstreamsAreForgotten(t *testing.T) {
+	p := newTestPool(t, Options{})
+	spec := mockSpec(t, "a", ScopeShared, "normal")
+	for range 10 {
+		_, err := p.Acquire(t.Context(), "", "", spec)
+		require.NoError(t, err)
+		require.NoError(t, p.EvictShared(t.Context(), "a"))
+	}
+	_, err := p.Acquire(t.Context(), "", "", spec)
+	require.NoError(t, err)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	assert.Len(t, p.tracked, 1)
+}
+
+// What ending a session fails with names the URL, which may hold a secret.
+func TestCloseKeepsTheURLOutOfItsErrorAndTheLog(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no answer", true: "server gone"}[gone], func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
+			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+			release := make(chan struct{})
+			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					<-release
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(func() { close(release) })
+			var logged lockedBuffer
+			transport := &http.Transport{ResponseHeaderTimeout: 2 * time.Second}
+			p := newTestPool(t, Options{
+				Logger:     slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})),
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{
+				Name: "a", Transport: TransportHTTP, URL: ts.URL + "?api_key=SECRET", Scope: ScopeShared,
+			})
+			require.NoError(t, err)
+			if gone {
+				require.NoError(t, ts.Listener.Close())
+				ts.CloseClientConnections()
+			}
+
+			err = p.Close(context.Background())
+
+			require.ErrorContains(t, err, `close server "a": `)
+			for _, text := range []string{err.Error(), logged.String()} {
+				assert.NotContains(t, text, "SECRET")
+				assert.NotContains(t, text, "api_key")
+			}
+		})
+	}
 }
