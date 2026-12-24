@@ -77,7 +77,7 @@ func CutAddress(text, address string) string {
 			if afterHost(before, host) {
 				return "", true
 			}
-			return "(relative address)", before == "" || !strings.Contains(inAddress, before[len(before)-1:])
+			return "(relative address)", before == "" || !strings.Contains(inAddress, before[len(before)-1:]) || endsInEscape(before)
 		}
 		text = cutEach(text, written, instead)
 		text = cutEach(text, decoded, instead)
@@ -87,6 +87,15 @@ func CutAddress(text, address string) string {
 
 // inAddress is what makes a path that follows it part of another address.
 const inAddress = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~%+@/"
+
+// anEscape is a character as Go and JSON quote it, such as a line break.
+var anEscape = regexp.MustCompile(`\\([abfnrtv]|x[0-9a-f]{2}|u[0-9a-fA-F]{4}|U[0-9a-f]{8})$`)
+
+// endsInEscape says whether the letter or digit at the end of before is not
+// part of an address, but of a quoted character.
+func endsInEscape(before string) bool {
+	return anEscape.MatchString(before[max(0, len(before)-len(`\U00000000`)):])
+}
 
 // afterHost says whether before ends in "//" and host, with or without a port.
 func afterHost(before, host string) bool {

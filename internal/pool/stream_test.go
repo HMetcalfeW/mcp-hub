@@ -636,7 +636,7 @@ func TestWhatAServerWritesOnItsStreamKeepsTheKeyOut(t *testing.T) {
 	message := func(data any) string {
 		raw, err := json.Marshal(map[string]any{
 			"jsonrpc": "2.0", "method": "notifications/message",
-			"params": map[string]any{"level": "info", "logger": "at " + path, "data": data},
+			"params": map[string]any{"level": path, "logger": "at " + path, "data": data},
 		})
 		require.NoError(t, err)
 		return "data: " + string(raw) + "\n\n"
@@ -660,6 +660,7 @@ func TestWhatAServerWritesOnItsStreamKeepsTheKeyOut(t *testing.T) {
 	}{
 		{"a log message", events(message("POST " + path + " 200")), `data="POST (relative address) 200"`},
 		{"a structured one", events(message(map[string]any{"q": "/x" + query})), `data="{\"q\":\"/x\"}"`},
+		{"one of more lines", events(message([]string{"no page:\n" + path, "GET\t" + path + "\t200"})), `data="[\"no page:\\n(relative address)\",\"GET\\t(relative address)\\t200\"]"`},
 		{"one cut to length within the key", events(message(strings.Repeat("x ", maxSharedLogData/2-3) + path)), "x (relat..."},
 		{"the reason of a cancel", events(cancelled), `reason="no time for (relative address)"`},
 		{"a status line", refused, `reason="HTTP 500 no page at (relative address)`},

@@ -1346,7 +1346,7 @@ func TestBridgeHelpers(t *testing.T) {
 		assert.Empty(t, sanitizeLogString("", 64))
 		assert.Equal(t, "hello  world", sanitizeLogString(logDataText("hello\r\nworld"), 64))
 		assert.JSONEq(t, `{"k":"v"}`, logDataText(json.RawMessage(`{"k":"v"}`)))
-		assert.JSONEq(t, `{"a":1}`, logDataText(map[string]int{"a": 1}))
+		assert.Equal(t, `{"a":"<1>&"}`, logDataText(map[string]string{"a": "<1>&"})) //nolint:testifylint // its very text
 		assert.NotEmpty(t, logDataText(make(chan int)))
 		assert.Equal(t, "abc...", sanitizeLogString("abcdef", 3))
 	})

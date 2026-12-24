@@ -71,6 +71,18 @@ func TestCutAddress(t *testing.T) {
 				"at http:/host.test/p/" + key,
 			},
 		},
+		"after a character that is written quoted": {
+			address: keyed,
+			cut: map[string]string{
+				`{"m":"no page:\n/p/` + key + `"}`:              `{"m":"no page:\n(relative address)"}`,
+				`{"m":"GET\t/p/` + key + `\t200"}`:              `{"m":"GET\t(relative address)\t200"}`,
+				`\a/p/` + key + ` \b/p/` + key:                  `\a(relative address) \b(relative address)`,
+				`\f/p/` + key + ` \r/p/` + key + ` \v/p/` + key: `\f(relative address) \r(relative address) \v(relative address)`,
+				`\x1b/p/` + key + ` \u001f/p/` + key:            `\x1b(relative address) \u001f(relative address)`,
+				`\u200B/p/` + key + ` \U000e0001/p/` + key:      `\u200B(relative address) \U000e0001(relative address)`,
+			},
+			kept: []string{"n/p/" + key, "x1b/p/" + key, `\w/p/` + key, `\ncn/p/` + key},
+		},
 		"spaces around the address, and a slash after an escaped path": {
 			address: " http://host.test/p%20q/" + key + "/ ",
 			cut: map[string]string{
@@ -258,6 +270,7 @@ func TestCutAddressOfAVeryLongText(t *testing.T) {
 		"the path":           of(path),
 		"the path, kept":     of("x" + path),
 		"the path, cut":      of(path + " "),
+		"after a line end":   of(`\n` + path),
 		"the host":           of("//h"),
 		"the host, cut":      of("//h:8" + path + " "),
 		"digits and path":    of("1") + path,

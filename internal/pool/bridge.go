@@ -229,11 +229,11 @@ func configureBridgeClientOptions(
 	logger *slog.Logger,
 	clientOpts *mcp.ClientOptions,
 ) bool {
+	if logger != nil {
+		//nolint:staticcheck // SA1019: route upstream logs to slog, unless a bridge takes them, during SEP-2577 deprecation window
+		clientOpts.LoggingMessageHandler = sharedLoggingHandler(serverName, address, logger)
+	}
 	if bridge == nil {
-		if logger != nil {
-			//nolint:staticcheck // SA1019: route ScopeShared upstream logs to slog during SEP-2577 deprecation window
-			clientOpts.LoggingMessageHandler = sharedLoggingHandler(serverName, address, logger)
-		}
 		return false
 	}
 
@@ -245,7 +245,7 @@ func configureBridgeClientOptions(
 	}
 
 	installRoots := configureBridgeCapabilities(serverName, bridge, clientOpts)
-	configureBridgeNotifications(serverName, address, bridgeDisp, logger, clientOpts)
+	configureBridgeNotifications(bridgeDisp, clientOpts)
 	return installRoots
 }
 
@@ -321,12 +321,7 @@ func setElicitationHandler(
 	}
 }
 
-func configureBridgeNotifications(
-	serverName, address string,
-	bridgeDisp *bridgeDispatcher,
-	logger *slog.Logger,
-	clientOpts *mcp.ClientOptions,
-) {
+func configureBridgeNotifications(bridgeDisp *bridgeDispatcher, clientOpts *mcp.ClientOptions) {
 	if bridgeDisp != nil && bridgeDisp.elicitCompleteQueue != nil {
 		q := bridgeDisp.elicitCompleteQueue
 		clientOpts.ElicitationCompleteHandler = func(_ context.Context, req *mcp.ElicitationCompleteNotificationRequest) {
@@ -346,12 +341,6 @@ func configureBridgeNotifications(
 			}
 			q.enqueue(req.Params)
 		}
-		return
-	}
-
-	if logger != nil {
-		//nolint:staticcheck // SA1019: route unbridged upstream logs to slog during SEP-2577 deprecation window
-		clientOpts.LoggingMessageHandler = sharedLoggingHandler(serverName, address, logger)
 	}
 }
 
@@ -444,7 +433,7 @@ func sharedLoggingHandler(
 			"func", "pool.sharedLoggingHandler",
 			"server", cleanServer,
 			"mcp_logger", sanitizeLogString(netutil.CutAddress(params.Logger, address), maxSharedLogMeta),
-			"mcp_level", sanitizeLogString(string(params.Level), 32),
+			"mcp_level", sanitizeLogString(netutil.CutAddress(string(params.Level), address), 32),
 			"data", sanitizeLogString(netutil.CutAddress(logDataText(params.Data), address), maxSharedLogData),
 		)
 	}
@@ -483,7 +472,7 @@ func logDataText(data any) string {
 		if err := enc.Encode(v); err != nil {
 			return fmt.Sprint(v)
 		}
-		return b.String()
+		return strings.TrimSuffix(b.String(), "\n") // the encoder ends a line
 	}
 }
 
