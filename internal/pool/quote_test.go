@@ -88,17 +88,17 @@ func TestConnectToAnAddressWhosePathIsNotUTF8(t *testing.T) {
 // The data of this error holds the link a person opens to sign in.
 func TestCleanErrorKeepsTheLinksToOpen(t *testing.T) {
 	for _, link := range []string{
-		"http://host/github/connect?user=1",
+		"http://host/github/mcp?user=1",
 		"https://login.test/oauth/github/authorize",
 	} {
 		answered := &jsonrpc.Error{
 			Code:    mcp.CodeURLElicitationRequired,
-			Message: "sign in at http://host/github/connect",
+			Message: "sign in at http://host/github/mcp/connect",
 			Data:    json.RawMessage(`{"elicitations":[{"mode":"url","url":"` + link + `"}]}`),
 		}
 
 		var found *jsonrpc.Error
-		require.ErrorAs(t, cleanError(fmt.Errorf("call: %w", answered), "http://host/github"), &found)
+		require.ErrorAs(t, cleanError(fmt.Errorf("call: %w", answered), "http://host/github/mcp"), &found)
 
 		assert.Equal(t, answered.Data, found.Data)
 		assert.Equal(t, "sign in at http://host", found.Message)

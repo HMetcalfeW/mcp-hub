@@ -3,7 +3,12 @@ package netutil
 import (
 	"context"
 	"errors"
+	"net/url"
+	"runtime/debug"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,122 +37,148 @@ func TestQuoteText(t *testing.T) {
 }
 
 func TestCutAddress(t *testing.T) {
-	const keyed = "http://h:8/p-K3y/mcp?k=K3y"
+	const (
+		key   = "k3y-0123456789abcdef"
+		keyed = "http://host.test:8/p/" + key + "?k=K3y"
+		one   = "https://host.test/" + key
+	)
 	for name, c := range map[string]struct {
 		address string
 		cut     map[string]string
 		kept    []string
 	}{
-		"a key in the path and the query": {
+		"after its own host": {
 			address: keyed,
 			cut: map[string]string{
-				"no page at " + keyed:                            "no page at http://h:8",
-				`resource "` + keyed + `" is not there`:          `resource "http://h:8" is not there`,
-				"at http://h:8/p-K3y/mcp/connect?x=K3y now":      "at http://h:8 now",
-				"at HTTP://H:8/p-K3y/mcp.":                       "at http://h:8.",
-				"(see " + keyed + "), then " + keyed + ".":       "(see http://h:8), then http://h:8.",
-				keyed + "," + keyed:                              "http://h:8",
-				"<" + keyed + ">: gone":                          "<http://h:8>: gone",
-				"at http://u:K3y@h:8/p-K3y/mcp":                  "at http://h:8",
-				"Cannot POST /p-K3y/mcp?k=K3y":                   "Cannot POST (relative address)",
-				"Cannot POST /p-K3y/mcp?other=K3y.":              "Cannot POST (relative address).",
-				"Cannot POST /p-K3y/mcp":                         "Cannot POST (relative address)",
-				"Cannot POST /p-K3y/mcp/: no route":              "Cannot POST (relative address): no route",
-				"path=/p-K3y/mcp, or '/p-K3y/mcp'":               "path=(relative address), or '(relative address)'",
-				"[/p-K3y/mcp]":                                   "[(relative address)]",
-				"no /other?k=K3y here":                           "no /other here",
-				"no /p-K3y/mcp/messages?x=1 here":                "no (relative address) here",
-				"no /p-K3y/mcp_ or /p-K3y/mcp%20.":               "no (relative address) or (relative address).",
-				"/p-K3y/mcp-tools /p-K3y/mcp.json":               "(relative address) (relative address)",
-				"/p-K3y/mcp//tools/{id}":                         "(relative address)}",
-				"http://h:8/p-K3y/mcp_ and " + keyed + "%20":     "http://h:8 and http://h:8",
-				"no /other?k=K3y&x=1 here":                       "no /other&x=1 here",
-				`issuer URL "http://h:8/p-K3y/mcp?k=K3y" is bad`: `issuer URL "http://h:8" is bad`,
+				"no page at " + keyed:                        "no page at http://host.test:8",
+				"at https://host.test:8/p/" + key + ".":      "at https://host.test:8.",
+				"at http://host.test/p/" + key:               "at http://host.test",
+				"at ws://host.test:9999/p/" + key:            "at ws://host.test:9999",
+				"at HTTP://Host.TEST:8/p/" + key + ": no":    "at HTTP://Host.TEST:8: no",
+				"at //host.test/p/" + key + "/":              "at //host.test",
+				"at http://host.test/p/" + key + "/x?y=1 no": "at http://host.test no",
+				"at http://host.test/p/" + key + "tail":      "at http://host.test",
+				keyed + " and " + keyed:                      "http://host.test:8 and http://host.test:8",
+				keyed + "," + keyed:                          "http://host.test:8",
 			},
 			kept: []string{
-				"http://h:80/p-K3y/mcpx",
-				"/repos/p-K3y/mcp",
-				"https://other.test/p-K3y/mcp",
-				"./p-K3y/mcp -/p-K3y/mcp +/p-K3y/mcp @/p-K3y/mcp ~/p-K3y/mcp %/p-K3y/mcp _/p-K3y/mcp",
-				"http://[::1]/p-K3y/mcp",
-				"?k=K3yz",
+				"http://other.test/p/" + key,
+				"http://a.host.test/p/" + key,
+				"http://host.test.example/p/" + key,
+				"http://host.test:8/api/p/" + key,
+				"http://host.test:x/p/" + key,
+				"at host.test/p/" + key,
+				"at http:/host.test/p/" + key,
 			},
 		},
-		"a path that is a word": {
-			address: "http://host/github",
+		"the path alone": {
+			address: keyed,
 			cut: map[string]string{
-				"http://host/github/connect?x=1": "http://host",
-				"Cannot GET /github?x=1":         "Cannot GET (relative address)",
+				"/p/" + key:                                  "(relative address)",
+				"POST /p/" + key + ": no route":              "POST (relative address): no route",
+				"POST /p/" + key + "?other=1.":               "POST (relative address).",
+				"POST /p/" + key + "/messages?s=1 gone":      "POST (relative address) gone",
+				"/repos/p/" + key + " is not /p/" + key:      "/repos/p/" + key + " is not (relative address)",
+				`"/p/` + key + `" '/p/` + key + `'`:          `"(relative address)" '(relative address)'`,
+				"`/p/" + key + "` (/p/" + key + ")":          "`(relative address)` ((relative address))",
+				"[/p/" + key + "] {/p/" + key + "}":          "[(relative address)] {(relative address)}",
+				`{"m":"\"/p/` + key + `\""}`:                 `{"m":"\"(relative address)\""}`,
+				"<pre>/p/" + key + "</pre>":                  "<pre>(relative address)</pre>",
+				"“/p/" + key + "” ‘/p/" + key + "’":          "“(relative address)” ‘(relative address)’",
+				"«/p/" + key + "»":                           "«(relative address)»",
+				"/p/" + key + "… /p/" + key + "—no":          "(relative address)… (relative address)—no",
+				"/p/" + key + "–no":                          "(relative address)–no",
+				"/p/" + key + "\u00a0no\n/p/" + key:          "(relative address)\u00a0no\n(relative address)",
+				"é /p/" + key + "! Why /p/" + key + "?":      "é (relative address)! Why (relative address)?",
+				"It is /p/" + key + ". Or /p/" + key + "...": "It is (relative address). Or (relative address)...",
+				"path=/p/" + key + ";url:/p/" + key:          "path=(relative address)",
 			},
 			kept: []string{
-				"https://api.test/repos/github/hub", "/srv/github/x", "http://host/githubx",
-				"https://login.test/oauth/github/authorize", "http://host.test/github2",
+				"/repos/p/" + key,
+				"a/p/" + key + " 1/p/" + key + " é/p/" + key,
+				"./p/" + key + " -/p/" + key + " +/p/" + key + " @/p/" + key,
+				"~/p/" + key + " %/p/" + key + " _/p/" + key + " //p/" + key,
+				"http://[::1]/p/" + key,
+				"/P/" + key,
 			},
 		},
-		"a short path": {
-			address: "http://127.0.0.1:38211/v1",
+		"one long segment": {
+			address: one,
 			cut: map[string]string{
-				"POST /v1: no":                 "POST (relative address): no",
-				"/v1, /v1/; (/v1) [/v1]!":      "(relative address), (relative address); ((relative address)) [(relative address)]!",
-				"/v1\n'/v1' `/v1` \\\"/v1\\\"": "(relative address)\n'(relative address)' `(relative address)` \\\"(relative address)\\\"",
-				"<pre>POST /v1</pre> /v1<br>":  "<pre>POST (relative address)</pre> (relative address)<br>",
-				"Is it /v1? Or /v1...":         "Is it (relative address)? Or (relative address)...",
-				"/v1/?x=1":                     "(relative address)",
-			},
-			kept: []string{
-				"http://127.0.0.1:38211/v1beta/models", "http://127.0.0.1:3821/v1beta", "/v1.2", "/etc/v1x",
-				"/v1/{id} /v1/$id /v1/<id> /v1/* /v1/users",
-				"/v1:batch /v1_x /v1~x /v1%20 /v1@x /v1-x /v1+x /v1=x",
-				"http://127.0.0.1:38211/v1:batch http://127.0.0.1:38211/v1_ http://127.0.0.1:38211/v1~",
-				"http://127.0.0.1:38211/v1% http://127.0.0.1:38211/v1@ http://127.0.0.1:38211/v1-x",
+				"at http://host.test:443/" + key: "at http://host.test:443",
+				"no /" + key + "/sse":            "no (relative address)",
 			},
 		},
-		"one letter": {address: "http://h/a/", cut: map[string]string{"in /a or /a/": "in (relative address) or (relative address)"}, kept: []string{"/etc/apps", "and/a", "/a/*", "/a/b"}},
+		"sixteen characters": {
+			address: "http://h/0123456789abcdef/",
+			cut:     map[string]string{"at http://h/0123456789abcdef": "at http://h"},
+		},
+		"fifteen characters": {address: "http://h/0123456789abcde", kept: []string{"at http://h/0123456789abcde"}},
+		"fifteen characters in more bytes": {
+			address: "http://h/ééééééééééééééé",
+			kept:    []string{"at http://h/ééééééééééééééé and /%C3%A9%C3%A9"},
+		},
+		"two short segments": {
+			address: "http://h/a/b",
+			cut:     map[string]string{"in /a/b or http://h/a/b": "in (relative address) or http://h"},
+			kept:    []string{"/etc/a/b"},
+		},
 		"an IPv6 host": {
-			address: "http://[::1]:8/K3y",
-			cut:     map[string]string{`Cannot reach "http://[::1]:8/K3y".`: `Cannot reach "http://[::1]:8".`},
-			kept:    []string{"http://[::1]:80/other"},
+			address: "http://[FE80::1]:8/" + key,
+			cut: map[string]string{
+				`Cannot reach "http://[fe80::1]:8/` + key + `".`: `Cannot reach "http://[fe80::1]:8".`,
+				"at http://[fe80::1]/" + key:                     "at http://[fe80::1]",
+			},
+			kept: []string{"http://[fe80::2]/" + key},
 		},
 		"escaped characters": {
-			address: "http://h/K3y%20a",
+			address: "http://h/long%20" + key,
 			cut: map[string]string{
-				"at http://h/K3y%20a": "at http://h",
-				"no route /K3y a":     "no route (relative address)",
-				"no route /K3y%20a":   "no route (relative address)",
+				"at http://h/long%20" + key: "at http://h",
+				"at http://h/long " + key:   "at http://h",
+				"no route /long " + key:     "no route (relative address)",
+				"no route /long%20" + key:   "no route (relative address)",
 			},
 		},
-		// An echoed query is cut also where the path holds no key.
 		"a key in the query of the usual path": {
 			address: "http://h/mcp?api_key=K3y",
 			cut: map[string]string{
-				"no page at http://h/mcp?api_key=K3y": "no page at http://h",
+				"no page at http://h/mcp?api_key=K3y": "no page at http://h/mcp",
 				"Cannot POST /mcp?api_key=K3y":        "Cannot POST /mcp",
+				"no /other?api_key=K3y&x=1 here":      "no /other here",
+				`"?api_key=K3y".`:                     `"".`,
 			},
-			kept: []string{"Cannot POST /mcp"},
+			kept: []string{"Cannot POST /mcp", "?api_key=other", "api_key=K3y"},
 		},
 		"a key in the query alone": {
 			address: "http://h?k=K3y",
-			cut:     map[string]string{"at http://h?k=K3y and http://h/?k=K3y&x": "at http://h and http://h"},
+			cut:     map[string]string{"at http://h?k=K3y and http://h/?k=K3y&x": "at http://h and http://h/"},
 			kept:    []string{"http://h/help", "http://h:8"},
 		},
 		"a path that is not UTF-8": {
-			address: "http://h/caf%E9/mcp",
+			address: "http://h/caf%E9/" + key,
 			cut: map[string]string{
-				"at http://h/caf%E9/mcp": "at http://h",
-				"no /caf\xe9/mcp":        "no (relative address)",
+				"at http://h/caf%E9/" + key: "at http://h",
+				"no /caf\xe9/" + key:        "no (relative address)",
 			},
-			kept: []string{"no /caf\ufffd/mcp"},
+			kept: []string{"no /caf\ufffd/" + key},
 		},
 		"a host and a query that are not UTF-8": {
-			address: "http://h%E9/K3y?k=\xe9",
-			cut:     map[string]string{"at http://h\xe9/K3y and ?k=\xe9": "at http://h\xe9 and "},
+			address: "http://h%E9/" + key + "?k=\xe9",
+			cut:     map[string]string{"at http://h\xe9/" + key + " and ?k=\xe9": "at http://h\xe9 and "},
 		},
 		// Such an address holds nothing to cut.
 		"no address": {address: "", kept: []string{"see http://h/mcp"}},
 		"not one":    {address: "%zz", kept: []string{"see %zz"}},
+		"no host":    {address: "/p/" + key, kept: []string{"see /p/" + key}},
 		"the root":   {address: "http://h/", kept: []string{"see http://h/mcp and http://h/help"}},
 		"/mcp":       {address: "http://h/mcp", kept: []string{"see http://h/mcp/x and /mcp"}},
 		"/sse/":      {address: "http://h/sse/", kept: []string{"see http://h/sse/x and /sse"}},
+		"/v1":        {address: "http://h/v1", kept: []string{"see http://h/v1, /v1 and /v1..."}},
+		"/github": {
+			address: "http://h/github",
+			kept:    []string{"see http://h/github/connect?x=1", "https://login.test/oauth/github/authorize"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for in, want := range c.cut {
@@ -165,16 +196,57 @@ func TestCutAddress(t *testing.T) {
 // An address can hold any bytes, also once it is decoded.
 func FuzzCutAddress(f *testing.F) {
 	for _, address := range []string{
-		"http://h/caf%E9/mcp", "http://h%E9/a?b", "http://h/\xff\xfe?\xc3", "http://u@h?\x80", "http://h/%2F", "//h/(?i)[",
+		"http://h/caf%E9/mcp", "http://h%E9/a/b?c", "http://h/\xff\xfe/?\xc3", "http://u@h:8/0123456789abcdef?\x80",
+		"http://h/%2F/%2F", "//[::1]/(?i)[/x", "http://h/a/b?k", "http://h/0123456789abcdef",
 	} {
-		f.Add("at http://h/a?b", address)
+		f.Add("at http://h/a/b?c \"", address)
 	}
 	f.Fuzz(func(t *testing.T, text, address string) {
-		assert.NotPanics(t, func() {
-			CutAddress(text, address)
-			CutAddress(address+" "+text, address)
-		})
+		u, err := url.Parse(strings.TrimSpace(address))
+		if err != nil || u.Host == "" {
+			assert.Equal(t, text, CutAddress(text, address))
+			return
+		}
+		path := strings.TrimRight(u.EscapedPath(), "/")
+		for _, in := range []string{text, address, path + text, "//" + u.Host + path + text} {
+			got := CutAddress(in, address)
+			assert.Equal(t, got, CutAddress(got, address), "twice: %q", in)
+			segment := strings.TrimPrefix(strings.TrimRight(u.Path, "/"), "/")
+			if utf8.RuneCountInString(segment) < shortPath && strings.Count(path, "/") < 2 {
+				continue // It may hold nothing to hide.
+			}
+			assert.False(t, strings.HasPrefix(got, path), "at the start: %q", got)
+			assert.NotContains(t, got, "//"+u.Host+path, "after the host")
+		}
 	})
+}
+
+// A server decides how long its error is, and a stack that overflows ends the
+// daemon. Nor may the time grow faster than the text.
+func TestCutAddressOfAVeryLongText(t *testing.T) {
+	old := debug.SetMaxStack(1 << 20)
+	t.Cleanup(func() { debug.SetMaxStack(old) })
+
+	const path, size = "/p/k3y-0123456789abcdef", 16 << 20
+	of := func(part string) string { return strings.Repeat(part, size/len(part)) }
+	for name, text := range map[string]string{
+		"dots":            path + of("."),
+		"slashes":         path + of("/"),
+		"the path":        of(path),
+		"the path, kept":  of("x" + path),
+		"the path, cut":   of(path + " "),
+		"the host":        of("//h"),
+		"the host, cut":   of("//h:8" + path + " "),
+		"digits and path": of("1") + path,
+	} {
+		for _, address := range []string{"http://h/v1", "http://h" + path + "?k=1", "http://h/a/a/a/a/a/a/a/a"} {
+			start := time.Now()
+			CutAddress(text, address)
+			took := time.Since(start)
+			t.Logf("%s, %s: %v", name, address, took)
+			assert.Less(t, took, 30*time.Second, name)
+		}
+	}
 }
 
 func TestReword(t *testing.T) {
