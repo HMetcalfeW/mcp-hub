@@ -268,6 +268,8 @@ Both `passthrough` and `meta` modes bridge the full MCP protocol surface nativel
 | **`-32042` `URLElicitationRequiredError`** | Passed through verbatim (`http(s)`-validated, `[mcp-hub: <server>] ` prefixed) | Passed through verbatim (`http(s)`-validated, `[mcp-hub: <server>] ` prefixed) — direct response error is 100% caller-attributed |
 | **Logging (`logging/setLevel`, `_meta.logLevel`, `notifications/message`)** | Propagated to upstream; notifications forwarded to owning session as `<server>` / `<server>/<logger>` | `setLevel`/`_meta.logLevel` never sent; any upstream `notifications/message` events are sanitized and written to daemon `slog` (`hubd.log` / `stderr`) only — never forwarded to client sessions |
 
+**A server that is down.** After a `shared` server fails to connect, the daemon waits before the next try, longer each time and at most 30 seconds (a `Retry-After` is waited out as far as that allows). A call in the pause fails at once with `server is down, not tried again for <time>: <why>`. `hub sync`, `hub login`, `hub logout` and a config reload end the pause. A refused sign-in (`401`/`403`) never waits, and a `session` server (the default for `stdio`) is started again for each try.
+
 ## Progress & Cancellation Forwarding
 
 Both `passthrough` and `meta` modes forward long-running request lifecycle signals end to end across `stdio` and `http` upstreams:

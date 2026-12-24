@@ -41,7 +41,7 @@ type Options struct {
 	// also makes a tools/list_changed notice count. Zero keeps the first list.
 	Fresh time.Duration
 	// RetryMax is the longest pause after failed connects to a shared server.
-	// Zero tries again on every Acquire.
+	// <= 0 is DefaultRetryMax.
 	RetryMax time.Duration
 	// CloseGrace is DefaultCloseGrace when zero.
 	CloseGrace time.Duration
@@ -141,7 +141,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		maxTools:            opts.MaxTools,
 		noInputRounds:       opts.NoInputRounds,
 		fresh:               opts.Fresh,
-		retryMax:            opts.RetryMax,
+		retryMax:            cmp.Or(max(opts.RetryMax, 0), DefaultRetryMax),
 		closeGrace:          cmp.Or(opts.CloseGrace, DefaultCloseGrace),
 		abort:               context.Background(),
 		closing:             context.Background(),
@@ -340,7 +340,7 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 				stale.retire()
 			}
 			// Formatting last runs its Error method, so not under the lock.
-			return nil, fmt.Errorf("%w (in %s): %w", ErrBackingOff, wait.Round(time.Second), last)
+			return nil, fmt.Errorf("%w, not tried again for %s: %w", ErrBackingOff, max(wait.Round(time.Second), time.Second), last)
 		}
 
 		// Derive shared startCtx from p.poolCtx so a short deadline on one caller
@@ -351,10 +351,8 @@ func (p *Pool) acquireShared(ctx context.Context, spec UpstreamSpec) (*Upstream,
 			done:   make(chan struct{}),
 			cancel: cancel,
 		}
-		if p.opts.retryMax > 0 {
-			pending.hint = &retryHint{}
-			startCtx = context.WithValue(startCtx, retryHintKey{}, pending.hint)
-		}
+		pending.hint = &retryHint{}
+		startCtx = context.WithValue(startCtx, retryHintKey{}, pending.hint)
 		p.starting[spec.Name] = pending
 		p.startWG.Add(1)
 		p.mu.Unlock()

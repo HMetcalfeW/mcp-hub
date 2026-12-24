@@ -433,7 +433,6 @@ func TestNoBackOff(t *testing.T) {
 		retryMax time.Duration
 		status   int
 	}{
-		"off":             {0, http.StatusInternalServerError},
 		"forbidden":       {time.Minute, http.StatusForbidden},
 		"sign-in refused": {time.Minute, http.StatusUnauthorized},
 	} {

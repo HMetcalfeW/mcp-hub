@@ -63,6 +63,8 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	d.pruneServerErrors(oldCfg, newCfg)
+	// A person who reloads, signs in or syncs asks for another try.
+	d.pool.RetryAllNow()
 	d.resultCache.SetTTL(newCfg.Policy.ResultCacheTTLDuration())
 	d.reloadCatalogFromDisk(newCfg)
 

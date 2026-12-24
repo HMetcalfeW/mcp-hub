@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,4 +184,65 @@ func TestAToolListOverTheLimitSaysSo(t *testing.T) {
 	_, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "fat__read"})
 	require.ErrorContains(t, err, `server "fat" sent an answer over the limit of 64 MiB, which was dropped`)
 	assert.NotContains(t, err.Error(), toolMayHaveRun)
+}
+
+// A server that failed to connect is left alone for a while, until a person
+// asks for another try.
+func TestADownServerIsNotTriedAgainUntilAsked(t *testing.T) {
+	for name, ask := range map[string]func(context.Context, *Client) error{
+		"reload": func(ctx context.Context, c *Client) error { _, err := c.Reload(ctx); return err },
+		"sync": func(ctx context.Context, c *Client) error {
+			_, err := c.Sync(ctx, SyncRequest{Server: "srv"})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil)
+			upstream.AddTool(&mcp.Tool{Name: "read", InputSchema: map[string]any{"type": "object"}},
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{}, nil
+				})
+			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upstream }, nil)
+			var down atomic.Bool
+			var refused atomic.Int32
+			down.Store(true)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if down.Load() {
+					refused.Add(1)
+					http.Error(w, "broken", http.StatusInternalServerError)
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(func() { ts.CloseClientConnections(); ts.Close() })
+			dir := shortTempDir(t)
+			cfg := config.Default()
+			cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
+			sock, _, _, _ := startTestDaemonFull(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg)})
+			client := NewClient(sock)
+			ctx, cancel := context.WithTimeout(t.Context(), longEnough)
+			defer cancel()
+			call := func() error {
+				_, err := client.CallTool(ctx, ToolCallRequest{ID: "srv__read"})
+				return err
+			}
+
+			// The first call reads the server's list, the second connects.
+			require.Error(t, call())
+			require.ErrorContains(t, call(), `failed to connect to server "srv"`)
+			before := refused.Load()
+			err := call()
+			require.ErrorContains(t, err, "server is down, not tried again for ")
+			require.ErrorContains(t, err, "Internal Server Error", "the pause says why")
+			assert.Equal(t, before, refused.Load(), "a call in the pause does not reach the server")
+			servers, err := client.Servers(ctx, "")
+			require.NoError(t, err)
+			require.Len(t, servers.Servers, 1)
+			assert.NotContains(t, servers.Servers[0].LastError, "not tried again")
+
+			down.Store(false)
+			require.NoError(t, ask(ctx, client))
+			require.NoError(t, call())
+		})
+	}
 }
