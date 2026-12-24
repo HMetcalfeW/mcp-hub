@@ -297,8 +297,8 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) er
 		return c.h.unusable(ctx, c.server, err)
 	}
 	now := c.h.server(name)
-	if now == nil || now.link != c.server.link {
-		return c.h.replaced(name)
+	if err := c.server.gone(now); err != nil {
+		return err
 	}
 	if by := now.link.hidden(tool); by != "" {
 		return hiddenTool(name, tool, by)
@@ -347,6 +347,11 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*
 		}
 		if err != nil {
 			sent, cause := c.sendFailure(ctx, at, err)
+			if !sent && c.h.ctx.Err() == nil && ctx.Err() == nil {
+				if gone := c.server.gone(c.h.server(c.server.cfg.Name), err); gone != nil {
+					cause = gone
+				}
+			}
 			c.record.Sent = sent
 			return nil, false, c.callError(sent, cause)
 		}
@@ -404,8 +409,6 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 		return lost(CauseTooLarge, "its answer is over the size limit", ErrTooLarge)
 	case errors.Is(err, auth.ErrAuthRequired):
 		return notSent(CauseSignIn, "sign-in required", signIn, ErrSignInRequired)
-	case errors.Is(err, pool.ErrPoolClosed) && !a.posted:
-		return false, c.h.replaced(name, err)
 	case errors.Is(err, pool.ErrPoolClosed):
 		return lost(CauseClosed, "its connection was closed", ErrUnavailable)
 	case a.status/100 == 2 && errors.As(err, &rpc) && fromServer(rpc):
@@ -466,13 +469,19 @@ func (c *call) explain(ctx context.Context, err error) error {
 	}
 }
 
-// replaced says that SetServers closed the connection of a call that was not
-// sent. Such a call meets the closed connection or the new settings, whichever
-// comes first, and gives the same answer for both.
-func (h *Hub) replaced(server string, causes ...error) error {
-	e := failed(server, "its settings were replaced", "call again", append(causes, ErrUnavailable)...)
-	if h.server(server) == nil {
-		e = failed(server, "it was removed", "search for the tool again", append(causes, ErrUnknownTool)...)
+// gone says that SetServers removed s or gave it other settings, and is nil
+// while now, the server of that name, has the connection of s. It comes before
+// any other reason for a call that was not sent: what a closed connection
+// answers depends on the moment.
+func (s *server) gone(now *server, causes ...error) error {
+	var e *ServerError
+	switch {
+	case now == nil:
+		e = failed(s.cfg.Name, "it was removed", "search for the tool again", append(causes, ErrUnknownTool)...)
+	case now.link != s.link:
+		e = failed(s.cfg.Name, "its settings were replaced", "call again", append(causes, ErrUnavailable)...)
+	default:
+		return nil
 	}
 	e.Cause = CauseClosed
 	return e
@@ -487,13 +496,14 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 		e.Cause = cause
 		return e
 	}
+	gone := s.gone(h.server(name), err)
 	switch {
-	case h.ctx.Err() == nil && errors.Is(err, pool.ErrPoolClosed) && !h.isClosed():
-		return h.replaced(name, err)
-	case h.ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed):
+	case h.ctx.Err() != nil, errors.Is(err, pool.ErrPoolClosed) && h.isClosed():
 		return as(CauseClosed, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
 	case ctx.Err() != nil:
 		return as("", "the call ended before the server was ready", "call again", ctx.Err())
+	case gone != nil:
+		return gone
 	}
 	code, wire := l.wire.last()
 	cause, code := causeOf(err, wire, code)

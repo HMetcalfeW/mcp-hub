@@ -146,6 +146,67 @@ func TestLostSessionDoesNotRunAnotherDefinition(t *testing.T) {
 	assert.Zero(t, ran.Load())
 }
 
+// SetServers runs while the request is under way. A request the server turned
+// away did not run, and one that got no answer may have.
+func TestServerChangedWhileACallIsUnderWay(t *testing.T) {
+	lostSession := func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
+	noAnswer := func(w http.ResponseWriter) {
+		if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			_ = conn.Close()
+		}
+	}
+	for name, tc := range map[string]struct {
+		removed bool
+		answer  func(http.ResponseWriter)
+		is, not error
+		says    string
+		sent    bool
+		outcome hub.Outcome
+	}{
+		"removed, not run":      {true, lostSession, hub.ErrUnknownTool, hub.ErrUnavailable, "it was removed; search for the tool again", false, hub.OutcomeFailed},
+		"replaced, not run":     {false, lostSession, hub.ErrUnavailable, hub.ErrUnknownTool, "its settings were replaced; call again", false, hub.OutcomeUnavailable},
+		"removed, may have run": {true, noAnswer, hub.ErrNoAnswer, hub.ErrUnknownTool, "it may have run", true, hub.OutcomeFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var (
+				h   *hub.Hub
+				set hub.Server
+				rec records
+			)
+			server := hubtest.NewServer(t, hubtest.ServerOptions{
+				Tools: []hubtest.Tool{{Definition: &mcp.Tool{Name: "change"}}},
+				Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+					body, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(body), `"tools/call"`) {
+						return false
+					}
+					next := []hub.Server{set}
+					next[0].Limits.Call = time.Hour
+					if tc.removed {
+						next = nil
+					}
+					assert.NoError(t, h.SetServers(next))
+					tc.answer(w)
+					return true
+				},
+			})
+			set = fake(server)
+			h = newHub(t, hub.Options{Policy: allow, Observe: rec.observe}, set)
+
+			_, err := call(t, h, "fake__change", "")
+			require.ErrorIs(t, err, tc.is)
+			require.NotErrorIs(t, err, tc.not)
+			require.ErrorContains(t, err, tc.says)
+			assert.Equal(t, tc.sent, callError(t, err).Sent)
+			assert.Equal(t, tc.sent, rec.last(t).Sent)
+			assert.Equal(t, tc.outcome, rec.last(t).Outcome)
+			if !tc.sent {
+				assert.Equal(t, hub.CauseClosed, callError(t, err).Cause)
+			}
+		})
+	}
+}
+
 // The server gives notice of a change while a call waits, and the tool it calls
 // is as it was: the call is sent, and the policy is not asked again.
 func TestQueuedCallOfAnUnchangedToolIsSentAfterAChange(t *testing.T) {
