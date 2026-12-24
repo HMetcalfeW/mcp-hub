@@ -31,6 +31,7 @@ linters:
             - "!**/cmd/**"
             - "!**/internal/config/**"
             - "!**/internal/daemon/**"
+            - "!**/internal/doors/**" # tests only: one call through every way in
             - "!**/internal/testutil/**"
           deny:
             - pkg: github.com/BurntSushi/toml
