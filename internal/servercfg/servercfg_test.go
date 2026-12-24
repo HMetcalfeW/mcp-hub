@@ -169,7 +169,7 @@ func TestDefaultPolicy(t *testing.T) {
 	assert.Equal(t, PolicyAsk, DefaultPolicySampling)
 	assert.Empty(t, p.DefaultWrite, "a default must not look written")
 	assert.Empty(t, p.DefaultDestructive, "a default must not look written")
-	assert.False(t, p.HasToolRules())
+	assert.False(t, p.HasToolRulesFor("srv__tool", "srv"))
 	assert.Equal(t, DefaultPolicySampling, p.DefaultSampling)
 	assert.False(t, p.StrictDestructive)
 	assert.Equal(t, DefaultMaxOutputBytes, p.MaxOutputBytes)

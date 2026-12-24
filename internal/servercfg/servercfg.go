@@ -3,6 +3,7 @@
 package servercfg
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -300,14 +301,11 @@ func (p PolicyConfig) EffectiveSamplingAction(serverName string) string {
 	return DefaultPolicySampling
 }
 
-// HasToolRules reports whether a rule that decides tool calls is written.
-func (p PolicyConfig) HasToolRules() bool {
-	for _, sp := range p.Servers {
-		if sp.DefaultWrite != "" || sp.DefaultDestructive != "" {
-			return true
-		}
-	}
-	return p.DefaultWrite != "" || p.DefaultDestructive != "" || len(p.Tools) > 0
+// HasToolRulesFor reports whether a written rule can decide a call of the tool:
+// its own entry, or a default of its server or of the whole policy.
+func (p PolicyConfig) HasToolRulesFor(toolID, serverName string) bool {
+	sp := p.Servers[serverName]
+	return cmp.Or(p.Tools[toolID], sp.DefaultWrite, sp.DefaultDestructive, p.DefaultWrite, p.DefaultDestructive) != ""
 }
 
 // Normalized returns a deep-copied PolicyConfig with defaults populated for an

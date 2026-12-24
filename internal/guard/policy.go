@@ -78,7 +78,16 @@ type Decision struct {
 	TierMismatch   bool
 	RequiredCaller string
 	Reason         string
-	Rule           string // the setting that gave Action
+	Rule           string // the setting that gave Action, as it is logged
+	Setting        string // the same, in the words of config.toml
+	// BuiltInDefault says that no default_write or default_destructive is
+	// written for the call, and the built-in one gave Action.
+	BuiltInDefault bool
+}
+
+// Override says how to allow toolID alone, whatever else is set.
+func Override(toolID string) string {
+	return fmt.Sprintf("to override, set %q = \"allow\" under [policy.tools] in config.toml", toolID)
 }
 
 // CallerForTier returns the meta-mode caller tool name for the given Tier.
@@ -95,7 +104,9 @@ func CallerForTier(t Tier) string {
 	}
 }
 
-// Evaluate checks strict tier alignment and resolves policy precedence for a tool call.
+// Evaluate checks strict tier alignment and resolves policy precedence for a tool
+// call. Empty tiers are those of a tool whose definition is not known: only its
+// entry in Tools decides it.
 func (p Policy) Evaluate(toolID, serverName string, actualTier, calledTier Tier) Decision {
 	if actualTier != calledTier {
 		reqCaller := CallerForTier(actualTier)
@@ -113,13 +124,21 @@ func (p Policy) Evaluate(toolID, serverName string, actualTier, calledTier Tier)
 		}
 	}
 
-	action, rule := p.resolveAction(toolID, serverName, actualTier)
-	dec := decide(toolID, actualTier, action)
-	dec.Rule = rule
+	action, from := p.resolveAction(toolID, serverName, actualTier)
+	dec := decide(toolID, actualTier, action, from.setting)
+	dec.Rule, dec.Setting, dec.BuiltInDefault = from.rule, from.setting, from.builtInDefault
 	return dec
 }
 
-func decide(toolID string, actualTier Tier, action Action) Decision {
+// toolName is how a refusal names a tool, with its tier when that is known.
+func toolName(toolID string, tier Tier) string {
+	if tier == "" {
+		return fmt.Sprintf("tool %q", toolID)
+	}
+	return fmt.Sprintf("tool %q (%s)", toolID, tier)
+}
+
+func decide(toolID string, actualTier Tier, action Action, setting string) Decision {
 	switch action {
 	case ActionAllow:
 		return Decision{Allowed: true, Action: ActionAllow}
@@ -127,13 +146,13 @@ func decide(toolID string, actualTier Tier, action Action) Decision {
 		return Decision{
 			Allowed: false,
 			Action:  ActionAsk,
-			Reason:  fmt.Sprintf("tool %q (%s) requires user confirmation", toolID, actualTier),
+			Reason:  toolName(toolID, actualTier) + " requires user confirmation",
 		}
 	case ActionDeny:
 		return Decision{
 			Allowed: false,
 			Action:  ActionDeny,
-			Reason:  fmt.Sprintf("tool %q (%s) is denied by policy", toolID, actualTier),
+			Reason:  fmt.Sprintf("%s is denied by policy: %s; %s", toolName(toolID, actualTier), setting, Override(toolID)),
 		}
 	default:
 		return Decision{
@@ -144,29 +163,52 @@ func decide(toolID string, actualTier Tier, action Action) Decision {
 	}
 }
 
-func (p Policy) resolveAction(toolID, serverName string, tier Tier) (Action, string) {
+// source is the setting an action comes from.
+type source struct {
+	rule, setting  string
+	builtInDefault bool
+}
+
+func written(rule, key, table string) source {
+	return source{rule: rule, setting: key + " under " + table + " in config.toml"}
+}
+
+// serverTable is the header of a server's policy. A name with a dot is quoted,
+// or TOML reads it as two tables.
+func serverTable(name string) string {
+	if strings.Contains(name, ".") {
+		name = strconv.Quote(name)
+	}
+	return "[policy.servers." + name + "]"
+}
+
+func (p Policy) resolveAction(toolID, serverName string, tier Tier) (Action, source) {
 	if act, ok := p.Tools[toolID]; ok && act != "" {
-		return act, "policy.tools"
+		return act, written("policy.tools", fmt.Sprintf("the %q entry", toolID), "[policy.tools]")
 	}
 	var server, all, fallback Action
 	var key string
 	switch tier {
 	case TierRead:
-		return ActionAllow, "read"
+		return ActionAllow, source{rule: "read"}
 	case TierWrite:
 		server, all, fallback, key = p.Servers[serverName].DefaultWrite, p.DefaultWrite, ActionAllow, "default_write"
 	case TierDestructive:
 		server, all, fallback, key = p.Servers[serverName].DefaultDestructive, p.DefaultDestructive, ActionDeny, "default_destructive"
 	default:
-		return ActionDeny, "tier"
+		return ActionDeny, source{rule: "tier"}
 	}
 	switch {
 	case server != "":
-		return server, "policy.servers." + key
+		return server, written("policy.servers."+key, key, serverTable(serverName))
 	case all != "":
-		return all, "policy." + key
+		return all, written("policy."+key, key, "[policy]")
 	}
-	return fallback, "built_in." + key
+	return fallback, source{
+		rule:           "built_in." + key,
+		setting:        "the built-in " + key + ", as config.toml sets none",
+		builtInDefault: true,
+	}
 }
 
 // ConfirmStatus describes the outcome of an elicitation confirmation check.
@@ -310,8 +352,8 @@ func (c *Confirmer) promptRound1(req *mcp.CallToolRequest, s Subject, canonicalA
 	tier, toolID := s.Tier, s.Tool
 	if !SupportsFormElicitation(req) {
 		return deniedOutcome(fmt.Sprintf(
-			"tool %q (%s) requires confirmation via MCP form elicitation, which this client does not support; to override, set %q = \"allow\" under [policy.tools] in config.toml",
-			toolID, tier, toolID,
+			"tool %q (%s) requires confirmation via MCP form elicitation, which this client does not support; %s",
+			toolID, tier, Override(toolID),
 		))
 	}
 

@@ -91,5 +91,5 @@ func TestSaveWritesNoRuleNobodyWrote(t *testing.T) {
 	assert.NotContains(t, string(got), "default_destructive")
 	loaded, err := Load(path)
 	require.NoError(t, err)
-	assert.False(t, loaded.Policy.HasToolRules())
+	assert.False(t, loaded.Policy.HasToolRulesFor("srv__tool", "srv"))
 }

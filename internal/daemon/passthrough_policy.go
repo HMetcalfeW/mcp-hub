@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -30,24 +31,24 @@ func (d *Daemon) applyWrittenPolicy(
 	reqState string,
 	inResp mcp.InputResponseMap,
 ) (approved bool, reply *mcp.CallToolResult, protoErr error) {
-	if !policy.HasToolRules() {
+	if !policy.HasToolRulesFor(meta.targetKey, meta.serverName) {
 		return false, nil, nil
 	}
+	rules := configPolicyToGuard(policy)
 
-	var def *mcp.Tool
 	tools := u.Tools()
-	if i := slices.IndexFunc(tools, func(t *mcp.Tool) bool { return t != nil && t.Name == toolName }); i >= 0 {
-		def = tools[i]
+	i := slices.IndexFunc(tools, func(t *mcp.Tool) bool { return t != nil && t.Name == toolName })
+	if i < 0 {
+		return false, applyToUnlisted(rec, rules, meta.targetKey, meta.serverName), nil
 	}
-	// A tool the server no longer lists cannot be classified, and is refused.
-	class, err := catalog.Classify(def, policy.EffectiveStrictDestructive(meta.serverName), srvCfg.ReadOnlyOverrides)
+	class, err := catalog.Classify(tools[i], policy.EffectiveStrictDestructive(meta.serverName), srvCfg.ReadOnlyOverrides)
 	if err != nil {
 		rec.outcome, rec.reason = outcomeFailed, "the definition could not be read"
 		return false, toolErrorResult("failed to classify tool \"" + meta.targetKey + "\": " + err.Error()), nil
 	}
 
-	dec := configPolicyToGuard(policy).Evaluate(meta.targetKey, meta.serverName, class.Tier, class.Tier)
-	if strings.HasPrefix(dec.Rule, "built_in.") {
+	dec := rules.Evaluate(meta.targetKey, meta.serverName, class.Tier, class.Tier)
+	if dec.BuiltInDefault {
 		dec = guard.Decision{Allowed: true, Action: guard.ActionAllow, Rule: "passthrough"}
 	}
 	rec.decided(class.Tier, dec)
@@ -65,4 +66,38 @@ func (d *Daemon) applyWrittenPolicy(
 	meta.defHash = class.Hash
 	subject := guard.Subject{Caller: sessionID, Tool: meta.targetKey, Hash: class.Hash, Tier: class.Tier, Args: args}
 	return d.confirmCall(rec, req, sessionID, dec, subject, *meta, reqState, inResp)
+}
+
+// applyToUnlisted applies the written rules to a tool the server no longer
+// lists, whose definition, and so tier, is not known. A nil reply lets the call
+// go on.
+func applyToUnlisted(rec *callRecord, rules guard.Policy, toolID, serverName string) *mcp.CallToolResult {
+	gone := fmt.Sprintf("server %q no longer lists it", serverName)
+	if rules.Tools[toolID] != "" {
+		dec := rules.Evaluate(toolID, serverName, "", "")
+		rec.decided("", dec)
+		switch dec.Action {
+		case guard.ActionAllow:
+			return nil
+		case guard.ActionAsk:
+			rec.refuse(refusalReasons[engine.NotFound])
+			return toolErrorResult(fmt.Sprintf("tool %q is refused: %s, so the hub cannot ask about it as %s requires; %s",
+				toolID, gone, dec.Setting, guard.Override(toolID)))
+		}
+		rec.refuse(refusalReasons[engine.Denied])
+		return toolErrorResult(dec.Reason)
+	}
+
+	var needed []string
+	for _, tier := range []guard.Tier{guard.TierWrite, guard.TierDestructive} {
+		if dec := rules.Evaluate(toolID, serverName, tier, tier); !dec.BuiltInDefault && dec.Action != guard.ActionAllow {
+			needed = append(needed, dec.Setting)
+		}
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	rec.refuse(refusalReasons[engine.NotFound])
+	return toolErrorResult(fmt.Sprintf("tool %q is refused: %s, so its tier is unknown and %s cannot be applied; %s",
+		toolID, gone, strings.Join(needed, " and "), guard.Override(toolID)))
 }
