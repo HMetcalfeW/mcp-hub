@@ -225,8 +225,9 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
+		// Warnings only: a later try to save may log at Info while logBuf is read.
 		var logBuf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 		files := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		rec := TokenRecord{
 			Server:   "github",
@@ -736,8 +737,9 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		storedRec, err := store.Get("linear")
 		require.NoError(t, err)
 
+		// Warnings only: a later try to save may log at Info while logBuf is read.
 		var logBuf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 		ts, err := NewPersistingTokenSource(store, *storedRec, tokenSrv.Client(), logger)
 		require.NoError(t, err)
 

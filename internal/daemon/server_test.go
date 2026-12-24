@@ -783,9 +783,13 @@ func TestHTTPReloadF10SpecGuardedEvictionAndCatalogTTLReload(t *testing.T) {
 	waitForProcessGone(t, targetV1.PID)
 	require.True(t, testutil.ProcessAlive(targetV2DuringReload.PID), "F10 must preserve newly started v2 shared upstream")
 
-	// Verify externally written catalog.json was reloaded by POST /v1/reload. These two checks
-	// come before the next call: one made long enough after b_target started lists
-	// it again and writes its own tools over that catalog.
+	// Verify externally written catalog.json was reloaded by POST /v1/reload. A session that
+	// starts long enough after b_target did lists it again and writes its own tools over that
+	// catalog. The one above does so on a slow machine, so the catalog is written and reloaded
+	// once more, and these two checks come before the next session starts.
+	require.NoError(t, catalog.Save(config.CatalogPath(cacheDir), extCat))
+	_, err := apiClient.Reload(ctx)
+	require.NoError(t, err)
 	disc, err := apiClient.DiscoverTools(ctx, DiscoverRequest{Server: "b_target", Query: "reloaded_external_tool"})
 	require.NoError(t, err)
 	require.NotEmpty(t, disc.Matches)
