@@ -334,7 +334,8 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 	if err != nil {
 		bridgeDisp.close()
 		events.close()
-		return nil, err
+		// Not every failure here has passed quoteErrors, such as a failed sign-in.
+		return nil, netutil.QuoteOrigin(err)
 	}
 
 	res.observer.markConnected()
@@ -505,7 +506,7 @@ func connectStreamableHTTP(
 	client.AddSendingMiddleware(markRequests(observer, opts.logger))
 	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
 	if err != nil {
-		err = quoteOrigin(observer.markTooLarge(err))
+		err = observer.markTooLarge(err)
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
@@ -580,7 +581,7 @@ func connectLegacySSE(
 		if baseCloseIdle != nil {
 			baseCloseIdle()
 		}
-		err = quoteOrigin(sseObserver.markTooLarge(err))
+		err = sseObserver.markTooLarge(err)
 		if authErr := resolveAuthError(sseObserver.AuthErr(), err); authErr != nil {
 			return nil, authErr
 		}

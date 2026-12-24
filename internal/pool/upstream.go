@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 // Upstream wraps a live stdio or HTTP/SSE MCP client session, its optional process group,
@@ -279,7 +279,7 @@ func newMCPClient(
 	bridgeDisp *bridgeDispatcher,
 ) *mcp.Client {
 	clientOpts := &mcp.ClientOptions{
-		Logger: opts.logger,
+		Logger: slog.New(quotingHandler{opts.logger.Handler()}),
 		// Explicitly pass empty capabilities so go-sdk does not advertise roots by default.
 		Capabilities: &mcp.ClientCapabilities{},
 	}
@@ -293,6 +293,7 @@ func newMCPClient(
 		clientOpts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
 	}
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
+	client.AddSendingMiddleware(quoteErrors)
 	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {
 		opts.subTracker.installMiddleware(client)
@@ -363,10 +364,7 @@ func (u *Upstream) startMonitor(onExit func(*Upstream)) {
 func (u *Upstream) monitor() {
 	defer close(u.monDone)
 
-	err := u.session.Wait()
-	if err != nil {
-		err = quoteOrigin(err)
-	}
+	err := netutil.QuoteOrigin(u.session.Wait())
 	u.healthy.Store(false)
 	if u.subs != nil {
 		u.subs.failAll(ErrUpstreamClosed)
@@ -707,10 +705,8 @@ func (u *Upstream) Close() error {
 		u.closeDone()
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
-		// The text of a *url.Error has the whole URL, which may hold a secret.
-		var sent *url.Error
-		if errors.As(u.closeErr, &sent) {
-			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, sent.Err)
+		if u.closeErr != nil {
+			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, netutil.QuoteOrigin(u.closeErr))
 		}
 		if u.monDone != nil {
 			<-u.monDone

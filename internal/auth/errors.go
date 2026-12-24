@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 var (
@@ -207,50 +209,39 @@ func redactEndpointURL(raw string) string {
 	return u.String()
 }
 
-type redactedURLError struct {
-	msg string
-	err error
+// originURL is redactEndpointURL without the path, which can hold a secret too.
+func originURL(raw string) string {
+	redacted := redactEndpointURL(raw)
+	u, err := url.Parse(redacted)
+	if err != nil || u.Host == "" {
+		return redacted
+	}
+	return originOf(u)
 }
 
-func (e *redactedURLError) Error() string {
-	return e.msg
-}
-
-func (e *redactedURLError) Unwrap() error {
-	return e.err
-}
-
-// redactErrorURLs scrubs sensitive URL components embedded in err (such as
-// net/http *url.Error wrappers) while preserving error-chain unwrapping.
+// redactErrorURLs cuts the request addresses in err, and any other mention of
+// the endpoints, down to scheme, host and port. errors.Is and errors.As see
+// through the result.
 func redactErrorURLs(err error, endpoints ...string) error {
 	if err == nil {
 		return nil
 	}
-	orig := err.Error()
-	msg := orig
-
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		msg = replaceEndpointInMessage(msg, urlErr.URL)
-	}
+	msg := netutil.QuoteText(err.Error())
 	for _, ep := range endpoints {
 		if ep != "" {
 			msg = replaceEndpointInMessage(msg, ep)
 		}
 	}
-	if msg == orig {
-		return err
-	}
-	return &redactedURLError{msg: msg, err: err}
+	return netutil.Reword(err, msg)
 }
 
 func replaceEndpointInMessage(msg, rawURL string) string {
-	redacted := redactEndpointURL(rawURL)
-	if redacted == rawURL {
+	origin := originURL(rawURL)
+	if origin == rawURL {
 		return msg
 	}
-	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(redacted))
-	return strings.ReplaceAll(msg, rawURL, redacted)
+	msg = strings.ReplaceAll(msg, strconv.Quote(rawURL), strconv.Quote(origin))
+	return strings.ReplaceAll(msg, rawURL, origin)
 }
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,

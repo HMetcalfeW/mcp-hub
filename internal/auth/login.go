@@ -433,7 +433,7 @@ func probeSSELogin(
 	probe.CheckRedirect = followWithinOrigin
 	resp, err := probe.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("probe SSE endpoint %q: %w", redactEndpointURL(opts.endpoint), redactErrorURLs(err, opts.endpoint))
+		return nil, fmt.Errorf("probe SSE endpoint %q: %w", originURL(opts.endpoint), redactErrorURLs(err, opts.endpoint))
 	}
 
 	switch resp.StatusCode {
@@ -474,7 +474,7 @@ func classifyUnchallengedLogin(server, endpoint string, observer *loginProbeRoun
 		return fmt.Errorf("server %q did not require OAuth authentication (HTTP %d)", server, status)
 	}
 	if !observer.sawResponse.Load() && connectErr != nil {
-		return fmt.Errorf("connect to %q: %w", redactEndpointURL(endpoint), redactErrorURLs(connectErr, endpoint))
+		return fmt.Errorf("connect to %q: %w", originURL(endpoint), redactErrorURLs(connectErr, endpoint))
 	}
 	if connectErr != nil {
 		return fmt.Errorf("oauth discovery for %q failed: %w", server, redactErrorURLs(connectErr, endpoint))
