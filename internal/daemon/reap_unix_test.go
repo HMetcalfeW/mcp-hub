@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 // reapOrWaitProcessGone also reaps pid when it is our own child, which would
@@ -22,7 +24,7 @@ func reapOrWaitProcessGone(t *testing.T, pid int) {
 			return true
 		}
 		if errors.Is(err, syscall.ECHILD) {
-			return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+			return testutil.ProcessGone(pid)
 		}
 		return false
 	}, 4*time.Second, 25*time.Millisecond, "expected child process %d to exit", pid)

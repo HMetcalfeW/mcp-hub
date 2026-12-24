@@ -53,15 +53,16 @@ func killProcessGroup(pgid int, terminateDuration time.Duration, logger *slog.Lo
 	if waitGroupExit(pgid, terminateDuration) {
 		return
 	}
-	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+	// macOS also refuses the signal when every process has exited and is not
+	// collected by its parent yet, so only a group that stays is a failure.
+	err = syscall.Kill(-pgid, syscall.SIGKILL)
+	if !waitGroupExit(pgid, sigkillWaitDuration) && err != nil {
 		logger.Warn("failed to SIGKILL upstream process group",
 			"func", "pool.killProcessGroup",
 			"pgid", pgid,
 			"error", err,
 		)
-		return
 	}
-	_ = waitGroupExit(pgid, sigkillWaitDuration)
 }
 
 func waitGroupExit(pgid int, timeout time.Duration) bool {
