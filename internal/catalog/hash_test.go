@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 func boolPtr(v bool) *bool {
@@ -236,8 +236,8 @@ func TestCanonicalToolIDAndResolveToolID(t *testing.T) {
 }
 
 func TestStaticConfigHash(t *testing.T) {
-	base := config.ServerConfig{
-		Transport: config.TransportStdio,
+	base := servercfg.ServerConfig{
+		Transport: servercfg.TransportStdio,
 		Command:   "npx",
 		Args:      []string{"-y", "@modelcontextprotocol/server-github"},
 		Env:       []string{"GITHUB_TOKEN", "GITHUB_HOST"},
@@ -260,16 +260,16 @@ func TestStaticConfigHash(t *testing.T) {
 	})
 
 	t.Run("strips accidental env values and ignores dynamic metadata", func(t *testing.T) {
-		withMetadata := config.ServerConfig{
+		withMetadata := servercfg.ServerConfig{
 			Transport:         "", // defaults to stdio
 			Command:           "npx",
 			Args:              []string{"-y", "@modelcontextprotocol/server-github"},
-			Scope:             config.ScopeSession,
+			Scope:             servercfg.ScopeSession,
 			Profiles:          []string{"work"},
 			Tags:              []string{"vcs", "code"},
 			Env:               []string{"GITHUB_HOST=ignored-secret", "GITHUB_TOKEN"},
 			MaxInflight:       16,
-			ReadOnlyOverrides: []config.ReadOnlyOverride{{Tool: "get_repo", DefinitionHash: strings.Repeat("f", 64)}},
+			ReadOnlyOverrides: []servercfg.ReadOnlyOverride{{Tool: "get_repo", DefinitionHash: strings.Repeat("f", 64)}},
 		}
 		assert.Equal(t, baseHash, StaticConfigHash(withMetadata))
 	})
@@ -282,19 +282,19 @@ func TestStaticConfigHash(t *testing.T) {
 	})
 
 	t.Run("http static fields hash URL Auth AuthEnv and ignore live secrets and metadata", func(t *testing.T) {
-		httpBase := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		httpBase := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       "https://mcp.example.com/v1",
 		}
 		httpBaseHash := StaticConfigHash(httpBase)
 		assert.Len(t, httpBaseHash, 64)
 
 		// Default empty auth on HTTP normalizes identically to explicit auth = "none".
-		explicitNone := config.ServerConfig{
-			Transport:   config.TransportHTTP,
+		explicitNone := servercfg.ServerConfig{
+			Transport:   servercfg.TransportHTTP,
 			URL:         "https://mcp.example.com/v1",
-			Auth:        config.AuthNone,
-			Scope:       config.ScopeSession,
+			Auth:        servercfg.AuthNone,
+			Scope:       servercfg.ScopeSession,
 			Profiles:    []string{"work"},
 			Tags:        []string{"remote"},
 			MaxInflight: 32,
@@ -303,10 +303,10 @@ func TestStaticConfigHash(t *testing.T) {
 		assert.Equal(t, httpBaseHash, StaticConfigHash(httpBase.Normalized()))
 
 		// Bearer auth ignores live env var values and strips accidental "=secret" suffix.
-		bearer := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		bearer := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       "https://mcp.example.com/v1",
-			Auth:      config.AuthBearer,
+			Auth:      servercfg.AuthBearer,
 			AuthEnv:   "REMOTE_API_TOKEN",
 		}
 		t.Setenv("REMOTE_API_TOKEN", "live-secret-one")
@@ -323,23 +323,23 @@ func TestStaticConfigHash(t *testing.T) {
 		cases := []struct {
 			name string
 			base string
-			cfg  config.ServerConfig
+			cfg  servercfg.ServerConfig
 		}{
 			{
 				name: "url changed",
 				base: httpBaseHash,
-				cfg: config.ServerConfig{
-					Transport: config.TransportHTTP,
+				cfg: servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       "https://mcp.example.com/v2",
 				},
 			},
 			{
 				name: "auth none to oauth",
 				base: httpBaseHash,
-				cfg: config.ServerConfig{
-					Transport: config.TransportHTTP,
+				cfg: servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       "https://mcp.example.com/v1",
-					Auth:      config.AuthOAuth,
+					Auth:      servercfg.AuthOAuth,
 				},
 			},
 			{
@@ -350,10 +350,10 @@ func TestStaticConfigHash(t *testing.T) {
 			{
 				name: "auth_env changed",
 				base: hBearer1,
-				cfg: config.ServerConfig{
-					Transport: config.TransportHTTP,
+				cfg: servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       "https://mcp.example.com/v1",
-					Auth:      config.AuthBearer,
+					Auth:      servercfg.AuthBearer,
 					AuthEnv:   "OTHER_API_TOKEN",
 				},
 			},
@@ -368,13 +368,13 @@ func TestStaticConfigHash(t *testing.T) {
 	t.Run("changes when static fields change", func(t *testing.T) {
 		cases := []struct {
 			name string
-			mut  func(c config.ServerConfig) config.ServerConfig
+			mut  func(c servercfg.ServerConfig) servercfg.ServerConfig
 		}{
-			{"command changed", func(c config.ServerConfig) config.ServerConfig { c.Command = "node"; return c }},
-			{"args changed", func(c config.ServerConfig) config.ServerConfig { c.Args = []string{"-y", "other"}; return c }},
-			{"url changed", func(c config.ServerConfig) config.ServerConfig { c.URL = "https://mcp.example.com"; return c }},
-			{"transport changed", func(c config.ServerConfig) config.ServerConfig { c.Transport = "http"; return c }},
-			{"env var added", func(c config.ServerConfig) config.ServerConfig { c.Env = append(c.Env, "EXTRA_VAR"); return c }},
+			{"command changed", func(c servercfg.ServerConfig) servercfg.ServerConfig { c.Command = "node"; return c }},
+			{"args changed", func(c servercfg.ServerConfig) servercfg.ServerConfig { c.Args = []string{"-y", "other"}; return c }},
+			{"url changed", func(c servercfg.ServerConfig) servercfg.ServerConfig { c.URL = "https://mcp.example.com"; return c }},
+			{"transport changed", func(c servercfg.ServerConfig) servercfg.ServerConfig { c.Transport = "http"; return c }},
+			{"env var added", func(c servercfg.ServerConfig) servercfg.ServerConfig { c.Env = append(c.Env, "EXTRA_VAR"); return c }},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -532,7 +532,7 @@ func TestClassifyTool(t *testing.T) {
 		name              string
 		tool              *mcp.Tool
 		strictDestructive bool
-		overrides         []config.ReadOnlyOverride
+		overrides         []servercfg.ReadOnlyOverride
 		wantTier          guard.Tier
 		wantMatched       bool
 		wantStale         bool
@@ -575,7 +575,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "matching override grants read even with uppercase hex",
 			tool:              unannotated,
 			strictDestructive: true,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "other_tool", DefinitionHash: staleHash},
 				{Tool: "get_repo", DefinitionHash: strings.ToUpper(unannotatedHash)},
 			},
@@ -585,7 +585,7 @@ func TestClassifyTool(t *testing.T) {
 		{
 			name: "matching override overrides destructive annotation when hash matches",
 			tool: destructiveTool,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "drop_table", DefinitionHash: destructiveHash},
 			},
 			wantTier:    guard.TierRead,
@@ -595,7 +595,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "mismatched override hash does not classify as read and sets overrideStale",
 			tool:              unannotated,
 			strictDestructive: false,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "get_repo", DefinitionHash: staleHash},
 			},
 			wantTier:  guard.TierWrite,
@@ -605,7 +605,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "mismatched override hash under strictDestructive escalates to destructive",
 			tool:              unannotated,
 			strictDestructive: true,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "get_repo", DefinitionHash: staleHash},
 			},
 			wantTier:  guard.TierDestructive,
@@ -615,7 +615,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "mismatched override hash refuses readOnlyHint fallback on rug pull",
 			tool:              readOnlyTool,
 			strictDestructive: false,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "list_files", DefinitionHash: staleHash},
 			},
 			wantTier:  guard.TierWrite,
@@ -624,7 +624,7 @@ func TestClassifyTool(t *testing.T) {
 		{
 			name: "matching override on readOnlyTool sets overrideMatched",
 			tool: readOnlyTool,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "list_files", DefinitionHash: readOnlyHash},
 			},
 			wantTier:    guard.TierRead,
@@ -652,7 +652,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "matching override overrides unannotated destructive verb",
 			tool:              unannotatedDrop,
 			strictDestructive: true,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "drop_table", DefinitionHash: unannotatedDropHash},
 			},
 			wantTier:    guard.TierRead,
@@ -662,7 +662,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "stale override on readOnlyHint tool with destructive verb escalates to destructive",
 			tool:              getAndResetReadOnly,
 			strictDestructive: false,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "get_and_reset", DefinitionHash: staleHash},
 			},
 			wantTier:  guard.TierDestructive,
@@ -672,7 +672,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "stale override on delete_preview with readOnlyHint escalates to destructive",
 			tool:              deletePreviewReadOnly,
 			strictDestructive: false,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "delete_preview", DefinitionHash: staleHash},
 			},
 			wantTier:  guard.TierDestructive,
@@ -682,7 +682,7 @@ func TestClassifyTool(t *testing.T) {
 			name:              "stale override on unannotated destructive verb escalates to destructive",
 			tool:              unannotatedDrop,
 			strictDestructive: false,
-			overrides: []config.ReadOnlyOverride{
+			overrides: []servercfg.ReadOnlyOverride{
 				{Tool: "drop_table", DefinitionHash: staleHash},
 			},
 			wantTier:  guard.TierDestructive,
@@ -901,7 +901,7 @@ func TestIsReadOnlyCandidate(t *testing.T) {
 }
 
 func TestBuildServerEntryAndCompareDrift(t *testing.T) {
-	srv := config.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
+	srv := servercfg.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
 	ts := time.Date(2026, 6, 1, 12, 0, 0, 0, time.FixedZone("EDT", -4*3600))
 
 	toolGetV1 := &mcp.Tool{Name: "get_user", Description: "Fetch user v1"}
@@ -919,20 +919,20 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 	assert.Equal(t, "list_users", entryV1.Tools[2].Name)
 
 	getV1Hash := entryV1.Tools[1].DefinitionHash
-	overrides := []config.ReadOnlyOverride{
+	overrides := []servercfg.ReadOnlyOverride{
 		{Tool: "get_user", DefinitionHash: getV1Hash},
 	}
 
 	t.Run("first sync reports added count and no drift when override matches", func(t *testing.T) {
-		added, removed, drift := CompareDrift("users", nil, entryV1, config.DefaultPolicy(), overrides)
+		added, removed, drift := CompareDrift("users", nil, entryV1, servercfg.DefaultPolicy(), overrides)
 		assert.Equal(t, 3, added)
 		assert.Equal(t, 0, removed)
 		assert.Empty(t, drift)
 	})
 
 	t.Run("first sync reports invalidated override if hash does not match", func(t *testing.T) {
-		badOverrides := []config.ReadOnlyOverride{{Tool: "get_user", DefinitionHash: strings.Repeat("0", 64)}}
-		added, removed, drift := CompareDrift("users", nil, entryV1, config.DefaultPolicy(), badOverrides)
+		badOverrides := []servercfg.ReadOnlyOverride{{Tool: "get_user", DefinitionHash: strings.Repeat("0", 64)}}
+		added, removed, drift := CompareDrift("users", nil, entryV1, servercfg.DefaultPolicy(), badOverrides)
 		assert.Equal(t, 3, added)
 		assert.Equal(t, 0, removed)
 		require.Len(t, drift, 1)
@@ -948,7 +948,7 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 		toolSearch := &mcp.Tool{Name: "search_users", Description: "Search users"}
 
 		entryV2 := BuildServerEntry("users", srv, []*mcp.Tool{toolGetV2, toolListV2, toolSearch}, ts.Add(time.Minute), nil)
-		policy := config.DefaultPolicy()
+		policy := servercfg.DefaultPolicy()
 		policy.StrictDestructive = true
 
 		added, removed, drift := CompareDrift("users", &entryV1, entryV2, policy, overrides)
@@ -974,7 +974,7 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 	})
 
 	t.Run("unchanged sync emits no drift", func(t *testing.T) {
-		added, removed, drift := CompareDrift("users", &entryV1, entryV1, config.DefaultPolicy(), overrides)
+		added, removed, drift := CompareDrift("users", &entryV1, entryV1, servercfg.DefaultPolicy(), overrides)
 		assert.Equal(t, 0, added)
 		assert.Equal(t, 0, removed)
 		assert.Empty(t, drift)
@@ -991,16 +991,16 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 		cases := []struct {
 			name          string
 			serverName    string
-			policy        config.PolicyConfig
+			policy        servercfg.PolicyConfig
 			wantGetTier   guard.Tier
 			wantResetTier guard.Tier
 		}{
 			{
 				name:       "per-server true overrides global false",
 				serverName: "users",
-				policy: config.PolicyConfig{
+				policy: servercfg.PolicyConfig{
 					StrictDestructive: false,
-					Servers: map[string]config.ServerPolicy{
+					Servers: map[string]servercfg.ServerPolicy{
 						"users": {StrictDestructive: new(true)},
 					},
 				},
@@ -1010,9 +1010,9 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 			{
 				name:       "other server inherits global false",
 				serverName: "other",
-				policy: config.PolicyConfig{
+				policy: servercfg.PolicyConfig{
 					StrictDestructive: false,
-					Servers: map[string]config.ServerPolicy{
+					Servers: map[string]servercfg.ServerPolicy{
 						"users": {StrictDestructive: new(true)},
 					},
 				},
@@ -1022,9 +1022,9 @@ func TestBuildServerEntryAndCompareDrift(t *testing.T) {
 			{
 				name:       "per-server false overrides global true for non-destructive verb while destructive verb stays destructive",
 				serverName: "users",
-				policy: config.PolicyConfig{
+				policy: servercfg.PolicyConfig{
 					StrictDestructive: true,
-					Servers: map[string]config.ServerPolicy{
+					Servers: map[string]servercfg.ServerPolicy{
 						"users": {StrictDestructive: new(false)},
 					},
 				},

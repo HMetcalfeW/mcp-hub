@@ -24,9 +24,9 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -315,14 +315,14 @@ func newSSETestServer(t *testing.T, mode, expectedToken string) *httptest.Server
 	return ts
 }
 
-func mockServerConfig(t *testing.T, scope, mode, pidFile string) config.ServerConfig {
+func mockServerConfig(t *testing.T, scope, mode, pidFile string) servercfg.ServerConfig {
 	t.Helper()
 	args := []string{mockCatalogFlag, mode}
 	if pidFile != "" {
 		args = append(args, "--pid-file", pidFile)
 	}
-	return config.ServerConfig{
-		Transport: config.TransportStdio,
+	return servercfg.ServerConfig{
+		Transport: servercfg.TransportStdio,
 		Command:   os.Args[0],
 		Args:      args,
 		Scope:     scope,
@@ -354,12 +354,12 @@ func TestSyncServer(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("cold syncs shared and session servers and exits upstream process", func(t *testing.T) {
-		for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+		for _, scope := range []string{servercfg.ScopeShared, servercfg.ScopeSession} {
 			t.Run("scope_"+scope, func(t *testing.T) {
 				pidFile := filepath.Join(t.TempDir(), "srv.pid")
 				srvCfg := mockServerConfig(t, scope, "v1", pidFile)
 
-				entry, report := SyncServer(ctx, "github", srvCfg, config.DefaultPolicy(), nil, t.TempDir(), fastPoolOpts())
+				entry, report := SyncServer(ctx, "github", srvCfg, servercfg.DefaultPolicy(), nil, t.TempDir(), fastPoolOpts())
 				assert.Equal(t, "ok", report.Status)
 				assert.Empty(t, report.Error)
 				assert.Equal(t, 4, report.ToolCount)
@@ -381,19 +381,19 @@ func TestSyncServer(t *testing.T) {
 
 	t.Run("re-sync detects drift and invalidated read_only_override", func(t *testing.T) {
 		pidV1 := filepath.Join(t.TempDir(), "v1.pid")
-		srvV1 := mockServerConfig(t, config.ScopeShared, "v1", pidV1)
-		entryV1, repV1 := SyncServer(ctx, "github", srvV1, config.DefaultPolicy(), nil, "", fastPoolOpts())
+		srvV1 := mockServerConfig(t, servercfg.ScopeShared, "v1", pidV1)
+		entryV1, repV1 := SyncServer(ctx, "github", srvV1, servercfg.DefaultPolicy(), nil, "", fastPoolOpts())
 		require.Equal(t, "ok", repV1.Status)
 		require.Len(t, repV1.CandidateOverrides, 1)
 		assertPIDExited(t, pidV1)
 
 		pidV2 := filepath.Join(t.TempDir(), "v2.pid")
-		srvV2 := mockServerConfig(t, config.ScopeShared, "v2", pidV2)
-		srvV2.ReadOnlyOverrides = []config.ReadOnlyOverride{
+		srvV2 := mockServerConfig(t, servercfg.ScopeShared, "v2", pidV2)
+		srvV2.ReadOnlyOverrides = []servercfg.ReadOnlyOverride{
 			{Tool: "get_repo", DefinitionHash: repV1.CandidateOverrides[0].DefinitionHash},
 		}
 
-		entryV2, repV2 := SyncServer(ctx, "github", srvV2, config.DefaultPolicy(), &entryV1, "", fastPoolOpts())
+		entryV2, repV2 := SyncServer(ctx, "github", srvV2, servercfg.DefaultPolicy(), &entryV1, "", fastPoolOpts())
 		assert.Equal(t, "ok", repV2.Status)
 		assert.Equal(t, 4, repV2.ToolCount)
 		assert.Equal(t, 1, repV2.Added)
@@ -410,9 +410,9 @@ func TestSyncServer(t *testing.T) {
 
 	t.Run("failing binary records LastError cleanly without leaking processes", func(t *testing.T) {
 		pidFile := filepath.Join(t.TempDir(), "fail.pid")
-		srvCfg := mockServerConfig(t, config.ScopeShared, "fail", pidFile)
+		srvCfg := mockServerConfig(t, servercfg.ScopeShared, "fail", pidFile)
 
-		entry, report := SyncServer(ctx, "broken", srvCfg, config.DefaultPolicy(), nil, "", fastPoolOpts())
+		entry, report := SyncServer(ctx, "broken", srvCfg, servercfg.DefaultPolicy(), nil, "", fastPoolOpts())
 		assert.Equal(t, "error", report.Status)
 		assert.NotEmpty(t, report.Error)
 		assert.Equal(t, report.Error, entry.LastError)
@@ -422,15 +422,15 @@ func TestSyncServer(t *testing.T) {
 	})
 
 	t.Run("unsupported transport and missing binary record error cleanly", func(t *testing.T) {
-		unsupportedSrv := config.ServerConfig{Transport: "grpc", URL: "https://example.com"}
-		entry, report := SyncServer(ctx, "remote", unsupportedSrv, config.DefaultPolicy(), nil, "", fastPoolOpts())
+		unsupportedSrv := servercfg.ServerConfig{Transport: "grpc", URL: "https://example.com"}
+		entry, report := SyncServer(ctx, "remote", unsupportedSrv, servercfg.DefaultPolicy(), nil, "", fastPoolOpts())
 		assert.Equal(t, SyncStatusError, report.Status)
 		assert.Contains(t, report.Error, "unsupported transport")
 		assert.Equal(t, report.Error, entry.LastError)
 		assert.False(t, entry.AuthRequired)
 
-		missingSrv := config.ServerConfig{Transport: config.TransportStdio, Command: filepath.Join(t.TempDir(), "does-not-exist")}
-		entry2, report2 := SyncServer(ctx, "missing", missingSrv, config.DefaultPolicy(), nil, "", fastPoolOpts())
+		missingSrv := servercfg.ServerConfig{Transport: servercfg.TransportStdio, Command: filepath.Join(t.TempDir(), "does-not-exist")}
+		entry2, report2 := SyncServer(ctx, "missing", missingSrv, servercfg.DefaultPolicy(), nil, "", fastPoolOpts())
 		assert.Equal(t, "error", report2.Status)
 		assert.NotEmpty(t, entry2.LastError)
 
@@ -438,8 +438,8 @@ func TestSyncServer(t *testing.T) {
 		cancel()
 		opts := fastPoolOpts()
 		opts.Logger = slog.New(slog.DiscardHandler)
-		srvCfg := mockServerConfig(t, config.ScopeShared, "v1", "")
-		entry3, report3 := SyncServer(cancelCtx, "canceled", srvCfg, config.DefaultPolicy(), nil, "", opts)
+		srvCfg := mockServerConfig(t, servercfg.ScopeShared, "v1", "")
+		entry3, report3 := SyncServer(cancelCtx, "canceled", srvCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, "error", report3.Status)
 		assert.NotEmpty(t, entry3.LastError)
 	})
@@ -448,21 +448,21 @@ func TestSyncServer(t *testing.T) {
 		cases := []struct {
 			name       string
 			serverName string
-			policy     config.PolicyConfig
+			policy     servercfg.PolicyConfig
 			wantTiers  TierCounts
 		}{
 			{
 				name:       "global false escalates only destructive-verb unannotated tools",
 				serverName: "svc",
-				policy:     config.DefaultPolicy(),
+				policy:     servercfg.DefaultPolicy(),
 				wantTiers:  TierCounts{Read: 1, Write: 2, Destructive: 2},
 			},
 			{
 				name:       "per-server true overrides global false",
 				serverName: "svc",
-				policy: config.PolicyConfig{
+				policy: servercfg.PolicyConfig{
 					StrictDestructive: false,
-					Servers: map[string]config.ServerPolicy{
+					Servers: map[string]servercfg.ServerPolicy{
 						"svc": {StrictDestructive: new(true)},
 					},
 				},
@@ -471,9 +471,9 @@ func TestSyncServer(t *testing.T) {
 			{
 				name:       "per-server false overrides global true while preserving destructive-verb escalation",
 				serverName: "svc",
-				policy: config.PolicyConfig{
+				policy: servercfg.PolicyConfig{
 					StrictDestructive: true,
-					Servers: map[string]config.ServerPolicy{
+					Servers: map[string]servercfg.ServerPolicy{
 						"svc": {StrictDestructive: new(false)},
 					},
 				},
@@ -482,9 +482,9 @@ func TestSyncServer(t *testing.T) {
 			{
 				name:       "unlisted server inherits global true",
 				serverName: "other",
-				policy: config.PolicyConfig{
+				policy: servercfg.PolicyConfig{
 					StrictDestructive: true,
-					Servers: map[string]config.ServerPolicy{
+					Servers: map[string]servercfg.ServerPolicy{
 						"svc": {StrictDestructive: new(false)},
 					},
 				},
@@ -495,7 +495,7 @@ func TestSyncServer(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				pidFile := filepath.Join(t.TempDir(), "verbs.pid")
-				srvCfg := mockServerConfig(t, config.ScopeShared, "unannotated_verbs", pidFile)
+				srvCfg := mockServerConfig(t, servercfg.ScopeShared, "unannotated_verbs", pidFile)
 
 				_, report := SyncServer(ctx, tc.serverName, srvCfg, tc.policy, nil, t.TempDir(), fastPoolOpts())
 				require.Equal(t, SyncStatusOK, report.Status)
@@ -521,12 +521,12 @@ func TestSyncAll(t *testing.T) {
 		pidD := filepath.Join(dir, "d.pid")
 		pidE := filepath.Join(dir, "e.pid")
 
-		cfg := config.Default()
-		cfg.Servers["alpha"] = mockServerConfig(t, config.ScopeShared, "v1", pidA)
-		cfg.Servers["beta"] = mockServerConfig(t, config.ScopeSession, "v1", pidB)
-		cfg.Servers["charlie"] = mockServerConfig(t, config.ScopeShared, "fail", pidC)
-		cfg.Servers["delta"] = mockServerConfig(t, config.ScopeShared, "v1", pidD)
-		cfg.Servers["echo"] = mockServerConfig(t, config.ScopeSession, "v1", pidE)
+		cfg := servercfg.Default()
+		cfg.Servers["alpha"] = mockServerConfig(t, servercfg.ScopeShared, "v1", pidA)
+		cfg.Servers["beta"] = mockServerConfig(t, servercfg.ScopeSession, "v1", pidB)
+		cfg.Servers["charlie"] = mockServerConfig(t, servercfg.ScopeShared, "fail", pidC)
+		cfg.Servers["delta"] = mockServerConfig(t, servercfg.ScopeShared, "v1", pidD)
+		cfg.Servers["echo"] = mockServerConfig(t, servercfg.ScopeSession, "v1", pidE)
 
 		existing := NewCatalog()
 		existing.Servers["removed_old"] = ServerEntry{Name: "removed_old", StaticConfigHash: strings.Repeat("9", 64)}
@@ -567,9 +567,9 @@ func TestSyncAll(t *testing.T) {
 		dir := t.TempDir()
 		pidA := filepath.Join(dir, "alpha.pid")
 
-		cfg := config.Default()
-		cfg.Servers["alpha"] = mockServerConfig(t, config.ScopeShared, "v1", pidA)
-		cfg.Servers["beta"] = mockServerConfig(t, config.ScopeShared, "fail", "")
+		cfg := servercfg.Default()
+		cfg.Servers["alpha"] = mockServerConfig(t, servercfg.ScopeShared, "v1", pidA)
+		cfg.Servers["beta"] = mockServerConfig(t, servercfg.ScopeShared, "fail", "")
 
 		existing := NewCatalog()
 		existing.Servers["untouched"] = ServerEntry{Name: "untouched", StaticConfigHash: strings.Repeat("1", 64)}
@@ -585,7 +585,7 @@ func TestSyncAll(t *testing.T) {
 	})
 
 	t.Run("empty config returns empty report", func(t *testing.T) {
-		nextCat, report, err := SyncAll(ctx, config.Default(), nil, "", "", fastPoolOpts())
+		nextCat, report, err := SyncAll(ctx, servercfg.Default(), nil, "", "", fastPoolOpts())
 		require.NoError(t, err)
 		assert.Empty(t, nextCat.Servers)
 		assert.Empty(t, report.Servers)
@@ -598,8 +598,8 @@ func TestSyncAll(t *testing.T) {
 		pidSlow := filepath.Join(dir, "slow.pid")
 		pidHealthyRetry := filepath.Join(dir, "healthy-retry.pid")
 
-		initCfg := config.Default()
-		initCfg.Servers["alpha"] = mockServerConfig(t, config.ScopeShared, "v1", pidHealthyInit)
+		initCfg := servercfg.Default()
+		initCfg.Servers["alpha"] = mockServerConfig(t, servercfg.ScopeShared, "v1", pidHealthyInit)
 		existing, initReport, err := SyncAll(ctx, initCfg, nil, "", dir, fastPoolOpts())
 		require.NoError(t, err)
 		require.Equal(t, 0, initReport.Failed)
@@ -610,9 +610,9 @@ func TestSyncAll(t *testing.T) {
 		origAlpha := cloneServerEntry(existing.Servers["alpha"])
 
 		// Mid-sync cancellation while a slow upstream is in flight.
-		cancelCfg := config.Default()
-		cancelCfg.Servers["alpha"] = mockServerConfig(t, config.ScopeShared, "v1", pidHealthyRetry)
-		cancelCfg.Servers["slow"] = mockServerConfig(t, config.ScopeShared, "slow", pidSlow)
+		cancelCfg := servercfg.Default()
+		cancelCfg.Servers["alpha"] = mockServerConfig(t, servercfg.ScopeShared, "v1", pidHealthyRetry)
+		cancelCfg.Servers["slow"] = mockServerConfig(t, servercfg.ScopeShared, "slow", pidSlow)
 
 		syncCtx, cancel := context.WithCancel(ctx)
 		type syncResult struct {
@@ -650,9 +650,9 @@ func TestSyncAll(t *testing.T) {
 		// Active caller context with a failing server still persists healthy servers.
 		partialPID := filepath.Join(dir, "partial-alpha.pid")
 		failPID := filepath.Join(dir, "partial-fail.pid")
-		partialCfg := config.Default()
-		partialCfg.Servers["alpha"] = mockServerConfig(t, config.ScopeShared, "v1", partialPID)
-		partialCfg.Servers["broken"] = mockServerConfig(t, config.ScopeShared, "fail", failPID)
+		partialCfg := servercfg.Default()
+		partialCfg.Servers["alpha"] = mockServerConfig(t, servercfg.ScopeShared, "v1", partialPID)
+		partialCfg.Servers["broken"] = mockServerConfig(t, servercfg.ScopeShared, "fail", failPID)
 
 		partialCat, partialRep, partialErr := SyncAll(ctx, partialCfg, existing, "", dir, fastPoolOpts())
 		require.NoError(t, partialErr)
@@ -667,7 +667,7 @@ func TestSyncAll(t *testing.T) {
 	})
 
 	t.Run("negative cases unknown serverFilter and nil config", func(t *testing.T) {
-		cfg := config.Default()
+		cfg := servercfg.Default()
 		_, _, err := SyncAll(ctx, cfg, nil, "missing-srv", "", fastPoolOpts())
 		require.ErrorIs(t, err, ErrServerNotFound)
 
@@ -683,17 +683,17 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 		tsV1 := newStreamableTestServer(t, "v1", "")
 		tsV2 := newStreamableTestServer(t, "v2", "")
 
-		for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+		for _, scope := range []string{servercfg.ScopeShared, servercfg.ScopeSession} {
 			t.Run("scope_"+scope, func(t *testing.T) {
-				srvV1 := config.ServerConfig{
-					Transport: config.TransportHTTP,
+				srvV1 := servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       tsV1.URL,
 					Scope:     scope,
 				}
 				opts := fastPoolOpts()
 				opts.HTTPClient = tsV1.Client()
 
-				entryV1, repV1 := SyncServer(ctx, "remote", srvV1, config.DefaultPolicy(), nil, "", opts)
+				entryV1, repV1 := SyncServer(ctx, "remote", srvV1, servercfg.DefaultPolicy(), nil, "", opts)
 				assert.Equal(t, SyncStatusOK, repV1.Status)
 				assert.Empty(t, repV1.Error)
 				assert.Equal(t, 4, repV1.ToolCount)
@@ -704,13 +704,13 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 				assert.Equal(t, StaticConfigHash(srvV1), entryV1.StaticConfigHash)
 				assert.Len(t, entryV1.Tools, 4)
 
-				srvV2 := config.ServerConfig{
-					Transport: config.TransportHTTP,
+				srvV2 := servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       tsV2.URL,
 					Scope:     scope,
 				}
 				opts.HTTPClient = tsV2.Client()
-				entryV2, repV2 := SyncServer(ctx, "remote", srvV2, config.DefaultPolicy(), &entryV1, "", opts)
+				entryV2, repV2 := SyncServer(ctx, "remote", srvV2, servercfg.DefaultPolicy(), &entryV1, "", opts)
 				assert.Equal(t, SyncStatusOK, repV2.Status)
 				assert.Equal(t, 1, repV2.Added)
 				assert.Equal(t, 1, repV2.Removed)
@@ -723,14 +723,14 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 
 	t.Run("cold syncs legacy SSE server via automatic fallback", func(t *testing.T) {
 		ts := newSSETestServer(t, "v1", "")
-		srvCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		srvCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       ts.URL,
 		}
 		opts := fastPoolOpts()
 		opts.HTTPClient = ts.Client()
 
-		entry, report := SyncServer(ctx, "legacy", srvCfg, config.DefaultPolicy(), nil, "", opts)
+		entry, report := SyncServer(ctx, "legacy", srvCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, SyncStatusOK, report.Status)
 		assert.Empty(t, report.Error)
 		assert.Equal(t, 4, report.ToolCount)
@@ -742,10 +742,10 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 	t.Run("bearer HTTP sync records auth_required on missing or rejected token and clears on success", func(t *testing.T) {
 		const validToken = "bearer-valid-token"
 		ts := newStreamableTestServer(t, "v1", validToken)
-		srvCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		srvCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       ts.URL,
-			Auth:      config.AuthBearer,
+			Auth:      servercfg.AuthBearer,
 			AuthEnv:   "TEST_MCP_BEARER_TOKEN",
 		}
 
@@ -754,7 +754,7 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 		missingOpts.HTTPClient = ts.Client()
 		missingOpts.EnvLookup = func(string) (string, bool) { return "", false }
 
-		entryMissing, repMissing := SyncServer(ctx, "bearer_srv", srvCfg, config.DefaultPolicy(), nil, "", missingOpts)
+		entryMissing, repMissing := SyncServer(ctx, "bearer_srv", srvCfg, servercfg.DefaultPolicy(), nil, "", missingOpts)
 		assert.Equal(t, SyncStatusAuthRequired, repMissing.Status)
 		assert.Contains(t, repMissing.Error, "TEST_MCP_BEARER_TOKEN")
 		assert.True(t, entryMissing.AuthRequired)
@@ -764,7 +764,7 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 
 		cat := NewCatalog()
 		cat.Servers["bearer_srv"] = entryMissing
-		cfg := config.Default()
+		cfg := servercfg.Default()
 		cfg.Servers["bearer_srv"] = srvCfg
 
 		status, gotEntry := ServerIndexStatus(cat, "bearer_srv", srvCfg)
@@ -782,7 +782,7 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 			}
 			return "", false
 		}
-		entry401, rep401 := SyncServer(ctx, "bearer_srv", srvCfg, config.DefaultPolicy(), &entryMissing, "", wrongOpts)
+		entry401, rep401 := SyncServer(ctx, "bearer_srv", srvCfg, servercfg.DefaultPolicy(), &entryMissing, "", wrongOpts)
 		assert.Equal(t, SyncStatusAuthRequired, rep401.Status)
 		assert.True(t, entry401.AuthRequired)
 		assert.NotEmpty(t, entry401.LastError)
@@ -796,7 +796,7 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 			}
 			return "", false
 		}
-		entryOK, repOK := SyncServer(ctx, "bearer_srv", srvCfg, config.DefaultPolicy(), &entry401, "", validOpts)
+		entryOK, repOK := SyncServer(ctx, "bearer_srv", srvCfg, servercfg.DefaultPolicy(), &entry401, "", validOpts)
 		assert.Equal(t, SyncStatusOK, repOK.Status)
 		assert.Empty(t, repOK.Error)
 		assert.False(t, entryOK.AuthRequired)
@@ -810,17 +810,17 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 		sseTS := newSSETestServer(t, "v1", validToken)
 
 		tokenStore := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		oauthCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		oauthCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       streamTS.URL,
-			Auth:      config.AuthOAuth,
+			Auth:      servercfg.AuthOAuth,
 		}
 		opts := fastPoolOpts()
 		opts.HTTPClient = streamTS.Client()
 		opts.TokenStore = tokenStore
 
 		// Without token in store -> AuthRequired + hub login hint.
-		entryNoTok, repNoTok := SyncServer(ctx, "oauth_srv", oauthCfg, config.DefaultPolicy(), nil, "", opts)
+		entryNoTok, repNoTok := SyncServer(ctx, "oauth_srv", oauthCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, SyncStatusAuthRequired, repNoTok.Status)
 		assert.Contains(t, repNoTok.Error, "hub login oauth_srv")
 		assert.True(t, entryNoTok.AuthRequired)
@@ -849,7 +849,7 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 				Expiry:      time.Now().Add(time.Hour),
 			},
 		}))
-		entryBadTok, repBadTok := SyncServer(ctx, "oauth_srv", oauthCfg, config.DefaultPolicy(), &entryNoTok, "", opts)
+		entryBadTok, repBadTok := SyncServer(ctx, "oauth_srv", oauthCfg, servercfg.DefaultPolicy(), &entryNoTok, "", opts)
 		assert.Equal(t, SyncStatusAuthRequired, repBadTok.Status)
 		assert.True(t, entryBadTok.AuthRequired)
 
@@ -863,7 +863,7 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 				Expiry:      time.Now().Add(time.Hour),
 			},
 		}))
-		entryOK, repOK := SyncServer(ctx, "oauth_srv", oauthCfg, config.DefaultPolicy(), &entryBadTok, "", opts)
+		entryOK, repOK := SyncServer(ctx, "oauth_srv", oauthCfg, servercfg.DefaultPolicy(), &entryBadTok, "", opts)
 		assert.Equal(t, SyncStatusOK, repOK.Status)
 		assert.Empty(t, repOK.Error)
 		assert.False(t, entryOK.AuthRequired)
@@ -880,13 +880,13 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 				Expiry:      time.Now().Add(time.Hour),
 			},
 		}))
-		sseCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		sseCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       sseTS.URL,
-			Auth:      config.AuthOAuth,
+			Auth:      servercfg.AuthOAuth,
 		}
 		opts.HTTPClient = sseTS.Client()
-		sseEntry, sseRep := SyncServer(ctx, "oauth_sse", sseCfg, config.DefaultPolicy(), nil, "", opts)
+		sseEntry, sseRep := SyncServer(ctx, "oauth_sse", sseCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, SyncStatusOK, sseRep.Status)
 		assert.False(t, sseEntry.AuthRequired)
 		assert.Len(t, sseEntry.Tools, 4)
@@ -900,20 +900,20 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 
 		opts := fastPoolOpts()
 		opts.HTTPClient = forbiddenTS.Client()
-		forbiddenCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		forbiddenCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       forbiddenTS.URL,
 		}
-		entry403, rep403 := SyncServer(ctx, "forbidden", forbiddenCfg, config.DefaultPolicy(), nil, "", opts)
+		entry403, rep403 := SyncServer(ctx, "forbidden", forbiddenCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, SyncStatusError, rep403.Status)
 		assert.False(t, entry403.AuthRequired)
 		assert.NotEmpty(t, entry403.LastError)
 
-		invalidCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		invalidCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       "http://example.com/mcp", // non-loopback plaintext HTTP rejected
 		}
-		entryBad, repBad := SyncServer(ctx, "insecure", invalidCfg, config.DefaultPolicy(), nil, "", opts)
+		entryBad, repBad := SyncServer(ctx, "insecure", invalidCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		assert.Equal(t, SyncStatusError, repBad.Status)
 		assert.False(t, entryBad.AuthRequired)
 		assert.NotEmpty(t, entryBad.LastError)
@@ -921,15 +921,15 @@ func TestSyncServerHTTPAndSSE(t *testing.T) {
 
 	t.Run("cold syncs full streamable HTTP server capturing resources templates prompts and capabilities", func(t *testing.T) {
 		ts := newStreamableTestServer(t, "full", "")
-		srvCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
+		srvCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       ts.URL,
-			Scope:     config.ScopeShared,
+			Scope:     servercfg.ScopeShared,
 		}
 		opts := fastPoolOpts()
 		opts.HTTPClient = ts.Client()
 
-		entry, report := SyncServer(ctx, "docs-http", srvCfg, config.DefaultPolicy(), nil, "", opts)
+		entry, report := SyncServer(ctx, "docs-http", srvCfg, servercfg.DefaultPolicy(), nil, "", opts)
 		require.Equal(t, SyncStatusOK, report.Status)
 		assert.Equal(t, 2, report.ToolCount)
 		assert.Equal(t, 2, report.ResourceCount)
@@ -970,14 +970,14 @@ func TestSyncAllMixedHTTPAuthAndBroken(t *testing.T) {
 	}))
 	t.Cleanup(errTS.Close)
 
-	cfg := config.Default()
-	cfg.Servers["a_stdio"] = mockServerConfig(t, config.ScopeShared, "v1", pidStdio)
-	cfg.Servers["b_http"] = config.ServerConfig{Transport: config.TransportHTTP, URL: streamTS.URL}
-	cfg.Servers["c_sse"] = config.ServerConfig{Transport: config.TransportHTTP, URL: sseTS.URL}
-	cfg.Servers["d_oauth"] = config.ServerConfig{Transport: config.TransportHTTP, URL: authTS.URL, Auth: config.AuthOAuth}
-	cfg.Servers["e_bearer"] = config.ServerConfig{Transport: config.TransportHTTP, URL: authTS.URL, Auth: config.AuthBearer, AuthEnv: "MISSING_BEARER_ENV"}
-	cfg.Servers["f_broken_stdio"] = mockServerConfig(t, config.ScopeShared, "fail", pidBroken)
-	cfg.Servers["g_broken_http"] = config.ServerConfig{Transport: config.TransportHTTP, URL: errTS.URL}
+	cfg := servercfg.Default()
+	cfg.Servers["a_stdio"] = mockServerConfig(t, servercfg.ScopeShared, "v1", pidStdio)
+	cfg.Servers["b_http"] = servercfg.ServerConfig{Transport: servercfg.TransportHTTP, URL: streamTS.URL}
+	cfg.Servers["c_sse"] = servercfg.ServerConfig{Transport: servercfg.TransportHTTP, URL: sseTS.URL}
+	cfg.Servers["d_oauth"] = servercfg.ServerConfig{Transport: servercfg.TransportHTTP, URL: authTS.URL, Auth: servercfg.AuthOAuth}
+	cfg.Servers["e_bearer"] = servercfg.ServerConfig{Transport: servercfg.TransportHTTP, URL: authTS.URL, Auth: servercfg.AuthBearer, AuthEnv: "MISSING_BEARER_ENV"}
+	cfg.Servers["f_broken_stdio"] = mockServerConfig(t, servercfg.ScopeShared, "fail", pidBroken)
+	cfg.Servers["g_broken_http"] = servercfg.ServerConfig{Transport: servercfg.TransportHTTP, URL: errTS.URL}
 
 	opts := fastPoolOpts()
 	opts.TokenStore = auth.NewFileStore(filepath.Join(dir, "tokens.json"))
@@ -1055,9 +1055,9 @@ func TestSyncErrorScrubsQueryBearingURLs(t *testing.T) {
 		opts := fastPoolOpts()
 		opts.Logger = slog.New(slog.NewTextHandler(&logBuf, nil))
 
-		cfg := config.Default()
-		cfg.Servers["dial_fail"] = config.ServerConfig{
-			Transport: config.TransportHTTP,
+		cfg := servercfg.Default()
+		cfg.Servers["dial_fail"] = servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       rawURL,
 		}
 
@@ -1100,9 +1100,9 @@ func TestSyncErrorScrubsQueryBearingURLs(t *testing.T) {
 		opts.HTTPClient = errTS.Client()
 		opts.Logger = slog.New(slog.NewTextHandler(&logBuf, nil))
 
-		cfg := config.Default()
-		cfg.Servers["http500"] = config.ServerConfig{
-			Transport: config.TransportHTTP,
+		cfg := servercfg.Default()
+		cfg.Servers["http500"] = servercfg.ServerConfig{
+			Transport: servercfg.TransportHTTP,
 			URL:       rawURL,
 		}
 
@@ -1273,7 +1273,7 @@ func TestSummarizeCapabilities(t *testing.T) {
 }
 
 func TestBuildServerEntryFromSnapshot(t *testing.T) {
-	srv := config.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
+	srv := servercfg.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
 
 	t.Run("builds sorted deep-cloned entry with CapabilitiesKnown true", func(t *testing.T) {
 		syncedAt := time.Date(2026, 7, 1, 10, 0, 0, 0, time.FixedZone("EDT", -4*3600))
@@ -1411,13 +1411,13 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("captures resources templates prompts capabilities persists to catalog.json and exits processes", func(t *testing.T) {
-		for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+		for _, scope := range []string{servercfg.ScopeShared, servercfg.ScopeSession} {
 			t.Run("scope_"+scope, func(t *testing.T) {
 				dir := t.TempDir()
 				pidFile := filepath.Join(dir, "full.pid")
 				srvCfg := mockServerConfig(t, scope, "full", pidFile)
 
-				entry, report := SyncServer(ctx, "docs", srvCfg, config.DefaultPolicy(), nil, dir, fastPoolOpts())
+				entry, report := SyncServer(ctx, "docs", srvCfg, servercfg.DefaultPolicy(), nil, dir, fastPoolOpts())
 				require.Equal(t, SyncStatusOK, report.Status)
 				assert.Empty(t, report.Error)
 				assert.Equal(t, 2, report.ToolCount)
@@ -1477,11 +1477,11 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 		dir := t.TempDir()
 		pidFile := filepath.Join(dir, "events.pid")
 		listenMarker := filepath.Join(dir, "listen-seen")
-		srvCfg := config.ServerConfig{
-			Transport: config.TransportStdio,
+		srvCfg := servercfg.ServerConfig{
+			Transport: servercfg.TransportStdio,
 			Command:   os.Args[0],
 			Args:      []string{mockCatalogFlag, "full", "--pid-file", pidFile, "--listen-marker", listenMarker},
-			Scope:     config.ScopeShared,
+			Scope:     servercfg.ScopeShared,
 		}
 
 		var callbackFired atomic.Bool
@@ -1493,7 +1493,7 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 			OnToolListChanged:     func(string, string) { callbackFired.Store(true) },
 		}
 
-		entry, report := SyncServer(ctx, "docs", srvCfg, config.DefaultPolicy(), nil, dir, opts)
+		entry, report := SyncServer(ctx, "docs", srvCfg, servercfg.DefaultPolicy(), nil, dir, opts)
 		require.Equal(t, SyncStatusOK, report.Status)
 		assert.Equal(t, 2, report.ResourceCount)
 		assert.Equal(t, 2, report.ResourceTemplateCount)
@@ -1531,9 +1531,9 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
 				pidFile := filepath.Join(dir, tc.mode+".pid")
-				srvCfg := mockServerConfig(t, config.ScopeShared, tc.mode, pidFile)
+				srvCfg := mockServerConfig(t, servercfg.ScopeShared, tc.mode, pidFile)
 
-				entry, report := SyncServer(ctx, tc.mode, srvCfg, config.DefaultPolicy(), nil, dir, fastPoolOpts())
+				entry, report := SyncServer(ctx, tc.mode, srvCfg, servercfg.DefaultPolicy(), nil, dir, fastPoolOpts())
 				require.Equal(t, SyncStatusOK, report.Status)
 				assert.Equal(t, tc.wantTools, report.ToolCount)
 				assert.Equal(t, 0, report.ResourceCount)
@@ -1555,10 +1555,10 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 		pidEmpty := filepath.Join(dir, "empty.pid")
 		pidFail := filepath.Join(dir, "fail.pid")
 
-		cfg := config.Default()
-		cfg.Servers["docs"] = mockServerConfig(t, config.ScopeShared, "full", pidFull)
-		cfg.Servers["empty"] = mockServerConfig(t, config.ScopeShared, "empty_caps", pidEmpty)
-		cfg.Servers["broken"] = mockServerConfig(t, config.ScopeShared, "fail", pidFail)
+		cfg := servercfg.Default()
+		cfg.Servers["docs"] = mockServerConfig(t, servercfg.ScopeShared, "full", pidFull)
+		cfg.Servers["empty"] = mockServerConfig(t, servercfg.ScopeShared, "empty_caps", pidEmpty)
+		cfg.Servers["broken"] = mockServerConfig(t, servercfg.ScopeShared, "fail", pidFail)
 
 		nextCat, report, err := SyncAll(ctx, cfg, nil, "", dir, fastPoolOpts())
 		require.NoError(t, err)
@@ -1605,7 +1605,7 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 		tests := []struct {
 			name        string
 			serverName  string
-			srvCfg      config.ServerConfig
+			srvCfg      servercfg.ServerConfig
 			opts        pool.Options
 			wantStatus  string
 			wantAuthReq bool
@@ -1614,10 +1614,10 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 			{
 				name:       "missing bearer env var with secret query string",
 				serverName: "bearer_unauth",
-				srvCfg: config.ServerConfig{
-					Transport: config.TransportHTTP,
+				srvCfg: servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       "https://example.com/mcp?api_key=supersecret",
-					Auth:      config.AuthBearer,
+					Auth:      servercfg.AuthBearer,
 					AuthEnv:   "MISSING_SYNC_PRIMITIVE_TOK",
 				},
 				opts: func() pool.Options {
@@ -1632,10 +1632,10 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 			{
 				name:       "missing oauth token with secret query string",
 				serverName: "oauth_unauth",
-				srvCfg: config.ServerConfig{
-					Transport: config.TransportHTTP,
+				srvCfg: servercfg.ServerConfig{
+					Transport: servercfg.TransportHTTP,
 					URL:       "https://example.com/mcp?token=topsecret",
-					Auth:      config.AuthOAuth,
+					Auth:      servercfg.AuthOAuth,
 				},
 				opts: func() pool.Options {
 					o := fastPoolOpts()
@@ -1649,7 +1649,7 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 			{
 				name:       "failing stdio server",
 				serverName: "broken_stdio",
-				srvCfg:     mockServerConfig(t, config.ScopeShared, "fail", ""),
+				srvCfg:     mockServerConfig(t, servercfg.ScopeShared, "fail", ""),
 				opts:       fastPoolOpts(),
 				wantStatus: SyncStatusError,
 			},
@@ -1657,7 +1657,7 @@ func TestSyncServerPrimitivesAndCapabilities(t *testing.T) {
 
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				entry, report := SyncServer(ctx, tc.serverName, tc.srvCfg, config.DefaultPolicy(), nil, dir, tc.opts)
+				entry, report := SyncServer(ctx, tc.serverName, tc.srvCfg, servercfg.DefaultPolicy(), nil, dir, tc.opts)
 				assert.Equal(t, tc.wantStatus, report.Status)
 				assert.Equal(t, tc.wantAuthReq, entry.AuthRequired)
 				assert.False(t, entry.CapabilitiesKnown)

@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 func TestTokenize(t *testing.T) {
@@ -41,19 +41,19 @@ func TestTokenize(t *testing.T) {
 }
 
 func TestServerIndexStatus(t *testing.T) {
-	srv := config.ServerConfig{Command: "mock-bin", Args: []string{"v1"}}
-	srvChanged := config.ServerConfig{Command: "mock-bin", Args: []string{"v2"}}
+	srv := servercfg.ServerConfig{Command: "mock-bin", Args: []string{"v1"}}
+	srvChanged := servercfg.ServerConfig{Command: "mock-bin", Args: []string{"v2"}}
 	now := time.Now().UTC()
 
-	authSrv := config.ServerConfig{
-		Transport: config.TransportHTTP,
+	authSrv := servercfg.ServerConfig{
+		Transport: servercfg.TransportHTTP,
 		URL:       "https://api.example.com/mcp",
-		Auth:      config.AuthOAuth,
+		Auth:      servercfg.AuthOAuth,
 	}
-	authSrvChanged := config.ServerConfig{
-		Transport: config.TransportHTTP,
+	authSrvChanged := servercfg.ServerConfig{
+		Transport: servercfg.TransportHTTP,
 		URL:       "https://api.example.com/v2/mcp",
-		Auth:      config.AuthOAuth,
+		Auth:      servercfg.AuthOAuth,
 	}
 
 	indexedCat := NewCatalog()
@@ -76,7 +76,7 @@ func TestServerIndexStatus(t *testing.T) {
 		name       string
 		cat        *Catalog
 		server     string
-		srvCfg     config.ServerConfig
+		srvCfg     servercfg.ServerConfig
 		wantStatus string
 		wantEntry  bool
 	}{
@@ -103,16 +103,16 @@ func TestServerIndexStatus(t *testing.T) {
 	}
 }
 
-func buildSearchFixture(t *testing.T) (*Catalog, *config.Config) {
+func buildSearchFixture(t *testing.T) (*Catalog, *servercfg.Config) {
 	t.Helper()
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
-	cfg := config.Default()
+	cfg := servercfg.Default()
 
-	ghSrv := config.ServerConfig{Command: "gh-mcp", Tags: []string{"vcs", "git"}}
-	pgSrv := config.ServerConfig{Command: "pg-mcp", Tags: []string{"database", "sql"}}
-	workSrv := config.ServerConfig{Command: "jira-mcp", Profiles: []string{"work"}, Tags: []string{"tickets"}}
-	unindexedSrv := config.ServerConfig{Command: "redis-mcp", Tags: []string{"cache"}}
-	errSrv := config.ServerConfig{Command: "broken-mcp"}
+	ghSrv := servercfg.ServerConfig{Command: "gh-mcp", Tags: []string{"vcs", "git"}}
+	pgSrv := servercfg.ServerConfig{Command: "pg-mcp", Tags: []string{"database", "sql"}}
+	workSrv := servercfg.ServerConfig{Command: "jira-mcp", Profiles: []string{"work"}, Tags: []string{"tickets"}}
+	unindexedSrv := servercfg.ServerConfig{Command: "redis-mcp", Tags: []string{"cache"}}
+	errSrv := servercfg.ServerConfig{Command: "broken-mcp"}
 
 	cfg.Servers["github"] = ghSrv
 	cfg.Servers["postgres"] = pgSrv
@@ -334,8 +334,8 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("limit defaults to 6 and caps at 50", func(t *testing.T) {
-		bigCfg := config.Default()
-		srv := config.ServerConfig{Command: "big-mcp"}
+		bigCfg := servercfg.Default()
+		srv := servercfg.ServerConfig{Command: "big-mcp"}
 		bigCfg.Servers["big"] = srv
 		tools := make([]*mcp.Tool, 60)
 		for i := range tools {
@@ -380,14 +380,14 @@ func TestFormatManifest(t *testing.T) {
 	})
 
 	t.Run("zero tools indexed server renders [0] and nil or empty config renders (none)", func(t *testing.T) {
-		emptySrv := config.ServerConfig{Command: "empty-mcp"}
-		c := config.Default()
+		emptySrv := servercfg.ServerConfig{Command: "empty-mcp"}
+		c := servercfg.Default()
 		c.Servers["empty"] = emptySrv
 		ec := NewCatalog()
 		ec.Servers["empty"] = BuildServerEntry("empty", emptySrv, nil, time.Now().UTC(), nil)
 
 		assert.Equal(t, "Servers: empty[0]", FormatManifest(ec, c, ""))
-		assert.Equal(t, "Servers: (none)", FormatManifest(ec, config.Default(), ""))
+		assert.Equal(t, "Servers: (none)", FormatManifest(ec, servercfg.Default(), ""))
 		assert.Equal(t, "Servers: (none)", FormatManifest(ec, nil, ""))
 	})
 }
@@ -396,10 +396,10 @@ func TestSearchWithUntrustedAndAuthRequired(t *testing.T) {
 	cat, cfg := buildSearchFixture(t)
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
-	authSrv := config.ServerConfig{
-		Transport: config.TransportHTTP,
+	authSrv := servercfg.ServerConfig{
+		Transport: servercfg.TransportHTTP,
 		URL:       "https://oauth.example.com/mcp",
-		Auth:      config.AuthOAuth,
+		Auth:      servercfg.AuthOAuth,
 		Tags:      []string{"remote"},
 	}
 	cfg.Servers["linear"] = authSrv
@@ -419,16 +419,16 @@ func TestSearchWithUntrustedAndAuthRequired(t *testing.T) {
 		},
 	}
 
-	repoSrv := config.ServerConfig{
+	repoSrv := servercfg.ServerConfig{
 		Command: "repo-mcp",
 		Tags:    []string{"repo"},
 	}
-	repoWorkSrv := config.ServerConfig{
+	repoWorkSrv := servercfg.ServerConfig{
 		Command:  "repo-work-mcp",
 		Profiles: []string{"work"},
 		Tags:     []string{"work-repo"},
 	}
-	untrusted := map[string]config.ServerConfig{
+	untrusted := map[string]servercfg.ServerConfig{
 		"alpha_repo": repoSrv,
 		"zebra_work": repoWorkSrv,
 		"github":     {Command: "shadow-github"}, // collides with global active server -> cfg wins
@@ -530,7 +530,7 @@ func TestSearchWithUntrustedAndAuthRequired(t *testing.T) {
 	})
 
 	t.Run("nil config with untrusted servers surfaces server summaries without expanding IDs or matches", func(t *testing.T) {
-		onlyUntrusted := map[string]config.ServerConfig{
+		onlyUntrusted := map[string]servercfg.ServerConfig{
 			"repo_only": {Command: "repo-mcp", Tags: []string{"local"}},
 		}
 		starResp := SearchWithUntrusted(cat, nil, onlyUntrusted, "", SearchRequest{Server: "*"})
@@ -556,10 +556,10 @@ func TestFormatManifestWithUntrusted(t *testing.T) {
 	cat, cfg := buildSearchFixture(t)
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
-	authSrv := config.ServerConfig{
-		Transport: config.TransportHTTP,
+	authSrv := servercfg.ServerConfig{
+		Transport: servercfg.TransportHTTP,
 		URL:       "https://oauth.example.com/mcp",
-		Auth:      config.AuthOAuth,
+		Auth:      servercfg.AuthOAuth,
 	}
 	cfg.Servers["linear"] = authSrv
 	cat.Servers["linear"] = ServerEntry{
@@ -570,7 +570,7 @@ func TestFormatManifestWithUntrusted(t *testing.T) {
 		LastError:        "authentication required",
 	}
 
-	untrusted := map[string]config.ServerConfig{
+	untrusted := map[string]servercfg.ServerConfig{
 		"alpha_repo": {Command: "repo-mcp"},
 		"work_repo":  {Command: "repo-work-mcp", Profiles: []string{"work"}},
 		"github":     {Command: "shadow-github"}, // collides with global -> cfg wins
@@ -593,7 +593,7 @@ func TestFormatManifestWithUntrusted(t *testing.T) {
 	})
 
 	t.Run("handles nil config with untrusted servers and empty sets", func(t *testing.T) {
-		onlyUntrusted := map[string]config.ServerConfig{
+		onlyUntrusted := map[string]servercfg.ServerConfig{
 			"beta_repo":  {Command: "b"},
 			"alpha_repo": {Command: "a"},
 		}
@@ -602,7 +602,7 @@ func TestFormatManifestWithUntrusted(t *testing.T) {
 			FormatManifestWithUntrusted(cat, nil, onlyUntrusted, ""),
 		)
 		assert.Equal(t, "Servers: (none)", FormatManifestWithUntrusted(cat, nil, nil, ""))
-		assert.Equal(t, "Servers: (none)", FormatManifestWithUntrusted(cat, config.Default(), map[string]config.ServerConfig{
+		assert.Equal(t, "Servers: (none)", FormatManifestWithUntrusted(cat, servercfg.Default(), map[string]servercfg.ServerConfig{
 			"work_only": {Command: "w", Profiles: []string{"work"}},
 		}, ""))
 	})
@@ -628,12 +628,12 @@ func TestSearchStrictDestructiveAndDestructiveVerbs(t *testing.T) {
 		}
 	}
 
-	buildFixture := func(policy config.PolicyConfig) (*Catalog, *config.Config) {
-		cfg := config.Default()
+	buildFixture := func(policy servercfg.PolicyConfig) (*Catalog, *servercfg.Config) {
+		cfg := servercfg.Default()
 		cfg.Policy = policy
 		cat := NewCatalog()
 		for _, srvName := range []string{"strict_srv", "relaxed_srv", "default_srv"} {
-			srvCfg := config.ServerConfig{Command: srvName + "-mcp"}
+			srvCfg := servercfg.ServerConfig{Command: srvName + "-mcp"}
 			cfg.Servers[srvName] = srvCfg
 			cat.Servers[srvName] = BuildServerEntry(srvName, srvCfg, makeTools(), now, nil)
 		}
@@ -642,14 +642,14 @@ func TestSearchStrictDestructiveAndDestructiveVerbs(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		policy   config.PolicyConfig
+		policy   servercfg.PolicyConfig
 		wantTier map[string]guard.Tier
 	}{
 		{
 			name: "global false with per-server true and false overrides",
-			policy: config.PolicyConfig{
+			policy: servercfg.PolicyConfig{
 				StrictDestructive: false,
-				Servers: map[string]config.ServerPolicy{
+				Servers: map[string]servercfg.ServerPolicy{
 					"strict_srv":  {StrictDestructive: new(true)},
 					"relaxed_srv": {StrictDestructive: new(false)},
 				},
@@ -671,9 +671,9 @@ func TestSearchStrictDestructiveAndDestructiveVerbs(t *testing.T) {
 		},
 		{
 			name: "global true with per-server false override relaxes non-destructive verb only",
-			policy: config.PolicyConfig{
+			policy: servercfg.PolicyConfig{
 				StrictDestructive: true,
-				Servers: map[string]config.ServerPolicy{
+				Servers: map[string]servercfg.ServerPolicy{
 					"strict_srv":  {StrictDestructive: new(true)},
 					"relaxed_srv": {StrictDestructive: new(false)},
 				},
