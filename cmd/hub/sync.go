@@ -67,7 +67,7 @@ func runSync(ctx context.Context, args []string, streams appIO) int {
 
 // daemonEnvironmentNote goes with a failed sync that a daemon did: a variable set only
 // in this shell does not reach the server, and nothing else in the output says so.
-const daemonEnvironmentNote = "note: the running daemon did this sync with its own environment, not this shell's; restart it after changing a variable a server needs\n"
+const daemonEnvironmentNote = "note: the running daemon did this sync with its own environment and working folder, not this shell's; restart it after changing a variable a server needs\n"
 
 func parseSyncArgs(args []string, streams appIO) (syncArgs, int, bool) {
 	fs := newFlagSet("sync")
@@ -161,10 +161,12 @@ func executeSync(ctx context.Context, serverFilter string) (*catalog.SyncReport,
 
 	if len(merged.RepoServers) > 0 {
 		if serverFilter == "" {
-			return executeOfflineMergedSync(ctx, cfg, merged, existing, catPath, cwd, poolOpts)
+			report, err := executeOfflineMergedSync(ctx, cfg, merged, existing, catPath, cwd, poolOpts)
+			return report, false, err
 		}
 		if slices.Contains(merged.RepoServers, serverFilter) {
-			return executeOfflineRepoServerSync(ctx, merged.Config, merged.RepoPath, serverFilter, cwd, poolOpts)
+			report, err := executeOfflineRepoServerSync(ctx, merged.Config, merged.RepoPath, serverFilter, cwd, poolOpts)
+			return report, false, err
 		}
 	}
 
@@ -259,18 +261,18 @@ func executeOfflineRepoServerSync(
 	effectiveCfg *config.Config,
 	repoPath, serverName, cwd string,
 	poolOpts pool.Options,
-) (*catalog.SyncReport, bool, error) {
+) (*catalog.SyncReport, error) {
 	repoPoolOpts := repoAwarePoolOptions(poolOpts, repoPath, map[string]struct{}{serverName: {}})
 
 	// Offline repo sync runs without writing repo servers into global catalog.json.
 	_, report, err := catalog.SyncAll(ctx, effectiveCfg, catalog.NewCatalog(), serverName, cwd, repoPoolOpts)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return report, false, nil
+	return report, nil
 }
 
 func executeOfflineMergedSync(
@@ -280,7 +282,7 @@ func executeOfflineMergedSync(
 	existing *catalog.Catalog,
 	catPath, cwd string,
 	poolOpts pool.Options,
-) (*catalog.SyncReport, bool, error) {
+) (*catalog.SyncReport, error) {
 	repoSet := make(map[string]struct{}, len(merged.RepoServers))
 	for _, name := range merged.RepoServers {
 		repoSet[name] = struct{}{}
@@ -296,10 +298,10 @@ func executeOfflineMergedSync(
 
 	nextCat, report, err := catalog.SyncAll(ctx, merged.Config, syncExisting, "", cwd, mergedPoolOpts)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	// Persist only global servers to global catalog.json so repo-local tools stay isolated.
@@ -310,9 +312,9 @@ func executeOfflineMergedSync(
 		}
 	}
 	if err := catalog.Save(catPath, globalOnlyCat); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return report, false, nil
+	return report, nil
 }
 
 // repoAwarePoolOptions scopes offline OAuth lookups for repo servers by

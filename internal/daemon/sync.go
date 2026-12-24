@@ -66,7 +66,7 @@ func (d *Daemon) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	sanitizeSyncErrors(view, nextCat, report)
 
-	if err := d.applySyncResult(r.Context(), view, serverFilter, nextCat, report); err != nil {
+	if err := d.applySyncResult(r.Context(), view, serverFilter, existing, nextCat, report); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			writeSyncError(w, err)
 			return
@@ -98,7 +98,7 @@ func (d *Daemon) applySyncResult(
 	ctx context.Context,
 	view effectiveView,
 	serverFilter string,
-	syncedCat *catalog.Catalog,
+	existing, syncedCat *catalog.Catalog,
 	report *catalog.SyncReport,
 ) error {
 	d.catUpdateMu.Lock()
@@ -112,7 +112,7 @@ func (d *Daemon) applySyncResult(
 	mergedGlobal := d.cloneGlobalCatalogForSync(latestGlobal, serverFilter)
 	mergedRepo, repoPruned := d.cloneRepoCatalogForSync(view, latestGlobal, serverFilter)
 	globalCommitted, repoCommitted := d.mergeSyncedCatalogEntries(
-		view, latestGlobal, mergedGlobal, mergedRepo, syncedCat, report,
+		view, latestGlobal, mergedGlobal, mergedRepo, existing, syncedCat, report,
 	)
 
 	if serverFilter == "" || len(globalCommitted) > 0 {
@@ -195,34 +195,62 @@ func (d *Daemon) cloneRepoCatalogForSync(
 func (d *Daemon) mergeSyncedCatalogEntries(
 	view effectiveView,
 	latestGlobal *config.Config,
-	mergedGlobal, mergedRepo, syncedCat *catalog.Catalog,
+	mergedGlobal, mergedRepo, existing, syncedCat *catalog.Catalog,
 	report *catalog.SyncReport,
 ) (globalCommitted, repoCommitted []catalog.ServerSyncReport) {
-	for _, srvRep := range report.Servers {
-		entry, ok := syncedCat.Servers[srvRep.Server]
+	for i, srvRep := range report.Servers {
+		name := srvRep.Server
+		entry, ok := syncedCat.Servers[name]
 		if !ok {
 			continue
 		}
-		if view.isRepoServer(srvRep.Server) && view.repoPath != "" {
-			if !d.isRepoServerHashCurrent(view.repoPath, srvRep.Server, entry.StaticConfigHash) {
+		isRepo := view.isRepoServer(name) && view.repoPath != ""
+		base, srvCfg := mergedGlobal, latestGlobal.Servers[name]
+		if isRepo {
+			if !d.isRepoServerHashCurrent(view.repoPath, name, entry.StaticConfigHash) {
 				continue
 			}
-			mergedRepo.Servers[srvRep.Server] = keepToolsWithoutSignIn(mergedRepo, srvRep.Server, entry)
-			repoCommitted = append(repoCommitted, srvRep)
-			continue
-		}
-		latestSrv, exists := latestGlobal.Servers[srvRep.Server]
-		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
+			base, srvCfg = mergedRepo, view.cfg.Servers[name]
+		} else if _, exists := latestGlobal.Servers[name]; !exists || catalog.StaticConfigHash(srvCfg) != entry.StaticConfigHash {
 			d.logger.Debug("skipping stale sync entry after concurrent config reload",
 				"func", "daemon.mergeSyncedCatalogEntries",
-				"server", srvRep.Server,
+				"server", name,
 			)
 			continue
 		}
-		mergedGlobal.Servers[srvRep.Server] = keepToolsWithoutSignIn(mergedGlobal, srvRep.Server, entry)
-		globalCommitted = append(globalCommitted, srvRep)
+		// A session may have listed the server again while the sync was at the others.
+		if cur, ok := base.Servers[name]; ok && cur.LastError == "" &&
+			cur.StaticConfigHash == entry.StaticConfigHash && cur.SyncedAt.After(entry.SyncedAt) {
+			if srvRep.Status == catalog.SyncStatusOK {
+				report.Servers[i] = reportStored(name, srvCfg, latestGlobal.Policy, existing, cur)
+			}
+			continue
+		}
+		base.Servers[name] = keepToolsWithoutSignIn(base, name, entry)
+		if isRepo {
+			repoCommitted = append(repoCommitted, srvRep)
+		} else {
+			globalCommitted = append(globalCommitted, srvRep)
+		}
 	}
 	return globalCommitted, repoCommitted
+}
+
+// reportStored reports cur, the list that stays, in place of what the sync listed.
+func reportStored(
+	name string,
+	srvCfg config.ServerConfig,
+	policy config.PolicyConfig,
+	existing *catalog.Catalog,
+	cur catalog.ServerEntry,
+) catalog.ServerSyncReport {
+	var prev *catalog.ServerEntry
+	if existing != nil {
+		if entry, ok := existing.Servers[name]; ok {
+			prev = &entry
+		}
+	}
+	return catalog.ReportEntry(name, srvCfg, policy, prev, cur)
 }
 
 func (d *Daemon) commitGlobalSyncCatalog(mergedGlobal *catalog.Catalog) error {

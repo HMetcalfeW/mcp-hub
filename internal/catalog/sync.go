@@ -57,8 +57,7 @@ func SyncServer(
 	// The cold sync is the command's and the daemon's, and this warning has
 	// always gone to their global logger.
 	entry := BuildServerEntryFromSnapshot(name, norm, snap, now, slog.Default())
-	tiers, candidates := summarizeEntryTools(name, entry, policy.EffectiveStrictDestructive(name), norm.ReadOnlyOverrides)
-	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
+	report := ReportEntry(name, norm, policy, prev, entry)
 
 	logger.Info("cold sync completed",
 		"func", "catalog.SyncServer",
@@ -67,18 +66,31 @@ func SyncServer(
 		"resources", len(entry.Resources),
 		"resource_templates", len(entry.ResourceTemplates),
 		"prompts", len(entry.Prompts),
-		"added", added,
-		"removed", removed,
-		"drift", len(drift),
+		"added", report.Added,
+		"removed", report.Removed,
+		"drift", len(report.Drift),
 	)
 
-	patterns := unmatched(entry, norm)
-	if len(patterns) > 0 {
-		logger.Warn(UnmatchedWarning, "func", "catalog.SyncServer", "server", name, "patterns", patterns)
+	if len(report.Unmatched) > 0 {
+		logger.Warn(UnmatchedWarning, "func", "catalog.SyncServer", "server", name, "patterns", report.Unmatched)
 	}
+	return entry, report
+}
 
-	report := ServerSyncReport{
-		Unmatched:             patterns,
+// ReportEntry is the report of a successful sync of a server that is now listed
+// as entry and was listed as prev before.
+func ReportEntry(
+	name string,
+	srv servercfg.ServerConfig,
+	policy servercfg.PolicyConfig,
+	prev *ServerEntry,
+	entry ServerEntry,
+) ServerSyncReport {
+	norm := srv.Normalized()
+	tiers, candidates := summarizeEntryTools(name, entry, policy.EffectiveStrictDestructive(name), norm.ReadOnlyOverrides)
+	added, removed, drift := CompareDrift(name, prev, entry, policy, norm.ReadOnlyOverrides)
+	return ServerSyncReport{
+		Unmatched:             unmatched(entry, norm),
 		Server:                name,
 		Status:                SyncStatusOK,
 		ToolCount:             len(entry.Tools),
@@ -91,7 +103,6 @@ func SyncServer(
 		Drift:                 drift,
 		CandidateOverrides:    candidates,
 	}
-	return entry, report
 }
 
 func introspectServerSnapshot(

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -226,4 +227,102 @@ func TestFailedSyncSaysWhoseEnvironmentItRanWith(t *testing.T) {
 	_, stderr, code = invokeRun(context.Background(), []string{"sync", "a"})
 	require.Equal(t, exitOK, code)
 	assert.Empty(t, stderr)
+}
+
+func TestSyncWaitsForADaemonSyncLongerThanTheReloadLimit(t *testing.T) {
+	runtimeDir, _ := setupIsolatedEnv(t)
+	saved := daemonReloadTimeout
+	const limit = 2 * time.Second
+	daemonReloadTimeout = limit
+	t.Cleanup(func() { daemonReloadTimeout = saved })
+	startStubUnixHTTPServer(t, config.SocketPath(runtimeDir), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sync" {
+			_, _ = io.WriteString(w, "{}")
+			return
+		}
+		select {
+		case <-time.After(limit + 500*time.Millisecond):
+			_, _ = io.WriteString(w, `{"servers":[{"server":"synced-by-the-daemon","status":"ok"}]}`)
+		case <-r.Context().Done():
+		}
+	}))
+
+	stdout, stderr, code := invokeRun(context.Background(), []string{"sync"})
+	require.Equal(t, exitOK, code, "stderr: %s", stderr)
+	assert.Contains(t, stdout, "synced-by-the-daemon")
+}
+
+func TestSyncDoesItItselfWhenTheDaemonGoesAfterTheReload(t *testing.T) {
+	runtimeDir, _ := setupIsolatedEnv(t)
+	addServer(t, "a", "--", os.Args[0], e2eMockFlag, "echo")
+	sockPath := config.SocketPath(runtimeDir)
+	var reloaded atomic.Bool
+	startStubUnixHTTPServer(t, sockPath, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// The client opens a connection for each request, and finds no socket for the next.
+		reloaded.Store(true)
+		assert.NoError(t, os.Remove(sockPath))
+		_, _ = io.WriteString(w, "{}")
+	}))
+
+	stdout, stderr, code := invokeRun(context.Background(), []string{"sync"})
+	require.True(t, reloaded.Load())
+	require.Equal(t, exitOK, code, "stderr: %s", stderr)
+	assert.Contains(t, stdout, "a")
+	assert.NotEmpty(t, storedCatalog(t, runtimeDir).Servers["a"].Tools)
+}
+
+func TestInterruptedSyncStopsTheDaemonsSync(t *testing.T) {
+	runtimeDir, cfgPath := setupIsolatedEnv(t)
+	// The server does not answer the first list, and says when its request is given up.
+	listing, gaveUp := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	var held atomic.Bool
+	srv := mcp.NewServer(&mcp.Implementation{Name: "held", Version: "1"}, nil)
+	mcp.AddTool(srv, &mcp.Tool{Name: "wait"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"tools/list"`)) && held.CompareAndSwap(false, true) {
+			close(listing)
+			select {
+			case <-r.Context().Done():
+				close(gaveUp)
+			case <-release:
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+	t.Cleanup(func() { close(release) })
+	addServer(t, "b", "--url", upstream.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		_, _, code := invokeRun(ctx, []string{"sync"})
+		done <- code
+	}()
+	await := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, what)
+		}
+	}
+	await(listing, "the daemon did not list b")
+	cancel() // what Ctrl-C does
+	select {
+	case code := <-done:
+		assert.Equal(t, exitError, code)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the interrupted command did not return")
+	}
+	await(gaveUp, "the daemon went on listing b")
 }

@@ -23,6 +23,8 @@ const (
 	defaultDialTimeout    = 5 * time.Second
 	defaultUpgradeTimeout = 10 * time.Second
 	maxHTTPResponseBytes  = 4 << 20 // 4 MiB
+	// A sync report has a row for every changed tool, so it grows with the catalog.
+	maxSyncResponseBytes = 64 << 20
 )
 
 // Client calls the daemon's HTTP/1.1 API over its local Unix domain socket.
@@ -186,7 +188,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload, out a
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes))
+	limit := maxHTTPResponseBytes
+	if path == "/v1/sync" {
+		limit = maxSyncResponseBytes
+	}
+	// One byte more tells an answer over the limit from one that just fits.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return fmt.Errorf("read response %s %s: %w", method, path, err)
 	}
@@ -198,6 +205,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload, out a
 			Message:    decodeErrorMessage(body),
 			Code:       decodeErrorCode(body),
 		}
+	}
+	if len(body) > limit {
+		return fmt.Errorf("%s %s: the daemon's answer is larger than %d MiB", method, path, limit>>20)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decode response %s %s: %w", method, path, err)
