@@ -635,7 +635,7 @@ func listenUnixSocket(ctx context.Context, sockPath string) (net.Listener, error
 		_ = removeStaleSocket(sockPath)
 		return nil, fmt.Errorf("chmod unix socket %q: %w", sockPath, err)
 	}
-	return ln, nil
+	return localListener{ln}, nil
 }
 
 func (d *Daemon) newHTTPServer() *http.Server {
@@ -1429,6 +1429,12 @@ func resolveMaxOutputBytes(requested, policyCap int) int {
 		return requested
 	}
 	return capBytes
+}
+
+func (v effectiveView) rules() guard.Policy {
+	out := configPolicyToGuard(v.cfg.Policy)
+	out.RepoServers = v.repoServers
+	return out
 }
 
 func configPolicyToGuard(p config.PolicyConfig) guard.Policy {

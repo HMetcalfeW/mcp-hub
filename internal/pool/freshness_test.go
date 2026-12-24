@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -95,6 +96,8 @@ func (l *memListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	}
 }
 
+var memServers atomic.Int64
+
 // newMemServer must be called inside the synctest bubble, before the pool.
 // A stateless one speaks 2026-07-28; the other keeps a session, as before it.
 func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
@@ -184,7 +187,10 @@ func newMemServer(t *testing.T, name string, stateless ...bool) *memServer {
 			_ = session.Close()
 		}
 	})
-	m.spec = UpstreamSpec{Name: name, Transport: TransportHTTP, URL: "http://127.0.0.1/mcp", RoundTripper: transport}
+	// Its own URL: a transport can get the address of an earlier test's, and
+	// emptyServers would take the one server for the other.
+	url := fmt.Sprintf("http://127.0.0.1/mcp/%d", memServers.Add(1))
+	m.spec = UpstreamSpec{Name: name, Transport: TransportHTTP, URL: url, RoundTripper: transport}
 	return m
 }
 
@@ -675,6 +681,7 @@ func TestUsesOnOneClockTickReadOnce(t *testing.T) {
 		toolNames(t, u)
 		assert.EqualValues(t, 1, m.lists.Load())
 
+		synctest.Wait() // for the event stream to be open
 		m.drop()
 		time.Sleep(time.Second)
 		synctest.Wait()

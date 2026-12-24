@@ -157,6 +157,16 @@ func Check(t Target) error {
 	return nil
 }
 
+// Approvable refuses arguments that a person may read another way than the
+// server does. Run asks it; a program that asks for an approval without calling
+// Run asks it itself.
+func Approvable(toolID string, args json.RawMessage) error {
+	if err := guard.CheckRepeatedKeys(args); err != nil {
+		return refuse(BadArgs, "arguments for %q cannot be approved: %v", toolID, err)
+	}
+	return nil
+}
+
 // Stage is the request to the server that failed.
 type Stage int
 
@@ -241,8 +251,8 @@ func (c *call) confirm(p Prepared) (conf Confirmation, err error) {
 		}
 	}
 	if needs || conf.Approved {
-		if err := guard.CheckRepeatedKeys(p.Args); err != nil {
-			return Confirmation{}, refuse(BadArgs, "arguments for %q cannot be approved: %v", c.Tool.ID, err)
+		if err := Approvable(c.Tool.ID, p.Args); err != nil {
+			return Confirmation{}, err
 		}
 	}
 	if needs && c.Confirm != nil {

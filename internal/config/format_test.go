@@ -16,7 +16,9 @@ func TestPinnedFileFormat(t *testing.T) {
 	require.NoError(t, Save(path, &Config{
 		Daemon: DaemonConfig{Listen: "127.0.0.1:7000"},
 		Policy: PolicyConfig{
-			StrictDestructive: true,
+			DefaultWrite:       PolicyAllow,
+			DefaultDestructive: PolicyDeny,
+			StrictDestructive:  true,
 			Servers: map[string]ServerPolicy{"git": {
 				DefaultWrite: PolicyAsk, DefaultDestructive: PolicyDeny,
 				Sampling: PolicyDeny, StrictDestructive: &strict,
@@ -76,4 +78,18 @@ func TestPinnedFileFormat(t *testing.T) {
     scope = "shared"
     max_inflight = 8
 `, string(got))
+}
+
+// Passthrough holds what a person wrote, so a rewrite of the file must not add
+// rules of its own.
+func TestSaveWritesNoRuleNobodyWrote(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, Save(path, Default()))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(got), "default_write")
+	assert.NotContains(t, string(got), "default_destructive")
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.False(t, loaded.Policy.HasToolRulesFor("srv__tool", "srv"))
 }

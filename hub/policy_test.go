@@ -113,6 +113,8 @@ func TestNothingIsSentWithoutPermission(t *testing.T) {
 			require.ErrorAs(t, err, &refused)
 			assert.Equal(t, tc.reason, refused.Reason)
 			assert.Equal(t, "fake__change", refused.ID)
+			// The program has no hub command, so nothing tells it to run one.
+			assert.NotContains(t, refused.Error(), "hub sync")
 			assert.Empty(t, s.calls())
 			got := rec.last(t)
 			assert.Equal(t, hub.OutcomeRefused, got.Outcome)

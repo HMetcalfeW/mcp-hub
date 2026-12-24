@@ -893,26 +893,6 @@ func (d *Daemon) mrtrBrokerAndOpts(
 	}
 }
 
-func (d *Daemon) execToolCallWithMRTR(
-	callCtx context.Context,
-	sessionID string,
-	u *pool.Upstream,
-	meta mrtrCallMeta,
-	toolName string,
-	rawArgs json.RawMessage,
-	reqState string,
-	inResp mcp.InputResponseMap,
-	sink pool.ProgressSink,
-	//nolint:staticcheck // SA1019: bridging SEP-2575 per-request log level
-	metaLogLevel mcp.LoggingLevel,
-	clientCaps *mcp.ClientCapabilities,
-	before func() error,
-) (*mcp.CallToolResult, bool, error) {
-	return d.execToolCallWithMRTRConfirmed(
-		callCtx, sessionID, u, meta, false, toolName, rawArgs, reqState, inResp, sink, metaLogLevel, clientCaps, before,
-	)
-}
-
 func (d *Daemon) execToolCallWithMRTRConfirmed(
 	callCtx context.Context,
 	sessionID string,
