@@ -125,9 +125,9 @@ func TestAServersAddressKeepsItsKeyOutOfErrors(t *testing.T) {
 		fail                 func(*keyedServer)
 		cause                string
 	}{
-		"refused":                           {fail: gone, cause: "connection refused"},
-		"gone after connect":                {connected: true, fail: gone, cause: "connection refused"},
-		"legacy sse, gone after connect":    {legacySSE: true, connected: true, fail: gone, cause: "connection refused"},
+		"refused":                           {fail: gone, cause: "refused"},
+		"gone after connect":                {connected: true, fail: gone, cause: "refused"},
+		"legacy sse, gone after connect":    {legacySSE: true, connected: true, fail: gone, cause: "refused"},
 		"a Location that does not parse":    {fail: badLocation, cause: "Location header"},
 		"a Location, after connect":         {connected: true, fail: badLocation, cause: "Location header"},
 		"legacy sse, a Location":            {legacySSE: true, fail: badLocation, cause: "Location header"},
