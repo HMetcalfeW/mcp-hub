@@ -5,6 +5,7 @@ package pool
 import (
 	"log/slog"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -35,4 +36,22 @@ func TestKillProcessGroupWaitsForAnExitedGroupToBeCollected(t *testing.T) {
 	require.ErrorIs(t, syscall.Kill(-pid, 0), syscall.ESRCH, "returned while the group was still there")
 	assert.Empty(t, logs.String())
 	require.NoError(t, <-collected)
+}
+
+// macOS refuses the signal to a group that stays, and Linux takes it: only a
+// refusal is worth a warning.
+func TestKillProcessGroupWarnsOnlyOfARefusedSignal(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.Command("true") //nolint:noctx // it exits at once
+	setProcessAttr(cmd)
+	require.NoError(t, cmd.Start())
+	pid := cmd.Process.Pid
+	require.Eventually(t, func() bool { return testutil.ProcessGone(pid) }, 10*time.Second, 5*time.Millisecond)
+	refused := syscall.Kill(-pid, syscall.SIGKILL) != nil
+
+	var logs syncBuffer
+	killProcessGroup(pid, time.Nanosecond, slog.New(slog.NewTextHandler(&logs, nil)))
+	assert.Equal(t, refused, strings.Contains(logs.String(), "failed to SIGKILL upstream process group"), logs.String())
+	require.NoError(t, cmd.Wait())
 }

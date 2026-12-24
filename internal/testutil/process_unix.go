@@ -12,21 +12,23 @@ import (
 )
 
 // ProcessAlive reports whether pid names a running process.
-func ProcessAlive(pid int) bool { return syscall.Kill(pid, 0) == nil && !unreaped(pid) }
+func ProcessAlive(pid int) bool { return !ProcessGone(pid) }
 
-// ProcessGone reports whether pid has exited.
+// ProcessGone reports whether pid has exited. Its parent may have yet to collect
+// it: until then the pid can be signalled, and for an orphan on a busy machine
+// that takes a while.
 func ProcessGone(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return errors.Is(err, syscall.ESRCH) || err == nil && unreaped(pid)
+	if collected(pid) {
+		return true
+	}
+	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec,noctx // G204: the argument is a number
+	if err != nil {
+		return collected(pid) // while ps ran
+	}
+	return strings.HasPrefix(string(state), "Z")
 }
 
-// unreaped reports whether pid has exited and its parent has yet to collect it.
-// Until then the pid can be signalled; for an orphan on a busy machine that
-// takes a while.
-func unreaped(pid int) bool {
-	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec,noctx // G204: the argument is a number
-	return err == nil && strings.HasPrefix(string(state), "Z")
-}
+func collected(pid int) bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }
 
 // KillProcess forcibly ends pid; a missing process is not an error.
 func KillProcess(pid int) { _ = syscall.Kill(pid, syscall.SIGKILL) }

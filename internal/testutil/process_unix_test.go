@@ -29,3 +29,20 @@ func TestAnExitedProcessIsGoneBeforeItIsCollected(t *testing.T) {
 	require.NoError(t, syscall.Kill(pid, 0), "the exited process is not collected yet")
 	require.Error(t, cmd.Wait())
 }
+
+// The parent collects the process while the helper looks at it.
+func TestAProcessCollectedMeanwhileIsGone(t *testing.T) {
+	t.Parallel()
+
+	for i := range 20 {
+		cmd := exec.Command("true") //nolint:noctx // it exits at once
+		require.NoError(t, cmd.Start())
+		pid := cmd.Process.Pid
+		require.Eventually(t, func() bool { return testutil.ProcessGone(pid) }, 10*time.Second, time.Millisecond)
+
+		collected := make(chan error, 1)
+		time.AfterFunc(time.Duration(i)*time.Millisecond, func() { collected <- cmd.Wait() })
+		assert.True(t, testutil.ProcessGone(pid), "collected after %d ms", i)
+		require.NoError(t, <-collected)
+	}
+}
