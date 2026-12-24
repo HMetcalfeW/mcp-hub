@@ -84,6 +84,8 @@ func (h quotingHandler) Handle(ctx context.Context, record slog.Record) error {
 	record.Attrs(func(a slog.Attr) bool {
 		if err, ok := a.Value.Any().(error); ok {
 			a = slog.Any(a.Key, cleanError(err, h.address))
+		} else if a.Value.Kind() == slog.KindString {
+			a = slog.String(a.Key, netutil.CutAddress(a.Value.String(), h.address))
 		}
 		clean.AddAttrs(a)
 		return true

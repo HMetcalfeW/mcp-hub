@@ -288,7 +288,7 @@ func newMCPClient(
 	}
 	events.configureClientOptions(clientOpts)
 	opts.marks.watch(clientOpts)
-	installRoots := configureBridgeClientOptions(serverName, opts.bridge, bridgeDisp, opts.logger, clientOpts)
+	installRoots := configureBridgeClientOptions(serverName, address, opts.bridge, bridgeDisp, opts.logger, clientOpts)
 	if opts.noInputRounds {
 		clientOpts.MultiRoundTrip = &mcp.MultiRoundTripOptions{Disabled: true}
 	}

@@ -260,6 +260,7 @@ func (g *standaloneStreamGuard) fill(
 		attemptCtx, cancel := context.WithCancel(ctx)
 		asking := time.Now()
 		resp, status, reason := g.open(attemptCtx, cancel, client, req, lastID, t.header)
+		reason = netutil.CutAddress(reason, req.URL.String())
 		if ctx.Err() != nil {
 			cancel()
 			return

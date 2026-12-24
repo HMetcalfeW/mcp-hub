@@ -875,7 +875,7 @@ func TestSessionBridgeDisableClientMRTRAndCallOptions(t *testing.T) {
 		},
 		//nolint:staticcheck // SA1019: test verifies SEP-2575 log streaming via CallOptions.LogLevel
 		OnLoggingMessage: func(serverName string, params *mcp.LoggingMessageParams) {
-			logCh <- serverName + ":" + params.Logger + ":" + string(params.Level) + ":" + formatLogData(params.Data, 128)
+			logCh <- serverName + ":" + params.Logger + ":" + string(params.Level) + ":" + sanitizeLogString(logDataText(params.Data), 128)
 		},
 	})
 
@@ -1341,13 +1341,13 @@ func TestBridgeHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("formatLogData and sanitizeLogString", func(t *testing.T) {
-		assert.Empty(t, formatLogData(nil, 64))
+	t.Run("logDataText and sanitizeLogString", func(t *testing.T) {
+		assert.Empty(t, logDataText(nil))
 		assert.Empty(t, sanitizeLogString("", 64))
-		assert.Equal(t, "hello  world", formatLogData("hello\r\nworld", 64))
-		assert.JSONEq(t, `{"k":"v"}`, formatLogData(json.RawMessage(`{"k":"v"}`), 64))
-		assert.JSONEq(t, `{"a":1}`, formatLogData(map[string]int{"a": 1}, 64))
-		assert.NotEmpty(t, formatLogData(make(chan int), 64))
+		assert.Equal(t, "hello  world", sanitizeLogString(logDataText("hello\r\nworld"), 64))
+		assert.JSONEq(t, `{"k":"v"}`, logDataText(json.RawMessage(`{"k":"v"}`)))
+		assert.JSONEq(t, `{"a":1}`, logDataText(map[string]int{"a": 1}))
+		assert.NotEmpty(t, logDataText(make(chan int)))
 		assert.Equal(t, "abc...", sanitizeLogString("abcdef", 3))
 	})
 

@@ -628,3 +628,61 @@ func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
 	time.Sleep(2 * unheardFresh)
 	assert.True(t, relist(), "and again once the time has passed")
 }
+
+// TestWhatAServerWritesOnItsStreamKeepsTheKeyOut has a server repeat its own
+// address where the hub logs its words.
+func TestWhatAServerWritesOnItsStreamKeepsTheKeyOut(t *testing.T) {
+	const path, query = "/s/K3y-0123456789/mcp", "?a=1&b=K3y"
+	message := func(data any) string {
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "notifications/message",
+			"params": map[string]any{"level": "info", "logger": "at " + path, "data": data},
+		})
+		require.NoError(t, err)
+		return "data: " + string(raw) + "\n\n"
+	}
+	cancelled := `data: {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99,"reason":"no time for ` + path + `"}}` + "\n\n"
+	refused := func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.WriteString(conn, "HTTP/1.1 500 no page at "+path+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	}
+	events := func(events string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) { held(w, r, events) }
+	}
+	tests := []struct {
+		name string
+		get  http.HandlerFunc
+		want string
+	}{
+		{"a log message", events(message("POST " + path + " 200")), `data="POST (relative address) 200"`},
+		{"a structured one", events(message(map[string]any{"q": "/x" + query})), `data="{\"q\":\"/x\"}"`},
+		{"one cut to length within the key", events(message(strings.Repeat("x ", maxSharedLogData/2-3) + path)), "x (relat..."},
+		{"the reason of a cancel", events(cancelled), `reason="no time for (relative address)"`},
+		{"a status line", refused, `reason="HTTP 500 no page at (relative address)`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fastStream(t)
+			serve := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return newTestHTTPMCPServer(nil) }, nil)
+			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					tt.get(w, r)
+					return
+				}
+				serve.ServeHTTP(w, r)
+			}))
+			var logs lockedBuffer
+			p := New(Options{Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+			t.Cleanup(func() { _ = p.Close(context.Background()) })
+			_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL + path + query})
+			require.NoError(t, err)
+
+			require.Eventually(t, func() bool { return strings.Contains(logs.String(), tt.want) }, 5*time.Second, 10*time.Millisecond, "%s", &logs)
+			assert.NotContains(t, logs.String(), "K3y")
+		})
+	}
+}

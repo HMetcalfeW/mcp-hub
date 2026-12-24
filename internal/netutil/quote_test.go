@@ -71,6 +71,13 @@ func TestCutAddress(t *testing.T) {
 				"at http:/host.test/p/" + key,
 			},
 		},
+		"spaces around the address, and a slash after an escaped path": {
+			address: " http://host.test/p%20q/" + key + "/ ",
+			cut: map[string]string{
+				"POST /p q/" + key + ": no":   "POST (relative address): no",
+				"POST /p%20q/" + key + ": no": "POST (relative address): no",
+			},
+		},
 		"the path alone": {
 			address: keyed,
 			cut: map[string]string{
