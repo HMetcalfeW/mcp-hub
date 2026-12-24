@@ -1252,7 +1252,7 @@ func TestDrainingCloseNamesAStuckCallback(t *testing.T) {
 
 		res := <-closeAsync(p, time.Second)
 		require.ErrorContains(t, res.err, "still running after close: progress callback of a")
-		assert.LessOrEqual(t, res.took, time.Second+closeGrace)
+		assert.LessOrEqual(t, res.took, time.Second+DefaultCloseGrace)
 		require.ErrorIs(t, <-call, ErrPoolClosed)
 		close(stuck)
 	})

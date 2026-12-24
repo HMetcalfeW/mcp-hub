@@ -455,6 +455,7 @@ func connectStreamableHTTP(
 	observer.neutralHints = opts.neutralHints
 	observer.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, observer)
+	baseRT = newAbortRoundTripper(baseRT, observer, opts)
 
 	innerRT := baseRT
 	var oauthHandler mcpauth.OAuthHandler
@@ -534,6 +535,7 @@ func connectLegacySSE(
 	sseObserver.neutralHints = opts.neutralHints
 	sseObserver.logger = opts.logger
 	baseRT, baseCloseIdle := serverTransport(spec, opts.httpClient, sseObserver)
+	baseRT = newAbortRoundTripper(baseRT, sseObserver, opts)
 
 	innerRT := baseRT
 	switch spec.Auth {

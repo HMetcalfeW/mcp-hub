@@ -23,6 +23,11 @@ func newStdioTransport(cmd *exec.Cmd, terminateDuration time.Duration) mcp.Trans
 	return &mcp.CommandTransport{Command: cmd, TerminateDuration: terminateDuration}
 }
 
+// killNow sends SIGKILL to the group of a started command.
+func killNow(cmd *exec.Cmd) {
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
 // killProcessGroup sends SIGTERM to -pgid, polls until all processes exit or
 // terminateDuration elapses, and escalates to SIGKILL if any survive.
 func killProcessGroup(pgid int, terminateDuration time.Duration, logger *slog.Logger) {
@@ -30,6 +35,7 @@ func killProcessGroup(pgid int, terminateDuration time.Duration, logger *slog.Lo
 	if pgid <= 0 {
 		return
 	}
+	defer release(pgid)
 	if terminateDuration <= 0 {
 		terminateDuration = defaultTerminateDuration
 	}
