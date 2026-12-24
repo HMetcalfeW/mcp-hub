@@ -69,7 +69,7 @@ func startStreamFixture(t *testing.T, get streamGet, tune ...func()) *streamFixt
 		Events: &UpstreamEventCallbacks{OnToolListChanged: func(string, string) { f.changes.Add(1) }},
 	})
 	t.Cleanup(func() { _ = f.pool.Close(context.Background()) })
-	u, err := f.pool.Acquire(t.Context(), "", "", UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL})
+	u, err := f.pool.Acquire(t.Context(), "", "", limitSpec(ts.URL))
 	require.NoError(t, err)
 	f.up = u
 	return f
@@ -353,18 +353,15 @@ func TestStandaloneStreamCountStartsAgain(t *testing.T) {
 // Asked for again, an event over the limit would come again.
 func TestStandaloneStreamEventOverTheLimit(t *testing.T) {
 	defer requireNoLeak(t)
-	limit := streamEventLimit
-	t.Cleanup(func() { streamEventLimit = limit })
-	streamEventLimit = 1 << 10
 	f := startStreamFixture(t, func(_ int32, w http.ResponseWriter, r *http.Request, _ http.Handler) {
-		held(w, r, "data: "+strings.Repeat("a", 4<<10)+"\n\n")
+		held(w, r, "data: "+strings.Repeat("a", 2*testLimit)+"\n\n")
 	})
 	require.Eventually(t, f.up.EventStreamLost, 5*time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return f.gets.Load() > 1 || !f.up.Healthy() }, 2*time.Second, 20*time.Millisecond)
 	f.requireAlive(t)
-	assert.Equal(t, 1, strings.Count(f.logs.String(), "an event is over the size limit"), f.logs.String())
+	assert.Equal(t, 1, strings.Count(f.logs.String(), "closed a stream that passed the response limit"), f.logs.String())
 	assert.Contains(t, f.logs.String(), "level=WARN")
-	assert.Contains(t, f.logs.String(), "server=srv limit=1024")
+	assert.Contains(t, f.logs.String(), fmt.Sprintf("server=srv limit=%d", testLimit))
 	require.NoError(t, f.pool.Close(context.Background()))
 }
 

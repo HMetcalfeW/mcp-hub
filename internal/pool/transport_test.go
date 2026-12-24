@@ -303,7 +303,7 @@ func TestRedirectRefusalQuotesOnlyTheOrigin(t *testing.T) {
 		http.Redirect(w, r, other.URL+"/path?code=hidden", http.StatusTemporaryRedirect)
 	}))
 	for name, client := range map[string]*http.Client{"go-sdk refuses": nil, "the pool refuses": followingClient()} {
-		for _, limit := range []int64{0, testLimit} {
+		for _, limit := range []int64{0, testLimit} { // the default and a set one
 			t.Run(fmt.Sprintf("%s/limit %d", name, limit), func(t *testing.T) {
 				opts := tokenOptions()
 				opts.HTTPClient = client
@@ -536,24 +536,29 @@ func TestResponseLimitAboveTheSDKEventLimit(t *testing.T) {
 	assert.Len(t, res.Content[0].(*mcp.TextContent).Text, size)
 }
 
-// With no limit set, a plain answer has none and an event has go-sdk's 16 MiB.
-func TestResponseLimitOffByDefault(t *testing.T) {
+// A spec that sets no limit, or a negative one, has DefaultResponseBytes, which
+// is more than go-sdk allows an event.
+func TestResponseLimitByDefault(t *testing.T) {
 	for contentType, format := range map[string]string{"application/json": "%s", "text/event-stream": "data: %s\n\n"} {
-		t.Run(contentType, func(t *testing.T) {
-			rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, _ *http.Request, id string) {
-				w.Header().Set("Content-Type", contentType)
-				_, _ = fmt.Fprintf(w, format, textResult(id, 17<<20))
+		for name, size := range map[string]int{"under": 17 << 20, "over": DefaultResponseBytes} {
+			t.Run(contentType+"/"+name, func(t *testing.T) {
+				rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, _ *http.Request, id string) {
+					w.Header().Set("Content-Type", contentType)
+					_, _ = fmt.Fprintf(w, format, textResult(id, size))
+				})
+				for _, unset := range []int64{0, -1} {
+					u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "",
+						UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: rawURL, ResponseBytes: unset})
+					require.NoError(t, err)
+					_, err = u.CallTool(t.Context(), "ping_tool", nil)
+					if name == "over" {
+						require.ErrorIs(t, err, ErrResponseTooLarge)
+					} else {
+						require.NoError(t, err)
+					}
+				}
 			})
-			u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "",
-				UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: rawURL})
-			require.NoError(t, err)
-			_, err = u.CallTool(t.Context(), "ping_tool", nil)
-			if contentType == "application/json" {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorContains(t, err, "exceeded 16777216 bytes")
-		})
+		}
 	}
 }
 

@@ -482,7 +482,6 @@ func connectStreamableHTTP(
 		base:     innerRT,
 		observer: observer,
 		logger:   opts.logger,
-		maxEvent: int(max(int64(streamEventLimit), spec.ResponseBytes)),
 		count:    opts.countPanic,
 	}
 	if delegateOAuth {
@@ -498,7 +497,8 @@ func connectStreamableHTTP(
 		HTTPClient:   newStreamingHTTPClient(opts.httpClient, obsRT),
 		OAuthHandler: oauthHandler,
 		MaxRetries:   streamableMaxRetries,
-		MaxEventSize: sdkMaxEventSize(spec),
+		// The pool's own limit covers events, and may allow more than go-sdk's.
+		MaxEventSize: -1,
 	}
 
 	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
@@ -569,7 +569,7 @@ func connectLegacySSE(
 	transport := &mcp.SSEClientTransport{
 		Endpoint:     spec.URL,
 		HTTPClient:   newStreamingHTTPClient(opts.httpClient, obsRT),
-		MaxEventSize: sdkMaxEventSize(spec),
+		MaxEventSize: -1, // as for streamable HTTP
 	}
 
 	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
@@ -647,9 +647,7 @@ func serverTransport(spec UpstreamSpec, client *http.Client, observer *httpStatu
 		rt, closeIdle = cloneBaseTransport(client)
 	}
 	rt = &retryAfterRoundTripper{base: traceRoundTripper{rt}}
-	if spec.ResponseBytes > 0 {
-		rt = &limitedRoundTripper{base: rt, limit: spec.ResponseBytes, observer: observer}
-	}
+	rt = &limitedRoundTripper{base: rt, limit: spec.ResponseBytes, observer: observer}
 	if spec.Auth != AuthNone {
 		rt = auth.NewOriginRoundTripper(spec.Name, spec.URL, rt)
 	}

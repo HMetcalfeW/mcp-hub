@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // longEnough bounds waits for things that must happen, on the slowest machine.
@@ -108,4 +110,77 @@ func TestAbortedStartupDoesNotWaitForACall(t *testing.T) {
 	go func() { d.abortStartup(); close(aborted) }()
 	await(t, aborted, "the aborted start")
 	require.Error(t, await(t, result, "the call to end"))
+}
+
+// An answer over the limit is dropped with a sentence that says so, at every
+// door, and the next call on the same connection works.
+func TestAnAnswerOverTheLimitSaysSoAndTheNextCallWorks(t *testing.T) {
+	upstream := mcp.NewServer(&mcp.Implementation{Name: "big", Version: "1"}, nil)
+	for name, size := range map[string]int{"big": pool.DefaultResponseBytes + 1, "small": 1} {
+		upstream.AddTool(&mcp.Tool{
+			Name: name, InputSchema: map[string]any{"type": "object"},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("x", size)}}}, nil
+		})
+	}
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upstream }, nil))
+	t.Cleanup(func() { ts.CloseClientConnections(); ts.Close() })
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
+	sock, _, _, _ := startTestDaemonFull(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg)})
+	const sentence = `server "srv" sent an answer over the limit of 64 MiB, which was dropped; the tool may have run`
+	ctx, cancel := context.WithTimeout(t.Context(), longEnough)
+	defer cancel()
+
+	_, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "srv__big"})
+	require.ErrorContains(t, err, sentence)
+	_, err = NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "srv__small"})
+	require.NoError(t, err)
+
+	for _, door := range []struct {
+		mode       string
+		big, small mcp.CallToolParams
+	}{
+		{
+			ModeMeta,
+			mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{"id": "srv__big"}},
+			mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{"id": "srv__small"}},
+		},
+		{ModePassthrough, mcp.CallToolParams{Name: "srv__big"}, mcp.CallToolParams{Name: "srv__small"}},
+	} {
+		_, session := connectUDSMCPClient(t, sock, door.mode, modernProtocolVersion, nil)
+		res, err := session.CallTool(ctx, &door.big)
+		require.NoError(t, err, door.mode)
+		assert.True(t, res.IsError, door.mode)
+		assert.Contains(t, extractResultText(t, res), sentence, door.mode)
+		res, err = session.CallTool(ctx, &door.small)
+		require.NoError(t, err, door.mode)
+		assert.False(t, res.IsError, door.mode)
+	}
+}
+
+// A server whose list of tools is over the limit cannot be connected to, and the
+// sentence says why. No tool ran.
+func TestAToolListOverTheLimitSaysSo(t *testing.T) {
+	upstream := mcp.NewServer(&mcp.Implementation{Name: "fat", Version: "1"}, nil)
+	upstream.AddTool(&mcp.Tool{
+		Name: "read", Description: strings.Repeat("x", pool.DefaultResponseBytes),
+		InputSchema: map[string]any{"type": "object"},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upstream }, nil))
+	t.Cleanup(func() { ts.CloseClientConnections(); ts.Close() })
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["fat"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
+	sock, _, _, _ := startTestDaemonFull(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg)})
+	ctx, cancel := context.WithTimeout(t.Context(), longEnough)
+	defer cancel()
+
+	_, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "fat__read"})
+	require.ErrorContains(t, err, `server "fat" sent an answer over the limit of 64 MiB, which was dropped`)
+	assert.NotContains(t, err.Error(), toolMayHaveRun)
 }

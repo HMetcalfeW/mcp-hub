@@ -26,9 +26,6 @@ type sizeWatchKey struct{}
 // so there the limit ends every request that is waiting.
 func explainErrors(client *mcp.Client, spec UpstreamSpec, observer *httpStatusObserver, legacy bool) {
 	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		if spec.ResponseBytes <= 0 {
-			return next
-		}
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			watched, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -55,15 +52,6 @@ func (o *httpStatusObserver) markTooLarge(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrResponseTooLarge, err)
-}
-
-// sdkMaxEventSize turns go-sdk's event limit off when the pool has its own, which
-// also covers events and may be higher.
-func sdkMaxEventSize(spec UpstreamSpec) int {
-	if spec.ResponseBytes > 0 {
-		return -1
-	}
-	return 0
 }
 
 type limitedRoundTripper struct {

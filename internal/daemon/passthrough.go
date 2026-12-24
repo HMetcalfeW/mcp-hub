@@ -683,6 +683,9 @@ func (d *Daemon) handlePassthroughToolError(
 	if errors.Is(err, pool.ErrUpstreamClosed) {
 		handle.clearIfSame(upstream)
 	}
+	if errors.Is(err, pool.ErrResponseTooLarge) {
+		return toolErrorResult(formatTooLargeMessage(handle.serverName) + toolMayHaveRun), nil
+	}
 	return nil, err
 }
 

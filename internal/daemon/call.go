@@ -498,10 +498,21 @@ func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if errors.Is(err, pool.ErrResponseTooLarge) {
+		return &toolCallError{status: http.StatusBadGateway, msg: formatTooLargeMessage(t.Server) + toolMayHaveRun}, nil
+	}
 	return &toolCallError{
 		status: http.StatusBadGateway,
 		msg:    fmt.Sprintf("upstream tool call %q failed: %s", t.ID, redactServerError(err, h.srvCfg.URL)),
 	}, nil
+}
+
+// toolMayHaveRun ends the message for a call whose answer was lost.
+const toolMayHaveRun = "; the tool may have run"
+
+func formatTooLargeMessage(serverName string) string {
+	return fmt.Sprintf("server %q sent an answer over the limit of %d MiB, which was dropped",
+		serverName, pool.DefaultResponseBytes>>20)
 }
 
 func knownServerNamesForProfile(view effectiveView, profile string) []string {
@@ -559,6 +570,8 @@ func mapUpstreamCallError(serverName string, srvCfg config.ServerConfig, prefix 
 			status: http.StatusForbidden,
 			msg:    fmt.Sprintf("%s %q: %s", prefix, serverName, redactServerError(err, srvCfg.URL)),
 		}
+	case errors.Is(err, pool.ErrResponseTooLarge):
+		return &toolCallError{status: http.StatusBadGateway, msg: formatTooLargeMessage(serverName)}
 	case errors.Is(err, pool.ErrSessionReset):
 		return &toolCallError{
 			status: http.StatusBadGateway,
