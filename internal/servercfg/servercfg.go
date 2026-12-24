@@ -45,10 +45,6 @@ const (
 	// PolicyDeny blocks matching tool calls.
 	PolicyDeny = "deny"
 
-	// DefaultPolicyWrite is the default policy action for write-tier tools.
-	DefaultPolicyWrite = PolicyAllow
-	// DefaultPolicyDestructive is the default policy action for destructive-tier tools.
-	DefaultPolicyDestructive = PolicyDeny
 	// DefaultPolicySampling is the default policy action for upstream sampling/createMessage requests.
 	DefaultPolicySampling = PolicyAsk
 	// DefaultMaxOutputBytes is the default maximum byte budget for normal meta-mode outputs.
@@ -140,16 +136,17 @@ type ServerConfig struct {
 	HideTools         []string           `toml:"hide_tools,omitempty"` // all but these
 }
 
-// DefaultPolicy returns a PolicyConfig populated with default policy actions,
-// byte budgets, and result cache TTL.
+// DefaultPolicy returns a PolicyConfig populated with the default sampling
+// action, byte budgets, and result cache TTL. DefaultWrite and
+// DefaultDestructive stay empty: passthrough holds only the rules a person
+// wrote, so a default must not look like one. internal/guard reads empty as
+// allow for writes and deny for destructive calls.
 func DefaultPolicy() PolicyConfig {
 	return PolicyConfig{
-		DefaultWrite:       DefaultPolicyWrite,
-		DefaultDestructive: DefaultPolicyDestructive,
-		DefaultSampling:    DefaultPolicySampling,
-		MaxOutputBytes:     DefaultMaxOutputBytes,
-		MaxErrorBytes:      DefaultMaxErrorBytes,
-		ResultCacheTTL:     DefaultResultCacheTTL,
+		DefaultSampling: DefaultPolicySampling,
+		MaxOutputBytes:  DefaultMaxOutputBytes,
+		MaxErrorBytes:   DefaultMaxErrorBytes,
+		ResultCacheTTL:  DefaultResultCacheTTL,
 	}
 }
 
@@ -303,17 +300,22 @@ func (p PolicyConfig) EffectiveSamplingAction(serverName string) string {
 	return DefaultPolicySampling
 }
 
-// Normalized returns a deep-copied PolicyConfig with defaults populated for
-// omitted actions, byte budgets, and result cache TTL. Negative byte budgets
-// are preserved so validation still rejects them.
+// HasToolRules reports whether a rule that decides tool calls is written.
+func (p PolicyConfig) HasToolRules() bool {
+	for _, sp := range p.Servers {
+		if sp.DefaultWrite != "" || sp.DefaultDestructive != "" {
+			return true
+		}
+	}
+	return p.DefaultWrite != "" || p.DefaultDestructive != "" || len(p.Tools) > 0
+}
+
+// Normalized returns a deep-copied PolicyConfig with defaults populated for an
+// omitted sampling action, byte budgets, and result cache TTL; see
+// DefaultPolicy for the tool actions. Negative byte budgets are preserved so
+// validation still rejects them.
 func (p PolicyConfig) Normalized() PolicyConfig {
 	out := p.Clone()
-	if out.DefaultWrite == "" {
-		out.DefaultWrite = DefaultPolicyWrite
-	}
-	if out.DefaultDestructive == "" {
-		out.DefaultDestructive = DefaultPolicyDestructive
-	}
 	if out.DefaultSampling == "" {
 		out.DefaultSampling = DefaultPolicySampling
 	}

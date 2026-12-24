@@ -1,0 +1,327 @@
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/config"
+)
+
+const olderProtocol = "2025-11-25"
+
+// argsServer keeps the arguments of every call as they arrived.
+type argsServer struct {
+	url string
+	mu  sync.Mutex
+	got []string
+}
+
+func (s *argsServer) received() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.got...)
+}
+
+func startArgsServer(t *testing.T) *argsServer {
+	t.Helper()
+	s := &argsServer{}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "args", Version: "1"}, nil)
+	no, yes := false, true
+	for name, annotations := range map[string]*mcp.ToolAnnotations{
+		"read":  {ReadOnlyHint: true},
+		"write": {DestructiveHint: &no},
+		"drop":  {DestructiveHint: &yes},
+		"plain": nil, // a write, or destructive under strict_destructive
+	} {
+		srv.AddTool(&mcp.Tool{Name: name, Annotations: annotations,
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"o": map[string]any{"type": "object"}}}},
+			func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.got = append(s.got, string(req.Params.Arguments))
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil
+			})
+	}
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	s.url = ts.URL
+	return s
+}
+
+type policyFixture struct {
+	server    *argsServer
+	dir, sock string
+	cfg       *config.Config
+	log       *callLines
+}
+
+func newPolicyFixture(t *testing.T, rules func(*config.PolicyConfig)) *policyFixture {
+	t.Helper()
+	f := &policyFixture{server: startArgsServer(t), dir: shortTempDir(t), cfg: config.Default(), log: &callLines{}}
+	rules(&f.cfg.Policy)
+	f.cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: f.server.url}
+	f.sock, _, _ = startTestDaemon(t, Options{
+		RuntimeDir: f.dir, ConfigPath: writeTestConfig(t, f.dir, f.cfg), CacheDir: filepath.Join(f.dir, "cache"),
+		Version: "1.0.0", Logger: slog.New(slog.NewJSONHandler(f.log, nil)),
+	})
+	return f
+}
+
+// session is a passthrough client that answers the hub's question with answer,
+// or cannot be asked when answer is empty.
+func (f *policyFixture) session(t *testing.T, protocol, answer string) (*mcp.ClientSession, func() []string) {
+	t.Helper()
+	var (
+		mu    sync.Mutex
+		asked []string
+		opts  *mcp.ClientOptions
+	)
+	if answer != "" {
+		opts = &mcp.ClientOptions{ElicitationHandler: func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			asked = append(asked, req.Params.Message)
+			return &mcp.ElicitResult{Action: answer, Content: map[string]any{"confirm": answer == elicitActionAccept}}, nil
+		}}
+	}
+	_, sess := connectUDSMCPClient(t, f.sock, ModePassthrough, protocol, opts)
+	return sess, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), asked...)
+	}
+}
+
+func callTool(t *testing.T, sess *mcp.ClientSession, name, args string) *mcp.CallToolResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: json.RawMessage(args)})
+	require.NoError(t, err)
+	return res
+}
+
+// Not as a marshaller would write it, and with a value the meta tools would
+// repair: passthrough sends it as it is.
+const oddArgs = `{"z":1.50,"o":"{\"k\":1}","a":"\u0041"}`
+
+func TestPassthroughHoldsWrittenRules(t *testing.T) {
+	t.Parallel()
+	ask := func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyAsk }
+	for _, tc := range []struct {
+		name         string
+		rules        func(*config.PolicyConfig)
+		tool, answer string
+		refusal      string // empty when the call reaches the server
+		asked        int
+		tier, rule   string // as logged; empty when no rule was asked
+		policy       string
+	}{
+		{name: "nothing written keeps a destructive tool callable", tool: "drop",
+			rules: func(*config.PolicyConfig) {}},
+		{name: "nothing written beside strict_destructive", tool: "plain",
+			rules: func(p *config.PolicyConfig) { p.StrictDestructive = true }},
+		{name: "denied by default, written as the built-in is", tool: "drop",
+			rules:   func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny },
+			refusal: `tool "srv__drop" (destructive) is denied by policy`,
+			tier:    "destructive", policy: "deny", rule: "policy.default_destructive"},
+		{name: "allowed by default, written as the built-in is", tool: "write",
+			rules: func(p *config.PolicyConfig) { p.DefaultWrite = config.PolicyAllow },
+			tier:  "write", policy: "allow", rule: "policy.default_write"},
+		{name: "an unwritten default beside a written one", tool: "drop",
+			rules: func(p *config.PolicyConfig) { p.DefaultWrite = config.PolicyDeny },
+			tier:  "destructive", policy: "allow", rule: "passthrough"},
+		{name: "denied for the server", tool: "write",
+			rules: func(p *config.PolicyConfig) {
+				p.Servers = map[string]config.ServerPolicy{"srv": {DefaultWrite: config.PolicyDeny}}
+			},
+			refusal: `tool "srv__write" (write) is denied by policy`,
+			tier:    "write", policy: "deny", rule: "policy.servers.default_write"},
+		{name: "denied for the tool, a read", tool: "read",
+			rules:   func(p *config.PolicyConfig) { p.Tools = map[string]string{"srv__read": config.PolicyDeny} },
+			refusal: `tool "srv__read" (read) is denied by policy`,
+			tier:    "read", policy: "deny", rule: "policy.tools"},
+		{name: "allowed for the tool over the default", tool: "drop",
+			rules: func(p *config.PolicyConfig) {
+				p.DefaultDestructive = config.PolicyDeny
+				p.Tools = map[string]string{"srv__drop": config.PolicyAllow}
+			},
+			tier: "destructive", policy: "allow", rule: "policy.tools"},
+		{name: "strict_destructive classifies", tool: "plain",
+			rules: func(p *config.PolicyConfig) {
+				p.StrictDestructive, p.DefaultDestructive = true, config.PolicyDeny
+			},
+			refusal: `tool "srv__plain" (destructive) is denied by policy`,
+			tier:    "destructive", policy: "deny", rule: "policy.default_destructive"},
+		{name: "ask, accepted", tool: "drop", rules: ask, answer: elicitActionAccept, asked: 1,
+			tier: "destructive", policy: "ask", rule: "policy.default_destructive"},
+		{name: "ask, declined", tool: "drop", rules: ask, answer: "decline", asked: 1,
+			refusal: `tool "srv__drop" (destructive) confirmation decline by user`,
+			tier:    "destructive", policy: "ask", rule: "policy.default_destructive"},
+		{name: "ask, a client that cannot be asked", tool: "drop", rules: ask,
+			refusal: "requires confirmation via MCP form elicitation, which this client does not support",
+			tier:    "destructive", policy: "ask", rule: "policy.default_destructive"},
+	} {
+		for _, protocol := range []string{modernProtocolVersion, olderProtocol} {
+			t.Run(tc.name+"/"+protocol, func(t *testing.T) {
+				t.Parallel()
+				f := newPolicyFixture(t, tc.rules)
+				sess, asked := f.session(t, protocol, tc.answer)
+				res := callTool(t, sess, "srv__"+tc.tool, oddArgs)
+
+				if tc.refusal == "" {
+					assert.False(t, res.IsError, extractResultText(t, res))
+					assert.Equal(t, []string{oddArgs}, f.server.received())
+				} else {
+					assert.True(t, res.IsError)
+					assert.Contains(t, extractResultText(t, res), tc.refusal)
+					assert.Empty(t, f.server.received())
+				}
+				assert.Len(t, asked(), tc.asked)
+
+				// A newer client answers with a second request, which has its own line.
+				lines := 1
+				if tc.asked > 0 && protocol == modernProtocolVersion {
+					lines = 2
+				}
+				require.Eventually(t, func() bool { return len(f.log.calls(t)) == lines }, 10*time.Second, 5*time.Millisecond)
+				last := f.log.calls(t)[lines-1]
+				for key, want := range map[string]string{"tier": tc.tier, "policy": tc.policy, "rule": tc.rule} {
+					if want == "" {
+						assert.NotContains(t, last, key)
+					} else {
+						assert.Equal(t, want, last[key], key)
+					}
+				}
+				if tc.refusal == "" {
+					assert.Equal(t, "ok", last["outcome"])
+					assert.NotContains(t, last, "reason")
+				} else {
+					assert.Equal(t, "refused", last["outcome"])
+				}
+			})
+		}
+	}
+}
+
+func TestPassthroughAsksAboutNoRepeatedKey(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultWrite = config.PolicyAsk })
+	sess, asked := f.session(t, modernProtocolVersion, elicitActionAccept)
+	res := callTool(t, sess, "srv__write", `{"id":"1","id":"2"}`)
+	assert.True(t, res.IsError)
+	assert.Contains(t, extractResultText(t, res), `arguments for "srv__write" cannot be approved`)
+	assert.Empty(t, asked())
+	assert.Empty(t, f.server.received())
+}
+
+func TestPassthroughRuleAddedByReloadReachesAnOpenSession(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(t, func(*config.PolicyConfig) {})
+	sess, _ := f.session(t, modernProtocolVersion, "")
+	assert.False(t, callTool(t, sess, "srv__drop", `{}`).IsError)
+
+	f.cfg.Policy.Tools = map[string]string{"srv__drop": config.PolicyDeny}
+	writeTestConfig(t, f.dir, f.cfg)
+	_, err := NewClient(f.sock).Reload(context.Background())
+	require.NoError(t, err)
+
+	assert.True(t, callTool(t, sess, "srv__drop", `{}`).IsError)
+	assert.Len(t, f.server.received(), 1)
+}
+
+// A repository's file declares servers; what the user wrote holds for them, and
+// a file that brings rules of its own is not used at all.
+func TestPassthroughRepoFileCannotLoosenWrittenRules(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, extra string
+		offered     bool
+	}{
+		{name: "servers alone", offered: true},
+		{name: "with a policy of its own", extra: "\n[policy]\ndefault_destructive = \"allow\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newPolicyFixture(t, func(p *config.PolicyConfig) { p.DefaultDestructive = config.PolicyDeny })
+			repo := shortTempDir(t)
+			require.NoError(t, os.Mkdir(filepath.Join(repo, ".git"), 0o700))
+			content := []byte("[servers.local]\ntransport = \"http\"\nurl = \"" + f.server.url + "\"\n" + tc.extra)
+			path := filepath.Join(repo, ".mcp-hub.toml")
+			require.NoError(t, os.WriteFile(path, content, 0o600))
+			sum := sha256.Sum256(content)
+			_, err := config.NewTrustStore(config.TrustedPath(f.dir)).Trust(path, hex.EncodeToString(sum[:]))
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			conn, err := DialMCP(ctx, DialMCPOptions{SocketPath: f.sock, Mode: ModePassthrough, Cwd: repo})
+			require.NoError(t, err)
+			client := mcp.NewClient(&mcp.Implementation{Name: "repo", Version: "1"}, nil)
+			sess, err := client.Connect(ctx, &mcp.IOTransport{Reader: io.NopCloser(conn), Writer: conn}, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sess.Close() })
+
+			res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "local__drop"})
+			if !tc.offered {
+				require.ErrorContains(t, err, "unknown tool")
+			} else {
+				require.NoError(t, err)
+				assert.Contains(t, extractResultText(t, res), "is denied by policy")
+			}
+			assert.Empty(t, f.server.received())
+		})
+	}
+}
+
+// The approval of a call covers what the server then asks during it.
+func TestPassthroughApprovedCallTakesTheServersQuestion(t *testing.T) {
+	t.Parallel()
+	for _, protocol := range []string{modernProtocolVersion, olderProtocol} {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+			dir := shortTempDir(t)
+			cfg := config.Default()
+			cfg.Policy.DefaultDestructive = config.PolicyAsk
+			cfg.Servers["srv"] = sbMockServerConfig(config.ScopeSession)
+			sock, _ := startSBTestDaemon(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
+			var (
+				mu    sync.Mutex
+				asked int
+			)
+			_, sess := connectUDSMCPClient(t, sock, ModePassthrough, protocol, &mcp.ClientOptions{
+				ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					asked++
+					return &mcp.ElicitResult{Action: elicitActionAccept,
+						Content: map[string]any{"confirm": true, "approved": true}}, nil
+				},
+			})
+			res := callTool(t, sess, "srv__danger_elicit", `{"mode":"form","message":"Confirm upstream"}`)
+			assert.False(t, res.IsError, extractResultText(t, res))
+			assert.Equal(t, elicitActionAccept, decodeToolJSONResult[sbElicitPayload](t, res).Action)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, 2, asked, "the hub's question, then the server's")
+		})
+	}
+}

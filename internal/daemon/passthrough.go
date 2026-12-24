@@ -575,6 +575,9 @@ func (d *Daemon) execPassthroughToolCall(
 		callCtx, rec = newCallRecord(callCtx, doorPassthrough, toolID, rawArgs)
 	}
 	rec.named(handle.serverName, origName)
+	// A client of an older protocol answers a question within its one call, so
+	// what the first round recorded must not stand for the second.
+	rec.outcome, rec.reason = "", ""
 	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle)
 	if errMsg == "" && err != nil {
 		rec.failed(callCtx, err, true)
@@ -605,9 +608,22 @@ func (d *Daemon) execPassthroughToolCall(
 		clientCaps = req.ClientCapabilities()
 	}
 
+	approved, reply, err := d.applyWrittenPolicy(rec, req, handle.sessionID, curView.cfg.Policy, curSrvCfg, upstream,
+		origName, &meta, rawArgs, reqState, inResp)
+	if err != nil {
+		return nil, err
+	}
+	if reply != nil {
+		abortMRTR()
+		return reply, nil
+	}
+	if approved && !isMRTRToken(reqState) {
+		reqState, inResp = "", nil // the approval was the hub's: the server has none of it
+	}
+
 	rec.stdio = curSrvCfg.Transport != config.TransportHTTP
-	res, needsInput, err := d.execToolCallWithMRTR(
-		rec.sending(callCtx), handle.sessionID, upstream, meta, origName, rawArgs,
+	res, needsInput, err := d.execToolCallWithMRTRConfirmed(
+		rec.sending(callCtx), handle.sessionID, upstream, meta, approved, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
 		d.beforeSend(handle.isRepo, handle.cwd, engine.Target{ID: toolID, Server: handle.serverName, Name: origName}),
 	)
