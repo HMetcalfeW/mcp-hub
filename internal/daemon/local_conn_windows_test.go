@@ -70,7 +70,10 @@ func TestReadsStartedAgainLoseNothing(t *testing.T) {
 				for rest := sent; len(rest) > 0; {
 					n := min(len(rest), 1+rand.IntN(2000))
 					_, err := from.Write(rest[:n])
-					assert.NoError(t, err)
+					if err != nil {
+						t.Errorf("a write failed: %v", err)
+						break
+					}
 					rest = rest[n:]
 					time.Sleep(time.Duration(rand.IntN(3000)) * time.Microsecond)
 				}
@@ -78,8 +81,7 @@ func TestReadsStartedAgainLoseNothing(t *testing.T) {
 			})
 			wg.Go(func() {
 				got, err := io.ReadAll(ends[1-i])
-				assert.NoError(t, err)
-				assert.True(t, bytes.Equal(sent, got), "sent %d bytes, got %d", len(sent), len(got))
+				assert.True(t, err == nil && bytes.Equal(sent, got), "sent %d bytes, got %d, error %v", len(sent), len(got), err)
 			})
 		}
 		wg.Wait()
