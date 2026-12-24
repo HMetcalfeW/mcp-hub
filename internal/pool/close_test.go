@@ -251,10 +251,34 @@ func TestCloseKeepsTheURLOutOfItsErrorAndTheLog(t *testing.T) {
 			err = p.Close(context.Background())
 
 			require.ErrorContains(t, err, `close server "a": `)
+			assert.Equal(t, 1, strings.Count(err.Error(), `close server "a"`), err)
 			for _, text := range []string{err.Error(), logged.String()} {
 				assert.NotContains(t, text, "SECRET")
 				assert.NotContains(t, text, "api_key")
 			}
 		})
 	}
+}
+
+// The eviction has been told what its close failed with.
+func TestCloseDoesNotRepeatAnEvictionsError(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "a", Version: "1"}, nil)
+	ts := newTestHTTPServer(t, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := newTestPool(t, Options{Events: &UpstreamEventCallbacks{
+		OnToolListChanged: func(string, string) {
+			close(entered)
+			<-release
+		},
+	}})
+	t.Cleanup(func() { close(release) })
+	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "a", Transport: TransportHTTP, URL: ts.URL, Scope: ScopeShared})
+	require.NoError(t, err)
+	u.events.handleToolListChanged(t.Context(), &mcp.ToolListChangedRequest{})
+	<-entered
+	require.NoError(t, ts.Listener.Close())
+	ts.CloseClientConnections()
+	require.ErrorContains(t, p.EvictShared(t.Context(), "a"), `close server "a"`)
+
+	require.NoError(t, p.Close(t.Context()))
 }
