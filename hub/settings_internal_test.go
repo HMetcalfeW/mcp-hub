@@ -46,8 +46,11 @@ func TestReplacedServerIsNotConnected(t *testing.T) {
 	assert.Empty(t, s.Requests())
 
 	err := h.unusable(t.Context(), old, ld.err)
-	require.ErrorIs(t, err, ErrUnavailable)
-	assert.NotErrorIs(t, err, ErrClosed, "the hub is open")
+	require.ErrorIs(t, err, ErrUnknownTool, "the server was removed")
+	require.NotErrorIs(t, err, ErrClosed, "the hub is open")
+
+	require.NoError(t, h.SetServers([]Server{{Name: "fake", URL: s.URL(), Transport: s.Transport()}}))
+	require.ErrorIs(t, h.unusable(t.Context(), old, ld.err), ErrUnavailable, "it is there with new settings")
 }
 
 func TestWhichSettingsKeepTheConnection(t *testing.T) {

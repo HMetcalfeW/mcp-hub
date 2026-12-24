@@ -297,11 +297,8 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) er
 		return c.h.unusable(ctx, c.server, err)
 	}
 	now := c.h.server(name)
-	switch {
-	case now == nil:
-		return unknownTool(name, "it was removed")
-	case now.link != c.server.link:
-		return failed(name, "its settings were replaced", "call again", ErrUnavailable)
+	if now == nil || now.link != c.server.link {
+		return c.h.replaced(name)
 	}
 	if by := now.link.hidden(tool); by != "" {
 		return hiddenTool(name, tool, by)
@@ -407,8 +404,10 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 		return lost(CauseTooLarge, "its answer is over the size limit", ErrTooLarge)
 	case errors.Is(err, auth.ErrAuthRequired):
 		return notSent(CauseSignIn, "sign-in required", signIn, ErrSignInRequired)
+	case errors.Is(err, pool.ErrPoolClosed) && !a.posted:
+		return false, c.h.replaced(name, err)
 	case errors.Is(err, pool.ErrPoolClosed):
-		return lost(CauseClosed, "its settings were replaced", ErrUnavailable)
+		return lost(CauseClosed, "its connection was closed", ErrUnavailable)
 	case a.status/100 == 2 && errors.As(err, &rpc) && fromServer(rpc):
 		code = 0 // the server's own answer, not a failing one
 		causes := []error{ErrServer}
@@ -467,6 +466,18 @@ func (c *call) explain(ctx context.Context, err error) error {
 	}
 }
 
+// replaced says that SetServers closed the connection of a call that was not
+// sent. Such a call meets the closed connection or the new settings, whichever
+// comes first, and gives the same answer for both.
+func (h *Hub) replaced(server string, causes ...error) error {
+	e := failed(server, "its settings were replaced", "call again", append(causes, ErrUnavailable)...)
+	if h.server(server) == nil {
+		e = failed(server, "it was removed", "search for the tool again", append(causes, ErrUnknownTool)...)
+	}
+	e.Cause = CauseClosed
+	return e
+}
+
 // unusable words why a server could not be connected to or listed. Nothing of
 // the call was sent.
 func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
@@ -478,7 +489,7 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 	}
 	switch {
 	case h.ctx.Err() == nil && errors.Is(err, pool.ErrPoolClosed) && !h.isClosed():
-		return as(CauseClosed, "its settings were replaced", "call again", ErrUnavailable, err)
+		return h.replaced(name, err)
 	case h.ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed):
 		return as(CauseClosed, "its connection was closed", "call again, on a new hub if this one is closed", ErrClosed, err)
 	case ctx.Err() != nil:

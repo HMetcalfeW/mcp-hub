@@ -66,7 +66,7 @@ func TestQueuedCallIsSentOnlyAsThePolicySawIt(t *testing.T) {
 		"server removed": {func(t *testing.T, h *hub.Hub, _ hub.Server, _ *hubtest.Server, _, _ hubtest.Tool) {
 			t.Helper()
 			require.NoError(t, h.SetServers(nil))
-		}, hub.ErrUnavailable},
+		}, hub.ErrUnknownTool},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
