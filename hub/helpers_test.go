@@ -3,7 +3,10 @@ package hub_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,4 +114,17 @@ func text(t *testing.T, res *hub.CallResult) string {
 	require.NotNil(t, res)
 	require.Len(t, res.Result.Content, 1)
 	return res.Result.Content[0].(*mcp.TextContent).Text
+}
+
+// switchable is a transport that can be taken down.
+type switchable struct {
+	next http.RoundTripper
+	off  atomic.Bool
+}
+
+func (s *switchable) RoundTrip(r *http.Request) (*http.Response, error) {
+	if s.off.Load() {
+		return nil, errors.New("down")
+	}
+	return s.next.RoundTrip(r)
 }

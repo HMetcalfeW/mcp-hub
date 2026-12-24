@@ -858,11 +858,41 @@ func (d *Daemon) upstreamEventCallbacks(extra *pool.UpstreamEventCallbacks) *poo
 				extra.OnPromptListChanged(poolKey, sessionID)
 			}
 		},
-	}
-	if extra != nil && extra.OnToolListChanged != nil {
-		cb.OnToolListChanged = extra.OnToolListChanged
+		OnToolListChanged: func(poolKey, sessionID string) {
+			d.subHub.onUpstreamToolListChanged(poolKey, sessionID)
+			if extra != nil && extra.OnToolListChanged != nil {
+				extra.OnToolListChanged(poolKey, sessionID)
+			}
+		},
 	}
 	return cb
+}
+
+// onUpstreamToolListChanged reads the announced list, for the catalog and for
+// the passthrough sessions on that connection.
+func (h *subscriptionHub) onUpstreamToolListChanged(poolKey, ownerSessionID string) {
+	if h == nil || poolKey == "" || h.d.sessionCtx.Err() != nil {
+		return
+	}
+	ref, ok := h.liveUpstreamByOwner(poolKey, ownerSessionID)
+	if !ok || ref.upstream == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.d.sessionCtx, upstreamRefreshTimeout)
+	defer cancel()
+	before := ref.upstream.Tools()
+	tools, err := ref.upstream.RefreshTools(ctx)
+	if err != nil {
+		h.d.logger.Debug("failed to refresh tools on list_changed notification",
+			"func", "daemon.subscriptionHub.onUpstreamToolListChanged",
+			"server", ref.serverName,
+			"error", err,
+		)
+		return
+	}
+	h.commitRefSnapshotToCatalog(ref)
+	h.d.offerListed(ref.upstream)
+	h.d.warnNewlyUnmatched(ref, before, tools)
 }
 
 func (h *subscriptionHub) onUpstreamResourceSubscriptionEnded(poolKey, ownerSessionID, rawURI string) {
@@ -1130,6 +1160,20 @@ func (h *subscriptionHub) commitRefSnapshotToCatalog(ref liveUpstreamRef) {
 		}
 	}
 	h.d.updateServerCatalogSnapshot(view, ref.serverName, srvCfg, ref.upstream, tools)
+}
+
+// passthroughSessions returns the open passthrough sessions. What is read of one
+// here does not change after it is registered.
+func (h *subscriptionHub) passthroughSessions() []*mcpSessionHandle {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*mcpSessionHandle
+	for _, sess := range h.sessions {
+		if sess != nil && sess.mcpServer != nil && sess.mode == ModePassthrough {
+			out = append(out, sess)
+		}
+	}
+	return out
 }
 
 func (h *subscriptionHub) snapshotListChangedTargets(ownerSessionID, serverName string) []sessionNotifyTarget {

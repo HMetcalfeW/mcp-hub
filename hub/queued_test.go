@@ -48,6 +48,16 @@ func TestQueuedCallIsSentOnlyAsThePolicySawIt(t *testing.T) {
 			set.Accepted = map[string]string{"change": tool.Hash}
 			require.NoError(t, h.SetServers([]hub.Server{set}))
 		}, hub.ErrToolChanged},
+		"hidden": {func(t *testing.T, h *hub.Hub, set hub.Server, _ *hubtest.Server, _, _ hubtest.Tool) {
+			t.Helper()
+			set.HideTools = []string{"chan*"}
+			require.NoError(t, h.SetServers([]hub.Server{set}))
+		}, hub.ErrHiddenTool},
+		"no longer in only_tools": {func(t *testing.T, h *hub.Hub, set hub.Server, _ *hubtest.Server, _, _ hubtest.Tool) {
+			t.Helper()
+			set.OnlyTools = []string{"slow"}
+			require.NoError(t, h.SetServers([]hub.Server{set}))
+		}, hub.ErrHiddenTool},
 		"connection replaced": {func(t *testing.T, h *hub.Hub, set hub.Server, _ *hubtest.Server, _, _ hubtest.Tool) {
 			t.Helper()
 			set.Limits.Call = time.Hour

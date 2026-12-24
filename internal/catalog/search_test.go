@@ -370,13 +370,13 @@ func TestFormatManifest(t *testing.T) {
 
 	t.Run("default profile sorted compact one-liner with [N] [unindexed] [error]", func(t *testing.T) {
 		manifest := FormatManifest(cat, cfg, "")
-		assert.Equal(t, "Servers: broken[error], github[3], postgres[2], redis[unindexed]", manifest)
+		assert.Equal(t, "Servers: broken[error]; github[3]: create_pull_request, getUserID, list_issues; postgres[2]: drop_table, run_query; redis[unindexed]", manifest)
 		assert.NotContains(t, manifest, "\n")
 	})
 
 	t.Run("named profile includes matching profile servers", func(t *testing.T) {
 		manifest := FormatManifest(cat, cfg, "work")
-		assert.Equal(t, "Servers: broken[error], github[3], jira[1], postgres[2], redis[unindexed]", manifest)
+		assert.Equal(t, "Servers: broken[error]; github[3]: create_pull_request, getUserID, list_issues; jira[1]: list_tickets; postgres[2]: drop_table, run_query; redis[unindexed]", manifest)
 	})
 
 	t.Run("zero tools indexed server renders [0] and nil or empty config renders (none)", func(t *testing.T) {
@@ -580,14 +580,14 @@ func TestFormatManifestWithUntrusted(t *testing.T) {
 	t.Run("renders all five status tags in sorted order and respects profile", func(t *testing.T) {
 		gotDefault := FormatManifestWithUntrusted(cat, cfg, untrusted, "")
 		assert.Equal(t,
-			"Servers: alpha_repo[untrusted], broken[error], github[3], linear[auth_required], postgres[2], redis[unindexed]",
+			"Servers: alpha_repo[untrusted]; broken[error]; github[3]: create_pull_request, getUserID, list_issues; linear[auth_required]; postgres[2]: drop_table, run_query; redis[unindexed]",
 			gotDefault,
 		)
 		assert.NotContains(t, gotDefault, "\n")
 
 		gotWork := FormatManifestWithUntrusted(cat, cfg, untrusted, "work")
 		assert.Equal(t,
-			"Servers: alpha_repo[untrusted], broken[error], github[3], jira[1], linear[auth_required], postgres[2], redis[unindexed], work_repo[untrusted]",
+			"Servers: alpha_repo[untrusted]; broken[error]; github[3]: create_pull_request, getUserID, list_issues; jira[1]: list_tickets; linear[auth_required]; postgres[2]: drop_table, run_query; redis[unindexed]; work_repo[untrusted]",
 			gotWork,
 		)
 	})

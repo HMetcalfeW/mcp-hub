@@ -78,6 +78,7 @@ type APIError struct {
 	Path       string
 	StatusCode int
 	Message    string
+	Code       string // ErrorResponse.Code
 }
 
 // Error preserves the exact legacy format: "<METHOD> <PATH> failed (status <CODE>): <MESSAGE>".
@@ -111,8 +112,10 @@ type ServerStatus struct {
 	MaxInflight int      `json:"max_inflight"`
 	State       string   `json:"state"`
 	ToolCount   int      `json:"tool_count"`
-	Inflight    int      `json:"inflight"`
-	LastError   string   `json:"last_error,omitempty"`
+	// Unmatched are the only_tools and hide_tools patterns that match no tool.
+	Unmatched []string `json:"unmatched_patterns,omitempty"`
+	Inflight  int      `json:"inflight"`
+	LastError string   `json:"last_error,omitempty"`
 }
 
 // ServersResponse is returned by GET /v1/servers.
@@ -165,11 +168,18 @@ type ToolCallResponse struct {
 	// list, and ArgumentNote says so in words. Content holds only the server's.
 	UnlistedArguments []string `json:"unlisted_arguments,omitempty"`
 	ArgumentNote      string   `json:"argument_note,omitempty"`
+
+	errorCode string
 }
+
+// CodeToolHidden is the ErrorResponse.Code of a call to a tool that only_tools or
+// hide_tools removes.
+const CodeToolHidden = "tool_hidden"
 
 // ErrorResponse is returned on HTTP 4xx/5xx API errors.
 type ErrorResponse struct {
 	Error string `json:"error"`
+	Code  string `json:"code,omitempty"`
 }
 
 func versionsMismatch(daemonVersion, clientVersion string) bool {

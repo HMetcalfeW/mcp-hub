@@ -361,6 +361,9 @@ func writeSyncReport(w io.Writer, report *catalog.SyncReport) error {
 	if err := writeSyncDrift(w, report.Servers); err != nil {
 		return err
 	}
+	for _, srv := range report.Servers {
+		writeUnmatched(w, srv.Server, srv.Unmatched)
+	}
 	return writeSyncCandidates(w, report.Servers)
 }
 

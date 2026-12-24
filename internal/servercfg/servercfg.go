@@ -136,6 +136,8 @@ type ServerConfig struct {
 	Env               []string           `toml:"env,omitempty"`
 	MaxInflight       int                `toml:"max_inflight,omitempty"`
 	ReadOnlyOverrides []ReadOnlyOverride `toml:"read_only_overrides,omitempty"`
+	OnlyTools         []string           `toml:"only_tools,omitempty"` // only these
+	HideTools         []string           `toml:"hide_tools,omitempty"` // all but these
 }
 
 // DefaultPolicy returns a PolicyConfig populated with default policy actions,
@@ -391,6 +393,9 @@ func ValidateServer(name string, srv ServerConfig) error {
 	if err := validateNonBlankList("tags", srv.Tags); err != nil {
 		return err
 	}
+	if err := ValidateToolFilter(srv.ToolFilter()); err != nil {
+		return err
+	}
 	return validateReadOnlyOverrides(srv.ReadOnlyOverrides)
 }
 
@@ -556,6 +561,8 @@ func (s ServerConfig) clone() ServerConfig {
 	out.Tags = slices.Clone(s.Tags)
 	out.Env = slices.Clone(s.Env)
 	out.ReadOnlyOverrides = slices.Clone(s.ReadOnlyOverrides)
+	out.OnlyTools = slices.Clone(s.OnlyTools)
+	out.HideTools = slices.Clone(s.HideTools)
 	return out
 }
 

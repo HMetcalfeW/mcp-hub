@@ -16,6 +16,11 @@ type Server struct {
 	Accepted         map[string]string // tool name to the Hash a person accepted as read-only
 	TrustAnnotations bool              // believe what the server says in its tools' favour
 	Limits           Limits            // a non-zero field overrides Options.Limits
+	// OnlyTools and HideTools remove tools: they are not searched or listed, and
+	// a call is ErrHiddenTool. A pattern is a tool name, in which "*" stands for
+	// any run of characters; nothing else is special, and letter case counts.
+	OnlyTools []string // nil is every tool; empty is refused
+	HideTools []string // wins over OnlyTools
 }
 
 // TokenSource supplies one server's access token. It must be safe for
@@ -57,9 +62,13 @@ type ServerStatus struct {
 	Reason     string // the hub's own words, never the server's
 	Cause      Cause  // empty when nothing failed
 	HTTPStatus int    // of the failing answer, where there was one
-	Tools      int
-	// OverLimit is how many more tools the server lists than Limits.Tools. The
-	// hub stops counting at ten times the limit.
+	Tools      int    // those not hidden
+	Hidden     int    // listed, and removed by OnlyTools or HideTools
+	// Unmatched are the OnlyTools and HideTools patterns that match no tool of
+	// the list: a misspelt one hides nothing.
+	Unmatched []string
+	// OverLimit is how many more tools the server lists than Limits.Tools,
+	// hidden ones not counted. The hub stops reading at ten times the limit.
 	OverLimit       int
 	Unusable        int       // left out: no name of its own, or a definition that cannot be read
 	Listed          time.Time // when the tool list was last read

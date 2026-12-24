@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
@@ -34,6 +35,12 @@ type Options struct {
 	Observe func(context.Context, CallRecord)
 	Log     LogFunc // nil discards
 	Limits  Limits  // a zero field takes its default
+	// Changed hears that a server's definitions that are not hidden are others
+	// or their tiers are others than before: its first list, a new one, or new
+	// settings of the Server.
+	// ServerTools.Generation has moved then. It runs on a goroutine of its own,
+	// several at once, and not after Close returned. Nil hears nothing.
+	Changed func(server string)
 }
 
 // Hub holds the servers, their tool lists and their connections. It is safe for
@@ -45,6 +52,8 @@ type Hub struct {
 
 	ctx    context.Context // ends when Close stops waiting for calls
 	cancel context.CancelFunc
+
+	gens atomic.Uint64 // the generations given out
 
 	mu       sync.Mutex
 	closed   bool
@@ -92,12 +101,16 @@ func (h *Hub) SetServers(servers []Server) error {
 	next := make(map[string]*server, len(servers))
 	for _, s := range servers {
 		s.Tags, s.Accepted = slices.Clone(s.Tags), maps.Clone(s.Accepted)
+		s.OnlyTools, s.HideTools = slices.Clone(s.OnlyTools), slices.Clone(s.HideTools)
 		limits := resolveLimits(s.Limits, h.opts.Limits)
 		var l *link
 		if old := h.servers[s.Name]; old != nil && old.link.same(s, limits) {
 			l = old.link
 		} else {
 			l = h.newLink(s, limits)
+		}
+		if l.use(s) {
+			h.changed(s.Name) // on a goroutine, so h.mu is not held for it
 		}
 		next[s.Name] = &server{cfg: s, link: l}
 	}
@@ -123,12 +136,19 @@ func validate(servers []Server) error {
 			return fmt.Errorf("%w: server %q: give an https URL, or http to a loopback host, without user name or fragment",
 				ErrInvalidServer, s.Name)
 		}
+		if err := servercfg.ValidateToolFilter(s.filter()); err != nil {
+			return fmt.Errorf("%w: server %q: OnlyTools or HideTools: %w", ErrInvalidServer, s.Name, err)
+		}
 		if seen[s.Name] {
 			return fmt.Errorf("%w: server %q is given twice; names must differ", ErrInvalidServer, s.Name)
 		}
 		seen[s.Name] = true
 	}
 	return nil
+}
+
+func (s Server) filter() servercfg.ToolFilter {
+	return servercfg.ToolFilter{Only: s.OnlyTools, Hide: s.HideTools}
 }
 
 // retire closes a connection that is no longer used, once its calls have ended.
@@ -141,6 +161,13 @@ func (h *Hub) retire(l *link) {
 			h.log(LevelWarn, "a replaced server did not close cleanly", "server", l.name)
 		}
 	})
+}
+
+// changed tells Options.Changed. It does not wait, so a caller may hold a lock.
+func (h *Hub) changed(server string) {
+	if h.opts.Changed != nil {
+		h.spawn("changed", func() { h.opts.Changed(server) })
+	}
 }
 
 // spawn runs fn on a labelled goroutine that Close waits for. It is false once

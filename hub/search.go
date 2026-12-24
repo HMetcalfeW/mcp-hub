@@ -62,7 +62,11 @@ type server struct {
 
 	// Guarded by link.mu.
 	read    uint64 // the list entries were made from
+	gen     uint64 // and its generation
 	entries map[string]*entry
+
+	listing    []Tool // List's copies, made at listingGen
+	listingGen uint64
 }
 
 // entry is a listed tool with what one server's settings make of it.
@@ -74,18 +78,23 @@ type entry struct {
 	doc    catalog.Doc
 }
 
-// list returns the server's tools, and false before a list was ever read.
+// list returns the server's tools that are not hidden, and false before a list was ever read.
 func (s *server) list() (map[string]*entry, bool) {
 	l := s.link
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if s.read != l.read {
-		s.read = l.read
-		s.entries = make(map[string]*entry, len(l.tools))
-		// A filter of what is offered goes before this cut.
-		usable, _ := l.counts()
-		for _, def := range l.tools[:usable] {
-			if e := s.classify(def); e != nil {
+	return s.listLocked()
+}
+
+// listLocked is list for a caller that holds link.mu.
+func (s *server) listLocked() (map[string]*entry, bool) {
+	l := s.link
+	if s.read != l.read || s.gen != l.gen {
+		s.read, s.gen = l.read, l.gen
+		tools, _, _ := l.visible()
+		s.entries = make(map[string]*entry, len(tools))
+		for _, def := range tools {
+			if e := classify(l.set, def); e != nil {
 				s.entries[def.Name] = e
 			}
 		}
@@ -93,18 +102,24 @@ func (s *server) list() (map[string]*entry, bool) {
 	return s.entries, l.read > 0
 }
 
-// classify is the engine's classification, for a tool not being called.
-func (s *server) classify(def *mcp.Tool) *entry {
-	c, err := catalog.Classify(def, false, s.target(def.Name).Overrides)
+// classification is the engine's, for a tool of set not being called.
+func classification(set Server, def *mcp.Tool) (catalog.Classification, error) {
+	target := (&server{cfg: set}).target(def.Name)
+	c, err := catalog.Classify(def, false, target.Overrides)
+	if err == nil && !set.TrustAnnotations {
+		c = c.Distrust(def.Name, false)
+	}
+	return c, err
+}
+
+func classify(set Server, def *mcp.Tool) *entry {
+	c, err := classification(set, def)
 	if err != nil {
 		return nil
 	}
-	if !s.cfg.TrustAnnotations {
-		c = c.Distrust(def.Name, false)
-	}
 	return &entry{
 		def: def, tier: Tier(c.Tier), source: TierSource(c.Source), hash: c.Hash,
-		doc: catalog.NewDoc(s.cfg.Name, s.cfg.Tags, def),
+		doc: catalog.NewDoc(set.Name, set.Tags, def),
 	}
 }
 
@@ -140,7 +155,7 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 	defer end()
 
 	servers := h.inScope(q.Servers)
-	if err := h.await(ctx, servers, q.Wait); err != nil {
+	if err := h.await(ctx, "search", servers, q.Wait); err != nil {
 		return SearchResult{}, err
 	}
 
@@ -179,7 +194,7 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 }
 
 // await reads the lists that need it, waiting at most wait.
-func (h *Hub) await(ctx context.Context, servers []*server, wait time.Duration) error {
+func (h *Hub) await(ctx context.Context, op string, servers []*server, wait time.Duration) error {
 	if wait == 0 {
 		wait = defaultWait
 	}
@@ -195,7 +210,7 @@ func (h *Hub) await(ctx context.Context, servers []*server, wait time.Duration) 
 		case <-timer.C:
 			return nil
 		case <-ctx.Done():
-			return fmt.Errorf("hub: search: %w", ctx.Err())
+			return fmt.Errorf("hub: %s: %w", op, ctx.Err())
 		}
 	}
 	return nil
@@ -231,9 +246,18 @@ func (h *Hub) resolve(id string) (*server, string, error) {
 	return s, name, nil
 }
 
+// hiddenTool is the refusal of a tool that the setting by hides.
+func hiddenTool(server, name, by string) error {
+	return failed(server, fmt.Sprintf("tool %q is hidden by the server's filter (%s)", name, by),
+		"change Server.OnlyTools or Server.HideTools to use it", ErrHiddenTool, ErrUnknownTool)
+}
+
 // find returns a tool from a list that is current, reading the list once more
 // for a name it does not hold.
 func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, error) {
+	if by := s.link.hidden(name); by != "" {
+		return nil, nil, hiddenTool(s.cfg.Name, name, by)
+	}
 	ld := h.load(s.link)
 	select {
 	case <-ld.done:

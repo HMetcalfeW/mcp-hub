@@ -303,6 +303,9 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) er
 	case now.link != c.server.link:
 		return failed(name, "its settings were replaced", "call again", ErrUnavailable)
 	}
+	if by := now.link.hidden(tool); by != "" {
+		return hiddenTool(name, tool, by)
+	}
 	entries, _ := now.list()
 	if e := entries[tool]; e == nil || e.hash != hash || e.tier != c.record.Tier || e.source != c.record.TierSource {
 		return toolChanged(name, tool)

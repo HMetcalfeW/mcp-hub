@@ -48,13 +48,13 @@ func TestNoLostStreamWhileClosing(t *testing.T) {
 
 func TestWhatCannotBeDecidedOnIsSifted(t *testing.T) {
 	good := &mcp.Tool{Name: "a"}
-	usable, tooLarge, unusable := sift([]*mcp.Tool{
+	usable, tooBig, unusable := sift([]*mcp.Tool{
 		good, nil, {}, {Name: "a"},
 		{Name: "b", InputSchema: make(chan int)},
 		{Name: "c", Description: strings.Repeat("x", 200)},
 	}, 100)
 	assert.Equal(t, []*mcp.Tool{good}, usable)
-	assert.Equal(t, 1, tooLarge)
+	assert.Equal(t, []string{"c"}, tooBig)
 	assert.Equal(t, 4, unusable)
 }
 

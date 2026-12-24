@@ -1030,7 +1030,7 @@ func TestSyncAllMixedHTTPAuthAndBroken(t *testing.T) {
 
 	manifest := FormatManifest(nextCat, cfg, "")
 	assert.Equal(t,
-		"Servers: a_stdio[4], b_http[4], c_sse[4], d_oauth[auth_required], e_bearer[auth_required], f_broken_stdio[error], g_broken_http[error]",
+		"Servers: a_stdio[4]: create_issue, delete_repo, get_repo, list_issues; b_http[4]: create_issue, delete_repo, get_repo, list_issues; c_sse[4]: create_issue, delete_repo, get_repo, list_issues; d_oauth[auth_required]; e_bearer[auth_required]; f_broken_stdio[error]; g_broken_http[error]",
 		manifest,
 	)
 

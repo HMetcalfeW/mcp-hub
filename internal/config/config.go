@@ -75,6 +75,8 @@ type (
 	ServerPolicy = servercfg.ServerPolicy
 	// PolicyConfig is servercfg.PolicyConfig, methods included.
 	PolicyConfig = servercfg.PolicyConfig
+	// ToolFilter is servercfg.ToolFilter, methods included.
+	ToolFilter = servercfg.ToolFilter
 	// ReadOnlyOverride is servercfg.ReadOnlyOverride, methods included.
 	ReadOnlyOverride = servercfg.ReadOnlyOverride
 	// ServerConfig is servercfg.ServerConfig, methods included.

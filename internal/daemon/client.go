@@ -111,6 +111,15 @@ func (c *Client) DiscoverTools(ctx context.Context, req DiscoverRequest) (*catal
 	return &resp, nil
 }
 
+// ListTools calls POST /v1/tools/list on the daemon.
+func (c *Client) ListTools(ctx context.Context, req ToolsListRequest) (*ToolsListResponse, error) {
+	var resp ToolsListResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/tools/list", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // CallTool calls POST /v1/tools/call on the daemon.
 func (c *Client) CallTool(ctx context.Context, req ToolCallRequest) (*ToolCallResponse, error) {
 	var resp ToolCallResponse
@@ -183,6 +192,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload, out a
 			Path:       path,
 			StatusCode: resp.StatusCode,
 			Message:    decodeErrorMessage(body),
+			Code:       decodeErrorCode(body),
 		}
 	}
 	if err := json.Unmarshal(body, out); err != nil {
@@ -351,6 +361,12 @@ func (c *MCPConn) CloseWrite() error {
 // Close closes the underlying Unix socket connection.
 func (c *MCPConn) Close() error {
 	return c.conn.Close()
+}
+
+func decodeErrorCode(body []byte) string {
+	var errResp ErrorResponse
+	_ = json.Unmarshal(body, &errResp) // a body that is not an ErrorResponse has no code
+	return errResp.Code
 }
 
 func decodeErrorMessage(body []byte) string {
