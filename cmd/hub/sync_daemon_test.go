@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -205,4 +206,24 @@ func TestSyncGoesOnWithoutADaemonThatDoesNotAnswer(t *testing.T) {
 	assert.Contains(t, stdout, "a")
 	assert.Contains(t, stderr, "daemon reload failed")
 	assert.NotEmpty(t, storedCatalog(t, runtimeDir).Servers["a"].Tools)
+}
+
+func TestFailedSyncSaysWhoseEnvironmentItRanWith(t *testing.T) {
+	runtimeDir, cfgPath := setupIsolatedEnv(t)
+	addServer(t, "a", "--", os.Args[0], e2eMockFlag, "echo")
+	addServer(t, "broken", "--", filepath.Join(runtimeDir, "no-such-command"))
+
+	_, stderr, code := invokeRun(context.Background(), []string{"sync"})
+	require.Equal(t, exitError, code)
+	assert.NotContains(t, stderr, daemonEnvironmentNote, "no daemon did this one")
+
+	startInProcessDaemon(t, runtimeDir, cfgPath, Version)
+	stdout, stderr, code := invokeRun(context.Background(), []string{"sync", "--json"})
+	require.Equal(t, exitError, code)
+	assert.Equal(t, daemonEnvironmentNote, stderr)
+	assert.True(t, json.Valid([]byte(stdout)), "stdout: %s", stdout)
+
+	_, stderr, code = invokeRun(context.Background(), []string{"sync", "a"})
+	require.Equal(t, exitOK, code)
+	assert.Empty(t, stderr)
 }

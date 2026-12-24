@@ -57,10 +57,17 @@ func runSync(ctx context.Context, args []string, streams appIO) int {
 		return code
 	}
 	if report.Failed > 0 {
+		if syncedViaDaemon {
+			writeString(streams.stderr, daemonEnvironmentNote)
+		}
 		return exitError
 	}
 	return exitOK
 }
+
+// daemonEnvironmentNote goes with a failed sync that a daemon did: a variable set only
+// in this shell does not reach the server, and nothing else in the output says so.
+const daemonEnvironmentNote = "note: the running daemon did this sync with its own environment, not this shell's; restart it after changing a variable a server needs\n"
 
 func parseSyncArgs(args []string, streams appIO) (syncArgs, int, bool) {
 	fs := newFlagSet("sync")
