@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 func int64Ptr(v int64) *int64 {
@@ -194,7 +194,7 @@ func TestEncodeAndDecodeResourceURI(t *testing.T) {
 			{name: "server name with double underscore", serverName: "a__b", rawURI: "file:///a"},
 			{name: "server name with slash", serverName: "a/b", rawURI: "file:///a"},
 			{name: "server name with percent", serverName: "a%2Fb", rawURI: "file:///a"},
-			{name: "server name exceeds max length", serverName: strings.Repeat("a", config.MaxServerNameLen+1), rawURI: "file:///a"},
+			{name: "server name exceeds max length", serverName: strings.Repeat("a", servercfg.MaxServerNameLen+1), rawURI: "file:///a"},
 			{name: "empty raw URI", serverName: "fs", rawURI: ""},
 			{name: "whitespace-only raw URI", serverName: "fs", rawURI: "   "},
 			{name: "CR in raw URI", serverName: "fs", rawURI: "file:///a\rb"},

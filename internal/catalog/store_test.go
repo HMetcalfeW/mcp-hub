@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -147,7 +147,7 @@ func TestSaveAndRoundTrip(t *testing.T) {
 		cacheDir := filepath.Join(t.TempDir(), "mcp-hub-cache")
 		path := filepath.Join(cacheDir, "catalog.json")
 
-		srv := config.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
+		srv := servercfg.ServerConfig{Command: "mock-bin", Args: []string{"--serve"}}
 		toolB := &mcp.Tool{
 			Name:        "z_tool",
 			Description: "Second tool",
