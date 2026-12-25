@@ -351,7 +351,7 @@ func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, er
 }
 
 func (h *daemonHost) Connect(ctx context.Context, t engine.Target) (*pool.Upstream, error) {
-	return h.d.acquireUpstream(ctx, h.view, h.sessionID, h.cwd, t.Server, h.srvCfg, toolList(0))
+	return h.d.acquireUpstream(ctx, h.view, h.sessionID, h.cwd, t.Server, h.srvCfg)
 }
 
 func (h *daemonHost) Recheck(t engine.Target, u *pool.Upstream) error {

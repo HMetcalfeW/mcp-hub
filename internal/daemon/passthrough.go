@@ -302,24 +302,26 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 }
 
 // resolveForUse is resolvePassthroughUpstream for a request to the server,
-// which must not go out on old lists: those that lists reads. errMsg is what
+// which must not go out where a change of tools may be missing. errMsg is what
 // the caller is told, and err what caused it, if a request did; err alone means
 // the call's context ended.
 func (d *Daemon) resolveForUse(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
-	lists reread,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
 	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
 	if u == nil || errMsg != "" || err != nil {
 		return view, srvCfg, u, errMsg, err
 	}
-	if err := d.relist(callCtx, view, handle.serverName, srvCfg, u, lists); err != nil {
+	if err := d.relist(callCtx, view, handle.serverName, srvCfg, u, toolList(0)); err != nil {
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
 		if errors.Is(err, auth.ErrAuthRequired) {
 			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
+		}
+		if errors.Is(err, pool.ErrSessionReset) {
+			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
 		}
 		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), err
 	}
@@ -580,7 +582,7 @@ func (d *Daemon) execPassthroughToolCall(
 	// A client of an older protocol answers a question within its one call, so
 	// what the first round recorded must not stand for the second.
 	rec.outcome, rec.reason = "", ""
-	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle, toolList(0))
+	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle)
 	if errMsg == "" && err != nil {
 		rec.failed(callCtx, err, true)
 		abortMRTR()

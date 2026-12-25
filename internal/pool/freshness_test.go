@@ -1490,31 +1490,83 @@ func TestFreshListsSharesTheReadOfFreshTools(t *testing.T) {
 	})
 }
 
-func TestFreshListsTakesWhatAServerThatAlwaysReportsAChangeLastGave(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := newMemServer(t, "a")
-		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
-		time.Sleep(time.Hour)
-		m.notify.Store(true)
-		read, err := u.FreshLists(t.Context())
-		require.NoError(t, err)
-		assert.True(t, read)
+// rereads are the two ways the daemon reads lists again.
+var rereads = map[string]func(*Upstream, context.Context) (bool, error){
+	"tools": func(u *Upstream, ctx context.Context) (bool, error) { return u.RereadTools(ctx, 0) },
+	"all":   (*Upstream).FreshLists,
+}
 
-		m.notify.Store(false)
-		read, err = u.FreshLists(t.Context())
-		require.NoError(t, err)
-		assert.True(t, read, "a change was reported while they were read")
-	})
+func TestAServerThatAlwaysReportsAChangeIsTakenAtItsLastList(t *testing.T) {
+	for name, reread := range rereads {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMemServer(t, "a")
+				u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+				time.Sleep(time.Hour)
+				m.notify.Store(true)
+				read, err := reread(u, t.Context())
+				require.NoError(t, err)
+				assert.True(t, read)
+
+				m.notify.Store(false)
+				read, err = reread(u, t.Context())
+				require.NoError(t, err)
+				assert.True(t, read, "a change was reported while it was read")
+			})
+		})
+	}
+}
+
+// Its answer may still come, so the next caller waits for it as long as it can.
+func TestACallerThatGivesUpDoesNotSpeakForTheOthers(t *testing.T) {
+	const patience, answersAfter = 3 * time.Second, 4 * time.Second
+	limits := map[string]func(context.Context) (context.Context, context.CancelFunc){
+		"its time ran out": func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, patience)
+		},
+		"it was cancelled": func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(patience, cancel)
+			return ctx, cancel
+		},
+	}
+	for name, reread := range rereads {
+		for why, limit := range limits {
+			for _, joins := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, %s, joins a read %v", name, why, joins), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						m := newMemServer(t, "a")
+						m.noStream.Store(true)
+						u := acquire(t, newMemPool(t, Options{}), m)
+						m.addTool("late")
+						st := &stall{open: make(chan struct{})}
+						m.stall.Store(st)
+						time.Sleep(DefaultFresh)
+						time.AfterFunc(answersAfter, func() { close(st.open) })
+						if joins {
+							go func() { _, _ = u.RereadTools(context.Background(), 0) }()
+							synctest.Wait()
+						}
+						ctx, cancel := limit(t.Context())
+						defer cancel()
+						_, err := reread(u, ctx)
+						require.ErrorIs(t, err, ctx.Err())
+
+						_, err = reread(u, t.Context())
+
+						require.NoError(t, err)
+						assert.Contains(t, names(u.Tools()), "late")
+					})
+				})
+			}
+		}
+	}
 }
 
 // Nothing but its age says that the list is old, so a server that does not give
 // it again can still be used, and is asked again after unheardFresh.
 func TestAListThatOnlyAgedStaysInUse(t *testing.T) {
-	uses := map[string]func(*Upstream) (bool, error){
-		"tools": func(u *Upstream) (bool, error) { return u.RereadTools(context.Background(), 0) },
-		"all":   func(u *Upstream) (bool, error) { return u.FreshLists(context.Background()) },
-	}
-	for name, use := range uses {
+	for name, reread := range rereads {
 		for _, hangs := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, hangs %v", name, hangs), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -1530,7 +1582,7 @@ func TestAListThatOnlyAgedStaysInUse(t *testing.T) {
 					time.Sleep(DefaultFresh)
 					asked := func(want int64) {
 						t.Helper()
-						read, err := use(u)
+						read, err := reread(u, t.Context())
 						require.NoError(t, err)
 						assert.False(t, read)
 						assert.Equal(t, want, m.lists.Load())
@@ -1545,7 +1597,7 @@ func TestAListThatOnlyAgedStaysInUse(t *testing.T) {
 					m.failAgain.Store(false)
 					m.stall.Store(nil)
 					time.Sleep(unheardFresh)
-					read, err := use(u)
+					read, err := reread(u, t.Context())
 					require.NoError(t, err)
 					assert.True(t, read)
 				})

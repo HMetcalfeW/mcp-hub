@@ -484,19 +484,19 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 }
 
 // acquireUpstream returns the upstream for a caller that is about to use it,
-// with the lists it uses read again where they may be old.
+// with its tool list read again where that may be old. A prompt or a resource goes
+// to the server by name, so its lists are read again for a listing alone.
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
 	view effectiveView,
 	sessionID, cwd, srvName string,
 	srvCfg config.ServerConfig,
-	lists reread,
 ) (*pool.Upstream, error) {
 	u, err := d.connectUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := d.relist(ctx, view, srvName, srvCfg, u, lists); err != nil {
+	if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -636,13 +636,14 @@ type reread struct {
 
 var everyList = reread{all: true}
 
-// toolList is for a use of tools, which must not wait on another list, or fail
-// with it.
+// toolList is for a use of the server and for a listing of tools, which must not
+// wait on another list, or fail with it.
 func toolList(maxAge time.Duration) reread { return reread{maxAge: maxAge} }
 
-// relist reads u's lists again where they may be old, so that nothing is decided
-// on old ones. What it reads goes to the catalog and to the open passthrough
-// sessions.
+// relist reads u's lists again where they may be old. It fails where a change of
+// tools may be missing from them; lists that only aged stay in use when the server
+// does not give them again. What it reads goes to the catalog and to the open
+// passthrough sessions.
 func (d *Daemon) relist(
 	ctx context.Context,
 	view effectiveView,

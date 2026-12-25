@@ -237,6 +237,108 @@ func TestAServerThatHangsOnAnOldListDoesNotHoldUpAListing(t *testing.T) {
 
 	assert.Less(t, time.Since(started), 3*time.Second)
 	assert.Greater(t, up.lists.Load(), before, "the list was asked for")
+
+	// The listing gave up, not the server: the next call asks for the list again.
+	up.hangList.Store(false)
+	addTool(up.mcp, "later")
+	require.False(t, mustCallTool(ctx, t, session, "up__get").IsError)
+	assert.Equal(t, []string{"up__get", "up__later"}, listedNames(ctx, t, session))
+}
+
+// A server drops an idle session, and the first request that finds out is the
+// one for its list. The caller is told that another try will do.
+func TestAnOldListOfAForgottenSessionSaysToTryAgain(t *testing.T) {
+	t.Parallel()
+	uses := map[string]func(context.Context, *mcp.ClientSession) (string, error){
+		"a tool": func(ctx context.Context, session *mcp.ClientSession) (string, error) {
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "up__get"})
+			if err != nil || !res.IsError {
+				return "", err
+			}
+			return res.Content[0].(*mcp.TextContent).Text, nil
+		},
+		"a prompt": func(ctx context.Context, session *mcp.ClientSession) (string, error) {
+			_, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "up__first"})
+			if err != nil {
+				return err.Error(), nil
+			}
+			return "", nil
+		},
+	}
+	for name, use := range uses {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			up, clock, sock, _ := silentDaemon(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+			up.refuseList.Store(http.StatusNotFound)
+			clock.pass(pool.DefaultFresh)
+
+			said, err := use(ctx, session)
+
+			require.NoError(t, err)
+			assert.Contains(t, said, `session for server "up" expired and was reset`)
+			assert.Contains(t, said, "retry the call to reconnect")
+			up.refuseList.Store(0)
+			said, err = use(ctx, session)
+			require.NoError(t, err)
+			assert.Empty(t, said)
+		})
+	}
+}
+
+// Prompts and resources go to the server by name.
+func TestAUseOfAPromptOrResourceReadsTheToolListAlone(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{ModeMeta, ModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			up, clock, sock, d := silentDaemon(t)
+			up.mcp.AddResource(&mcp.Resource{URI: "test://first", Name: "first"},
+				func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+					return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "test://first", Text: "read"}}}, nil
+				})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "up__get"}) // connects the server
+			require.NoError(t, err)
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})
+			resources, err := session.ListResources(ctx, nil)
+			require.NoError(t, err)
+			require.Len(t, resources.Resources, 1)
+			uses := map[string]func() error{
+				"a prompt": func() error {
+					_, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "up__first"})
+					return err
+				},
+				"a resource": func() error {
+					_, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: resources.Resources[0].URI})
+					return err
+				},
+			}
+			for name, use := range uses {
+				clock.pass(pool.DefaultFresh)
+				lists, others := up.lists.Load(), up.otherLists.Load()
+				require.NoError(t, use(), name)
+				assert.Equal(t, lists+1, up.lists.Load(), name)
+				assert.Equal(t, others, up.otherLists.Load(), name)
+			}
+
+			// A listing reads them all, once, and the catalog gets them.
+			addPrompt(up.mcp, "later")
+			clock.pass(pool.DefaultFresh)
+			lists := up.lists.Load()
+			for range 2 {
+				prompts, err := session.ListPrompts(ctx, nil)
+				require.NoError(t, err)
+				assert.Len(t, prompts.Prompts, 2)
+				clock.pass(pool.SessionListAge)
+			}
+			assert.Equal(t, lists+1, up.lists.Load(), "a listing")
+			assert.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
+		})
+	}
 }
 
 // Its list is read for the settings it was connected with, which the catalog no

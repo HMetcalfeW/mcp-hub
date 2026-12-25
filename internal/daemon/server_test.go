@@ -2253,7 +2253,7 @@ func TestDiscardUntrustedUpstreamPreservesNewerAndClosesOtherSessions(t *testing
 		poolKey := poolServerKey(viewV1, "repo_sess")
 		specV1 := serverConfigToSpec(poolKey, srvCfgV1)
 
-		uA, err := d.acquireUpstream(ctx, viewV1, "sess-a", repoDir, "repo_sess", srvCfgV1, everyList)
+		uA, err := d.acquireUpstream(ctx, viewV1, "sess-a", repoDir, "repo_sess", srvCfgV1)
 		require.NoError(t, err)
 		require.True(t, uA.Healthy())
 
@@ -2308,7 +2308,7 @@ func TestDiscardUntrustedUpstreamPreservesNewerAndClosesOtherSessions(t *testing
 		poolKey := poolServerKey(viewV1, "repo_shr")
 		specV1 := serverConfigToSpec(poolKey, srvV1)
 
-		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvV1, everyList)
+		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvV1)
 		require.NoError(t, err)
 
 		// Update repo_shr to v2 (keeping other_srv) and re-trust, then acquire + sync v2.
@@ -2397,7 +2397,7 @@ func TestDiscardUntrustedUpstreamPreservesNewerAndClosesOtherSessions(t *testing
 		poolKey := poolServerKey(viewV1, "repo_sess")
 		specV1 := serverConfigToSpec(poolKey, srvV1)
 
-		uV1, err := d.acquireUpstream(ctx, viewV1, "sess-v1", repoDir, "repo_sess", srvV1, everyList)
+		uV1, err := d.acquireUpstream(ctx, viewV1, "sess-v1", repoDir, "repo_sess", srvV1)
 		require.NoError(t, err)
 		// Seed a v1 catalog entry so deleteRepoCatalogServerIfHash covers single-entry pruning too.
 		d.updateServerCatalogTools(viewV1, "repo_sess", srvV1, uV1.Tools())
@@ -3205,7 +3205,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		poolKey := poolServerKey(viewV1, "repo_shr")
 		specShr := serverConfigToSpec(poolKey, srvShr)
 
-		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvShr, everyList)
+		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvShr)
 		require.NoError(t, err)
 		payload1 := callRichToolDirect(ctx, t, uV1)
 		assert.Equal(t, "shr-keep", payload1.Tag)
@@ -3225,7 +3225,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 
 		// Stale viewV1 must still consider unchanged repo_shr current and succeed on acquire.
 		assert.True(t, d.isRepoServerCurrent(viewV1.repoPath, viewV1.repoHash, "repo_shr", srvShr))
-		uConcurrent, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvShr, everyList)
+		uConcurrent, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvShr)
 		require.NoError(t, err)
 		assert.Equal(t, payload1.PID, callRichToolDirect(ctx, t, uConcurrent).PID)
 
@@ -3307,7 +3307,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		poolKey := poolServerKey(viewV1, "repo_sess")
 		specSess := serverConfigToSpec(poolKey, srvSess)
 
-		uA, err := d.acquireUpstream(ctx, viewV1, "sess-a", repoDir, "repo_sess", srvSess, everyList)
+		uA, err := d.acquireUpstream(ctx, viewV1, "sess-a", repoDir, "repo_sess", srvSess)
 		require.NoError(t, err)
 		d.updateServerCatalogTools(viewV1, "repo_sess", srvSess, uA.Tools())
 
@@ -3322,7 +3322,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		viewV2 := d.resolveEffectiveView(repoDir)
 		require.NotEqual(t, viewV1.repoHash, viewV2.repoHash)
 
-		uB, err := d.acquireUpstream(ctx, viewV2, "sess-b", repoDir, "repo_sess", srvSess, everyList)
+		uB, err := d.acquireUpstream(ctx, viewV2, "sess-b", repoDir, "repo_sess", srvSess)
 		require.NoError(t, err)
 		payloadB := callRichToolDirect(ctx, t, uB)
 		assert.Equal(t, "sess-keep", payloadB.Tag)
@@ -3386,7 +3386,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		poolKey := poolServerKey(viewV1, "repo_shr")
 		specV1 := serverConfigToSpec(poolKey, srvV1)
 
-		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvV1, everyList)
+		uV1, err := d.acquireUpstream(ctx, viewV1, "", repoDir, "repo_shr", srvV1)
 		require.NoError(t, err)
 		d.updateServerCatalogTools(viewV1, "repo_shr", srvV1, uV1.Tools())
 
@@ -3815,7 +3815,7 @@ func TestUntrustReloadEvictsRepoOAuthHandlerAfterNonAuthAcquireFailure(t *testin
 
 	// Trigger direct Acquire (as passthrough mode does) so trackedRepo, repoSessions, and repoCats stay empty.
 	view := d.resolveEffectiveView(repoDir)
-	_, acqErr := d.acquireUpstream(ctx, view, "sess-r8", repoDir, "repo_fail_oa", view.cfg.Servers["repo_fail_oa"], everyList)
+	_, acqErr := d.acquireUpstream(ctx, view, "sess-r8", repoDir, "repo_fail_oa", view.cfg.Servers["repo_fail_oa"])
 	require.Error(t, acqErr)
 
 	// Confirm the repo is absent from trackedRepo, repoSessions, and repoCats, yet present in oauthHandlers + collectKnownRepoPaths.
@@ -3918,7 +3918,7 @@ func TestCloseRepoSessionUpstreamsConcurrent(t *testing.T) {
 	upstreams := make([]*pool.Upstream, 0, count)
 	for i := range count {
 		sessID := fmt.Sprintf("sess-%d", i)
-		u, err := d.acquireUpstream(ctx, view, sessID, repoDir, "repo_slow", srvSess, everyList)
+		u, err := d.acquireUpstream(ctx, view, sessID, repoDir, "repo_slow", srvSess)
 		require.NoError(t, err)
 		upstreams = append(upstreams, u)
 		entries = append(entries, repoSessionEntry{

@@ -2862,7 +2862,7 @@ func TestMCPBridgePassthroughListSourcesEvictionAndReconnect(t *testing.T) {
 
 		// Acquire a live global ScopeSession upstream under the same sessionID to confirm it is NOT evicted.
 		globalView := globalOnlyView(d.configSnapshot())
-		globalU, err := d.acquireUpstream(ctx, globalView, sessionID, "", "docs", cfg.Servers["docs"], everyList)
+		globalU, err := d.acquireUpstream(ctx, globalView, sessionID, "", "docs", cfg.Servers["docs"])
 		require.NoError(t, err)
 		require.True(t, globalU.Healthy())
 

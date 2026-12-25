@@ -1862,7 +1862,7 @@ func TestDiscardUntrustedUpstreamTransientRetrustTracking(t *testing.T) {
 		spec := serverConfigToSpec(poolKey, srvSess)
 
 		// Another live session already tracks repo_sess.
-		uOther, err := d.acquireUpstream(ctx, view, "sess-other", repoDir, "repo_sess", srvSess, everyList)
+		uOther, err := d.acquireUpstream(ctx, view, "sess-other", repoDir, "repo_sess", srvSess)
 		require.NoError(t, err)
 		otherPayload := callRichToolDirect(ctx, t, uOther)
 

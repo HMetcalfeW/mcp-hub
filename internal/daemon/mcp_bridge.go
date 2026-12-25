@@ -768,7 +768,7 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 	authz authorizedBridgeServer,
 ) (authorizedBridgeServer, error) {
 	if authz.handle != nil {
-		curView, curSrvCfg, u, errMsg, err := d.resolveForUse(ctx, authz.handle, everyList)
+		curView, curSrvCfg, u, errMsg, err := d.resolveForUse(ctx, authz.handle)
 		if errMsg != "" {
 			return authorizedBridgeServer{}, invalidParamsError(errMsg)
 		}
@@ -782,7 +782,7 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 		return authz, nil
 	}
 
-	u, err := d.acquireUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg, everyList)
+	u, err := d.acquireUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg)
 	if err != nil {
 		if ctx.Err() != nil {
 			return authorizedBridgeServer{}, ctx.Err()

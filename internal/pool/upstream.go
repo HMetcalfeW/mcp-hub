@@ -550,7 +550,8 @@ func (u *Upstream) listStale(maxAge time.Duration) bool {
 	return u.mayBeOld(last, now, maxAge)
 }
 
-// Listed is when the tool list was last read.
+// Listed is when the tool list was last read. After RereadTools went on with an
+// old one it is an earlier time that has the list read again in unheardFresh.
 func (u *Upstream) Listed() time.Time {
 	u.toolsMu.RLock()
 	defer u.toolsMu.RUnlock()
