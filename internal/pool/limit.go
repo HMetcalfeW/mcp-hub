@@ -24,7 +24,7 @@ type sizeWatchKey struct{}
 // explainErrors makes a request whose answer passed the limit fail with
 // ErrResponseTooLarge. A legacy SSE connection answers everything on one stream,
 // so there the limit ends every request that is waiting.
-func explainErrors(client *mcp.Client, spec UpstreamSpec, observer *httpStatusObserver, legacy bool) {
+func explainErrors(client *mcp.Client, observer *httpStatusObserver, legacy bool) {
 	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			watched, cancel := context.WithCancel(ctx)

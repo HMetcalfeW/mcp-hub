@@ -60,10 +60,11 @@ func Outlast(ctx context.Context, d time.Duration) (context.Context, context.Can
 
 // Close marks the pool closed, cancels in-flight starts, lets calls in flight
 // finish until ctx ends, then cancels them, and closes all active upstreams. A
-// ctx that never ends waits for them for ever. It returns once everything is closed, or else at most CloseOverrun after
-// ctx has ended: what is left then has its requests cancelled and its processes
-// killed, so that it ends on its own, and the error names the servers with
-// ErrNotClosed. A later call waits for the first and returns its result.
+// ctx that never ends waits for them for ever. It returns once everything is
+// closed, or else at most CloseOverrun after ctx has ended: what is left then
+// has its requests cancelled and its processes killed, so that it ends on its
+// own, and the error names the servers with ErrNotClosed. A later call waits
+// for the first and returns its result.
 func (p *Pool) Close(ctx context.Context) error {
 	p.mu.Lock()
 	if p.closed {
