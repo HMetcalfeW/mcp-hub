@@ -177,7 +177,11 @@ func TestAToolListOverTheLimitSaysSo(t *testing.T) {
 	dir := shortTempDir(t)
 	cfg := config.Default()
 	cfg.Servers["fat"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
-	sock, _, _, _ := startTestDaemonFull(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg)})
+	sock, _, _, _ := startTestDaemonFull(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg),
+		// Reading 64 MiB with the race detector takes seconds.
+		PoolOpts: pool.Options{ConnectTimeout: longEnough, ListToolsTimeout: longEnough},
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), longEnough)
 	defer cancel()
 
