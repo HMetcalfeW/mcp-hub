@@ -930,7 +930,6 @@ func startServer(t *testing.T, older, stateless bool) *server {
 		if now := s.inside.Add(1); now > s.most.Load() {
 			s.most.Store(now)
 		}
-		defer s.inside.Add(-1)
 		if s.hold.Load() {
 			if s.inside.Load() > 1 {
 				s.another <- struct{}{}
@@ -940,6 +939,9 @@ func startServer(t *testing.T, older, stateless bool) *server {
 			case <-time.After(300 * time.Millisecond):
 			}
 		}
+		// Before the answer is written: the next call may arrive as soon as the
+		// caller has it, before this handler returns.
+		s.inside.Add(-1)
 		f := s.fault.Load()
 		switch {
 		case f != nil && f.hang:
