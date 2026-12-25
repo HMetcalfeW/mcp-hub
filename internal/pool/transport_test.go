@@ -536,6 +536,7 @@ func TestResponseLimitAllowsALongStreamOfSmallEvents(t *testing.T) {
 // length it says it has.
 func TestAnswersNotRefusedByTheirLength(t *testing.T) {
 	call := func(t *testing.T, answer func(w http.ResponseWriter, id string)) error {
+		t.Helper()
 		rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, _ *http.Request, id string) { answer(w, id) })
 		u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "", limitSpec(rawURL))
 		require.NoError(t, err)
