@@ -41,7 +41,7 @@ const (
 )
 
 // listMark is what was known when a read of a list began. A list may be old when
-// that no longer holds; FreshTools and FreshLists both go by this.
+// that no longer holds; every read of a list again goes by this.
 type listMark struct {
 	at      time.Time // wall time, which also counts the time a machine sleeps
 	changes uint64
@@ -103,20 +103,32 @@ func (u *Upstream) clock() time.Time {
 // is given without another read. A server may change its lists and not say so.
 const SessionListAge = time.Second
 
-// FreshLists is FreshTools for all four lists. A maxAge above zero is used in
-// place of Options.Fresh. It reports whether it read. After an error the lists
-// are as old as before, and the next use tries again.
-func (u *Upstream) FreshLists(ctx context.Context, maxAge time.Duration) (bool, error) {
+// RereadTools reads the tool list again when it is older than maxAge, or than
+// Options.Fresh when that is zero. It reports whether it read.
+func (u *Upstream) RereadTools(ctx context.Context, maxAge time.Duration) (bool, error) {
 	maxAge = cmp.Or(maxAge, u.fresh)
-	now := u.listNow()
-	u.toolsMu.RLock()
-	last := u.allRead
-	u.toolsMu.RUnlock()
-	if !u.mayBeOld(last, now.at, maxAge) {
+	if !u.listStale(maxAge) {
 		return false, nil
 	}
 	// A server that changes its list during every read: take what was read last.
 	if _, err := u.freshTools(ctx, maxAge); err != nil && !errors.Is(err, ErrListChanged) {
+		return false, err
+	}
+	return true, nil
+}
+
+// FreshLists is RereadTools and the other three lists, which go by when all four
+// were last read. It reports whether it read. After an error the lists are as old
+// as before, and the next use tries again.
+func (u *Upstream) FreshLists(ctx context.Context) (bool, error) {
+	now := u.listNow()
+	u.toolsMu.RLock()
+	last := u.allRead
+	u.toolsMu.RUnlock()
+	if !u.mayBeOld(last, now.at, u.fresh) {
+		return false, nil
+	}
+	if _, err := u.RereadTools(ctx, 0); err != nil {
 		return false, err
 	}
 	if _, err := u.RefreshResources(ctx); err != nil {

@@ -319,7 +319,7 @@ func (d *Daemon) passthroughListSources(
 		}
 		// Always route through resolvePassthroughUpstream so spec-changed ScopeSession
 		// upstreams roll over immediately while unchanged healthy specs hit its fast path.
-		_, srvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle)
+		_, srvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle, everyList)
 		if ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -329,7 +329,7 @@ func (d *Daemon) passthroughListSources(
 		sources = append(sources, listSource{serverName: name, live: u})
 		live = append(live, liveServer{name: name, cfg: srvCfg, u: u})
 	}
-	d.relistForListing(ctx, view, live, 0)
+	d.relistForListing(ctx, view, live, everyList)
 	return sources, nil
 }
 
@@ -362,7 +362,7 @@ func (d *Daemon) metaListSources(
 		}
 	}
 
-	d.relistForListing(ctx, view, connected, 0)
+	d.relistForListing(ctx, view, connected, everyList)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -768,7 +768,7 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 	authz authorizedBridgeServer,
 ) (authorizedBridgeServer, error) {
 	if authz.handle != nil {
-		curView, curSrvCfg, u, errMsg, err := d.resolveForUse(ctx, authz.handle)
+		curView, curSrvCfg, u, errMsg, err := d.resolveForUse(ctx, authz.handle, everyList)
 		if errMsg != "" {
 			return authorizedBridgeServer{}, invalidParamsError(errMsg)
 		}
@@ -782,7 +782,7 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 		return authz, nil
 	}
 
-	u, err := d.acquireUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg)
+	u, err := d.acquireUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg, everyList)
 	if err != nil {
 		if ctx.Err() != nil {
 			return authorizedBridgeServer{}, ctx.Err()

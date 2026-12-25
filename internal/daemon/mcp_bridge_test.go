@@ -2768,7 +2768,7 @@ func TestMCPBridgeScopeSessionListChangedCatalogIsolation(t *testing.T) {
 	// Also exercise updateServerCatalogSnapshot directly with Session A's live ScopeSession upstream.
 	refA, ok := d.subHub.liveUpstreamByOwner("sess_srv", "meta-sess-A")
 	require.True(t, ok)
-	d.updateServerCatalogSnapshot(d.resolveEffectiveView(""), "sess_srv", cfg.Servers["sess_srv"], refA.upstream, refA.upstream.Tools())
+	d.updateServerCatalogSnapshot(d.resolveEffectiveView(""), "sess_srv", cfg.Servers["sess_srv"], refA.upstream, refA.upstream.Tools(), false)
 
 	// Session B (cold) MUST NOT receive Session A's list_changed or see Session A's dynamic items.
 	select {
@@ -2862,7 +2862,7 @@ func TestMCPBridgePassthroughListSourcesEvictionAndReconnect(t *testing.T) {
 
 		// Acquire a live global ScopeSession upstream under the same sessionID to confirm it is NOT evicted.
 		globalView := globalOnlyView(d.configSnapshot())
-		globalU, err := d.acquireUpstream(ctx, globalView, sessionID, "", "docs", cfg.Servers["docs"])
+		globalU, err := d.acquireUpstream(ctx, globalView, sessionID, "", "docs", cfg.Servers["docs"], everyList)
 		require.NoError(t, err)
 		require.True(t, globalU.Healthy())
 

@@ -31,19 +31,35 @@ type silentServer struct {
 	lists      atomic.Int32
 	refuseList atomic.Bool // answer tools/list with 401
 	hangList   atomic.Bool
+	// otherLists counts resources/list, resources/templates/list and
+	// prompts/list; refusePrompts fails the last of them.
+	otherLists    atomic.Int32
+	refusePrompts atomic.Bool
 }
 
 func startSilentServer(t *testing.T) *silentServer {
 	t.Helper()
 	s := &silentServer{mcp: mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"},
-		&mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: false}}})}
+		&mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{
+			Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}, Resources: &mcp.ResourceCapabilities{},
+		}})}
 	addTool(s.mcp, "get")
+	addPrompt(s.mcp, "first")
 	serve := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, nil)
 	done := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
+			for _, list := range []string{"resources/list", "resources/templates/list", "prompts/list"} {
+				if bytes.Contains(body, []byte(`"method":"`+list+`"`)) {
+					s.otherLists.Add(1)
+				}
+			}
+			if s.refusePrompts.Load() && bytes.Contains(body, []byte(`"method":"prompts/list"`)) {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if bytes.Contains(body, []byte(`"method":"tools/list"`)) {
 				s.lists.Add(1)
 				if s.refuseList.Load() {
@@ -207,4 +223,107 @@ func TestAListingDoesNotReadAServerWhoseSettingsChanged(t *testing.T) {
 	d.relistPassthrough(ctx, sess)
 
 	assert.Equal(t, before, up.lists.Load())
+}
+
+func addPrompt(server *mcp.Server, name string) {
+	server.AddPrompt(&mcp.Prompt{Name: name}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{}, nil
+	})
+}
+
+func TestAPromptListThatFailsDoesNotFailAToolCall(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{ModeMeta, ModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			up, clock, sock, _ := silentDaemon(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})
+			call := func() *mcp.CallToolResult {
+				if mode == ModeMeta {
+					res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "call_read",
+						Arguments: map[string]any{"id": "up__get"}})
+					require.NoError(t, err)
+					return res
+				}
+				return mustCallTool(ctx, t, session, "up__get")
+			}
+			require.False(t, call().IsError)
+			up.refusePrompts.Store(true)
+			clock.pass(pool.DefaultFresh)
+
+			res := call()
+
+			assert.False(t, res.IsError, "%v", res.Content)
+		})
+	}
+}
+
+// As after a gap in the event stream: the list held is shown, and a use fails.
+func TestAPromptListThatFailsIsShownAsItWasAndNotUsed(t *testing.T) {
+	t.Parallel()
+	up, clock, sock, _ := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+	listed, err := session.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, listed.Prompts, 1)
+	up.refusePrompts.Store(true)
+	clock.pass(pool.DefaultFresh)
+
+	listed, err = session.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+	assert.Len(t, listed.Prompts, 1)
+	_, err = session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "up__first"})
+	assert.Error(t, err)
+}
+
+func TestToolsAreListedWithoutTheOtherLists(t *testing.T) {
+	t.Parallel()
+	up, clock, sock, _ := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := NewClient(sock)
+	_, err := client.CallTool(ctx, ToolCallRequest{ID: "up__get"}) // connects the server
+	require.NoError(t, err)
+	connected := up.otherLists.Load()
+
+	clock.pass(pool.SessionListAge)
+	before := up.lists.Load()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+	require.Eventually(t, func() bool { return up.lists.Load() > before }, 10*time.Second, 5*time.Millisecond)
+	listedNames(ctx, t, session)
+	assert.Equal(t, connected, up.otherLists.Load(), "a session start")
+
+	clock.pass(pool.DefaultFresh)
+	before = up.lists.Load()
+	listedNames(ctx, t, session)
+	require.Greater(t, up.lists.Load(), before)
+	assert.Equal(t, connected, up.otherLists.Load(), "tools/list")
+}
+
+// A sync reads the other lists afresh; a later read of the tool list alone
+// must not put back what the connection held.
+func TestAReadOfToolsKeepsTheCatalogsOtherLists(t *testing.T) {
+	t.Parallel()
+	up, clock, sock, d := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := NewClient(sock)
+	_, err := client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
+	require.NoError(t, err)
+	addPrompt(up.mcp, "later")
+	_, err = client.Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+	require.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
+	clock.pass(pool.DefaultFresh)
+	before := up.lists.Load()
+
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
+
+	require.NoError(t, err)
+	require.Greater(t, up.lists.Load(), before)
+	assert.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
 }

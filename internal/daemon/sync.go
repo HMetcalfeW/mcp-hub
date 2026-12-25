@@ -318,6 +318,7 @@ func (d *Daemon) updateServerCatalogSnapshot(
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
 	tools []*mcp.Tool,
+	keepOthers bool, // the catalog's resources and prompts, where it has them
 ) catalog.ServerEntry {
 	if u == nil || u.Scope() == pool.ScopeSession {
 		return d.updateServerCatalogTools(view, serverName, srvCfg, tools)
@@ -330,7 +331,7 @@ func (d *Daemon) updateServerCatalogSnapshot(
 		Prompts:           u.Prompts(),
 	}
 	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC(), slog.Default())
-	d.commitServerCatalogEntry(view, serverName, entry, "", false)
+	d.commitServerCatalogEntryWithOptions(view, serverName, entry, "", false, keepOthers)
 	return entry
 }
 

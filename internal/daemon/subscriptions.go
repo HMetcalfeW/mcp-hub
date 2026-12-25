@@ -1159,7 +1159,7 @@ func (h *subscriptionHub) commitRefSnapshotToCatalog(ref liveUpstreamRef) {
 			return
 		}
 	}
-	h.d.updateServerCatalogSnapshot(view, ref.serverName, srvCfg, ref.upstream, tools)
+	h.d.updateServerCatalogSnapshot(view, ref.serverName, srvCfg, ref.upstream, tools, false)
 }
 
 // passthroughSessions returns the open passthrough sessions. What is read of one

@@ -575,20 +575,20 @@ func TestFreshListsAfterAGap(t *testing.T) {
 		10*time.Second, 10*time.Millisecond)
 
 	fail.Store(true)
-	_, err := f.up.FreshLists(t.Context(), 0)
+	_, err := f.up.FreshLists(t.Context())
 	require.Error(t, err)
 	fail.Store(false)
-	listed, err := f.up.FreshLists(t.Context(), 0)
+	listed, err := f.up.FreshLists(t.Context())
 	require.NoError(t, err)
 	assert.True(t, listed, "after an error the next use tries again")
-	listed, err = f.up.FreshLists(t.Context(), 0)
+	listed, err = f.up.FreshLists(t.Context())
 	require.NoError(t, err)
 	assert.False(t, listed, "nothing was missed since")
 }
 
 func TestNoStreamMissesNothing(t *testing.T) {
 	f := startStreamFixture(t, answer(http.StatusMethodNotAllowed))
-	listed, err := f.up.FreshLists(t.Context(), 0)
+	listed, err := f.up.FreshLists(t.Context())
 	require.NoError(t, err)
 	assert.False(t, listed, "such a server goes by age, not listed again before each use")
 }
@@ -607,7 +607,7 @@ func TestFreshListsWhileTheStreamStaysLost(t *testing.T) {
 	every := unheardFresh
 	t.Cleanup(func() { unheardFresh = every })
 	relist := func() bool {
-		listed, err := f.up.FreshLists(t.Context(), 0)
+		listed, err := f.up.FreshLists(t.Context())
 		require.NoError(t, err)
 		return listed
 	}

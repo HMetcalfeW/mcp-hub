@@ -93,7 +93,7 @@ func TestAcquireDoesNotWaitAfterCancel(t *testing.T) {
 	defer cancel()
 	got := make(chan error, 1)
 	go func() {
-		_, err := d.acquireUpstream(ctx, d.resolveEffectiveView(""), "restart", "", "alpha", srvCfg)
+		_, err := d.acquireUpstream(ctx, d.resolveEffectiveView(""), "restart", "", "alpha", srvCfg, everyList)
 		got <- err
 	}()
 	waitForCounterLines(t, subCounter, 2) // the restored subscription now hangs
@@ -144,7 +144,7 @@ func TestCallersOfAHangingServerWaitOnce(t *testing.T) {
 
 	start := time.Now()
 	for range 20 {
-		_, err := d.acquireUpstream(t.Context(), d.resolveEffectiveView(""), "restart", "", "alpha", srvCfg)
+		_, err := d.acquireUpstream(t.Context(), d.resolveEffectiveView(""), "restart", "", "alpha", srvCfg, everyList)
 		require.NoError(t, err)
 	}
 	took := time.Since(start)

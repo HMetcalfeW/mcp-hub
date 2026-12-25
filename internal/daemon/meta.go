@@ -484,18 +484,19 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 }
 
 // acquireUpstream returns the upstream for a caller that is about to use it,
-// with its lists read again where they may be old.
+// with the lists it uses read again where they may be old.
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
 	view effectiveView,
 	sessionID, cwd, srvName string,
 	srvCfg config.ServerConfig,
+	lists reread,
 ) (*pool.Upstream, error) {
 	u, err := d.connectUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := d.relist(ctx, view, srvName, srvCfg, u, 0); err != nil {
+	if err := d.relist(ctx, view, srvName, srvCfg, u, lists); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -607,7 +608,7 @@ type liveServer struct {
 // relistForListing is relist for several live servers, all at once and for at
 // most relistWait. A server that does not answer in time is shown with the lists
 // read before, and is asked again at the next use.
-func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer, maxAge time.Duration) {
+func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer, lists reread) {
 	waited, cancel := context.WithTimeout(ctx, relistWait)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -615,7 +616,7 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := d.relist(waited, view, server.name, server.cfg, server.u, maxAge); err != nil {
+			if err := d.relist(waited, view, server.name, server.cfg, server.u, lists); err != nil {
 				d.logger.Info("showing lists that may be out of date",
 					"func", "daemon.relistForListing",
 					"server", server.name,
@@ -627,18 +628,34 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 	wg.Wait()
 }
 
+// reread is which of a server's lists to read again where they are old.
+type reread struct {
+	read      func(context.Context, *pool.Upstream) (bool, error)
+	toolsOnly bool // so the catalog keeps the resources and prompts it has
+}
+
+var everyList = reread{read: func(ctx context.Context, u *pool.Upstream) (bool, error) { return u.FreshLists(ctx) }}
+
+// toolList is for a use of tools, which must not wait on another list, or fail
+// with it. maxAge is as for pool.Upstream.RereadTools.
+func toolList(maxAge time.Duration) reread {
+	return reread{toolsOnly: true, read: func(ctx context.Context, u *pool.Upstream) (bool, error) {
+		return u.RereadTools(ctx, maxAge)
+	}}
+}
+
 // relist reads u's lists again where they may be old, so that nothing is decided
-// on old ones; maxAge is as for pool.Upstream.FreshLists. What it reads goes to
-// the catalog and to the open passthrough sessions.
+// on old ones. What it reads goes to the catalog and to the open passthrough
+// sessions.
 func (d *Daemon) relist(
 	ctx context.Context,
 	view effectiveView,
 	srvName string,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
-	maxAge time.Duration,
+	lists reread,
 ) error {
-	listed, err := u.FreshLists(ctx, maxAge)
+	listed, err := lists.read(ctx, u)
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolServerKey(view, srvName), srvName)
 		if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
@@ -647,7 +664,7 @@ func (d *Daemon) relist(
 		return fmt.Errorf("list again: %w", err)
 	}
 	if listed {
-		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools(), lists.toolsOnly)
 		d.offerListed(u)
 	}
 	return nil

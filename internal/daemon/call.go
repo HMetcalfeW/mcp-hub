@@ -351,7 +351,7 @@ func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, er
 }
 
 func (h *daemonHost) Connect(ctx context.Context, t engine.Target) (*pool.Upstream, error) {
-	return h.d.acquireUpstream(ctx, h.view, h.sessionID, h.cwd, t.Server, h.srvCfg)
+	return h.d.acquireUpstream(ctx, h.view, h.sessionID, h.cwd, t.Server, h.srvCfg, toolList(0))
 }
 
 func (h *daemonHost) Recheck(t engine.Target, u *pool.Upstream) error {
@@ -368,7 +368,7 @@ func (h *daemonHost) Recheck(t engine.Target, u *pool.Upstream) error {
 }
 
 func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
-	entry := h.d.updateServerCatalogSnapshot(h.view, t.Server, h.srvCfg, u, tools)
+	entry := h.d.updateServerCatalogSnapshot(h.view, t.Server, h.srvCfg, u, tools, false)
 	te, _ := findCatalogTool(entry.Tools, t.Name)
 	return te.Tool
 }

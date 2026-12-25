@@ -486,10 +486,7 @@ func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 
 // freshTools is FreshTools for a list that is old after maxAge.
 func (u *Upstream) freshTools(ctx context.Context, maxAge time.Duration) ([]*mcp.Tool, error) {
-	u.toolsMu.RLock()
-	last := u.toolsRead
-	u.toolsMu.RUnlock()
-	if !u.mayBeOld(last, u.clock().Round(0), maxAge) {
+	if !u.listStale(maxAge) {
 		return u.Tools(), nil
 	}
 	want := u.changes()
@@ -543,6 +540,14 @@ func (u *Upstream) read(ctx context.Context, r *listRead) {
 	}()
 	r.tools, r.err = u.RefreshTools(ctx)
 	r.abandoned = r.err != nil && ctx.Err() != nil
+}
+
+func (u *Upstream) listStale(maxAge time.Duration) bool {
+	now := u.clock().Round(0)
+	u.toolsMu.RLock()
+	last := u.toolsRead
+	u.toolsMu.RUnlock()
+	return u.mayBeOld(last, now, maxAge)
 }
 
 // Listed is when the tool list was last read.

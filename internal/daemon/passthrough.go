@@ -228,7 +228,7 @@ func (d *Daemon) relistPassthrough(ctx context.Context, sess *mcpSessionHandle) 
 			live = append(live, liveServer{name: name, cfg: cfg, u: u})
 		}
 	}
-	d.relistForListing(ctx, view, live, 0)
+	d.relistForListing(ctx, view, live, toolList(0))
 }
 
 func (d *Daemon) acquireSessionUpstreams(
@@ -262,7 +262,7 @@ func (d *Daemon) acquireSessionUpstreams(
 				)
 				return
 			}
-			d.relistForListing(ctx, view, []liveServer{{name: serverName, cfg: cfg, u: u}}, pool.SessionListAge)
+			d.relistForListing(ctx, view, []liveServer{{name: serverName, cfg: cfg, u: u}}, toolList(pool.SessionListAge))
 			results[idx] = u
 		}(i, name, srvCfg)
 	}
@@ -302,18 +302,19 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 }
 
 // resolveForUse is resolvePassthroughUpstream for a request to the server,
-// which must not go out on old lists. errMsg is what
+// which must not go out on old lists: those that lists reads. errMsg is what
 // the caller is told, and err what caused it, if a request did; err alone means
 // the call's context ended.
 func (d *Daemon) resolveForUse(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
+	lists reread,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
-	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
+	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle, lists)
 	if u == nil || errMsg != "" || err != nil {
 		return view, srvCfg, u, errMsg, err
 	}
-	if err := d.relist(callCtx, view, handle.serverName, srvCfg, u, 0); err != nil {
+	if err := d.relist(callCtx, view, handle.serverName, srvCfg, u, lists); err != nil {
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
@@ -325,6 +326,7 @@ func (d *Daemon) resolveForUse(
 func (d *Daemon) resolvePassthroughUpstream(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
+	lists reread,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
 	if handle.isRepo {
 		curView := d.resolveEffectiveView(handle.cwd)
@@ -371,7 +373,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 		return view, srvCfg, cur, "", nil
 	}
 
-	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
+	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg, lists)
 	if err != nil {
 		if errors.Is(err, auth.ErrAuthRequired) {
 			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
@@ -574,7 +576,7 @@ func (d *Daemon) execPassthroughToolCall(
 	// A client of an older protocol answers a question within its one call, so
 	// what the first round recorded must not stand for the second.
 	rec.outcome, rec.reason = "", ""
-	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle)
+	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle, toolList(0))
 	if errMsg == "" && err != nil {
 		rec.failed(callCtx, err, true)
 		abortMRTR()

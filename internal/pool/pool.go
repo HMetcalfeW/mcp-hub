@@ -37,8 +37,8 @@ type Options struct {
 	// authentication errors, for a caller that is another program.
 	NeutralHints bool
 
-	// Fresh is how old a list may be before FreshTools and FreshLists read it
-	// again. Zero is DefaultFresh. A negative value keeps the first list and
+	// Fresh is how old a list may be before FreshTools, RereadTools and
+	// FreshLists read it again. Zero is DefaultFresh. A negative value keeps the first list and
 	// asks for no tools/list_changed notices.
 	Fresh time.Duration
 	// RetryMax is the longest pause after failed connects to a shared server.

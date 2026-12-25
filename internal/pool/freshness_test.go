@@ -686,7 +686,7 @@ func TestUsesOnOneClockTickReadOnce(t *testing.T) {
 		synctest.Wait()
 		for range 3 {
 			toolNames(t, u)
-			_, err := u.FreshLists(t.Context(), 0)
+			_, err := u.FreshLists(t.Context())
 			require.NoError(t, err)
 		}
 		assert.EqualValues(t, 2, m.lists.Load(), "the loss is one read, which the two share")
@@ -955,7 +955,7 @@ func TestABrokenStreamIsReadOnceAMinute(t *testing.T) {
 
 		var full int
 		for range 240 {
-			read, err := u.FreshLists(t.Context(), 0)
+			read, err := u.FreshLists(t.Context())
 			require.NoError(t, err)
 			if read {
 				full++
@@ -1349,7 +1349,10 @@ func TestANegativeFreshKeepsTheFirstListThroughAGap(t *testing.T) {
 		synctest.Wait()
 
 		assert.NotContains(t, toolNames(t, u), "late")
-		read, err := u.FreshLists(t.Context(), SessionListAge)
+		read, err := u.RereadTools(t.Context(), SessionListAge)
+		require.NoError(t, err)
+		assert.False(t, read)
+		read, err = u.FreshLists(t.Context())
 		require.NoError(t, err)
 		assert.False(t, read)
 		assert.EqualValues(t, 1, m.lists.Load())
@@ -1389,18 +1392,18 @@ func TestFreshListsReadsAllListsByAge(t *testing.T) {
 		m.addTool("late")
 
 		time.Sleep(DefaultFresh - time.Second)
-		read, err := u.FreshLists(t.Context(), 0)
+		read, err := u.FreshLists(t.Context())
 		require.NoError(t, err)
 		require.False(t, read)
 		require.Len(t, u.Prompts(), 1)
 
 		time.Sleep(time.Second)
-		read, err = u.FreshLists(t.Context(), 0)
+		read, err = u.FreshLists(t.Context())
 		require.NoError(t, err)
 		assert.True(t, read)
 		assert.Contains(t, names(u.Tools()), "late")
 		assert.Len(t, u.Prompts(), 2)
-		read, err = u.FreshLists(t.Context(), 0)
+		read, err = u.FreshLists(t.Context())
 		require.NoError(t, err)
 		assert.False(t, read)
 	})
@@ -1412,17 +1415,17 @@ func TestFreshListsReadsAStdioServerByAge(t *testing.T) {
 	u, err := p.Acquire(t.Context(), "", "", mockSpec(t, "a", ScopeShared, "normal"))
 	require.NoError(t, err)
 
-	read, err := u.FreshLists(t.Context(), 0)
+	read, err := u.FreshLists(t.Context())
 	require.NoError(t, err)
 	require.False(t, read)
 	offset.Store(int64(DefaultFresh))
-	read, err = u.FreshLists(t.Context(), 0)
+	read, err = u.FreshLists(t.Context())
 	require.NoError(t, err)
 	assert.True(t, read)
 }
 
 // What a client that starts is given.
-func TestFreshListsWithAShorterAge(t *testing.T) {
+func TestRereadToolsWithAShorterAge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
 		m.noStream.Store(true)
@@ -1430,15 +1433,38 @@ func TestFreshListsWithAShorterAge(t *testing.T) {
 		m.addTool("late")
 
 		time.Sleep(SessionListAge - time.Millisecond)
-		read, err := u.FreshLists(t.Context(), SessionListAge)
+		read, err := u.RereadTools(t.Context(), SessionListAge)
 		require.NoError(t, err)
 		require.False(t, read)
 
 		time.Sleep(time.Millisecond)
-		read, err = u.FreshLists(t.Context(), SessionListAge)
+		read, err = u.RereadTools(t.Context(), SessionListAge)
 		require.NoError(t, err)
 		assert.True(t, read)
 		assert.Contains(t, names(u.Tools()), "late")
+	})
+}
+
+// A use of tools asks for no other list, and leaves them due for their own use.
+func TestRereadToolsReadsNoOtherList(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.noStream.Store(true)
+		m.mcp.AddPrompt(&mcp.Prompt{Name: "first"}, nil)
+		u := acquire(t, newMemPool(t, Options{}), m)
+		m.mcp.AddPrompt(&mcp.Prompt{Name: "late"}, nil)
+		time.Sleep(DefaultFresh)
+
+		read, err := u.RereadTools(t.Context(), 0)
+		require.NoError(t, err)
+		require.True(t, read)
+		require.Len(t, u.Prompts(), 1)
+
+		read, err = u.FreshLists(t.Context())
+		require.NoError(t, err)
+		assert.True(t, read)
+		assert.Len(t, u.Prompts(), 2)
+		assert.EqualValues(t, 2, m.lists.Load(), "the tool list was not old")
 	})
 }
 
@@ -1453,7 +1479,7 @@ func TestFreshListsSharesTheReadOfFreshTools(t *testing.T) {
 		synctest.Wait()
 		second := make(chan error, 1)
 		go func() {
-			_, err := u.FreshLists(context.Background(), 0)
+			_, err := u.FreshLists(context.Background())
 			second <- err
 		}()
 		synctest.Wait()
@@ -1470,7 +1496,7 @@ func TestFreshListsTakesWhatAServerThatAlwaysReportsAChangeLastGave(t *testing.T
 		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
 		time.Sleep(time.Hour)
 		m.notify.Store(true)
-		read, err := u.FreshLists(t.Context(), 0)
+		read, err := u.FreshLists(t.Context())
 		require.NoError(t, err)
 		assert.True(t, read)
 	})
