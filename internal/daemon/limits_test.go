@@ -132,12 +132,16 @@ func TestAnAnswerOverTheLimitSaysSoAndTheNextCallWorks(t *testing.T) {
 	cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
 	sock, _, _, _ := startTestDaemonFull(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg)})
 	const sentence = `server "srv" sent an answer over the limit of 64 MiB, which was dropped; the tool may have run`
-	ctx, cancel := context.WithTimeout(t.Context(), longEnough)
-	defer cancel()
+	// Each call has its own time: the race detector takes seconds for 64 MiB.
+	inTime := func() context.Context {
+		ctx, cancel := context.WithTimeout(t.Context(), longEnough)
+		t.Cleanup(cancel)
+		return ctx
+	}
 
-	_, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "srv__big"})
+	_, err := NewClient(sock).CallTool(inTime(), ToolCallRequest{ID: "srv__big"})
 	require.ErrorContains(t, err, sentence)
-	_, err = NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "srv__small"})
+	_, err = NewClient(sock).CallTool(inTime(), ToolCallRequest{ID: "srv__small"})
 	require.NoError(t, err)
 
 	for _, door := range []struct {
@@ -152,11 +156,11 @@ func TestAnAnswerOverTheLimitSaysSoAndTheNextCallWorks(t *testing.T) {
 		{ModePassthrough, mcp.CallToolParams{Name: "srv__big"}, mcp.CallToolParams{Name: "srv__small"}},
 	} {
 		_, session := connectUDSMCPClient(t, sock, door.mode, modernProtocolVersion, nil)
-		res, err := session.CallTool(ctx, &door.big)
+		res, err := session.CallTool(inTime(), &door.big)
 		require.NoError(t, err, door.mode)
 		assert.True(t, res.IsError, door.mode)
 		assert.Contains(t, extractResultText(t, res), sentence, door.mode)
-		res, err = session.CallTool(ctx, &door.small)
+		res, err = session.CallTool(inTime(), &door.small)
 		require.NoError(t, err, door.mode)
 		assert.False(t, res.IsError, door.mode)
 	}
