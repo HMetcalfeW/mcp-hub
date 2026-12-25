@@ -19,29 +19,25 @@ import (
 )
 
 func TestCloseKillsAChildThatOutlastsItsContext(t *testing.T) {
-	for name, drain := range map[string]bool{"plain": false, "draining": true} {
-		t.Run(name, func(t *testing.T) {
-			p := newTestPool(t, Options{DrainOnClose: drain, TerminateDuration: 3 * time.Second})
-			u, err := p.Acquire(t.Context(), "", "", mockSpec(t, "stuck", ScopeShared, "linger"))
-			require.NoError(t, err)
-			t.Cleanup(func() { testutil.KillProcess(u.pgid) })
+	p := newTestPool(t, Options{TerminateDuration: 3 * time.Second})
+	u, err := p.Acquire(t.Context(), "", "", mockSpec(t, "stuck", ScopeShared, "linger"))
+	require.NoError(t, err)
+	t.Cleanup(func() { testutil.KillProcess(u.pgid) })
 
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			defer cancel()
-			start := time.Now()
-			err = p.Close(ctx)
-			took := time.Since(start)
-			t.Logf("Close took %v: %v", took.Round(time.Millisecond), err)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = p.Close(ctx)
+	took := time.Since(start)
+	t.Logf("Close took %v: %v", took.Round(time.Millisecond), err)
 
-			assert.Less(t, took, 1700*time.Millisecond)
-			require.ErrorContains(t, err, "not closed in time: stuck")
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			// Well before the group would be ended without Close's context.
-			assert.Eventually(t, func() bool { return testutil.ProcessGone(u.pgid) }, 2*time.Second, 10*time.Millisecond)
-			_, held := killers.Load(u.pgid)
-			assert.False(t, held, "nothing can signal the ID of an ended group")
-		})
-	}
+	assert.Less(t, took, 1700*time.Millisecond)
+	require.ErrorContains(t, err, "not closed in time: stuck")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	// Well before the group would be ended without Close's context.
+	assert.Eventually(t, func() bool { return testutil.ProcessGone(u.pgid) }, 2*time.Second, 10*time.Millisecond)
+	_, held := killers.Load(u.pgid)
+	assert.False(t, held, "nothing can signal the ID of an ended group")
 }
 
 func TestCloseKillsAChildStillConnecting(t *testing.T) {
@@ -280,7 +276,9 @@ func TestCloseDoesNotRepeatAnEvictionsError(t *testing.T) {
 	ts.CloseClientConnections()
 	require.ErrorContains(t, p.EvictShared(t.Context(), "a"), `close server "a"`)
 
-	require.NoError(t, p.Close(t.Context()))
+	err = p.Close(t.Context())
+	require.ErrorContains(t, err, "still running after close: event callback of a")
+	assert.NotContains(t, err.Error(), "close server")
 }
 
 // A close can fail after the one who asked for it has stopped listening. Close

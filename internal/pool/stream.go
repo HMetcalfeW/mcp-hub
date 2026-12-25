@@ -22,10 +22,9 @@ import (
 
 // Timings of the standalone stream. Tests shorten them.
 var (
-	streamRetryBase   = time.Second // the wait after the first failure
-	streamRetryMax    = time.Minute // the longest wait of its own, before the spread
-	streamServerMax   = time.Hour   // the longest wait a server can ask for
-	streamEventLimit  = mcp.DefaultMaxEventSize
+	streamRetryBase   = time.Second      // the wait after the first failure
+	streamRetryMax    = time.Minute      // the longest wait of its own, before the spread
+	streamServerMax   = time.Hour        // the longest wait a server can ask for
 	streamStableAfter = 5 * time.Second  // a stream this old did not fail
 	streamOpenWait    = 3 * time.Second  // how long Connect waits for the first answer
 	streamHeaderWait  = 30 * time.Second // how long one attempt may go unanswered
@@ -150,10 +149,9 @@ type standaloneStreamGuard struct {
 	logger   *slog.Logger
 	// token gives the Authorization header of a new attempt, where go-sdk and
 	// not the transport adds it. Nil otherwise.
-	token    func(context.Context) (string, error)
-	maxEvent int
-	gone     atomic.Bool // the server no longer knows the session
-	count    func(server string) (earlier int)
+	token func(context.Context) (string, error)
+	gone  atomic.Bool // the server no longer knows the session
+	count func(server string) (earlier int)
 }
 
 func (g *standaloneStreamGuard) panicked() (earlier int) {
@@ -281,22 +279,11 @@ func (g *standaloneStreamGuard) fill(
 				first <- status
 			}
 			start := time.Now()
-			progress, tooLarge := g.copyEvents(out, resp.Body, &lastID, &asked)
+			progress := g.copyEvents(out, resp.Body, &lastID, &asked)
 			proven.Stop()
 			_ = resp.Body.Close()
 			cancel()
 			g.observer.streamLost.Store(true)
-			if tooLarge {
-				// The server would send it again, and be asked for it for ever.
-				g.observer.streamOver.Store(true)
-				g.logger.Warn("closed the event stream: an event is over the size limit",
-					"func", "pool.standaloneStreamGuard.fill",
-					"server", g.observer.server,
-					"limit", g.maxEvent,
-				)
-				<-ctx.Done()
-				return
-			}
 			if progress || time.Since(start) >= t.stable {
 				failures = 0
 				continue
@@ -391,14 +378,14 @@ func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 }
 
 // copyEvents copies whole events from in to out, so that a stream cut inside one
-// does not run into the next. It reports whether an event had a new ID, and
-// whether one was over the size limit.
+// does not run into the next. It reports whether an event had a new ID. The
+// size of an event is limited below it, by limitedRoundTripper.
 func (g *standaloneStreamGuard) copyEvents(
 	out io.Writer,
 	in io.Reader,
 	lastID *string,
 	asked *time.Duration,
-) (progress, tooLarge bool) {
+) (progress bool) {
 	var (
 		event bytes.Buffer
 		line  int // where the current line starts in event
@@ -408,14 +395,11 @@ func (g *standaloneStreamGuard) copyEvents(
 	for {
 		part, err := reader.ReadSlice('\n')
 		event.Write(part)
-		if event.Len() > g.maxEvent {
-			return progress, true
-		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if err != nil {
-			return progress, false
+			return progress
 		}
 		text := strings.TrimRight(string(event.Bytes()[line:]), "\r\n")
 		line = event.Len()
@@ -433,7 +417,7 @@ func (g *standaloneStreamGuard) copyEvents(
 			continue
 		}
 		if _, err := out.Write(event.Bytes()); err != nil {
-			return progress, false
+			return progress
 		}
 		if id != "" && id != *lastID {
 			*lastID, progress = id, true

@@ -542,7 +542,7 @@ func (u *Upstream) acquireSlot(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	case <-u.done:
 		return nil, ErrUpstreamClosed
-	case <-u.gate.draining():
+	case <-u.gate.stop:
 		return nil, ErrPoolClosed
 	}
 
