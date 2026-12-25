@@ -255,6 +255,8 @@ func (d *Daemon) acquireSessionUpstreams(
 		wg.Add(1)
 		go func(idx int, serverName string, cfg config.ServerConfig) {
 			defer wg.Done()
+			// A session keeps the servers it starts with, so it asks for another try.
+			d.pool.RetryNow(poolServerKey(view, serverName))
 			// A starting session makes no request yet, so it does not wait.
 			u, _, err := d.startUpstream(ctx, view, sessionID, params.cwd, serverName, cfg)
 			if err != nil {

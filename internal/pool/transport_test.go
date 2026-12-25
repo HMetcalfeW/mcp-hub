@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -416,6 +417,14 @@ func forever(w http.ResponseWriter, r *http.Request, chunk string) {
 	}
 }
 
+// writeWithLength writes an answer that says how long it is.
+func writeWithLength(w http.ResponseWriter, status int, contentType, body string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
+}
+
 func stream(status int, contentType string) func(http.ResponseWriter) {
 	return func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", contentType)
@@ -429,6 +438,9 @@ func TestResponseLimit(t *testing.T) {
 		"json": func(w http.ResponseWriter, _ *http.Request, id string) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, textResult(id, testLimit))
+		},
+		"json that says its length": func(w http.ResponseWriter, _ *http.Request, id string) {
+			writeWithLength(w, http.StatusOK, "application/json", textResult(id, testLimit))
 		},
 		"json that never ends": func(w http.ResponseWriter, r *http.Request, _ string) {
 			stream(http.StatusOK, "application/json")(w)
@@ -518,6 +530,30 @@ func TestResponseLimitAllowsALongStreamOfSmallEvents(t *testing.T) {
 			assert.Len(t, res.Content[0].(*mcp.TextContent).Text, testLimit/2)
 		})
 	}
+}
+
+// Only a successful answer that is not a stream of events is refused by the
+// length it says it has.
+func TestAnswersNotRefusedByTheirLength(t *testing.T) {
+	call := func(t *testing.T, answer func(w http.ResponseWriter, id string)) error {
+		rawURL := limitServer(t, "tools/call", func(w http.ResponseWriter, _ *http.Request, id string) { answer(w, id) })
+		u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "", limitSpec(rawURL))
+		require.NoError(t, err)
+		_, err = u.CallTool(t.Context(), "ping_tool", nil)
+		return err
+	}
+	t.Run("events", func(t *testing.T) {
+		comments := strings.Repeat(": "+strings.Repeat("a", 4096)+"\n\n", 100)
+		require.NoError(t, call(t, func(w http.ResponseWriter, id string) {
+			writeWithLength(w, http.StatusOK, "text/event-stream", comments+"data: "+textResult(id, 1)+"\n\n")
+		}))
+	})
+	t.Run("refused sign-in", func(t *testing.T) {
+		var authErr *auth.AuthRequiredError
+		require.ErrorAs(t, call(t, func(w http.ResponseWriter, _ string) {
+			writeWithLength(w, http.StatusUnauthorized, "text/html", strings.Repeat("a", testLimit+1))
+		}), &authErr)
+	})
 }
 
 // go-sdk caps an event at 16 MiB unless told otherwise.
@@ -670,11 +706,17 @@ func TestResponseLimitWithNoBody(t *testing.T) {
 
 func TestResponseLimitWhileConnecting(t *testing.T) {
 	for _, method := range []string{"server/discover initialize", "tools/list"} {
-		for name, contentType := range map[string]string{"json": "application/json", "events": "text/event-stream"} {
+		for name, contentType := range map[string]string{
+			"json": "application/json", "json that says its length": "application/json", "events": "text/event-stream",
+		} {
 			t.Run(method+"/"+name, func(t *testing.T) {
 				var hits atomic.Int32
 				rawURL := limitServer(t, method, func(w http.ResponseWriter, r *http.Request, _ string) {
 					hits.Add(1)
+					if name == "json that says its length" {
+						writeWithLength(w, http.StatusOK, contentType, strings.Repeat("a", testLimit+1))
+						return
+					}
 					stream(http.StatusOK, contentType)(w)
 					forever(w, r, strings.Repeat("a", 4096))
 				})
@@ -714,6 +756,19 @@ func TestResponseLimitOnLegacySSE(t *testing.T) {
 			require.NoError(t, ctx.Err())
 		})
 	}
+}
+
+func TestResponseLimitAboveTheSDKEventLimitOnLegacySSE(t *testing.T) {
+	const size = 17 << 20
+	rawURL := startLegacySSE(t, &legacySSE{text: strings.Repeat("a", size)},
+		func(own, _ *url.URL) string { return "http://" + own.Host + "/messages" })
+	spec := limitSpec(rawURL)
+	spec.ResponseBytes = 0
+	u, err := newTestPool(t, Options{}).Acquire(t.Context(), "", "", spec)
+	require.NoError(t, err)
+	res, err := u.CallTool(t.Context(), "ping_tool", nil)
+	require.NoError(t, err)
+	assert.Len(t, res.Content[0].(*mcp.TextContent).Text, size)
 }
 
 func TestNeutralHints(t *testing.T) {

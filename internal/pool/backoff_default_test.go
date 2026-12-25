@@ -33,3 +33,25 @@ func TestBackOffByDefault(t *testing.T) {
 		})
 	}
 }
+
+// Asking for another try ends the pause, and the next failure waits as long as
+// it would have.
+func TestRetryAllNowKeepsTheCount(t *testing.T) {
+	now := time.Unix(1000, 0)
+	p := newTestPool(t, Options{Now: func() time.Time { return now }})
+	specs := []UpstreamSpec{
+		{Name: "a", Command: "mcp-hub-no-such-command", Scope: ScopeShared},
+		{Name: "b", Command: "mcp-hub-no-such-command", Scope: ScopeShared},
+	}
+	for range 8 {
+		p.RetryAllNow()
+		for _, spec := range specs {
+			_, err := p.Acquire(t.Context(), "", "", spec)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrBackingOff)
+		}
+	}
+	for _, spec := range specs {
+		assert.GreaterOrEqual(t, p.NextTry(spec.Name).Sub(now), DefaultRetryMax/2)
+	}
+}

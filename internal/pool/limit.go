@@ -77,8 +77,14 @@ func (rt *limitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	// whatever type they claim. A legacy SSE stream is read as events whatever
 	// type it claims.
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	events := resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-		(mediaType == "text/event-stream" || eventsAsked)
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	events := success && (mediaType == "text/event-stream" || eventsAsked)
+	if watch != nil && success && !events && resp.ContentLength > rt.limit {
+		// Refused unread: before protocol 2026-07-28 a body that fails on the way
+		// ends the connection, and with it every other call that is waiting.
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w (%d bytes)", ErrResponseTooLarge, rt.limit)
+	}
 	resp.Body = &limitedBody{
 		ReadCloser: resp.Body,
 		limit:      rt.limit,

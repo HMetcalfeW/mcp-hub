@@ -867,6 +867,8 @@ func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.Se
 			Code:    jsonrpc.CodeInternalError,
 			Message: redactServerErrorText(formatSessionResetMessage(srvName, err), srvCfg.URL),
 		}
+	case errors.Is(err, pool.ErrResponseTooLarge):
+		return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: formatTooLargeMessage(srvName)}
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) && rpcErr != nil {
