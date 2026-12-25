@@ -987,7 +987,7 @@ func TestPrimitivesSemaphoreAndCancelBehavior(t *testing.T) {
 }
 
 func TestPrimitivesClosedAndCancelledNegativeCases(t *testing.T) {
-	p := newTestPool(t, Options{})
+	p := newTestPool(t, Options{TerminateDuration: time.Second}) // the server ends only on the signal after the first of these
 	ctx := context.Background()
 	u, err := p.Acquire(ctx, "s1", "", mockSpec(t, "neg-srv", ScopeShared, "full", "--legacy"))
 	require.NoError(t, err)
