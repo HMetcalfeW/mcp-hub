@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
 // listMarks counts one connection's tools/list_changed notices.
@@ -104,7 +106,8 @@ func (u *Upstream) clock() time.Time {
 const SessionListAge = time.Second
 
 // RereadTools reads the tool list again when it is older than maxAge, or than
-// Options.Fresh when that is zero. It reports whether it read.
+// Options.Fresh when that is zero. It reports whether it read. Unlike FreshTools
+// it can go on with the list held when the read fails: see stillGood.
 func (u *Upstream) RereadTools(ctx context.Context, maxAge time.Duration) (bool, error) {
 	maxAge = cmp.Or(maxAge, u.fresh)
 	if !u.listStale(maxAge) {
@@ -112,14 +115,41 @@ func (u *Upstream) RereadTools(ctx context.Context, maxAge time.Duration) (bool,
 	}
 	// A server that changes its list during every read: take what was read last.
 	if _, err := u.freshTools(ctx, maxAge); err != nil && !errors.Is(err, ErrListChanged) {
+		if u.stillGood(&u.toolsRead, err) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil
 }
 
-// FreshLists is RereadTools and the other three lists, which go by when all four
-// were last read. It reports whether it read. After an error the lists are as old
-// as before, and the next use tries again.
+// stillGood lets lists count for another unheardFresh after a read of them that
+// failed with err, where only their age made them old: a server that is busy with
+// a long call, or refuses to list, can still be called. It does not where a change
+// was announced or may have been missed, nor where the server wants a sign-in.
+func (u *Upstream) stillGood(last *listMark, err error) bool {
+	if !u.Healthy() || errors.Is(err, auth.ErrAuthRequired) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	now := u.listNow()
+	u.toolsMu.Lock()
+	defer u.toolsMu.Unlock()
+	if now.unheard || now.changes != last.changes {
+		return false
+	}
+	if at := now.at.Add(min(unheardFresh-u.fresh, 0)); at.After(last.at) {
+		last.at = at
+	}
+	u.logger.Warn("a list could not be read again: going on with the one held",
+		"func", "pool.Upstream.stillGood",
+		"server", u.spec.Name,
+		"error", cleanError(err, u.spec.URL),
+	)
+	return true
+}
+
+// FreshLists is RereadTools for all four lists, which go by when all were last
+// read. After an error the lists are as old as before, and the next use tries again.
 func (u *Upstream) FreshLists(ctx context.Context) (bool, error) {
 	now := u.listNow()
 	u.toolsMu.RLock()
@@ -128,20 +158,28 @@ func (u *Upstream) FreshLists(ctx context.Context) (bool, error) {
 	if !u.mayBeOld(last, now.at, u.fresh) {
 		return false, nil
 	}
-	if _, err := u.RereadTools(ctx, 0); err != nil {
-		return false, err
-	}
-	if _, err := u.RefreshResources(ctx); err != nil {
-		return false, err
-	}
-	if _, err := u.RefreshResourceTemplates(ctx); err != nil {
-		return false, err
-	}
-	if _, err := u.RefreshPrompts(ctx); err != nil {
+	if err := u.readAll(ctx); err != nil {
+		if u.stillGood(&u.allRead, err) {
+			return false, nil
+		}
 		return false, err
 	}
 	u.toolsMu.Lock()
 	u.allRead = now
 	u.toolsMu.Unlock()
 	return true, nil
+}
+
+func (u *Upstream) readAll(ctx context.Context) error {
+	if _, err := u.FreshTools(ctx); err != nil && !errors.Is(err, ErrListChanged) {
+		return err
+	}
+	if _, err := u.RefreshResources(ctx); err != nil {
+		return err
+	}
+	if _, err := u.RefreshResourceTemplates(ctx); err != nil {
+		return err
+	}
+	_, err := u.RefreshPrompts(ctx)
+	return err
 }

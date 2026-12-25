@@ -298,6 +298,8 @@ hub tools show github 'delete_*'
 
 A passthrough session is offered the tools of the servers that work when it starts: a server that recovers later reaches new sessions, not open ones. `POST /v1/tools/list` gives each missing tool or server a `reason` with a `code` (`hidden` or `unusable` for a tool, or the server's status: `untrusted`, `auth_required`, `error`, `unindexed`). A pattern that matches no tool hides nothing, so it is named by `hub tools`, `hub ls`, `hub sync` and the daemon's log. `hide` and `show` rewrite `config.toml` as `hub add` does, and drop its comments. `hide` and `show` reload a running daemon, and open passthrough sessions receive `notifications/tools/list_changed`. A hand edit of the file takes effect as other hand edits do: on `POST /v1/reload`, which the commands that change the config send. A meta-mode session keeps the manifest it started with.
 
+The daemon reads a server's lists again at the next use once they are 10 minutes old, the server has reported a change, or its event stream was cut. If that read fails and only the age made the lists old (a server busy with a long call, say), they stay in use and the server is asked again a minute later. In the other two cases, or when the server wants a sign-in, a listing shows the lists held and a call fails.
+
 In meta mode the instructions name each server's tools when the whole line stays within 2,000 characters, and say that the names come from the servers; a longer line gives the counts alone. A name with characters other than letters, digits, `_`, `-`, `.` and `/`, or longer than 48, is counted and not shown, because the line reaches a model's instructions.
 
 ## Meta-Mode (`hub stdio --mode meta`)

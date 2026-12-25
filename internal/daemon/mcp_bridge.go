@@ -319,7 +319,7 @@ func (d *Daemon) passthroughListSources(
 		}
 		// Always route through resolvePassthroughUpstream so spec-changed ScopeSession
 		// upstreams roll over immediately while unchanged healthy specs hit its fast path.
-		_, srvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle, everyList)
+		_, srvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle)
 		if ctxErr != nil {
 			return nil, ctxErr
 		}

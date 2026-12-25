@@ -310,7 +310,7 @@ func (d *Daemon) resolveForUse(
 	handle *passthroughServerHandle,
 	lists reread,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
-	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle, lists)
+	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
 	if u == nil || errMsg != "" || err != nil {
 		return view, srvCfg, u, errMsg, err
 	}
@@ -318,15 +318,19 @@ func (d *Daemon) resolveForUse(
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
+		if errors.Is(err, auth.ErrAuthRequired) {
+			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
+		}
 		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), err
 	}
 	return view, srvCfg, u, "", nil
 }
 
+// resolvePassthroughUpstream is a session's connection to one server, made again
+// where it must be. Its callers read the lists again themselves.
 func (d *Daemon) resolvePassthroughUpstream(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
-	lists reread,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
 	if handle.isRepo {
 		curView := d.resolveEffectiveView(handle.cwd)
@@ -373,7 +377,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 		return view, srvCfg, cur, "", nil
 	}
 
-	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg, lists)
+	fresh, err := d.connectUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
 	if err != nil {
 		if errors.Is(err, auth.ErrAuthRequired) {
 			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err

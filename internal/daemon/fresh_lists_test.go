@@ -29,7 +29,7 @@ type silentServer struct {
 	mcp        *mcp.Server
 	url        string
 	lists      atomic.Int32
-	refuseList atomic.Bool // answer tools/list with 401
+	refuseList atomic.Int64 // answer tools/list with this status
 	hangList   atomic.Bool
 	// otherLists counts resources/list, resources/templates/list and
 	// prompts/list; refusePrompts fails the last of them.
@@ -62,8 +62,8 @@ func startSilentServer(t *testing.T) *silentServer {
 			}
 			if bytes.Contains(body, []byte(`"method":"tools/list"`)) {
 				s.lists.Add(1)
-				if s.refuseList.Load() {
-					w.WriteHeader(http.StatusUnauthorized)
+				if status := s.refuseList.Load(); status != 0 {
+					w.WriteHeader(int(status))
 					return
 				}
 				if s.hangList.Load() {
@@ -158,7 +158,9 @@ func TestAnOldListThatIsRefusedRecordsTheSignIn(t *testing.T) {
 	client := NewClient(sock)
 	_, err := client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
 	require.NoError(t, err)
-	up.refuseList.Store(true)
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+	require.False(t, mustCallTool(ctx, t, session, "up__get").IsError)
+	up.refuseList.Store(http.StatusUnauthorized)
 	clock.pass(pool.DefaultFresh)
 
 	_, err = client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
@@ -166,6 +168,54 @@ func TestAnOldListThatIsRefusedRecordsTheSignIn(t *testing.T) {
 	require.Error(t, err)
 	_, authErrs := d.serverErrorsSnapshot()
 	assert.True(t, authErrs["up"])
+
+	res := mustCallTool(ctx, t, session, "up__get")
+	require.True(t, res.IsError)
+	text := res.Content[0].(*mcp.TextContent).Text
+	assert.Contains(t, text, `authentication required for server "up"`)
+	assert.NotContains(t, text, "tools/list")
+}
+
+// It could be called before its list was old, and nothing says that the list
+// changed.
+func TestAServerThatRefusesToListIsStillCalled(t *testing.T) {
+	t.Parallel()
+	up, clock, sock, _ := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := NewClient(sock)
+	meta := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+	passthrough := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+	doors := map[string]func() (bool, error){
+		"http": func() (bool, error) {
+			res, err := client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
+			return err == nil && !res.IsError, err
+		},
+		"meta": func() (bool, error) {
+			res, err := meta.CallTool(ctx, &mcp.CallToolParams{Name: "call_read", Arguments: map[string]any{"id": "up__get"}})
+			return err == nil && !res.IsError, err
+		},
+		"passthrough": func() (bool, error) {
+			res, err := passthrough.CallTool(ctx, &mcp.CallToolParams{Name: "up__get"})
+			return err == nil && !res.IsError, err
+		},
+	}
+	for door, call := range doors {
+		ok, err := call()
+		require.NoError(t, err, door)
+		require.True(t, ok, door)
+	}
+	up.refuseList.Store(http.StatusTooManyRequests)
+	for door, call := range doors {
+		clock.pass(pool.DefaultFresh)
+		before := up.lists.Load()
+		for range 2 {
+			ok, err := call()
+			require.NoError(t, err, door)
+			assert.True(t, ok, door)
+		}
+		assert.Equal(t, before+1, up.lists.Load(), "%s: asked once", door)
+	}
 }
 
 func TestAServerThatHangsOnAnOldListDoesNotHoldUpAListing(t *testing.T) {
@@ -260,8 +310,8 @@ func TestAPromptListThatFailsDoesNotFailAToolCall(t *testing.T) {
 	}
 }
 
-// As after a gap in the event stream: the list held is shown, and a use fails.
-func TestAPromptListThatFailsIsShownAsItWasAndNotUsed(t *testing.T) {
+// Only its age says that the list is old: it is shown and used as it was.
+func TestAPromptListThatFailsIsShownAndUsedAsItWas(t *testing.T) {
 	t.Parallel()
 	up, clock, sock, _ := silentDaemon(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -277,7 +327,27 @@ func TestAPromptListThatFailsIsShownAsItWasAndNotUsed(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, listed.Prompts, 1)
 	_, err = session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "up__first"})
-	assert.Error(t, err)
+	assert.NoError(t, err)
+}
+
+// The tool list was read and is not old any more, so nothing else would tell the
+// session of the new tool for another DefaultFresh.
+func TestAPromptListThatFailsDoesNotHideANewTool(t *testing.T) {
+	t.Parallel()
+	up, clock, sock, d := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+	require.Equal(t, []string{"up__get"}, listedNames(ctx, t, session))
+	addTool(up.mcp, "later")
+	up.refusePrompts.Store(true)
+	clock.pass(pool.DefaultFresh)
+
+	_, err := session.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"up__get", "up__later"}, listedNames(ctx, t, session))
+	assert.True(t, catalogHas(d, "later"))
 }
 
 func TestToolsAreListedWithoutTheOtherLists(t *testing.T) {
@@ -325,5 +395,17 @@ func TestAReadOfToolsKeepsTheCatalogsOtherLists(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Greater(t, up.lists.Load(), before)
+	assert.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
+
+	// A definition that changed goes to the catalog once more, from the engine.
+	up.mcp.AddTool(&mcp.Tool{
+		Name: "get", Description: "says something else", InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{}, nil
+	})
+	clock.pass(pool.DefaultFresh)
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
+	require.NoError(t, err)
 	assert.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
 }

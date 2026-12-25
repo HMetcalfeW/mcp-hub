@@ -302,6 +302,8 @@ func sanitizeSyncErrors(view effectiveView, syncedCat *catalog.Catalog, report *
 	}
 }
 
+// updateServerCatalogTools is for a read of the tool list alone: the catalog
+// keeps the resources and prompts it has.
 func (d *Daemon) updateServerCatalogTools(
 	view effectiveView,
 	serverName string,
@@ -318,10 +320,10 @@ func (d *Daemon) updateServerCatalogSnapshot(
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
 	tools []*mcp.Tool,
-	keepOthers bool, // the catalog's resources and prompts, where it has them
-) catalog.ServerEntry {
+) {
 	if u == nil || u.Scope() == pool.ScopeSession {
-		return d.updateServerCatalogTools(view, serverName, srvCfg, tools)
+		d.updateServerCatalogTools(view, serverName, srvCfg, tools)
+		return
 	}
 	snap := catalog.ServerSnapshot{
 		Capabilities:      catalog.SummarizeCapabilities(u.ServerCapabilities()),
@@ -331,8 +333,7 @@ func (d *Daemon) updateServerCatalogSnapshot(
 		Prompts:           u.Prompts(),
 	}
 	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC(), slog.Default())
-	d.commitServerCatalogEntryWithOptions(view, serverName, entry, "", false, keepOthers)
-	return entry
+	d.commitServerCatalogEntry(view, serverName, entry, "", false)
 }
 
 func (d *Daemon) recordAuthRequired(view effectiveView, serverName string, srvCfg config.ServerConfig, msg string) {

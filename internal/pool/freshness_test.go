@@ -1499,5 +1499,83 @@ func TestFreshListsTakesWhatAServerThatAlwaysReportsAChangeLastGave(t *testing.T
 		read, err := u.FreshLists(t.Context())
 		require.NoError(t, err)
 		assert.True(t, read)
+
+		m.notify.Store(false)
+		read, err = u.FreshLists(t.Context())
+		require.NoError(t, err)
+		assert.True(t, read, "a change was reported while they were read")
 	})
+}
+
+// Nothing but its age says that the list is old, so a server that does not give
+// it again can still be used, and is asked again after unheardFresh.
+func TestAListThatOnlyAgedStaysInUse(t *testing.T) {
+	uses := map[string]func(*Upstream) (bool, error){
+		"tools": func(u *Upstream) (bool, error) { return u.RereadTools(context.Background(), 0) },
+		"all":   func(u *Upstream) (bool, error) { return u.FreshLists(context.Background()) },
+	}
+	for name, use := range uses {
+		for _, hangs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, hangs %v", name, hangs), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					m := newMemServer(t, "a")
+					m.noStream.Store(true)
+					u := acquire(t, newMemPool(t, Options{ListToolsTimeout: time.Second}), m)
+					st := &stall{open: make(chan struct{})}
+					defer close(st.open)
+					if hangs {
+						m.stall.Store(st)
+					}
+					m.failAgain.Store(!hangs)
+					time.Sleep(DefaultFresh)
+					asked := func(want int64) {
+						t.Helper()
+						read, err := use(u)
+						require.NoError(t, err)
+						assert.False(t, read)
+						assert.Equal(t, want, m.lists.Load())
+					}
+					asked(2)
+					asked(2)
+					time.Sleep(unheardFresh - time.Millisecond)
+					asked(2)
+					time.Sleep(time.Millisecond)
+					asked(3)
+
+					m.failAgain.Store(false)
+					m.stall.Store(nil)
+					time.Sleep(unheardFresh)
+					read, err := use(u)
+					require.NoError(t, err)
+					assert.True(t, read)
+				})
+			})
+		}
+	}
+}
+
+func TestAListThatMayHaveChangedDoesNotStayInUse(t *testing.T) {
+	for why, happens := range map[string]func(*memServer){
+		"a notice":          func(m *memServer) { m.failAgain.Store(true); m.addTool("late") },
+		"a gap":             func(m *memServer) { m.failAgain.Store(true); m.drop() },
+		"a lost stream":     func(m *memServer) { m.failAgain.Store(true); m.badStream.Store(true); m.drop() },
+		"a refused sign-in": func(m *memServer) { m.status.Store(http.StatusUnauthorized) },
+	} {
+		t.Run(why, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMemServer(t, "a")
+				u := acquire(t, newMemPool(t, Options{}), m)
+				time.Sleep(DefaultFresh)
+				happens(m)
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				for range 2 {
+					_, err := u.RereadTools(t.Context(), 0)
+					require.Error(t, err)
+					_, err = u.FreshLists(t.Context())
+					require.Error(t, err)
+				}
+			})
+		})
+	}
 }

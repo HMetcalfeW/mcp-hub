@@ -38,8 +38,8 @@ type Options struct {
 	NeutralHints bool
 
 	// Fresh is how old a list may be before FreshTools, RereadTools and
-	// FreshLists read it again. Zero is DefaultFresh. A negative value keeps the first list and
-	// asks for no tools/list_changed notices.
+	// FreshLists read it again. Zero is DefaultFresh. A negative value keeps the
+	// first list and asks for no tools/list_changed notices.
 	Fresh time.Duration
 	// RetryMax is the longest pause after failed connects to a shared server.
 	// <= 0 is DefaultRetryMax.

@@ -630,19 +630,15 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 
 // reread is which of a server's lists to read again where they are old.
 type reread struct {
-	read      func(context.Context, *pool.Upstream) (bool, error)
-	toolsOnly bool // so the catalog keeps the resources and prompts it has
+	all    bool
+	maxAge time.Duration // of the tool list alone, as for pool.Upstream.RereadTools
 }
 
-var everyList = reread{read: func(ctx context.Context, u *pool.Upstream) (bool, error) { return u.FreshLists(ctx) }}
+var everyList = reread{all: true}
 
 // toolList is for a use of tools, which must not wait on another list, or fail
-// with it. maxAge is as for pool.Upstream.RereadTools.
-func toolList(maxAge time.Duration) reread {
-	return reread{toolsOnly: true, read: func(ctx context.Context, u *pool.Upstream) (bool, error) {
-		return u.RereadTools(ctx, maxAge)
-	}}
-}
+// with it.
+func toolList(maxAge time.Duration) reread { return reread{maxAge: maxAge} }
 
 // relist reads u's lists again where they may be old, so that nothing is decided
 // on old ones. What it reads goes to the catalog and to the open passthrough
@@ -655,7 +651,19 @@ func (d *Daemon) relist(
 	u *pool.Upstream,
 	lists reread,
 ) error {
-	listed, err := lists.read(ctx, u)
+	var (
+		listed bool
+		err    error
+	)
+	if lists.all {
+		// Tools first: another list that fails must not keep a change of them from the open sessions.
+		if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
+			return err
+		}
+		listed, err = u.FreshLists(ctx)
+	} else {
+		listed, err = u.RereadTools(ctx, lists.maxAge)
+	}
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolServerKey(view, srvName), srvName)
 		if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
@@ -663,10 +671,15 @@ func (d *Daemon) relist(
 		}
 		return fmt.Errorf("list again: %w", err)
 	}
-	if listed {
-		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools(), lists.toolsOnly)
-		d.offerListed(u)
+	if !listed {
+		return nil
 	}
+	if lists.all {
+		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+	} else {
+		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
+	}
+	d.offerListed(u)
 	return nil
 }
 
