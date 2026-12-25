@@ -484,7 +484,7 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 }
 
 // acquireUpstream returns the upstream for a caller that is about to use it,
-// with its lists read again where a change may be missing from them.
+// with its lists read again where they may be old.
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
 	view effectiveView,
@@ -495,7 +495,7 @@ func (d *Daemon) acquireUpstream(
 	if err != nil {
 		return nil, err
 	}
-	if err := d.relistMissed(ctx, view, srvName, srvCfg, u); err != nil {
+	if err := d.relist(ctx, view, srvName, srvCfg, u, 0); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -604,10 +604,10 @@ type liveServer struct {
 	u    *pool.Upstream
 }
 
-// relistForListing reads the lists of live servers again, all at once and for at
+// relistForListing is relist for several live servers, all at once and for at
 // most relistWait. A server that does not answer in time is shown with the lists
 // read before, and is asked again at the next use.
-func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer) {
+func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer, maxAge time.Duration) {
 	waited, cancel := context.WithTimeout(ctx, relistWait)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -615,7 +615,7 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := d.relistMissed(waited, view, server.name, server.cfg, server.u); err != nil {
+			if err := d.relist(waited, view, server.name, server.cfg, server.u, maxAge); err != nil {
 				d.logger.Info("showing lists that may be out of date",
 					"func", "daemon.relistForListing",
 					"server", server.name,
@@ -627,25 +627,28 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 	wg.Wait()
 }
 
-// relistMissed reads u's lists again where a change may have gone unnoticed, so
-// that nothing is decided on the old ones.
-func (d *Daemon) relistMissed(
+// relist reads u's lists again where they may be old, so that nothing is decided
+// on old ones; maxAge is as for pool.Upstream.FreshLists. What it reads goes to
+// the catalog and to the open passthrough sessions.
+func (d *Daemon) relist(
 	ctx context.Context,
 	view effectiveView,
 	srvName string,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
+	maxAge time.Duration,
 ) error {
-	listed, err := u.RefreshMissed(ctx)
+	listed, err := u.FreshLists(ctx, maxAge)
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolServerKey(view, srvName), srvName)
 		if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
 			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
 		}
-		return fmt.Errorf("list again after a gap in the event stream: %w", err)
+		return fmt.Errorf("list again: %w", err)
 	}
 	if listed {
 		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+		d.offerListed(u)
 	}
 	return nil
 }

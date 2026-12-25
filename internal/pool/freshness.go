@@ -1,7 +1,9 @@
 package pool
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -39,7 +41,7 @@ const (
 )
 
 // listMark is what was known when a read of a list began. A list may be old when
-// that no longer holds; FreshTools and RefreshMissed both go by this.
+// that no longer holds; FreshTools and FreshLists both go by this.
 type listMark struct {
 	at      time.Time // wall time, which also counts the time a machine sleeps
 	changes uint64
@@ -69,28 +71,25 @@ func (u *Upstream) unheard() bool {
 	return u.EventStreamLost() && !u.httpObserver.noStream.Load()
 }
 
-// mayBeOld applies to a list read at last. A loss of the event stream counts as
-// one change; while it lasts the list ages in unheardFresh. Without Fresh only
-// changes and losses count. A clock that shows negative time passed cannot be
-// trusted; none passed is a coarse clock.
-func (u *Upstream) mayBeOld(last listMark, now time.Time) bool {
-	limit := u.fresh
+// mayBeOld applies to a list read at last, which is old after maxAge. A loss of
+// the event stream counts as one change; while it lasts the list ages in
+// unheardFresh. A clock that shows negative time passed cannot be trusted; none
+// passed is a coarse clock.
+func (u *Upstream) mayBeOld(last listMark, now time.Time, maxAge time.Duration) bool {
+	if u.fresh < 0 {
+		return false
+	}
 	if u.unheard() {
 		if !last.unheard {
 			return true
 		}
-		if limit <= 0 || limit > unheardFresh {
-			limit = unheardFresh
-		}
+		maxAge = min(maxAge, unheardFresh)
 	}
 	if u.changes() != last.changes {
 		return true
 	}
-	if limit <= 0 {
-		return false
-	}
 	age := now.Sub(last.at)
-	return age < 0 || age >= limit
+	return age < 0 || age >= maxAge
 }
 
 func (u *Upstream) clock() time.Time {
@@ -100,19 +99,37 @@ func (u *Upstream) clock() time.Time {
 	return u.now()
 }
 
-// SessionListAge is how old a tool list may be and still be what a client that
-// starts is given without another read.
+// SessionListAge is how old a list may be and still be what a client that starts
+// is given without another read. A server may change its lists and not say so.
 const SessionListAge = time.Second
 
-// RefreshForSession reads the tool list again unless it was read within
-// SessionListAge, with or without Fresh: a server may change its tools and not
-// say so. It reports whether it read.
-func (u *Upstream) RefreshForSession(ctx context.Context) (bool, error) {
-	if age := u.clock().Round(0).Sub(u.Listed()); age >= 0 && age < SessionListAge {
+// FreshLists is FreshTools for all four lists. A maxAge above zero is used in
+// place of Options.Fresh. It reports whether it read. After an error the lists
+// are as old as before, and the next use tries again.
+func (u *Upstream) FreshLists(ctx context.Context, maxAge time.Duration) (bool, error) {
+	maxAge = cmp.Or(maxAge, u.fresh)
+	now := u.listNow()
+	u.toolsMu.RLock()
+	last := u.allRead
+	u.toolsMu.RUnlock()
+	if !u.mayBeOld(last, now.at, maxAge) {
 		return false, nil
 	}
-	if _, err := u.RefreshTools(ctx); err != nil {
+	// A server that changes its list during every read: take what was read last.
+	if _, err := u.freshTools(ctx, maxAge); err != nil && !errors.Is(err, ErrListChanged) {
 		return false, err
 	}
+	if _, err := u.RefreshResources(ctx); err != nil {
+		return false, err
+	}
+	if _, err := u.RefreshResourceTemplates(ctx); err != nil {
+		return false, err
+	}
+	if _, err := u.RefreshPrompts(ctx); err != nil {
+		return false, err
+	}
+	u.toolsMu.Lock()
+	u.allRead = now
+	u.toolsMu.Unlock()
 	return true, nil
 }

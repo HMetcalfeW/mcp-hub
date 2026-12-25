@@ -792,7 +792,8 @@ func TestPrimitivesEventsNilOpensZeroBackgroundListenStreams(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newTestPool(t, Options{Events: tc.events})
+			// A negative Fresh, so that only the callbacks ask for a stream.
+			p := newTestPool(t, Options{Events: tc.events, Fresh: -1})
 			ctx := context.Background()
 			u, err := p.Acquire(ctx, "s1", "", mockSpec(t, "listen-check", ScopeShared, "full"))
 			require.NoError(t, err)

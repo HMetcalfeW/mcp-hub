@@ -24,6 +24,7 @@ import (
 )
 
 const (
+	mcpMethodListTools             = "tools/list"
 	mcpMethodListResources         = "resources/list"
 	mcpMethodListResourceTemplates = "resources/templates/list"
 	mcpMethodReadResource          = "resources/read"
@@ -130,6 +131,10 @@ func (d *Daemon) dispatchProtocolBridge(
 			bridge.observeRequest(req)
 		}
 		return res, err
+	case mcpMethodListTools:
+		if sess.mode == ModePassthrough {
+			d.relistPassthrough(ctx, sess)
+		}
 	case mcpMethodSetLevel:
 		return d.handleBridgeSetLevelMiddleware(ctx, sess, req, next)
 	case mcpMethodListResources:
@@ -147,9 +152,8 @@ func (d *Daemon) dispatchProtocolBridge(
 	case mcpMethodGetPrompt:
 		r, _ := req.(*mcp.GetPromptRequest)
 		return d.handleBridgeGetPrompt(ctx, sess, r)
-	default:
-		return next(ctx, method, req)
 	}
+	return next(ctx, method, req)
 }
 
 func (d *Daemon) handleBridgeSetLevelMiddleware(
@@ -325,7 +329,7 @@ func (d *Daemon) passthroughListSources(
 		sources = append(sources, listSource{serverName: name, live: u})
 		live = append(live, liveServer{name: name, cfg: srvCfg, u: u})
 	}
-	d.relistForListing(ctx, view, live)
+	d.relistForListing(ctx, view, live, 0)
 	return sources, nil
 }
 
@@ -358,7 +362,7 @@ func (d *Daemon) metaListSources(
 		}
 	}
 
-	d.relistForListing(ctx, view, connected)
+	d.relistForListing(ctx, view, connected, 0)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

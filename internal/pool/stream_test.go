@@ -78,8 +78,14 @@ func startStreamFixture(t *testing.T, get streamGet, tune ...func()) *streamFixt
 func (f *streamFixture) requireAlive(t *testing.T) {
 	t.Helper()
 	assert.True(t, f.up.Healthy())
-	_, err := f.up.CallTool(t.Context(), "ping_tool", nil)
-	require.NoError(t, err)
+	require.NoError(t, callAfterAGap(t.Context(), f.up))
+}
+
+// callAfterAGap calls as one that has its own check does: after a lost stream a
+// call without one is not sent.
+func callAfterAGap(ctx context.Context, u *Upstream) error {
+	_, err := u.CallToolWithOptions(ctx, "ping_tool", nil, CallOptions{Before: func() error { return nil }})
+	return err
 }
 
 // requireListChange changes the server's tools until the pool hears of it.
@@ -398,8 +404,7 @@ func TestStandaloneStreamOAuthToken(t *testing.T) {
 	assert.True(t, u.Healthy())
 	source.set("third", nil)
 	require.Eventually(t, func() bool { return seen.Load() == "Bearer third" }, 5*time.Second, 10*time.Millisecond)
-	_, err = u.CallTool(t.Context(), "ping_tool", nil)
-	require.NoError(t, err)
+	require.NoError(t, callAfterAGap(t.Context(), u))
 }
 
 type changingToken struct {
@@ -548,7 +553,7 @@ func TestStandaloneStreamSessionGone(t *testing.T) {
 	require.Eventually(t, func() bool { return !f.up.Healthy() }, 10*time.Second, 10*time.Millisecond)
 }
 
-func TestRefreshMissed(t *testing.T) {
+func TestFreshListsAfterAGap(t *testing.T) {
 	var fail atomic.Bool
 	f := startStreamFixture(t, func(n int32, w http.ResponseWriter, r *http.Request, serve http.Handler) {
 		if n == 1 {
@@ -570,25 +575,25 @@ func TestRefreshMissed(t *testing.T) {
 		10*time.Second, 10*time.Millisecond)
 
 	fail.Store(true)
-	_, err := f.up.RefreshMissed(t.Context())
+	_, err := f.up.FreshLists(t.Context(), 0)
 	require.Error(t, err)
 	fail.Store(false)
-	listed, err := f.up.RefreshMissed(t.Context())
+	listed, err := f.up.FreshLists(t.Context(), 0)
 	require.NoError(t, err)
 	assert.True(t, listed, "after an error the next use tries again")
-	listed, err = f.up.RefreshMissed(t.Context())
+	listed, err = f.up.FreshLists(t.Context(), 0)
 	require.NoError(t, err)
 	assert.False(t, listed, "nothing was missed since")
 }
 
 func TestNoStreamMissesNothing(t *testing.T) {
 	f := startStreamFixture(t, answer(http.StatusMethodNotAllowed))
-	listed, err := f.up.RefreshMissed(t.Context())
+	listed, err := f.up.FreshLists(t.Context(), 0)
 	require.NoError(t, err)
-	assert.False(t, listed, "such a server is not listed again before each use")
+	assert.False(t, listed, "such a server goes by age, not listed again before each use")
 }
 
-func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
+func TestFreshListsWhileTheStreamStaysLost(t *testing.T) {
 	var lists atomic.Int32
 	f := startStreamFixture(t, answer(http.StatusBadGateway))
 	f.server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -602,7 +607,7 @@ func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
 	every := unheardFresh
 	t.Cleanup(func() { unheardFresh = every })
 	relist := func() bool {
-		listed, err := f.up.RefreshMissed(t.Context())
+		listed, err := f.up.FreshLists(t.Context(), 0)
 		require.NoError(t, err)
 		return listed
 	}
@@ -617,6 +622,7 @@ func TestRefreshMissedWhileTheStreamStaysLost(t *testing.T) {
 	// The last read lies ahead: the clock was set back.
 	f.up.toolsMu.Lock()
 	f.up.allRead.at = time.Now().Round(0).Add(time.Hour)
+	f.up.toolsRead.at = f.up.allRead.at
 	f.up.toolsMu.Unlock()
 	assert.True(t, relist(), "a clock set back is not trusted")
 	assert.Equal(t, int32(2), lists.Load())

@@ -53,7 +53,7 @@ type Upstream struct {
 	// Guarded by toolsMu: when tools was read, as wall time, and the change count
 	// it covers.
 	toolsRead listMark // of the read that gave tools
-	allRead   listMark // of the last RefreshMissed that read every list
+	allRead   listMark // of the last FreshLists that read every list
 	listedSeq uint64
 	readSeq   atomic.Uint64
 
@@ -481,7 +481,15 @@ func (u *Upstream) Tools() []*mcp.Tool {
 // read makes it read again, maxReads times at most; after that it returns
 // ErrListChanged, so that nothing is called on a list known to be old.
 func (u *Upstream) FreshTools(ctx context.Context) ([]*mcp.Tool, error) {
-	if !u.listStale() {
+	return u.freshTools(ctx, u.fresh)
+}
+
+// freshTools is FreshTools for a list that is old after maxAge.
+func (u *Upstream) freshTools(ctx context.Context, maxAge time.Duration) ([]*mcp.Tool, error) {
+	u.toolsMu.RLock()
+	last := u.toolsRead
+	u.toolsMu.RUnlock()
+	if !u.mayBeOld(last, u.clock().Round(0), maxAge) {
 		return u.Tools(), nil
 	}
 	want := u.changes()
@@ -535,14 +543,6 @@ func (u *Upstream) read(ctx context.Context, r *listRead) {
 	}()
 	r.tools, r.err = u.RefreshTools(ctx)
 	r.abandoned = r.err != nil && ctx.Err() != nil
-}
-
-func (u *Upstream) listStale() bool {
-	now := u.clock().Round(0)
-	u.toolsMu.RLock()
-	last := u.toolsRead
-	u.toolsMu.RUnlock()
-	return u.mayBeOld(last, now)
 }
 
 // Listed is when the tool list was last read.
@@ -614,13 +614,13 @@ func (u *Upstream) CallToolWithOptions(
 		return nil, err
 	}
 	defer release()
-	// A caller with its own check judges by the definition. Without one, and
-	// with Fresh, any change stops the call; without Fresh nothing is refused.
+	// A caller with its own check judges by the definition. Without one, any
+	// change stops the call.
 	if opts.Before != nil {
 		if err := opts.Before(); err != nil {
 			return nil, err
 		}
-	} else if u.fresh > 0 && u.changes() != decidedOn {
+	} else if u.changes() != decidedOn {
 		return nil, fmt.Errorf("%w: call to %q not sent; read the tool again and retry", ErrListChanged, toolName)
 	}
 

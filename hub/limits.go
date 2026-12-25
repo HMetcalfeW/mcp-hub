@@ -3,6 +3,8 @@ package hub
 import (
 	"cmp"
 	"time"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // Limits bound one server. A field that is zero or less takes its default.
@@ -24,7 +26,7 @@ var defaultLimits = Limits{
 	List:            15 * time.Second,
 	Call:            5 * time.Minute,
 	Decide:          10 * time.Second,
-	Fresh:           10 * time.Minute,
+	Fresh:           pool.DefaultFresh,
 	RetryMax:        5 * time.Minute,
 	Inflight:        8,
 	ResponseBytes:   8 << 20,

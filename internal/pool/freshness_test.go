@@ -295,7 +295,7 @@ func TestFreshToolsReadsAfterListChanged(t *testing.T) {
 
 func testListChanged(t *testing.T, stateless bool) {
 	t.Helper()
-	for _, fresh := range []time.Duration{0, time.Hour} {
+	for _, fresh := range []time.Duration{-1, time.Hour} {
 		synctest.Test(t, func(t *testing.T) {
 			m := newMemServer(t, "a", stateless)
 			u := acquire(t, newMemPool(t, Options{Fresh: fresh}), m)
@@ -305,9 +305,9 @@ func testListChanged(t *testing.T, stateless bool) {
 			time.Sleep(time.Second)
 			synctest.Wait()
 
-			if fresh == 0 {
+			if fresh < 0 {
 				time.Sleep(24 * time.Hour)
-				assert.NotContains(t, toolNames(t, u), "late", "off keeps the first list")
+				assert.NotContains(t, toolNames(t, u), "late", "a negative Fresh keeps the first list")
 				assert.EqualValues(t, 1, m.lists.Load())
 				return
 			}
@@ -686,10 +686,10 @@ func TestUsesOnOneClockTickReadOnce(t *testing.T) {
 		synctest.Wait()
 		for range 3 {
 			toolNames(t, u)
-			_, err := u.RefreshMissed(t.Context())
+			_, err := u.FreshLists(t.Context(), 0)
 			require.NoError(t, err)
 		}
-		assert.EqualValues(t, 3, m.lists.Load(), "the loss is one read for each of the two")
+		assert.EqualValues(t, 2, m.lists.Load(), "the loss is one read, which the two share")
 	})
 }
 
@@ -757,9 +757,8 @@ func TestAChangeAfterTheListWasReadStopsTheCall(t *testing.T) {
 	})
 }
 
-// Without Fresh, as the daemon runs, a stream that was cut and came back fails
-// no call.
-func TestWithoutFreshAGapStopsNoQueuedCall(t *testing.T) {
+// Unset is DefaultFresh, in which a gap in the stream counts as a change.
+func TestByDefaultAGapStopsAQueuedCall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
 		m.spec.MaxInflight = 1
@@ -775,7 +774,7 @@ func TestWithoutFreshAGapStopsNoQueuedCall(t *testing.T) {
 		u.httpObserver.streamOpened.Add(1)
 		close(m.release)
 		require.NoError(t, <-running)
-		require.NoError(t, <-queued)
+		require.ErrorIs(t, <-queued, ErrListChanged)
 	})
 }
 
@@ -945,7 +944,7 @@ func TestListsReadInAnHour(t *testing.T) {
 	}
 }
 
-// Without Fresh too: a stream that stays broken is not a read before every use.
+// A stream that stays broken is not a read before every use.
 func TestABrokenStreamIsReadOnceAMinute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newMemServer(t, "a")
@@ -956,7 +955,7 @@ func TestABrokenStreamIsReadOnceAMinute(t *testing.T) {
 
 		var full int
 		for range 240 {
-			read, err := u.RefreshMissed(t.Context())
+			read, err := u.FreshLists(t.Context(), 0)
 			require.NoError(t, err)
 			if read {
 				full++
@@ -1322,4 +1321,157 @@ func TestAPanicFailsOnlyItsServer(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAnUnsetFreshIsDefaultFresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.noStream.Store(true)
+		u := acquire(t, newMemPool(t, Options{}), m)
+		time.Sleep(DefaultFresh - time.Second)
+		toolNames(t, u)
+		require.EqualValues(t, 1, m.lists.Load())
+		time.Sleep(time.Second)
+		toolNames(t, u)
+		assert.EqualValues(t, 2, m.lists.Load())
+	})
+}
+
+func TestANegativeFreshKeepsTheFirstListThroughAGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: -1}), m)
+		time.Sleep(time.Minute)
+		m.drop()
+		synctest.Wait()
+		m.addTool("late")
+		time.Sleep(time.Hour)
+		synctest.Wait()
+
+		assert.NotContains(t, toolNames(t, u), "late")
+		read, err := u.FreshLists(t.Context(), SessionListAge)
+		require.NoError(t, err)
+		assert.False(t, read)
+		assert.EqualValues(t, 1, m.lists.Load())
+	})
+}
+
+// On 2026-07-28 a handler for list changes makes go-sdk keep a stream open.
+func TestANegativeFreshOpensNoListenStream(t *testing.T) {
+	for fresh, want := range map[time.Duration]int64{-1: 0, time.Hour: 1} {
+		synctest.Test(t, func(t *testing.T) {
+			m := newMemServer(t, "a", true)
+			var listens atomic.Int64
+			m.mcp.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					if method == "subscriptions/listen" {
+						listens.Add(1)
+					}
+					return next(ctx, method, req)
+				}
+			})
+			acquire(t, newMemPool(t, Options{Fresh: fresh}), m)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			assert.Equal(t, want, listens.Load(), "Fresh %v", fresh)
+		})
+	}
+}
+
+// A server without an event stream reports nothing: age is all there is.
+func TestFreshListsReadsAllListsByAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.noStream.Store(true)
+		m.mcp.AddPrompt(&mcp.Prompt{Name: "first"}, nil)
+		u := acquire(t, newMemPool(t, Options{}), m)
+		m.mcp.AddPrompt(&mcp.Prompt{Name: "late"}, nil)
+		m.addTool("late")
+
+		time.Sleep(DefaultFresh - time.Second)
+		read, err := u.FreshLists(t.Context(), 0)
+		require.NoError(t, err)
+		require.False(t, read)
+		require.Len(t, u.Prompts(), 1)
+
+		time.Sleep(time.Second)
+		read, err = u.FreshLists(t.Context(), 0)
+		require.NoError(t, err)
+		assert.True(t, read)
+		assert.Contains(t, names(u.Tools()), "late")
+		assert.Len(t, u.Prompts(), 2)
+		read, err = u.FreshLists(t.Context(), 0)
+		require.NoError(t, err)
+		assert.False(t, read)
+	})
+}
+
+func TestFreshListsReadsAStdioServerByAge(t *testing.T) {
+	var offset atomic.Int64
+	p := newTestPool(t, Options{Now: func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }})
+	u, err := p.Acquire(t.Context(), "", "", mockSpec(t, "a", ScopeShared, "normal"))
+	require.NoError(t, err)
+
+	read, err := u.FreshLists(t.Context(), 0)
+	require.NoError(t, err)
+	require.False(t, read)
+	offset.Store(int64(DefaultFresh))
+	read, err = u.FreshLists(t.Context(), 0)
+	require.NoError(t, err)
+	assert.True(t, read)
+}
+
+// What a client that starts is given.
+func TestFreshListsWithAShorterAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		m.noStream.Store(true)
+		u := acquire(t, newMemPool(t, Options{}), m)
+		m.addTool("late")
+
+		time.Sleep(SessionListAge - time.Millisecond)
+		read, err := u.FreshLists(t.Context(), SessionListAge)
+		require.NoError(t, err)
+		require.False(t, read)
+
+		time.Sleep(time.Millisecond)
+		read, err = u.FreshLists(t.Context(), SessionListAge)
+		require.NoError(t, err)
+		assert.True(t, read)
+		assert.Contains(t, names(u.Tools()), "late")
+	})
+}
+
+func TestFreshListsSharesTheReadOfFreshTools(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		time.Sleep(time.Hour)
+		st := &stall{open: make(chan struct{})}
+		m.stall.Store(st)
+		first := freshAsync(t, u)
+		synctest.Wait()
+		second := make(chan error, 1)
+		go func() {
+			_, err := u.FreshLists(context.Background(), 0)
+			second <- err
+		}()
+		synctest.Wait()
+		close(st.open)
+		<-first
+		require.NoError(t, <-second)
+		assert.EqualValues(t, 2, m.lists.Load())
+	})
+}
+
+func TestFreshListsTakesWhatAServerThatAlwaysReportsAChangeLastGave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemServer(t, "a")
+		u := acquire(t, newMemPool(t, Options{Fresh: time.Minute}), m)
+		time.Sleep(time.Hour)
+		m.notify.Store(true)
+		read, err := u.FreshLists(t.Context(), 0)
+		require.NoError(t, err)
+		assert.True(t, read)
+	})
 }
