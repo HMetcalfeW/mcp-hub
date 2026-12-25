@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,9 +33,11 @@ type silentServer struct {
 	refuseList atomic.Int64 // answer tools/list with this status
 	hangList   atomic.Bool
 	// otherLists counts resources/list, resources/templates/list and
-	// prompts/list; refusePrompts fails the last of them.
+	// prompts/list; refusePrompts fails the last of them, and holdPrompts keeps
+	// it waiting until it is closed.
 	otherLists    atomic.Int32
 	refusePrompts atomic.Bool
+	holdPrompts   atomic.Pointer[chan struct{}]
 }
 
 func startSilentServer(t *testing.T) *silentServer {
@@ -56,9 +59,20 @@ func startSilentServer(t *testing.T) *silentServer {
 					s.otherLists.Add(1)
 				}
 			}
-			if s.refusePrompts.Load() && bytes.Contains(body, []byte(`"method":"prompts/list"`)) {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
+			if bytes.Contains(body, []byte(`"method":"prompts/list"`)) {
+				if s.refusePrompts.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				if hold := s.holdPrompts.Load(); hold != nil {
+					select {
+					case <-*hold:
+					case <-r.Context().Done():
+						return
+					case <-done:
+						return
+					}
+				}
 			}
 			if bytes.Contains(body, []byte(`"method":"tools/list"`)) {
 				s.lists.Add(1)
@@ -223,7 +237,6 @@ func TestAServerThatHangsOnAnOldListDoesNotHoldUpAListing(t *testing.T) {
 	t.Cleanup(func() { relistWait = wait })
 	relistWait = 500 * time.Millisecond
 	up, clock, sock, _ := silentDaemon(t)
-	// Shorter than the read's own limit of five seconds, which would end it too.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
@@ -243,6 +256,132 @@ func TestAServerThatHangsOnAnOldListDoesNotHoldUpAListing(t *testing.T) {
 	addTool(up.mcp, "later")
 	require.False(t, mustCallTool(ctx, t, session, "up__get").IsError)
 	assert.Equal(t, []string{"up__get", "up__later"}, listedNames(ctx, t, session))
+}
+
+// Only a listing reads prompts, so what it began must not end with its wait.
+func TestAPromptListSlowerThanAListingWaitsIsShownOnceRead(t *testing.T) {
+	wait := relistWait
+	t.Cleanup(func() { relistWait = wait })
+	relistWait = 200 * time.Millisecond
+	for _, mode := range []string{ModeMeta, ModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			up, clock, sock, d := silentDaemon(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "up__get"}) // connects the server
+			require.NoError(t, err)
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})
+			prompts := func() int {
+				listed, err := session.ListPrompts(ctx, nil)
+				if !assert.NoError(t, err) {
+					return 0
+				}
+				return len(listed.Prompts)
+			}
+			require.Equal(t, 1, prompts())
+			addPrompt(up.mcp, "later")
+			hold := make(chan struct{})
+			up.holdPrompts.Store(&hold)
+			clock.pass(pool.DefaultFresh)
+			before := up.otherLists.Load()
+
+			// It lasts longer than several listings wait, together and in turn.
+			for range 2 {
+				var listings sync.WaitGroup
+				for range 3 {
+					listings.Add(1)
+					go func() {
+						defer listings.Done()
+						started := time.Now()
+						assert.Equal(t, 1, prompts(), "the list held")
+						assert.Less(t, time.Since(started), 3*time.Second)
+					}()
+				}
+				listings.Wait()
+			}
+			close(hold)
+
+			require.Eventually(t, func() bool { return prompts() == 2 }, 10*time.Second, 10*time.Millisecond)
+			assert.Equal(t, before+3, up.otherLists.Load(), "each list was asked for once")
+			assert.Eventually(t, func() bool { return len(d.catalogSnapshot().Servers["up"].Prompts) == 2 },
+				10*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+// The read outlasts the listing that began it, but not the daemon.
+func TestAStopEndsAReadOfListsAndWaitsForIt(t *testing.T) {
+	wait := relistWait
+	t.Cleanup(func() { relistWait = wait })
+	relistWait = 100 * time.Millisecond
+	up, clock := startSilentServer(t), &testClock{}
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: up.url}
+	start := func(t *testing.T) (d *Daemon, list func(), stop context.CancelFunc, stopped <-chan error) {
+		sock, d, stop, stopped := startTestDaemonFull(t, Options{
+			RuntimeDir: dir,
+			ConfigPath: writeTestConfig(t, dir, cfg),
+			// Longer than the test waits for the daemon to stop.
+			PoolOpts: pool.Options{Now: clock.now, ListToolsTimeout: time.Minute},
+		})
+		_, err := NewClient(sock).CallTool(t.Context(), ToolCallRequest{ID: "up__get"}) // connects the server
+		require.NoError(t, err)
+		session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+		return d, func() {
+			_, err := session.ListPrompts(t.Context(), nil)
+			require.NoError(t, err)
+		}, stop, stopped
+	}
+	hasStopped := func(t *testing.T, stopped <-chan error) {
+		t.Helper()
+		select {
+		case err := <-stopped:
+			assert.NoError(t, err)
+		case <-time.After(8 * time.Second):
+			t.Fatal("the daemon did not stop")
+		}
+	}
+
+	t.Run("ends it", func(t *testing.T) {
+		_, list, stop, stopped := start(t)
+		hold := make(chan struct{})
+		defer close(hold)
+		up.holdPrompts.Store(&hold)
+		defer up.holdPrompts.Store(nil)
+		clock.pass(pool.DefaultFresh)
+		list()
+
+		stop()
+
+		hasStopped(t, stopped)
+	})
+
+	t.Run("waits for it", func(t *testing.T) {
+		d, list, stop, stopped := start(t)
+		live, ok := d.subHub.liveUpstreamByOwner("up", "")
+		require.True(t, ok)
+		addTool(up.mcp, "later")
+		clock.pass(pool.DefaultFresh)
+		d.catUpdateMu.Lock() // holds up the step after the first list, which stores it
+		list()
+		if !assert.Eventually(t, func() bool { return len(live.upstream.Tools()) == 2 }, 5*time.Second, time.Millisecond) {
+			d.catUpdateMu.Unlock()
+			return
+		}
+
+		stop()
+
+		select {
+		case <-stopped:
+			t.Error("the daemon stopped with the read still under way")
+		case <-time.After(500 * time.Millisecond):
+		}
+		d.catUpdateMu.Unlock()
+		if !t.Failed() {
+			hasStopped(t, stopped)
+		}
+	})
 }
 
 // A server drops an idle session, and the first request that finds out is the
