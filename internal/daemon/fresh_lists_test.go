@@ -273,7 +273,8 @@ func TestAPromptListSlowerThanAListingWaitsIsShownOnceRead(t *testing.T) {
 			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})
 			prompts := func() int {
 				listed, err := session.ListPrompts(ctx, nil)
-				if !assert.NoError(t, err) {
+				if err != nil {
+					t.Error(err)
 					return 0
 				}
 				return len(listed.Prompts)
@@ -319,6 +320,7 @@ func TestAStopEndsAReadOfListsAndWaitsForIt(t *testing.T) {
 	cfg := config.Default()
 	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: up.url}
 	start := func(t *testing.T) (d *Daemon, list func(), stop context.CancelFunc, stopped <-chan error) {
+		t.Helper()
 		sock, d, stop, stopped := startTestDaemonFull(t, Options{
 			RuntimeDir: dir,
 			ConfigPath: writeTestConfig(t, dir, cfg),
@@ -337,7 +339,7 @@ func TestAStopEndsAReadOfListsAndWaitsForIt(t *testing.T) {
 		t.Helper()
 		select {
 		case err := <-stopped:
-			assert.NoError(t, err)
+			require.NoError(t, err)
 		case <-time.After(8 * time.Second):
 			t.Fatal("the daemon did not stop")
 		}
@@ -373,8 +375,8 @@ func TestAStopEndsAReadOfListsAndWaitsForIt(t *testing.T) {
 		stop()
 
 		select {
-		case <-stopped:
-			t.Error("the daemon stopped with the read still under way")
+		case err := <-stopped:
+			t.Errorf("the daemon stopped with the read still under way: %v", err)
 		case <-time.After(500 * time.Millisecond):
 		}
 		d.catUpdateMu.Unlock()
