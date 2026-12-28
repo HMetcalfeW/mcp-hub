@@ -69,7 +69,7 @@ func resolveSmokeHubBinary(t *testing.T) string {
 func newSmokeHarness(t *testing.T, hubBin string) *smokeHarness {
 	t.Helper()
 	// Keep runtimeDir short under /tmp to stay well below macOS's 104-byte sun_path limit.
-	runtimeDir := testutil.ShortTempDir(t, "mcphub-*")
+	runtimeDir := shortTempDir(t, "mcphub-*")
 	homeDir := testutil.ShortTempDir(t, "mcphub-home-*")
 	workDir := testutil.ShortTempDir(t, "mcphub-work-*")
 	// Registered after all ShortTempDir cleanups so LIFO teardown stops any daemon

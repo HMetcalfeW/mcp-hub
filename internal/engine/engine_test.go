@@ -574,3 +574,37 @@ func TestChangedDefinitionOfAServerThatAlwaysReportsAChange(t *testing.T) {
 	requireRefused(t, err, Changed)
 	assert.Zero(t, h.calls.Load())
 }
+
+func TestCheckBeforeSend(t *testing.T) {
+	target := Target{ID: toolID, Server: "srv", Name: "change", TrustAnnotations: true}
+	listed := []*mcp.Tool{definition("object", true)}
+	allowed := AllowedAs(target, listed)
+	require.Equal(t, guard.TierRead, allowed.Tier)
+	require.NoError(t, CheckBeforeSend(target, append(listed, &mcp.Tool{Name: "other"}), allowed))
+	// A tool that was not listed when the call was decided stands while it is not.
+	require.NoError(t, CheckBeforeSend(target, nil, AllowedAs(target, nil)))
+
+	hidden := target
+	hidden.Filter = servercfg.ToolFilter{Hide: []string{"change"}}
+	distrusted := target
+	distrusted.TrustAnnotations = false
+	pinned := target
+	pinned.Overrides = []servercfg.ReadOnlyOverride{{Tool: "change", DefinitionHash: allowed.Hash}}
+	for name, tc := range map[string]struct {
+		target  Target
+		tools   []*mcp.Tool
+		allowed Allowed
+		kind    Kind
+	}{
+		"definition":        {target, []*mcp.Tool{definition("string", true)}, allowed, Changed},
+		"tier":              {distrusted, listed, allowed, Changed},
+		"what set the tier": {pinned, listed, allowed, Changed},
+		"removed":           {target, nil, allowed, NotFound},
+		"listed meanwhile":  {target, listed, AllowedAs(target, nil), Changed},
+		"hidden":            {hidden, listed, allowed, Hidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireRefused(t, CheckBeforeSend(tc.target, tc.tools, tc.allowed), tc.kind)
+		})
+	}
+}

@@ -266,6 +266,16 @@ func buildEchoInfoHandler() mcp.ToolHandler {
 	}
 }
 
+// waitForFile returns once the test has written path. It is bounded, so that a
+// server whose test process died does not stay.
+func waitForFile(path string) {
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+	}
+}
+
 func runNormalMockServer(extra []string) int {
 	flags := parseMockFlags(extra)
 	if startsFile := flags["--starts-file"]; startsFile != "" {
@@ -275,6 +285,9 @@ func runNormalMockServer(extra []string) int {
 		if ms, err := strconv.Atoi(delayStr); err == nil && ms > 0 {
 			time.Sleep(time.Duration(ms) * time.Millisecond)
 		}
+	}
+	if release := flags["--start-after"]; release != "" {
+		waitForFile(release)
 	}
 
 	fmt.Fprintln(os.Stderr, "mock-normal ready")
@@ -339,11 +352,12 @@ func runSlowMockServer() int {
 
 	srv.AddTool(&mcp.Tool{
 		Name:        "sleep",
-		Description: "sleeps for ms milliseconds",
+		Description: "sleeps for ms milliseconds, or until the file until is written",
 		InputSchema: map[string]any{"type": "object"},
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var args struct {
-			MS int `json:"ms"`
+			MS    int    `json:"ms"`
+			Until string `json:"until"`
 		}
 		_ = json.Unmarshal(req.Params.Arguments, &args)
 		if args.MS <= 0 {
@@ -359,12 +373,17 @@ func runSlowMockServer() int {
 			}
 		}
 
-		timer := time.NewTimer(time.Duration(args.MS) * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-timer.C:
+		if args.Until != "" {
+			_ = appendLineFile(args.Until+".entered", "entered")
+			waitForFile(args.Until)
+		} else {
+			timer := time.NewTimer(time.Duration(args.MS) * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 		}
 
 		raw, err := json.Marshal(slowCallPayload{
