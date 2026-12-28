@@ -3,9 +3,6 @@
 // each does today. Where one does another thing than hub.Call, the row says so,
 // and which is right, so that a change shows which differences it removes.
 //
-// A difference that starts with "FAULT" is one that can hurt: the row holds what
-// happens today, and whoever fixes it changes the row.
-//
 // To add a case, add one entry to rows, in rows_test.go.
 package doors_test
 
@@ -332,6 +329,7 @@ func class(text string) string {
 	for _, c := range []struct{ has, class string }{
 		{"is classified as", "wrong_tier"},
 		{"is hidden", "hidden"},
+		{"changed while the call waited", "changed"},
 		{"definition changed", "changed"},
 		{"confirmation", "needs_approval"},
 		{"denied by policy", "refused"},

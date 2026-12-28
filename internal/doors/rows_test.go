@@ -95,8 +95,6 @@ const (
 	ownDefault = "with no policy written the daemon allows a write and denies a destructive call, where hub.Call " +
 		"asks; both right, each is the documented default"
 	agentAsks = "with no policy written passthrough leaves the question to the agent; right, the agent asks by its own rules"
-	unchecked = "FAULT: the daemon does not compare the definition again after the wait for a slot, " +
-		"so a tool that changed meanwhile runs unapproved; hub.Call is right"
 )
 
 var rows = []row{
@@ -271,23 +269,22 @@ var rows = []row{
 	{name: "a tool hidden while its call waits for the slot", httpStatus: "403 tool_hidden", line: "refused", hubLine: "failed",
 		change: "hidden", when: "queued",
 		want: all("0 hidden read:allow")},
-	{name: "a read that turns destructive while its call waits for the slot", line: "ok sent", hubLine: "failed",
+	{name: "a read that turns destructive while its call waits for the slot", httpStatus: "403", line: "refused", hubLine: "failed",
 		change: "destructive", when: "queued",
-		want: map[string]string{doorHub: "0 changed read:allow", doorMeta: "1 ok read:allow",
-			doorHTTP: "1 ok read:allow", doorPassthrough: "1 ok read:allow"},
-		differs: map[string]string{doorMeta: unchecked, doorHTTP: unchecked, doorPassthrough: unchecked}},
-	{name: "an approved write that turns destructive while its call waits for the slot", httpStatus: "403", line: "ok sent",
-		httpLine: "refused", hubLine: "failed", tool: "write", answer: "accept",
+		want: all("0 changed read:allow")},
+	// The HTTP API asks no one, so these two writes never wait there.
+	{name: "an approved write that turns destructive while its call waits for the slot", httpStatus: "403", line: "refused",
+		hubLine: "failed", tool: "write", answer: "accept",
 		change: "destructive", when: "queued",
-		want: map[string]string{doorHub: "0 changed write:ask", doorMeta: "1 ok write:ask",
-			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "1 ok write:ask"},
-		differs: map[string]string{doorMeta: unchecked, doorHTTP: noAsking, doorPassthrough: unchecked}},
-	{name: "an approved write reworded while its call waits for the slot", httpStatus: "403", line: "ok sent",
-		httpLine: "refused", hubLine: "failed", tool: "write", answer: "accept",
+		want: map[string]string{doorHub: "0 changed write:ask", doorMeta: "0 changed write:ask",
+			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "0 changed write:ask"},
+		differs: map[string]string{doorHTTP: noAsking}},
+	{name: "an approved write reworded while its call waits for the slot", httpStatus: "403", line: "refused",
+		hubLine: "failed", tool: "write", answer: "accept",
 		change: "reworded", when: "queued",
-		want: map[string]string{doorHub: "0 changed write:ask", doorMeta: "1 ok write:ask",
-			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "1 ok write:ask"},
-		differs: map[string]string{doorMeta: unchecked, doorHTTP: noAsking, doorPassthrough: unchecked}},
+		want: map[string]string{doorHub: "0 changed write:ask", doorMeta: "0 changed write:ask",
+			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "0 changed write:ask"},
+		differs: map[string]string{doorHTTP: noAsking}},
 	{name: "a write, no policy written", line: "ok sent", hubLine: "asked", tool: "write", unwritten: true,
 		want: map[string]string{doorHub: "0 needs_approval write:ask", doorMeta: "1 ok write:allow",
 			doorHTTP: "1 ok write:allow", doorPassthrough: "1 ok -"},
