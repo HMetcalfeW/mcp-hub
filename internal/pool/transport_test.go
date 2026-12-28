@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -238,6 +239,20 @@ func startLegacySSE(t *testing.T, s *legacySSE, address func(own, other *url.URL
 	return first.URL
 }
 
+// dialLocalhostAsTheServer has "localhost" reach the test server, which listens
+// on 127.0.0.1 alone. Dialled by name, ::1 is tried first, where another process
+// may hold the same port and never answer.
+func dialLocalhostAsTheServer(opts Options) Options {
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		if host, port, err := net.SplitHostPort(address); err == nil && host == "localhost" {
+			address = net.JoinHostPort("127.0.0.1", port)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}}
+	opts.HTTPClient = &http.Client{Transport: transport}
+	return opts
+}
+
 // Message addresses that are not the server's origin and reach it all the same.
 var foreignAddresses = map[string]func(own, other *url.URL) string{
 	"localhost":    func(own, _ *url.URL) string { return "http://localhost:" + own.Port() + "/messages?session=hidden" },
@@ -259,7 +274,7 @@ func TestLegacySSEMessageAddressOnAnotherOrigin(t *testing.T) {
 				srv := &legacySSE{text: "pong"}
 				rawURL := startLegacySSE(t, srv, address)
 
-				u, err := newTestPool(t, tokenOptions()).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
+				u, err := newTestPool(t, dialLocalhostAsTheServer(tokenOptions())).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
 				require.NoError(t, err)
 				res, err := u.CallTool(t.Context(), "ping_tool", nil)
 				require.NoError(t, err)
@@ -278,7 +293,7 @@ func TestLegacySSEMessageAddressOnAnotherOrigin(t *testing.T) {
 						srv := &legacySSE{refuse: refused, refuseWith: status}
 						rawURL := startLegacySSE(t, srv, address)
 
-						u, err := newTestPool(t, tokenOptions()).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
+						u, err := newTestPool(t, dialLocalhostAsTheServer(tokenOptions())).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
 						if refused == "tools/call" {
 							require.NoError(t, err)
 							_, err = u.CallTool(t.Context(), "ping_tool", nil)
