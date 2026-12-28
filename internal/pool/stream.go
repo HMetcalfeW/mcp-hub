@@ -82,39 +82,6 @@ func (u *Upstream) EventStreamLost() bool {
 // unheardFresh is how often the lists are read again while the stream stays lost.
 var unheardFresh = time.Minute
 
-// RefreshMissed reads the lists again when a change to them may have gone
-// unnoticed, by the rule FreshTools follows for tools. It reports whether it did.
-// After an error they are as out of date as before, and the next use tries again.
-func (u *Upstream) RefreshMissed(ctx context.Context) (bool, error) {
-	o := u.httpObserver
-	if o == nil || o.noStream.Load() {
-		return false, nil
-	}
-	now := u.listNow()
-	u.toolsMu.RLock()
-	last := u.allRead
-	u.toolsMu.RUnlock()
-	if !u.mayBeOld(last, now.at) {
-		return false, nil
-	}
-	if _, err := u.RefreshTools(ctx); err != nil {
-		return false, err
-	}
-	if _, err := u.RefreshResources(ctx); err != nil {
-		return false, err
-	}
-	if _, err := u.RefreshResourceTemplates(ctx); err != nil {
-		return false, err
-	}
-	if _, err := u.RefreshPrompts(ctx); err != nil {
-		return false, err
-	}
-	u.toolsMu.Lock()
-	u.allRead = now
-	u.toolsMu.Unlock()
-	return true, nil
-}
-
 // The reasons for a lost stream that are this package's own words. Any other can
 // quote the server, its address or a token source.
 const (

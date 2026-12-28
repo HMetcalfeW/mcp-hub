@@ -212,29 +212,23 @@ func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 	}
 }
 
-// relistForSession gives a starting session a list read now, if the one held
-// is older. A read that fails leaves the list held.
-func (d *Daemon) relistForSession(
-	ctx context.Context,
-	view effectiveView,
-	serverName string,
-	cfg config.ServerConfig,
-	u *pool.Upstream,
-) {
-	ctx, cancel := context.WithTimeout(ctx, relistWait)
-	defer cancel()
-	read, err := u.RefreshForSession(ctx)
-	if err != nil {
-		d.logger.Info("offering a list that may be out of date",
-			"func", "daemon.relistForSession",
-			"server", serverName,
-			"error", redactServerError(err, cfg.URL),
-		)
+// relistPassthrough reads old lists again before a session's tools are listed.
+// It connects nothing, and leaves out a server whose settings have changed.
+func (d *Daemon) relistPassthrough(ctx context.Context, sess *mcpSessionHandle) {
+	view := d.resolveEffectiveView(sess.cwd)
+	var live []liveServer
+	for name, handle := range sess.passthroughHandles {
+		handle.mu.Lock()
+		u := handle.upstream
+		handle.mu.Unlock()
+		if u == nil || !u.Healthy() || !d.isPassthroughHandleValid(view, sess.profile, handle) {
+			continue
+		}
+		if cfg := view.cfg.Servers[name]; u.SpecEqual(serverConfigToSpec(poolServerKey(view, name), cfg)) {
+			live = append(live, liveServer{name: name, cfg: cfg, u: u})
+		}
 	}
-	if read {
-		d.updateServerCatalogSnapshot(view, serverName, cfg, u, u.Tools())
-		d.offerListed(u)
-	}
+	d.relistForListing(ctx, view, live, toolList(0))
 }
 
 func (d *Daemon) acquireSessionUpstreams(
@@ -268,7 +262,7 @@ func (d *Daemon) acquireSessionUpstreams(
 				)
 				return
 			}
-			d.relistForSession(ctx, view, serverName, cfg, u)
+			d.relistForListing(ctx, view, []liveServer{{name: serverName, cfg: cfg, u: u}}, toolList(pool.SessionListAge))
 			results[idx] = u
 		}(i, name, srvCfg)
 	}
@@ -308,7 +302,7 @@ func matchingServerNames(cfg *config.Config, profile string) []string {
 }
 
 // resolveForUse is resolvePassthroughUpstream for a request to the server,
-// which must not go out on lists a change may be missing from. errMsg is what
+// which must not go out where a change of tools may be missing. errMsg is what
 // the caller is told, and err what caused it, if a request did; err alone means
 // the call's context ended.
 func (d *Daemon) resolveForUse(
@@ -319,15 +313,23 @@ func (d *Daemon) resolveForUse(
 	if u == nil || errMsg != "" || err != nil {
 		return view, srvCfg, u, errMsg, err
 	}
-	if err := d.relistMissed(callCtx, view, handle.serverName, srvCfg, u); err != nil {
+	if err := d.relist(callCtx, view, handle.serverName, srvCfg, u, toolList(0)); err != nil {
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
+		}
+		if errors.Is(err, auth.ErrAuthRequired) {
+			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
+		}
+		if errors.Is(err, pool.ErrSessionReset) {
+			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
 		}
 		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), err
 	}
 	return view, srvCfg, u, "", nil
 }
 
+// resolvePassthroughUpstream is a session's connection to one server, made again
+// where it must be. Its callers read the lists again themselves.
 func (d *Daemon) resolvePassthroughUpstream(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
@@ -377,7 +379,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 		return view, srvCfg, cur, "", nil
 	}
 
-	fresh, err := d.acquireUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
+	fresh, err := d.connectUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
 	if err != nil {
 		if errors.Is(err, auth.ErrAuthRequired) {
 			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err

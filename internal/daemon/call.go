@@ -367,8 +367,8 @@ func (h *daemonHost) Recheck(t engine.Target, u *pool.Upstream) error {
 	return nil
 }
 
-func (h *daemonHost) Listed(t engine.Target, u *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
-	entry := h.d.updateServerCatalogSnapshot(h.view, t.Server, h.srvCfg, u, tools)
+func (h *daemonHost) Listed(t engine.Target, _ *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
+	entry := h.d.updateServerCatalogTools(h.view, t.Server, h.srvCfg, tools)
 	te, _ := findCatalogTool(entry.Tools, t.Name)
 	return te.Tool
 }

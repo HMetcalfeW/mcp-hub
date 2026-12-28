@@ -679,8 +679,7 @@ func TestResponseLimitStandaloneStreamStaysClosed(t *testing.T) {
 	// It stays reported, though the stream that stands in for it is open.
 	assert.Never(t, func() bool { return !u.EventStreamLost() }, time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return gets.Load() > 1 }, 2*time.Second, 10*time.Millisecond)
-	_, err = u.CallTool(t.Context(), "ping_tool", nil)
-	require.NoError(t, err)
+	require.NoError(t, callAfterAGap(t.Context(), u))
 
 	closed := make(chan error, 1)
 	go func() { closed <- p.Close(context.Background()) }()

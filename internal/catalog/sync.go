@@ -103,9 +103,9 @@ func introspectServerSnapshot(
 	logger *slog.Logger,
 ) (ServerSnapshot, error) {
 	spec := serverToUpstreamSpec(name, norm)
-	// Keep Events nil during cold sync so go-sdk never opens background
-	// subscriptions/listen streams on protocol version 2026-07-28.
-	poolOpts.Events = nil
+	// Keep Events nil and Fresh negative during cold sync so go-sdk never opens
+	// background subscriptions/listen streams on protocol version 2026-07-28.
+	poolOpts.Events, poolOpts.Fresh = nil, -1
 	syncPool := pool.New(poolOpts)
 	defer func() {
 		// Use a fresh context so upstream process groups are still reaped when ctx cancels.

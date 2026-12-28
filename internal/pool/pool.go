@@ -37,8 +37,9 @@ type Options struct {
 	// authentication errors, for a caller that is another program.
 	NeutralHints bool
 
-	// Fresh is how old a tool list may be before FreshTools reads it again; it
-	// also makes a tools/list_changed notice count. Zero keeps the first list.
+	// Fresh is how old a list may be before FreshTools, RereadTools and
+	// FreshLists read it again. Zero is DefaultFresh. A negative value keeps the
+	// first list and asks for no tools/list_changed notices.
 	Fresh time.Duration
 	// RetryMax is the longest pause after failed connects to a shared server.
 	// <= 0 is DefaultRetryMax.
@@ -56,6 +57,9 @@ type Options struct {
 	// result, and sends nothing again.
 	NoInputRounds bool
 }
+
+// DefaultFresh is Options.Fresh when that is zero.
+const DefaultFresh = 10 * time.Minute
 
 type resolvedOptions struct {
 	logger              *slog.Logger
@@ -140,7 +144,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		toolsOnly:           opts.ToolsOnly,
 		maxTools:            opts.MaxTools,
 		noInputRounds:       opts.NoInputRounds,
-		fresh:               opts.Fresh,
+		fresh:               cmp.Or(opts.Fresh, DefaultFresh),
 		retryMax:            cmp.Or(max(opts.RetryMax, 0), DefaultRetryMax),
 		closeGrace:          cmp.Or(opts.CloseGrace, DefaultCloseGrace),
 		abort:               context.Background(),

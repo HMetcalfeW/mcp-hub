@@ -562,7 +562,9 @@ func TestANewSessionReadsTheListOfAServerThatNeverAnnounces(t *testing.T) {
 	dir := shortTempDir(t)
 	cfg := config.Default()
 	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: config.ScopeShared}
-	d := newTestDaemonDirect(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0"})
+	clock := &testClock{}
+	d := newTestDaemonDirect(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), Version: "1.0.0",
+		PoolOpts: pool.Options{Now: clock.now}})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	names := func(session string) []string {
@@ -580,7 +582,7 @@ func TestANewSessionReadsTheListOfAServerThatNeverAnnounces(t *testing.T) {
 	require.Equal(t, []string{"get"}, names("one"))
 
 	grown.Store(true)
-	time.Sleep(pool.SessionListAge + 100*time.Millisecond)
+	clock.pass(pool.SessionListAge)
 	assert.Equal(t, []string{"get", "later"}, names("two"))
 	assert.True(t, catalogHas(d, "later"))
 }
