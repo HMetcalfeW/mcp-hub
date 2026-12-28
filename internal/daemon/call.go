@@ -328,10 +328,13 @@ func (h *daemonHost) beforeSend(ctx context.Context, t engine.Target, u *pool.Up
 		if err := d.relist(ctx, h.view, t.Server, h.srvCfg, u, toolList(0)); err != nil {
 			return &engine.Failure{Stage: engine.StageList, Err: err}
 		}
-		if srv, cfg, ok := d.currentServer(h.view.isRepoServer(t.Server), h.cwd, t.Server); ok {
-			t = serverTarget(cfg, srv, t.ID, t.Server, t.Name)
+		srv, cfg, ok := d.currentServer(h.view.isRepoServer(t.Server), h.cwd, t.Server)
+		// u is a connection to the server as it was configured when the call arrived.
+		if !ok || !serverConfigToSpec(t.Server, srv).Equal(serverConfigToSpec(t.Server, h.srvCfg)) {
+			return &engine.Refusal{Kind: engine.ServerChanged, Reason: fmt.Sprintf(
+				"the configuration of server %q changed or is no longer trusted, so the call was not sent", t.Server)}
 		}
-		return engine.CheckBeforeSend(t, u.Tools(), a)
+		return engine.CheckBeforeSend(serverTarget(cfg, srv, t.ID, t.Server, t.Name), u.Tools(), a)
 	}
 }
 

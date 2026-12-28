@@ -46,13 +46,14 @@ const (
 )
 
 var refusalReasons = map[engine.Kind]string{
-	engine.TierMismatch: "the tool is of another tier than the one called",
-	engine.Denied:       "the policy denies it",
-	engine.Unconfirmed:  "it was not confirmed",
-	engine.Changed:      "the tool's definition changed",
-	engine.BadArgs:      "the arguments do not fit the tool",
-	engine.NotFound:     "the server has no such tool",
-	engine.Hidden:       "the server's settings hide the tool",
+	engine.TierMismatch:  "the tool is of another tier than the one called",
+	engine.Denied:        "the policy denies it",
+	engine.Unconfirmed:   "it was not confirmed",
+	engine.Changed:       "the tool's definition changed",
+	engine.BadArgs:       "the arguments do not fit the tool",
+	engine.NotFound:      "the server has no such tool",
+	engine.Hidden:        "the server's settings hide the tool",
+	engine.ServerChanged: "the server's configuration changed or is no longer trusted",
 }
 
 // targetRefusal is why lookupServerForTool refused.
