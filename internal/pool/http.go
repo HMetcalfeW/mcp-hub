@@ -371,12 +371,9 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 		bridgeDispatch:    bridgeDisp,
 		capabilities:      snap.capabilities,
 		sem:               make(chan struct{}, spec.MaxInflight),
-		tools:             snap.tools,
-		resources:         snap.resources,
-		resourceTemplates: snap.resourceTemplates,
-		prompts:           snap.prompts,
 		done:              make(chan struct{}),
 	}
+	u.lists.Store(&snap.lists)
 	u.healthy.Store(true)
 	return u, nil
 }

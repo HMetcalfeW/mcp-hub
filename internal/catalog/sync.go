@@ -129,12 +129,13 @@ func introspectServerSnapshot(
 	if err != nil {
 		return ServerSnapshot{}, err
 	}
+	lists := upstream.Lists()
 	return ServerSnapshot{
 		Capabilities:      SummarizeCapabilities(upstream.ServerCapabilities()),
-		Tools:             upstream.Tools(),
-		Resources:         upstream.Resources(),
-		ResourceTemplates: upstream.ResourceTemplates(),
-		Prompts:           upstream.Prompts(),
+		Tools:             lists.Tools(),
+		Resources:         lists.Resources(),
+		ResourceTemplates: lists.ResourceTemplates(),
+		Prompts:           lists.Prompts(),
 	}, nil
 }
 

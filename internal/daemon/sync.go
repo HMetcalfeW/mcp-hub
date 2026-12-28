@@ -325,12 +325,13 @@ func (d *Daemon) updateServerCatalogSnapshot(
 		d.updateServerCatalogTools(view, serverName, srvCfg, tools)
 		return
 	}
+	lists := u.Lists()
 	snap := catalog.ServerSnapshot{
 		Capabilities:      catalog.SummarizeCapabilities(u.ServerCapabilities()),
 		Tools:             tools,
-		Resources:         u.Resources(),
-		ResourceTemplates: u.ResourceTemplates(),
-		Prompts:           u.Prompts(),
+		Resources:         lists.Resources(),
+		ResourceTemplates: lists.ResourceTemplates(),
+		Prompts:           lists.Prompts(),
 	}
 	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC(), slog.Default())
 	d.commitServerCatalogEntry(view, serverName, entry, "", false)

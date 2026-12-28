@@ -279,11 +279,8 @@ func (d *eventDispatcher) close() {
 }
 
 type upstreamSnapshot struct {
-	capabilities      *mcp.ServerCapabilities
-	tools             []*mcp.Tool
-	resources         []*mcp.Resource
-	resourceTemplates []*mcp.ResourceTemplate
-	prompts           []*mcp.Prompt
+	capabilities *mcp.ServerCapabilities
+	lists        Lists
 }
 
 func introspectUpstream(
@@ -308,7 +305,7 @@ func introspectUpstream(
 		}
 	}
 	if opts.toolsOnly {
-		return upstreamSnapshot{capabilities: cloneServerCapabilities(sessionCapabilities(session)), tools: tools}, "", nil
+		return upstreamSnapshot{cloneServerCapabilities(sessionCapabilities(session)), Lists{tools: tools}}, "", nil
 	}
 	resources, err := listResources(ctx, session, serverName, timeout, logger)
 	if err != nil {
@@ -323,11 +320,8 @@ func introspectUpstream(
 		return upstreamSnapshot{}, "list prompts", err
 	}
 	return upstreamSnapshot{
-		capabilities:      cloneServerCapabilities(sessionCapabilities(session)),
-		tools:             tools,
-		resources:         resources,
-		resourceTemplates: templates,
-		prompts:           prompts,
+		capabilities: cloneServerCapabilities(sessionCapabilities(session)),
+		lists:        Lists{tools: tools, resources: resources, resourceTemplates: templates, prompts: prompts},
 	}, "", nil
 }
 
@@ -563,27 +557,6 @@ func (u *Upstream) ServerCapabilities() *mcp.ServerCapabilities {
 	return cloneServerCapabilities(u.capabilities)
 }
 
-// Resources returns a defensive copy of the cached resource definitions for this upstream.
-func (u *Upstream) Resources() []*mcp.Resource {
-	u.resourcesMu.RLock()
-	defer u.resourcesMu.RUnlock()
-	return cloneResources(u.resources)
-}
-
-// ResourceTemplates returns a defensive copy of the cached resource template definitions.
-func (u *Upstream) ResourceTemplates() []*mcp.ResourceTemplate {
-	u.resourcesMu.RLock()
-	defer u.resourcesMu.RUnlock()
-	return cloneResourceTemplates(u.resourceTemplates)
-}
-
-// Prompts returns a defensive copy of the cached prompt definitions for this upstream.
-func (u *Upstream) Prompts() []*mcp.Prompt {
-	u.promptsMu.RLock()
-	defer u.promptsMu.RUnlock()
-	return clonePrompts(u.prompts)
-}
-
 // RefreshResources re-queries the upstream's paginated resources/list endpoint and updates the cache.
 func (u *Upstream) RefreshResources(ctx context.Context) ([]*mcp.Resource, error) {
 	if !u.Healthy() {
@@ -597,9 +570,7 @@ func (u *Upstream) RefreshResources(ctx context.Context) ([]*mcp.Resource, error
 		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh resources for upstream %q: %w", u.spec.Name, err)
 	}
-	u.resourcesMu.Lock()
-	u.resources = resources
-	u.resourcesMu.Unlock()
+	u.publish(func(l *Lists) { l.resources = resources })
 	return cloneResources(resources), nil
 }
 
@@ -617,9 +588,7 @@ func (u *Upstream) RefreshResourceTemplates(ctx context.Context) ([]*mcp.Resourc
 		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh resource templates for upstream %q: %w", u.spec.Name, err)
 	}
-	u.resourcesMu.Lock()
-	u.resourceTemplates = templates
-	u.resourcesMu.Unlock()
+	u.publish(func(l *Lists) { l.resourceTemplates = templates })
 	return cloneResourceTemplates(templates), nil
 }
 
@@ -636,9 +605,7 @@ func (u *Upstream) RefreshPrompts(ctx context.Context) ([]*mcp.Prompt, error) {
 		err = u.classifyCallError(ctx, err)
 		return nil, fmt.Errorf("refresh prompts for upstream %q: %w", u.spec.Name, err)
 	}
-	u.promptsMu.Lock()
-	u.prompts = prompts
-	u.promptsMu.Unlock()
+	u.publish(func(l *Lists) { l.prompts = prompts })
 	return clonePrompts(prompts), nil
 }
 
