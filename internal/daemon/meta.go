@@ -725,7 +725,7 @@ func (d *Daemon) relist(
 		return nil
 	}
 	if lists.all {
-		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u)
 	} else {
 		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
 	}

@@ -319,18 +319,18 @@ func (d *Daemon) updateServerCatalogSnapshot(
 	serverName string,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
-	tools []*mcp.Tool,
 ) {
-	if u == nil || u.Scope() == pool.ScopeSession {
-		d.updateServerCatalogTools(view, serverName, srvCfg, tools)
+	if u.Scope() == pool.ScopeSession {
+		d.updateServerCatalogTools(view, serverName, srvCfg, u.Tools())
 		return
 	}
+	lists := u.Lists()
 	snap := catalog.ServerSnapshot{
 		Capabilities:      catalog.SummarizeCapabilities(u.ServerCapabilities()),
-		Tools:             tools,
-		Resources:         u.Resources(),
-		ResourceTemplates: u.ResourceTemplates(),
-		Prompts:           u.Prompts(),
+		Tools:             lists.Tools(),
+		Resources:         lists.Resources(),
+		ResourceTemplates: lists.ResourceTemplates(),
+		Prompts:           lists.Prompts(),
 	}
 	entry := catalog.BuildServerEntryFromSnapshot(serverName, srvCfg, snap, time.Now().UTC(), slog.Default())
 	d.commitServerCatalogEntry(view, serverName, entry, "", false)

@@ -61,8 +61,8 @@ func (h *Hub) List(ctx context.Context, q ListRequest) (ListResult, error) {
 func (s *server) tools() ServerTools {
 	l := s.link
 	l.mu.Lock()
-	entries, listed := s.listLocked()
-	gen, held, heldGen := l.gen, s.listing, s.listingGen
+	entries, listed := l.tools.entries, l.read != nil
+	gen, held, heldGen := l.tools.gen, s.listing, s.listingGen
 	l.mu.Unlock()
 	if !listed {
 		return ServerTools{}

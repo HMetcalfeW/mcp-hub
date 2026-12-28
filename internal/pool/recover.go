@@ -72,8 +72,10 @@ func (h *panicHook) set(fn func() int) {
 func (u *Upstream) adopt(opts resolvedOptions) {
 	u.fresh, u.now, u.marks = opts.fresh, opts.now, opts.marks
 	u.maxTools = opts.maxTools
-	u.toolsRead = listMark{at: u.clock().Round(0)}
-	u.allRead = u.toolsRead
+	u.publish(func(l *Lists) {
+		l.toolsRead = listMark{at: u.clock().Round(0)}
+		l.allRead = l.toolsRead
+	})
 	if count := opts.countPanic; count != nil {
 		u.countPanic = func() int { return count(u.spec.Name) }
 	}

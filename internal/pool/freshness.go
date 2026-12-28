@@ -115,7 +115,7 @@ func (u *Upstream) RereadTools(ctx context.Context, maxAge time.Duration) (bool,
 	}
 	// A server that changes its list during every read: take what was read last.
 	if _, err := u.freshTools(ctx, maxAge); err != nil && !errors.Is(err, ErrListChanged) {
-		if u.stillGood(ctx, &u.toolsRead, err) {
+		if u.stillGood(ctx, func(l *Lists) *listMark { return &l.toolsRead }, err) {
 			return false, nil
 		}
 		return false, err
@@ -129,18 +129,21 @@ func (u *Upstream) RereadTools(ctx context.Context, maxAge time.Duration) (bool,
 // of tools was announced or may have been missed, nor where the server wants a
 // sign-in. A caller that gave up, at ctx, says nothing about the server: the next
 // one asks it again.
-func (u *Upstream) stillGood(ctx context.Context, last *listMark, err error) bool {
+func (u *Upstream) stillGood(ctx context.Context, mark func(*Lists) *listMark, err error) bool {
 	if !u.Healthy() || errors.Is(err, auth.ErrAuthRequired) || ctx.Err() != nil {
 		return false
 	}
 	now := u.listNow()
-	u.toolsMu.Lock()
-	defer u.toolsMu.Unlock()
-	if now.unheard || now.changes != last.changes {
+	good := false
+	u.publish(func(l *Lists) {
+		last := mark(l)
+		good = !now.unheard && now.changes == last.changes
+		if at := now.at.Add(min(unheardFresh-u.fresh, 0)); good && at.After(last.at) {
+			last.at = at
+		}
+	})
+	if !good {
 		return false
-	}
-	if at := now.at.Add(min(unheardFresh-u.fresh, 0)); at.After(last.at) {
-		last.at = at
 	}
 	u.logger.Warn("a list could not be read again: going on with the one held",
 		"func", "pool.Upstream.stillGood",
@@ -154,21 +157,16 @@ func (u *Upstream) stillGood(ctx context.Context, last *listMark, err error) boo
 // read. After an error the lists are as old as before, and the next use tries again.
 func (u *Upstream) FreshLists(ctx context.Context) (bool, error) {
 	now := u.listNow()
-	u.toolsMu.RLock()
-	last := u.allRead
-	u.toolsMu.RUnlock()
-	if !u.mayBeOld(last, now.at, u.fresh) {
+	if !u.mayBeOld(u.Lists().allRead, now.at, u.fresh) {
 		return false, nil
 	}
 	if err := u.readAll(ctx); err != nil {
-		if u.stillGood(ctx, &u.allRead, err) {
+		if u.stillGood(ctx, func(l *Lists) *listMark { return &l.allRead }, err) {
 			return false, nil
 		}
 		return false, err
 	}
-	u.toolsMu.Lock()
-	u.allRead = now
-	u.toolsMu.Unlock()
+	u.publish(func(l *Lists) { l.allRead = now })
 	return true, nil
 }
 

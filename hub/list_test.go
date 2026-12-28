@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -204,7 +205,9 @@ func TestChangedFollowsTheGeneration(t *testing.T) {
 
 func TestTierBelongsToTheGeneration(t *testing.T) {
 	calls := &spy{}
-	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get")}})
+	get := calls.tool("get")
+	get.Definition.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true} // not believed at first
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{get}})
 	server := hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport()}
 	var heard atomic.Int32
 	h := newHub(t, hub.Options{Changed: func(string) { heard.Add(1) }}, server)
@@ -222,6 +225,18 @@ func TestTierBelongsToTheGeneration(t *testing.T) {
 
 	require.NoError(t, h.SetServers([]hub.Server{server}))
 	assert.Equal(t, after.Generation, listOne(t, h, "fake").Generation)
+
+	// The source alone: the annotation, once believed, says what the person did.
+	server.TrustAnnotations = true
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Equal(t, after.Generation, listOne(t, h, "fake").Generation)
+	server.Accepted = nil
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	believed := listOne(t, h, "fake")
+	assert.Equal(t, after.Tools[0].Tier, believed.Tools[0].Tier)
+	assert.NotEqual(t, after.Tools[0].TierSource, believed.Tools[0].TierSource)
+	assert.Greater(t, believed.Generation, after.Generation)
+	require.Eventually(t, func() bool { return heard.Load() == 3 }, 5*time.Second, time.Millisecond)
 }
 
 func TestChangedFollowsTheServersNoticeWithoutAList(t *testing.T) {
@@ -243,4 +258,47 @@ func TestChangedFollowsTheServersNoticeWithoutAList(t *testing.T) {
 			"the program asked for nothing")
 		require.Eventually(t, func() bool { return h.Status()[0].Tools == len(names) }, 5*time.Second, time.Millisecond)
 	}
+}
+
+// The same settings again leave the list as it is; these must not count as the same.
+func TestNewTagsAndFiltersApplyToTheListHeld(t *testing.T) {
+	calls := &spy{}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{calls.tool("get"), calls.tool("add")}})
+	server := hub.Server{Name: "fake", URL: fake.URL(), Transport: fake.Transport()}
+	h := newHub(t, hub.Options{}, server)
+	tagged := func() int {
+		t.Helper()
+		res, err := h.Search(t.Context(), hub.SearchRequest{Query: "zebra"})
+		require.NoError(t, err)
+		return res.Matched
+	}
+	require.Len(t, listOne(t, h, "fake").Tools, 2)
+	require.Zero(t, tagged())
+
+	server.Tags = []string{"zebra"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Equal(t, 2, tagged())
+
+	server.OnlyTools = []string{"get"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Len(t, listOne(t, h, "fake").Tools, 1)
+
+	// Changed in place, one at a time: the hub compares with a copy of its own.
+	server.Tags[0] = "yak"
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Zero(t, tagged())
+
+	server.OnlyTools, server.HideTools = nil, []string{"add"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	require.Len(t, listOne(t, h, "fake").Tools, 1)
+	server.HideTools[0] = "none"
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	require.Len(t, listOne(t, h, "fake").Tools, 2)
+
+	server.Accepted = map[string]string{"get": listOne(t, h, "fake").Tools[1].Hash}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	require.Equal(t, hub.TierRead, listOne(t, h, "fake").Tools[1].Tier)
+	server.Accepted["get"] = "another hash"
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.NotEqual(t, hub.TierRead, listOne(t, h, "fake").Tools[1].Tier)
 }

@@ -285,14 +285,15 @@ func (c *call) resolve(ctx context.Context) error {
 }
 
 func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
-	class, err := classify(c.Tool, def)
+	class, err := Classify(c.Tool, def)
 	if err == nil {
 		c.tier, c.hash = class.Tier, class.Hash
 	}
 	return class, err
 }
 
-func classify(t Target, def *mcp.Tool) (catalog.Classification, error) {
+// Classify gives def its tier and hash under the server's settings.
+func Classify(t Target, def *mcp.Tool) (catalog.Classification, error) {
 	class, err := catalog.Classify(def, t.Strict, t.Overrides)
 	if err == nil && !t.TrustAnnotations {
 		class = class.Distrust(def.Name, t.Strict)
@@ -452,7 +453,7 @@ func correct(ctx context.Context, h Host, t Target, u *pool.Upstream, rpcErr *js
 	}
 
 	tier := guard.TierWrite
-	if class, err := classify(t, live); err == nil {
+	if class, err := Classify(t, live); err == nil {
 		tier = class.Tier
 	}
 
