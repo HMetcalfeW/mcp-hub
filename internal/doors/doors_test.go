@@ -1,7 +1,12 @@
 // Package doors_test sends the same calls through the four ways into a server:
 // hub.Call, and the daemon's meta tools, HTTP API and passthrough. It holds what
 // each does today. Where one does another thing than hub.Call, the row says so,
-// so that a change shows which differences it removes.
+// and which is right, so that a change shows which differences it removes.
+//
+// A difference that starts with "FAULT" is one that can hurt: the row holds what
+// happens today, and whoever fixes it changes the row.
+//
+// To add a case, add one entry to rows.
 package doors_test
 
 import (
@@ -18,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,36 +55,52 @@ var doors = []string{doorHub, doorMeta, doorHTTP, doorPassthrough}
 const secret = "s3cret-value"
 
 // row is one call and what each door makes of it, written as
-// "sent class policy": how often the server received tools/call, what the caller
+// "sent class policy": how often the server received the call, what the caller
 // sees, and the tier and answer of the policy ("-" when it was not asked).
 type row struct {
 	name  string
 	tool  string // default "read"; "veiled" is hidden by the server's settings
 	args  string // default {"n":1}
 	fault fault
-	// policy is what the server's side of the world is like, beyond fault.
-	server    string        // "", "dns", "refused", "certificate", "hidden"
-	change    bool          // the tool turns destructive after the door has seen it
+	// server is what the server's side of the world is like, beyond fault.
+	server string // "", "dns", "refused", "certificate", "401", "403", "hidden", "no list"
+	// change is what happens to the tool after the door has seen it:
+	// "destructive", "removed" or "hidden".
+	change string
+	// when is when it happens: before the call (""), while the person is asked
+	// ("asked"), or while the call waits for the server's only slot, which
+	// another call holds ("queued").
+	when      string
 	silent    bool          // the server sends no notice of a change
 	old       bool          // by the next call the door's list is older than it goes by
 	wrongTier bool          // the caller says write for a read
 	cancel    bool          // the caller gives up once the server has the call
 	patience  time.Duration // the caller gives up this long after the server has the call
-	twice     bool          // two callers at once, one slot
 	answer    string        // what the person says when asked: "accept" or "decline"
 	legacy    bool          // a server of an older protocol, with a session of its own
 	scoped    bool          // the server has a session for each caller
 	badLevel  bool          // the MCP request names a log level that is none
+	question  bool          // the server asks the person before it answers
+	unasked   bool          // the person would agree, and no door asks
 
 	// line is the daemon's log line: outcome, cause, status, and "sent" if the
 	// server may have run the call. passLine is passthrough's where it differs.
 	line, passLine string
 	httpLine       string // where the HTTP API's differs
-	reason         string // the last line's, at the meta door
-	passReason     string // the last line's, at passthrough
+	// httpStatus is the HTTP API's status and error code where it answers with
+	// an error; "" is 200, or no answer because the caller gave up.
+	httpStatus string
+	// hubLine is the record hub.Call gives the program, where it differs. Beyond
+	// what follows from want: the hub says "asked" where the daemon cannot ask
+	// and says "refused" (both right), and "failed" for a call it did not send
+	// where the daemon says "refused" (the daemon is right).
+	hubLine    string
+	reason     string // the last line's, at the meta door
+	passReason string // the last line's, at passthrough
 
 	want    map[string]string
-	differs map[string]string // door to why it is not what hub.Call does
+	gets    map[string]string // the arguments that reached the server, where the row is about them
+	differs map[string]string // door to why it is not what hub.Call does, and which is right
 }
 
 // all is the same expectation at every door.
@@ -93,89 +115,113 @@ func passing(want map[string]string, other string) map[string]string {
 }
 
 const (
-	noListing = "a server that did not connect gives the session no tools"
-	noLimit   = "the daemon gives a call no time limit of its own"
-	noResend  = "hub.Call sends again when the server lost the session"
-	noAsking  = "the HTTP API cannot ask a person"
-	noMeta    = "hub.Call and the HTTP API take no _meta"
+	noListing = "a server that did not connect gives the session no tools; hub.Call is right, it says why"
+	noLimit   = "the daemon gives a call no time limit of its own; hub.Call is right, a call must end"
+	noResend  = "hub.Call sends again when the server lost the session; hub.Call is right, the server did not run it"
+	noAsking  = "the HTTP API cannot ask a person; right, it refuses"
+	noMeta    = "hub.Call and the HTTP API take no _meta; both right"
+	proxied   = "passthrough passes the arguments on as written; right for a proxy"
+	protocol  = "a protocol error, not a tool error; hub.Call is right, a model reads a tool error"
+	cut       = "the daemon cuts and pages; both right, a model has less room than a program"
+	repeated  = "a repeated key reaches the server as written where no one is asked; hub.Call is right, " +
+		"it leaves no doubt which value counts"
+	unwrapped = "the daemon unwraps what a model sent wrong; both right, a program can send an object"
+	relayed   = "the daemon relays the server's question to the person; right, hub.Call cannot yet"
+	noRelay   = "the HTTP API cannot ask a person and blames the arguments for it; hub.Call is right, it says why"
+	oneToken  = "hub.Call asks its token source for another and sends again; both right, " +
+		"the daemon's token comes from the environment and there is no other"
+	unchecked = "FAULT: the daemon does not compare the definition again after the wait for a slot, " +
+		"so a tool that turned destructive meanwhile runs unapproved; hub.Call is right"
 )
 
 var rows = []row{
 	{name: "an ordinary read", line: "ok sent",
-		want: all("1 ok read:allow")},
-	{name: "a write that needs approval", line: "refused", tool: "write",
+		want: all("1 ok read:allow"), gets: all(`{"n":1}`)},
+	{name: "a write that needs approval", httpStatus: "403", line: "refused", hubLine: "asked", tool: "write",
 		passReason: "this client cannot ask the person",
 		want:       all("0 needs_approval write:ask")},
-	{name: "a write the person approves", line: "ok sent", httpLine: "refused", tool: "write",
+	{name: "a write the person approves", httpStatus: "403", line: "ok sent", httpLine: "refused", tool: "write",
 		answer: "accept",
 		want: map[string]string{doorHub: "1 ok write:ask", doorMeta: "1 ok write:ask",
 			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "1 ok write:ask"},
 		differs: map[string]string{doorHTTP: noAsking}},
-	{name: "a write the person declines", line: "refused", tool: "write",
+	{name: "a write the person declines", httpStatus: "403", line: "refused", hubLine: "asked", tool: "write",
 		answer: "decline", reason: "the person declined", passReason: "the person declined",
 		want: all("0 needs_approval write:ask")},
-	{name: "a hidden tool", line: "refused", tool: "veiled", reason: "the server's settings hide the tool",
+	{name: "a hidden tool", httpStatus: "403 tool_hidden", line: "refused", hubLine: "failed", tool: "veiled", reason: "the server's settings hide the tool",
 		want:    passing(all("0 hidden -"), "0 unknown -"),
-		differs: map[string]string{doorPassthrough: "a hidden tool is not in the session at all"}},
+		differs: map[string]string{doorPassthrough: "a hidden tool is not in the session at all; both right"}},
 	{name: "a session-scoped server of an older protocol", line: "ok sent", legacy: true,
 		want: all("1 ok read:allow")},
-	{name: "refused by policy", line: "refused", tool: "banned",
+	{name: "refused by policy", httpStatus: "403", line: "refused", tool: "banned",
 		want: all("0 refused read:deny")},
-	{name: "the caller names the wrong tier", line: "refused", passLine: "ok sent", wrongTier: true,
+	{name: "the caller names the wrong tier", httpStatus: "400", line: "refused", passLine: "ok sent", hubLine: "ok sent", wrongTier: true,
 		// hub.Call and passthrough take no tier.
 		want: map[string]string{doorHub: "1 ok read:allow", doorMeta: "0 wrong_tier read:deny",
 			doorHTTP: "0 wrong_tier read:deny", doorPassthrough: "1 ok read:allow"},
-		differs: map[string]string{doorMeta: "hub.Call takes no tier", doorHTTP: "hub.Call takes no tier"}},
-	{name: "an unknown tool", line: "refused", tool: "nothing",
+		differs: map[string]string{doorMeta: "hub.Call takes no tier; right, the client's own rules go by it",
+			doorHTTP: "hub.Call takes no tier; right, the caller asked for that tier only"}},
+	{name: "an unknown tool", httpStatus: "404", line: "refused", hubLine: "failed", tool: "nothing",
 		want: all("0 unknown -")},
-	{name: "a hidden server", line: "refused", server: "hidden",
+	{name: "a hidden server", httpStatus: "404", line: "refused", hubLine: "failed", server: "hidden",
 		want: all("0 unknown -")},
 	{name: "arguments the server rejects", line: "failed sent", tool: "read", fault: fault{invalid: true},
 		reason: "the server refused the arguments",
 		want: map[string]string{doorHub: "1 invalid_args read:allow", doorMeta: "1 invalid_args read:allow",
 			doorHTTP: "1 invalid_args read:allow", doorPassthrough: "1 protocol:invalid_args read:allow"},
-		differs: map[string]string{doorPassthrough: "the server's error reaches the client as it is"}},
+		differs: map[string]string{doorPassthrough: "the server's error reaches the client as it is; right for a proxy"}},
 	{name: "arguments the schema does not list", line: "ok sent", args: `{"n":1,"extra":"` + secret + `"}`,
 		want:    passing(all("1 ok+note read:allow"), "1 ok read:allow"),
-		differs: map[string]string{doorPassthrough: "passthrough says nothing about unlisted arguments"}},
-	{name: "a definition that changed", line: "refused", change: true,
+		differs: map[string]string{doorPassthrough: "passthrough says nothing about unlisted arguments; hub.Call is right"}},
+	{name: "a definition that changed", httpStatus: "403", line: "refused", hubLine: "asked", change: "destructive",
 		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "0 wrong_tier destructive:deny",
 			doorHTTP: "0 needs_approval destructive:ask", doorPassthrough: "0 needs_approval destructive:ask"},
-		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier"}},
+		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier; both right, neither sends"}},
 	// A list that is not old yet is gone by, whatever the server has done since.
-	{name: "a definition that changed without a notice, called at once", line: "ok sent", change: true, silent: true,
+	{name: "a definition that changed without a notice, called at once", line: "ok sent", change: "destructive", silent: true,
 		want: all("1 ok read:allow")},
-	{name: "a definition that changed without a notice, the list old", line: "refused", change: true, silent: true, old: true,
+	{name: "a definition that changed without a notice, the list old", httpStatus: "403", line: "refused", hubLine: "asked",
+		change: "destructive", silent: true, old: true,
 		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "0 wrong_tier destructive:deny",
 			doorHTTP: "0 failed destructive:ask", doorPassthrough: "0 needs_approval destructive:ask"},
-		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier",
-			doorHTTP: "it decides from the catalogue, and reads the old list only as it is about to send"}},
-	{name: "signed out (401)", line: "sign_in_required sign_in 401", fault: fault{status: http.StatusUnauthorized},
+		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier; both right, neither sends",
+			doorHTTP: "it decides from the catalogue, and reads the old list only as it is about to send; hub.Call is right"}},
+	{name: "signed out (401)", httpStatus: "401", line: "sign_in_required sign_in 401", fault: fault{status: http.StatusUnauthorized},
 		want: all("1 sign_in read:allow")},
-	{name: "403", line: "failed forbidden 403", fault: fault{status: http.StatusForbidden},
+	{name: "403", httpStatus: "403", line: "failed forbidden 403", fault: fault{status: http.StatusForbidden},
 		want: all("1 forbidden read:allow")},
-	{name: "403 insufficient_scope", line: "sign_in_required sign_in 403", fault: fault{status: http.StatusForbidden, scope: true},
+	{name: "403 insufficient_scope", httpStatus: "401", line: "sign_in_required sign_in 403", fault: fault{status: http.StatusForbidden, scope: true},
 		want: all("1 sign_in read:allow")},
-	{name: "429 with Retry-After", line: "failed http 429 sent", fault: fault{status: http.StatusTooManyRequests},
+	{name: "429 with Retry-After", httpStatus: "502", line: "failed http 429 sent", fault: fault{status: http.StatusTooManyRequests},
 		want:    passing(all("1 failed read:allow"), "1 protocol:failed read:allow"),
-		differs: map[string]string{doorPassthrough: "a protocol error, not a tool error"}},
-	{name: "502", line: "failed http 502 sent", fault: fault{status: http.StatusBadGateway},
+		differs: map[string]string{doorPassthrough: protocol}},
+	{name: "502", httpStatus: "502", line: "failed http 502 sent", fault: fault{status: http.StatusBadGateway},
 		want:    passing(all("1 failed read:allow"), "1 protocol:failed read:allow"),
-		differs: map[string]string{doorPassthrough: "a protocol error, not a tool error"}},
-	{name: "a name that does not resolve", line: "unavailable dns", passLine: "refused", server: "dns",
+		differs: map[string]string{doorPassthrough: protocol}},
+	{name: "a name that does not resolve", httpStatus: "502", line: "unavailable dns", passLine: "refused", server: "dns",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	{name: "a refused connection", line: "unavailable unreachable", passLine: "refused", server: "refused",
+	{name: "a refused connection", httpStatus: "502", line: "unavailable unreachable", passLine: "refused", server: "refused",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	{name: "a certificate that is not trusted", line: "unavailable tls", passLine: "refused", server: "certificate",
+	{name: "a certificate that is not trusted", httpStatus: "502", line: "unavailable tls", passLine: "refused", server: "certificate",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	{name: "a session lost", line: "failed http 404", fault: fault{status: http.StatusNotFound, once: true},
+	// The daemon's line has no status where connecting failed; the hub's record
+	// has it, and is right.
+	{name: "401 when connecting", httpStatus: "401", line: "sign_in_required sign_in", hubLine: "sign_in_required sign_in 401",
+		passLine: "refused", server: "401",
+		want:    passing(all("0 sign_in -"), "0 unknown -"),
+		differs: map[string]string{doorPassthrough: noListing}},
+	{name: "403 when connecting", httpStatus: "403", line: "unavailable forbidden", hubLine: "unavailable forbidden 403",
+		passLine: "refused", server: "403",
+		want:    passing(all("0 forbidden -"), "0 unknown -"),
+		differs: map[string]string{doorPassthrough: noListing}},
+	{name: "a session lost", httpStatus: "502", line: "failed http 404", hubLine: "ok sent", fault: fault{status: http.StatusNotFound, once: true},
 		want: map[string]string{doorHub: "2 ok read:allow", doorMeta: "1 session_lost read:allow",
 			doorHTTP: "1 session_lost read:allow", doorPassthrough: "1 session_lost read:allow"},
 		differs: map[string]string{doorMeta: noResend, doorHTTP: noResend, doorPassthrough: noResend}},
-	{name: "an answer that never comes", line: "cancelled sent", fault: fault{hang: true}, patience: 2 * time.Second,
+	{name: "an answer that never comes", line: "cancelled sent", hubLine: "timeout timeout sent", fault: fault{hang: true}, patience: 2 * time.Second,
 		want: map[string]string{doorHub: "1 timeout read:allow", doorMeta: "1 caller_gave_up read:allow",
 			doorHTTP: "1 caller_gave_up read:allow", doorPassthrough: "1 caller_gave_up read:allow"},
 		differs: map[string]string{doorMeta: noLimit, doorHTTP: noLimit, doorPassthrough: noLimit}},
@@ -186,33 +232,117 @@ var rows = []row{
 	{name: "a large answer", line: "ok sent", fault: fault{size: 200 << 10},
 		want: map[string]string{doorHub: "1 ok read:allow", doorMeta: "1 ok+cut read:allow",
 			doorHTTP: "1 ok+cut read:allow", doorPassthrough: "1 ok read:allow"},
-		differs: map[string]string{doorMeta: "the daemon cuts and pages", doorHTTP: "the daemon cuts and pages"}},
-	{name: "an answer over 8 MiB", line: "ok sent", fault: fault{size: 9 << 20},
+		differs: map[string]string{doorMeta: cut, doorHTTP: cut}},
+	{name: "an answer over 8 MiB", line: "ok sent", hubLine: "failed too_large sent", fault: fault{size: 9 << 20},
 		want: map[string]string{doorHub: "1 too_large read:allow", doorMeta: "1 ok+cut read:allow",
 			doorHTTP: "1 ok+cut read:allow", doorPassthrough: "1 ok read:allow"},
-		differs: map[string]string{doorMeta: "the daemon reads up to 64 MiB", doorHTTP: "the daemon reads up to 64 MiB",
-			doorPassthrough: "passthrough passes on up to 64 MiB"}},
-	{name: "an answer over 64 MiB", line: "failed too_large sent", fault: fault{size: 65 << 20},
+		differs: map[string]string{doorMeta: "the daemon reads up to 64 MiB and pages; both right",
+			doorHTTP:        "the daemon reads up to 64 MiB and pages; both right",
+			doorPassthrough: "passthrough passes on up to 64 MiB; hub.Call is right to bound it sooner, a model reads all of it"}},
+	{name: "an answer over 64 MiB", httpStatus: "502", line: "failed too_large sent", fault: fault{size: 65 << 20},
 		want: all("1 too_large read:allow")},
 	{name: "a server that asks with a bad URL", line: "failed sent", tool: "badurl", scoped: true,
-		want: map[string]string{doorHub: "1 failed read:allow", doorMeta: "1 protocol:failed read:allow",
+		want: map[string]string{doorHub: "1 needs_input read:allow", doorMeta: "1 protocol:failed read:allow",
 			doorHTTP: "1 invalid_args read:allow", doorPassthrough: "1 protocol:invalid_args read:allow"},
-		differs: map[string]string{doorMeta: "a protocol error, not a tool error",
-			doorHTTP: "the error is passed on as invalid params", doorPassthrough: "a protocol error, not a tool error"}},
-	{name: "a log level that is not one", line: "refused", httpLine: "ok sent", badLevel: true,
+		differs: map[string]string{doorMeta: protocol, doorHTTP: noRelay, doorPassthrough: protocol}},
+	{name: "a log level that is not one", line: "refused", httpLine: "ok sent", hubLine: "ok sent", badLevel: true,
 		reason: "the request is not valid", passReason: "the request is not valid",
 		want: map[string]string{doorHub: "1 ok read:allow", doorMeta: "0 protocol:failed -",
 			doorHTTP: "1 ok read:allow", doorPassthrough: "0 protocol:invalid_args -"},
 		differs: map[string]string{doorMeta: noMeta, doorPassthrough: noMeta}},
-	{name: "two callers at once, one slot", line: "ok sent", twice: true,
-		want: all("2 ok read:allow")},
+	// The server's only slot is held by another call, so this one waits for it.
+	{name: "a second call while one holds the only slot", line: "ok sent", when: "queued",
+		want: all("1 ok read:allow")},
+
+	// What reaches the server.
+	{name: "an object sent as a string", line: "ok sent", tool: "shape", args: `{"o":"{\"a\":1}"}`,
+		want: all("1 ok read:allow"), gets: passing(all(`{"o":{"a":1}}`), `{"o":"{\"a\":1}"}`),
+		differs: map[string]string{doorPassthrough: proxied}},
+	{name: "all arguments sent as one string", line: "ok sent", hubLine: "failed", args: `"{\"n\":1}"`,
+		want: map[string]string{doorHub: "0 invalid_args -", doorMeta: "1 ok read:allow",
+			doorHTTP: "1 ok read:allow", doorPassthrough: "1 ok read:allow"},
+		gets: map[string]string{doorHub: "", doorMeta: `{"n":1}`, doorHTTP: `{"n":1}`,
+			doorPassthrough: `"{\"n\":1}"`},
+		differs: map[string]string{doorMeta: unwrapped, doorHTTP: unwrapped, doorPassthrough: proxied}},
+	{name: "arguments that are not an object", httpStatus: "400", line: "refused", passLine: "ok sent", hubLine: "failed", args: `[1]`,
+		want: passing(all("0 invalid_args -"), "1 ok read:allow"), gets: passing(all(""), `[1]`),
+		differs: map[string]string{doorPassthrough: proxied}},
+	// The server takes it: no door checks a value against the schema.
+	{name: "an argument of another type than the schema says", line: "ok sent", args: `{"n":"x"}`,
+		want: all("1 ok read:allow"), gets: all(`{"n":"x"}`)},
+	{name: "a name given twice", line: "ok sent", args: `{"n":1,"n":2}`,
+		want: all("1 ok read:allow"),
+		gets: map[string]string{doorHub: `{"n":2}`, doorMeta: `{"n":1,"n":2}`,
+			doorHTTP: `{"n":1,"n":2}`, doorPassthrough: `{"n":1,"n":2}`},
+		differs: map[string]string{doorMeta: repeated, doorHTTP: repeated, doorPassthrough: repeated}},
+	{name: "a name given twice, in a write that needs approval", httpStatus: "400", line: "refused", hubLine: "failed", tool: "write",
+		args: `{"n":1,"n":2}`, answer: "accept", unasked: true,
+		want: all("0 invalid_args write:ask")},
+
+	// A call that changes data.
+	{name: "a destructive call the person approves", httpStatus: "403", line: "ok sent", httpLine: "refused", tool: "erase",
+		answer: "accept",
+		want: map[string]string{doorHub: "1 ok destructive:ask", doorMeta: "1 ok destructive:ask",
+			doorHTTP: "0 needs_approval destructive:ask", doorPassthrough: "1 ok destructive:ask"},
+		differs: map[string]string{doorHTTP: noAsking}},
+	// The HTTP API asks no one, so there the tool stays as it was.
+	{name: "a definition that changed while the person was asked", httpStatus: "403", line: "refused", hubLine: "asked",
+		tool: "write", answer: "accept", change: "destructive", when: "asked",
+		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "0 wrong_tier destructive:deny",
+			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "0 needs_approval destructive:ask"},
+		differs: map[string]string{doorMeta: "call_write is no longer the tool's tier; both right, neither sends",
+			doorHTTP: noAsking}},
+	{name: "a tool the server removed", httpStatus: "404", line: "refused", hubLine: "failed", change: "removed",
+		want: all("0 unknown -")},
+	{name: "a tool hidden while its call waits for the slot", httpStatus: "403 tool_hidden", line: "refused", hubLine: "failed",
+		change: "hidden", when: "queued",
+		want: all("0 hidden read:allow")},
+	{name: "a read that turns destructive while its call waits for the slot", line: "ok sent", hubLine: "failed",
+		change: "destructive", when: "queued",
+		want: map[string]string{doorHub: "0 changed read:allow", doorMeta: "1 ok read:allow",
+			doorHTTP: "1 ok read:allow", doorPassthrough: "1 ok read:allow"},
+		differs: map[string]string{doorMeta: unchecked, doorHTTP: unchecked, doorPassthrough: unchecked}},
+	{name: "an approved write that turns destructive while its call waits for the slot", httpStatus: "403", line: "ok sent",
+		httpLine: "refused", hubLine: "failed", tool: "write", answer: "accept",
+		change: "destructive", when: "queued",
+		want: map[string]string{doorHub: "0 changed write:ask", doorMeta: "1 ok write:ask",
+			doorHTTP: "0 needs_approval write:ask", doorPassthrough: "1 ok write:ask"},
+		differs: map[string]string{doorMeta: unchecked, doorHTTP: noAsking, doorPassthrough: unchecked}},
+
+	// A server that fails.
+	// The daemon's line does not say why the list could not be read; the hub's
+	// record does, and is right.
+	{name: "a server that cannot list its tools", httpStatus: "502", line: "unavailable", passLine: "refused",
+		hubLine: "unavailable http 502", server: "no list",
+		want:    passing(all("0 unreachable -"), "0 unknown -"),
+		differs: map[string]string{doorPassthrough: noListing}},
+	{name: "a server that dies during the call", httpStatus: "502", line: "failed network sent", fault: fault{die: true},
+		want:    passing(all("1 failed read:allow"), "1 protocol:failed read:allow"),
+		differs: map[string]string{doorPassthrough: protocol}},
+	// The hub's record says "unavailable" and the daemon's line "failed"; the hub
+	// is right, the server ran nothing.
+	{name: "a session lost again and again", httpStatus: "502", line: "failed http 404", hubLine: "unavailable http 404",
+		fault: fault{status: http.StatusNotFound},
+		want: map[string]string{doorHub: "2 unreachable read:allow", doorMeta: "1 session_lost read:allow",
+			doorHTTP: "1 session_lost read:allow", doorPassthrough: "1 session_lost read:allow"},
+		differs: map[string]string{doorMeta: noResend, doorHTTP: noResend, doorPassthrough: noResend}},
+	{name: "a token refused once", httpStatus: "401", line: "sign_in_required sign_in 401", hubLine: "ok sent",
+		fault: fault{token: true},
+		want: map[string]string{doorHub: "2 ok read:allow", doorMeta: "1 sign_in read:allow",
+			doorHTTP: "1 sign_in read:allow", doorPassthrough: "1 sign_in read:allow"},
+		differs: map[string]string{doorMeta: oneToken, doorHTTP: oneToken, doorPassthrough: oneToken}},
+	{name: "a server that asks a question before it answers", line: "ok sent", httpLine: "failed sent",
+		hubLine: "failed sent", tool: "confirm", scoped: true, answer: "accept", question: true,
+		want: map[string]string{doorHub: "1 needs_input read:allow", doorMeta: "2 ok read:allow",
+			doorHTTP: "1 invalid_args read:allow", doorPassthrough: "2 ok read:allow"},
+		differs: map[string]string{doorMeta: relayed, doorHTTP: noRelay, doorPassthrough: relayed}},
 }
 
 func TestDoors(t *testing.T) {
 	marked := 0
 	for _, r := range rows {
 		for _, door := range doors {
-			core := func(d string) string { return r.want[d] }
+			core := func(d string) string { return r.want[d] + " " + r.gets[d] }
 			_, isMarked := r.differs[door]
 			require.Equal(t, core(door) != core(doorHub), isMarked,
 				"%s, %s: a row marks exactly the doors that differ from hub.Call", r.name, door)
@@ -226,7 +356,10 @@ func TestDoors(t *testing.T) {
 	for _, r := range rows {
 		for _, door := range doors {
 			t.Run(r.name+"/"+door, func(t *testing.T) {
-				t.Parallel()
+				// A queued row looks for its call among all goroutines, so it runs alone.
+				if r.when != "queued" {
+					t.Parallel()
+				}
 				assert.Equal(t, r.want[door], run(t, r, door))
 			})
 		}
@@ -237,8 +370,13 @@ func TestDoors(t *testing.T) {
 func run(t *testing.T, r row, door string) string {
 	t.Helper()
 	srv := startServer(t, r.legacy, r.scoped, r.silent)
+	srv.noList.Store(r.server == "no list")
 	url := srv.url
 	switch r.server {
+	case "401":
+		srv.down.Store(http.StatusUnauthorized)
+	case "403":
+		srv.down.Store(http.StatusForbidden)
 	case "dns":
 		url = "https://no-such-host.invalid/mcp"
 	case "refused":
@@ -269,18 +407,36 @@ func run(t *testing.T, r row, door string) string {
 		c = daemonCaller(t, door, url, r)
 	}
 
-	if r.change {
-		first := c.call(t.Context(), id, r.args, r.wrongTier)
-		require.Equal(t, "ok", first)
-		srv.destroy()
+	// change does to the tool what the row says, and returns once the door goes by it.
+	change := func() {
+		switch r.change {
+		case "destructive":
+			srv.destroy(r.tool)
+		case "removed":
+			srv.mcp.RemoveTools(r.tool)
+		case "hidden":
+			c.hide(t, r.tool)
+			return
+		}
 		switch {
 		case !r.silent:
-			c.awaitChange(t, id)
+			c.awaitChange(t, id, r.change)
 		case r.old:
 			c.age()
 		}
+	}
+	// The call made first gives the door a list and a connection, which hears of a
+	// change. The HTTP API asks no one, so it cannot make a write first.
+	if r.change != "" && r.when != "queued" && (r.when != "asked" || door != doorHTTP) {
+		require.Equal(t, "ok", c.call(t.Context(), id, r.args, r.wrongTier))
+		if r.when == "" {
+			change()
+		}
 		c.forget()
-		srv.sent.Store(0)
+		srv.forget()
+	}
+	if r.when == "asked" {
+		c.whileAsked(sync.OnceFunc(change))
 	}
 	srv.fault.Store(&r.fault)
 
@@ -309,20 +465,23 @@ func run(t *testing.T, r row, door string) string {
 	}
 
 	var saw string
-	if r.twice {
-		srv.hold.Store(true)
-		results := make(chan string, 2)
-		for range 2 {
-			go func() { results <- c.call(ctx, id, r.args, r.wrongTier) }()
+	if r.when == "queued" {
+		if r.change == "" {
+			change = func() {}
 		}
-		first, second := <-results, <-results
-		require.Equal(t, first, second)
-		assert.Equal(t, int32(1), srv.most.Load(), "calls at the server at once")
-		saw = first
+		saw = queued(ctx, t, c, srv, id, r, change)
 	} else {
 		saw = c.call(ctx, id, r.args, r.wrongTier)
 	}
+	arrived := srv.arrived()
 	policy := c.asked(t)
+	if d, ok := c.(*hubDoor); ok {
+		line := r.line
+		if r.hubLine != "" {
+			line = r.hubLine
+		}
+		assert.Equal(t, line, d.line(), "the record the program gets")
+	}
 	if d, ok := c.(*daemonDoor); ok {
 		line := r.line
 		if door == doorPassthrough && r.passLine != "" {
@@ -339,6 +498,12 @@ func run(t *testing.T, r row, door string) string {
 			assert.Equal(t, r.passReason, d.last()["reason"])
 		}
 	}
+	if d, ok := c.(*daemonDoor); ok && door == doorHTTP {
+		assert.Equal(t, r.httpStatus, d.status, "the HTTP API's status")
+	}
+	if r.gets != nil {
+		assert.Equal(t, r.gets[door], arrived, "the arguments at the server")
+	}
 	got := fmt.Sprintf("%d %s %s", srv.sent.Load(), saw, policy)
 	if r.tool == "veiled" {
 		// The read makes sure the list has been read from the server.
@@ -348,6 +513,49 @@ func run(t *testing.T, r row, door string) string {
 		assert.NotContains(t, listed, "veiled")
 	}
 	return got
+}
+
+// queued makes the call while another holds the server's only slot, does change
+// once this one waits for that slot, and then frees it.
+func queued(ctx context.Context, t *testing.T, c caller, srv *server, id string, r row, change func()) string {
+	t.Helper()
+	first, second := make(chan string, 1), make(chan string, 1)
+	go func() { first <- c.call(ctx, "s__slow", `{}`, false) }()
+	select {
+	case <-srv.holding:
+	case saw := <-first:
+		t.Fatalf("the call that was to hold the slot ended: %s", saw)
+	}
+	go func() { second <- c.call(ctx, id, r.args, r.wrongTier) }()
+
+	// The stack is the one place that shows a call which waits for a slot.
+	var saw string
+	ended, stacks := false, make([]byte, 4<<20)
+	require.Eventually(t, func() bool {
+		select {
+		case saw = <-second:
+			ended = true
+			return true
+		default:
+		}
+		for stack := range bytes.SplitSeq(stacks[:runtime.Stack(stacks, true)], []byte("\n\n")) {
+			if bytes.Contains(stack, []byte("(*Upstream).acquireSlot(")) && bytes.Contains(stack, []byte("(*Upstream).startCall(")) {
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 5*time.Millisecond, "no call waits for a slot: were acquireSlot and startCall renamed?")
+	if ended {
+		assert.Zero(t, srv.sent.Load(), "a call was sent past the slot that another one held")
+	} else {
+		change()
+	}
+	close(srv.release)
+	assert.Equal(t, "ok", <-first)
+	if !ended {
+		saw = <-second
+	}
+	return saw
 }
 
 // A question the server asks during a call leaves a line, and so does the
@@ -383,7 +591,11 @@ type caller interface {
 	call(ctx context.Context, id, args string, wrongTier bool) (saw string)
 	// asked is the tier and answer of the policy for the last call.
 	asked(t *testing.T) string
-	awaitChange(t *testing.T, id string)
+	// whileAsked sets what happens while the person is asked, before the answer.
+	whileAsked(func())
+	// hide changes the server's settings so that they hide tool.
+	hide(t *testing.T, tool string)
+	awaitChange(t *testing.T, id, change string)
 	// age makes the door's lists older than it goes by.
 	age()
 	forget()
@@ -400,6 +612,8 @@ func class(text string) string {
 		{"confirmation", "needs_approval"},
 		{"denied by policy", "refused"},
 		{"invalid params", "invalid_args"},
+		{"must be a json object", "invalid_args"},
+		{"cannot be approved", "invalid_args"},
 		{"insufficient_scope", "sign_in"},
 		{"authentication required", "sign_in"},
 		{"forbidden", "forbidden"},
@@ -419,11 +633,14 @@ func class(text string) string {
 }
 
 type hubDoor struct {
-	h  *hub.Hub
-	mu sync.Mutex
+	h   *hub.Hub
+	set hub.Server
+	mu  sync.Mutex
 	// answers holds what the policy was asked, in order.
 	answers []string
+	records []hub.CallRecord
 	approve bool // the person agrees when asked
+	during  func()
 }
 
 func hubCaller(t *testing.T, url string, r row) caller {
@@ -437,6 +654,13 @@ func hubCaller(t *testing.T, url string, r row) caller {
 		limits.Call = 3 * time.Second // long enough for a busy machine to send the call
 	}
 	h, err := hub.New(hub.Options{Name: "doors", Version: "1", Limits: limits,
+		Observe: func(_ context.Context, c hub.CallRecord) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if c.Tool != "slow" {
+				d.records = append(d.records, c)
+			}
+		},
 		Policy: func(_ context.Context, c hub.PolicyCall) hub.Verdict {
 			v, word := hub.Verdict{Action: hub.Ask}, "ask"
 			switch {
@@ -452,18 +676,77 @@ func hubCaller(t *testing.T, url string, r row) caller {
 		}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = h.Close(context.Background()) })
+	d.set = hub.Server{Name: "s", URL: url, TrustAnnotations: true, HideTools: []string{"veiled"}}
+	if r.fault.token {
+		d.set.Tokens = &rotating{}
+	}
 	if r.server != "hidden" {
-		require.NoError(t, h.SetServers([]hub.Server{{Name: "s", URL: url, TrustAnnotations: true,
-			HideTools: []string{"veiled"}}}))
+		require.NoError(t, h.SetServers([]hub.Server{d.set}))
 	}
 	d.h = h
 	return d
+}
+
+// rotating is a token source that has another token once the first is refused.
+type rotating struct{ refused atomic.Bool }
+
+func (s *rotating) Token(context.Context) (string, error) {
+	if s.refused.Load() {
+		return "new", nil
+	}
+	return oldToken, nil
+}
+
+func (s *rotating) Rejected(context.Context, string, hub.Rejection) error {
+	s.refused.Store(true)
+	return nil
+}
+
+func (d *hubDoor) whileAsked(during func()) { d.during = during }
+
+func (d *hubDoor) hide(t *testing.T, tool string) {
+	t.Helper()
+	set := d.set
+	set.HideTools = append(slices.Clone(set.HideTools), tool)
+	require.NoError(t, d.h.SetServers([]hub.Server{set}))
+}
+
+func (d *hubDoor) recordedSent() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.records) > 0 && d.records[len(d.records)-1].Sent
+}
+
+// line is the last record, in the words of the daemon's log line.
+func (d *hubDoor) line() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.records) == 0 {
+		return "no record"
+	}
+	last := d.records[len(d.records)-1]
+	words := []string{string(last.Outcome)}
+	if last.Cause != "" {
+		words = append(words, string(last.Cause))
+	}
+	// A status that says success is not why the call failed, and it is in the
+	// record or not by timing.
+	if last.HTTPStatus >= http.StatusMultipleChoices {
+		words = append(words, strconv.Itoa(last.HTTPStatus))
+	}
+	if last.Sent {
+		words = append(words, "sent")
+	}
+	return strings.Join(words, " ")
 }
 
 func (d *hubDoor) call(ctx context.Context, id, args string, _ bool) string {
 	req := hub.CallRequest{ID: id, Args: json.RawMessage(args)}
 	res, err := d.h.Call(ctx, req)
 	if approval := (*hub.ApprovalError)(nil); d.approve && errors.As(err, &approval) {
+		if d.during != nil {
+			d.during()
+		}
 		req.Approval = approval.State
 		res, err = d.h.Call(ctx, req)
 	}
@@ -481,6 +764,10 @@ func (d *hubDoor) call(ctx context.Context, id, args string, _ bool) string {
 		server  *hub.ServerError
 	)
 	sent := errors.As(err, &callErr) && callErr.Sent
+	// A program reads the error to know whether it may call again.
+	if callErr != nil && id != "s__slow" && callErr.Sent != d.recordedSent() {
+		return "the error and the record differ on whether it was sent"
+	}
 	switch {
 	case errors.As(err, &ask):
 		return "needs_approval"
@@ -488,6 +775,10 @@ func (d *hubDoor) call(ctx context.Context, id, args string, _ bool) string {
 		return "refused"
 	case errors.Is(err, hub.ErrHiddenTool):
 		return "hidden"
+	case errors.Is(err, hub.ErrToolChanged):
+		return "changed"
+	case errors.Is(err, hub.ErrNeedsInput):
+		return "needs_input"
 	case errors.Is(err, hub.ErrUnknownTool):
 		return "unknown"
 	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
@@ -530,7 +821,7 @@ func (d *hubDoor) lists(t *testing.T) string {
 func (d *hubDoor) forget() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.answers = nil
+	d.answers, d.records = nil, nil
 }
 
 // age waits for the clock to move, which makes a list a nanosecond old.
@@ -540,12 +831,16 @@ func (d *hubDoor) age() {
 	}
 }
 
-func (d *hubDoor) awaitChange(t *testing.T, id string) {
+func (d *hubDoor) awaitChange(t *testing.T, id, change string) {
 	t.Helper()
-	require.Eventually(t, func() bool {
+	// assert, not require: this also runs on the goroutine that asks the person.
+	assert.Eventually(t, func() bool {
 		tool, err := d.h.Tool(t.Context(), id)
+		if change == "removed" {
+			return errors.Is(err, hub.ErrUnknownTool)
+		}
 		return err == nil && tool.Tier == hub.TierDestructive
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, 10*time.Millisecond, "the door has not seen the change")
 }
 
 // said is the class of an answer that came as a result.
@@ -574,6 +869,11 @@ type daemonDoor struct {
 	log     *lines
 	meta    mcp.Meta // of every MCP call
 	seen    int      // lines before the last call
+	status  string   // of the last HTTP call that failed
+	during  func()   // while the person is asked
+	cfg     *config.Config
+	path    string // of the config file
+	first   string // why the first of two lines asked
 	mu      sync.Mutex
 	calls   int
 	later   atomic.Int64 // how far the daemon's clock is ahead
@@ -588,6 +888,9 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	cfg.Policy.Tools = map[string]string{"s__banned": "deny"}
 	server := config.ServerConfig{Transport: config.TransportHTTP, URL: url, MaxInflight: 1,
 		HideTools: []string{"veiled"}}
+	if r.fault.token {
+		server.Auth, server.AuthEnv = config.AuthBearer, "DOORS_TOKEN"
+	}
 	if r.legacy || r.scoped {
 		server.Scope = config.ScopeSession
 	}
@@ -598,7 +901,11 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	path := filepath.Join(dir, "config.toml")
 	require.NoError(t, config.Save(path, cfg))
 
-	d := &daemonDoor{door: door, log: &lines{}, perCall: 1}
+	d := &daemonDoor{door: door, log: &lines{}, perCall: 1, cfg: cfg, path: path,
+		first: "the policy asks for approval"}
+	if r.question {
+		d.first = "the server asks a question"
+	}
 	if r.badLevel {
 		d.meta = mcp.Meta{"io.modelcontextprotocol/logLevel": "loud"}
 	}
@@ -607,7 +914,8 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
 		TrustPath: config.TrustedPath(dir),
 		Logger:    slog.New(slog.NewJSONHandler(d.log, nil)),
-		PoolOpts:  pool.Options{Now: func() time.Time { return time.Now().Add(time.Duration(d.later.Load())) }},
+		PoolOpts: pool.Options{Now: func() time.Time { return time.Now().Add(time.Duration(d.later.Load())) },
+			EnvLookup: func(string) (string, bool) { return oldToken, true }},
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.Background())
@@ -634,9 +942,12 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 		var opts *mcp.ClientOptions
 		if r.answer != "" {
 			opts = &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				if d.during != nil {
+					d.during()
+				}
 				return &mcp.ElicitResult{Action: r.answer, Content: map[string]any{"confirm": r.answer == "accept"}}, nil
 			}}
-			if door == doorMeta || door == doorPassthrough {
+			if (door == doorMeta || door == doorPassthrough) && !r.unasked {
 				d.perCall = 2
 			}
 		}
@@ -649,9 +960,11 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 }
 
 func (d *daemonDoor) call(ctx context.Context, id, args string, wrongTier bool) string {
-	d.mu.Lock()
-	d.calls++
-	d.mu.Unlock()
+	if id != "s__slow" {
+		d.mu.Lock()
+		d.calls++
+		d.mu.Unlock()
+	}
 	gaveUp := func(err error) string {
 		if ctx.Err() != nil {
 			return "caller_gave_up"
@@ -665,6 +978,12 @@ func (d *daemonDoor) call(ctx context.Context, id, args string, wrongTier bool) 
 			req.Tier = "write"
 		}
 		res, err := d.client.CallTool(ctx, req)
+		if id != "s__slow" {
+			d.status = ""
+			if api := (*daemon.APIError)(nil); errors.As(err, &api) {
+				d.status = strings.TrimSpace(strconv.Itoa(api.StatusCode) + " " + api.Code)
+			}
+		}
 		if err != nil {
 			return gaveUp(err)
 		}
@@ -689,6 +1008,9 @@ func (d *daemonDoor) call(ctx context.Context, id, args string, wrongTier bool) 
 		}
 		if strings.HasSuffix(id, "__write") {
 			verb = "call_write"
+		}
+		if strings.HasSuffix(id, "__erase") {
+			verb = "call_destructive"
 		}
 		res, err := d.session.CallTool(ctx, &mcp.CallToolParams{Name: verb, Meta: d.meta,
 			Arguments: map[string]any{"id": id, "args": json.RawMessage(args)}})
@@ -793,7 +1115,7 @@ func (d *daemonDoor) asked(t *testing.T) string {
 	require.Len(t, got, want, "one line for each call")
 	if d.perCall == 2 {
 		assert.Equal(t, "asked", got[0]["outcome"])
-		assert.Equal(t, "the policy asks for approval", got[0]["reason"])
+		assert.Equal(t, d.first, got[0]["reason"])
 	}
 	for _, line := range got {
 		raw, err := json.Marshal(line)
@@ -818,22 +1140,43 @@ func (d *daemonDoor) asked(t *testing.T) string {
 	return fmt.Sprintf("%v:%v", last["tier"], last["policy"])
 }
 
+func (d *daemonDoor) whileAsked(during func()) { d.during = during }
+
+func (d *daemonDoor) hide(t *testing.T, tool string) {
+	t.Helper()
+	server := d.cfg.Servers["s"]
+	server.HideTools = append(slices.Clone(server.HideTools), tool)
+	d.cfg.Servers["s"] = server
+	require.NoError(t, config.Save(d.path, d.cfg))
+	_, err := d.client.Reload(t.Context())
+	require.NoError(t, err)
+}
+
 // awaitChange waits until the door goes by the new definition. The server's
 // notice takes a moment to reach the daemon. A passthrough session holds its own
 // list, which can be behind the one discovery answers from.
-func (d *daemonDoor) awaitChange(t *testing.T, id string) {
+func (d *daemonDoor) awaitChange(t *testing.T, id, change string) {
 	t.Helper()
-	require.Eventually(t, func() bool {
+	// assert, not require: this also runs on the goroutine that asks the person.
+	assert.Eventually(t, func() bool {
 		if d.door == doorPassthrough {
 			listed, err := d.session.ListTools(t.Context(), nil)
-			return err == nil && slices.ContainsFunc(listed.Tools, func(tool *mcp.Tool) bool {
-				return tool.Name == id && tool.Annotations != nil &&
-					tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint
-			})
+			if err != nil {
+				return false
+			}
+			i := slices.IndexFunc(listed.Tools, func(tool *mcp.Tool) bool { return tool.Name == id })
+			if change == "removed" {
+				return i < 0
+			}
+			return i >= 0 && listed.Tools[i].Annotations != nil &&
+				listed.Tools[i].Annotations.DestructiveHint != nil && *listed.Tools[i].Annotations.DestructiveHint
 		}
 		found, err := d.client.DiscoverTools(t.Context(), daemon.DiscoverRequest{IDs: []string{id}})
+		if change == "removed" {
+			return err == nil && len(found.Tools) == 0
+		}
 		return err == nil && len(found.Tools) == 1 && string(found.Tools[0].Tier) == string(hub.TierDestructive)
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, 10*time.Millisecond, "the door has not seen the change")
 }
 
 // lines keeps what the daemon logs.
@@ -854,7 +1197,7 @@ func (l *lines) calls() []map[string]any {
 	var out []map[string]any
 	for _, raw := range bytes.Split(l.buf.Bytes(), []byte("\n")) {
 		var line map[string]any
-		if json.Unmarshal(raw, &line) == nil && line["msg"] == "tool call" {
+		if json.Unmarshal(raw, &line) == nil && line["msg"] == "tool call" && line["tool"] != "slow" {
 			out = append(out, line)
 		}
 	}
@@ -869,21 +1212,43 @@ type fault struct {
 	hang      bool
 	invalid   bool // JSON-RPC invalid params
 	toolError bool
-	size      int // of the answer
+	size      int  // of the answer
+	die       bool // the connection closes after the server has read the call
+	token     bool // the first token is refused (401); the server takes another
 }
 
-// server is a real MCP server over HTTP with the tools read, write and banned.
+// oldToken is the token every door has at first.
+const oldToken = "old-token"
+
+// server is a real MCP server over HTTP.
 type server struct {
 	url      string
 	older    bool // answers no server/discover, as before protocol 2026-07-28
 	mcp      *mcp.Server
 	fault    atomic.Pointer[fault]
+	noList   atomic.Bool  // tools/list meets 502
+	down     atomic.Int32 // the status every request but tools/call meets
 	sent     atomic.Int32
+	args     atomic.Pointer[string] // of the last call to arrive
 	received chan struct{}
-	// hold keeps a call for a moment, or until another arrives beside it.
-	hold          atomic.Bool
-	inside, most  atomic.Int32
-	another, done chan struct{}
+	// A call to the tool slow is held until release is closed.
+	holding, release, done chan struct{}
+}
+
+// forget drops what the server saw of the calls so far.
+func (s *server) forget() {
+	s.sent.Store(0)
+	s.args.Store(nil)
+	for len(s.received) > 0 {
+		<-s.received
+	}
+}
+
+func (s *server) arrived() string {
+	if args := s.args.Load(); args != nil {
+		return *args
+	}
+	return ""
 }
 
 func (s *server) add(name string, annotations *mcp.ToolAnnotations) {
@@ -903,10 +1268,10 @@ func (s *server) add(name string, annotations *mcp.ToolAnnotations) {
 		})
 }
 
-// destroy makes read a destructive tool, and says so to whoever listens.
-func (s *server) destroy() {
+// destroy makes name a destructive tool, and says so to whoever listens.
+func (s *server) destroy(name string) {
 	yes := true
-	s.add("read", &mcp.ToolAnnotations{DestructiveHint: &yes})
+	s.add(name, &mcp.ToolAnnotations{DestructiveHint: &yes})
 }
 
 // startServer starts it; a stateless one speaks protocol 2026-07-28.
@@ -917,7 +1282,8 @@ func startServer(t *testing.T, older, stateless, silent bool) *server {
 		opts = &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: false}}}
 	}
 	s := &server{older: older, mcp: mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, opts),
-		received: make(chan struct{}, 8), another: make(chan struct{}, 8), done: make(chan struct{})}
+		received: make(chan struct{}, 8), holding: make(chan struct{}, 8), release: make(chan struct{}),
+		done: make(chan struct{})}
 	// ask puts a question to its caller before it answers.
 	s.mcp.AddTool(&mcp.Tool{Name: "ask", Description: "asks", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		InputSchema: map[string]any{"type": "object"}},
@@ -938,11 +1304,27 @@ func startServer(t *testing.T, older, stateless, silent bool) *server {
 				"q": &mcp.ElicitParams{Mode: "url", Message: "go on?", URL: "nowhere", ElicitationID: "1"},
 			}}, nil
 		})
-	for _, name := range []string{"read", "banned", "veiled"} {
+	for _, name := range []string{"read", "banned", "veiled", "slow"} {
 		s.add(name, &mcp.ToolAnnotations{ReadOnlyHint: true})
 	}
-	no := false
+	no, yes := false, true
 	s.add("write", &mcp.ToolAnnotations{DestructiveHint: &no})
+	s.add("erase", &mcp.ToolAnnotations{DestructiveHint: &yes})
+	// shape takes an object.
+	s.mcp.AddTool(&mcp.Tool{Name: "shape", Description: "answers", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"o": map[string]any{"type": "object"}}}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil
+		})
+	// confirm asks a question first, and answers when the call comes with the reply.
+	s.mcp.AddTool(&mcp.Tool{Name: "confirm", Description: "asks first", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{"type": "object"}},
+		func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if len(req.Params.InputResponses) == 0 {
+				return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{"q": &mcp.ElicitParams{Message: "go on?"}}}, nil
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil
+		})
 	inner := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp },
 		&mcp.StreamableHTTPOptions{Stateless: stateless})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -958,29 +1340,48 @@ func startServer(t *testing.T, older, stateless, silent bool) *server {
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no such method"}}`, rpc.ID)
 			return
 		}
+		// A call gets past, to be counted: a door should have none to make.
+		if status := int(s.down.Load()); status != 0 && !bytes.Contains(body, []byte(`"method":"tools/call"`)) {
+			w.WriteHeader(status)
+			return
+		}
+		if s.noList.Load() && bytes.Contains(body, []byte(`"method":"tools/list"`)) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		if !bytes.Contains(body, []byte(`"method":"tools/call"`)) {
 			inner.ServeHTTP(w, r)
 			return
 		}
-		n := s.sent.Add(1)
-		s.received <- struct{}{}
-		if now := s.inside.Add(1); now > s.most.Load() {
-			s.most.Store(now)
+		var call struct {
+			Params struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"params"`
 		}
-		if s.hold.Load() {
-			if s.inside.Load() > 1 {
-				s.another <- struct{}{}
-			}
+		_ = json.Unmarshal(body, &call)
+		if call.Params.Name == "slow" {
+			s.holding <- struct{}{}
 			select {
-			case <-s.another:
-			case <-time.After(300 * time.Millisecond):
+			case <-s.release:
+			case <-s.done:
 			}
+			inner.ServeHTTP(w, r)
+			return
 		}
-		// Before the answer is written: the next call may arrive as soon as the
-		// caller has it, before this handler returns.
-		s.inside.Add(-1)
+		n := s.sent.Add(1)
+		args := string(call.Params.Arguments)
+		s.args.Store(&args)
+		s.received <- struct{}{}
 		f := s.fault.Load()
 		switch {
+		case f != nil && f.token && r.Header.Get("Authorization") == "Bearer "+oldToken:
+			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case f != nil && f.die:
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				_ = conn.Close()
+			}
 		case f != nil && f.hang:
 			select {
 			case <-r.Context().Done():
