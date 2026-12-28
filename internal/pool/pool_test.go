@@ -150,9 +150,10 @@ func TestPoolSharedSingleflight(t *testing.T) {
 
 	t.Run("caller-1 timeout does not abort shared start for concurrent waiter", func(t *testing.T) {
 		timeoutStarts := filepath.Join(t.TempDir(), "timeout-starts.log")
+		release := filepath.Join(t.TempDir(), "release")
 		slowSpec := mockSpec(t, "sf-timeout", ScopeShared, "normal",
 			"--starts-file", timeoutStarts,
-			"--start-delay-ms", "250",
+			"--start-after", release,
 		)
 
 		shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -180,6 +181,7 @@ func TestPoolSharedSingleflight(t *testing.T) {
 		}()
 
 		require.ErrorIs(t, <-c1Err, context.DeadlineExceeded)
+		require.NoError(t, os.WriteFile(release, nil, 0o600))
 		require.NoError(t, <-c2Err)
 		u := <-c2Up
 		require.NotNil(t, u)
@@ -456,6 +458,11 @@ func TestPoolLegacyProtocolFallbackAndFailureCases(t *testing.T) {
 	})
 }
 
+// untilEnded is the --start-delay-ms of a server whose start the test ends
+// itself. A short delay would let the start finish before a test that a busy
+// machine holds up has seen it pending.
+const untilEnded = "60000"
+
 func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 	p := newTestPool(t, Options{TerminateDuration: 150 * time.Millisecond})
 	ctx := context.Background()
@@ -505,7 +512,7 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "sess-race-starts.log")
 		slowSpec := mockSpec(t, "sess-inflight-srv", ScopeSession, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 
 		acqErrCh := make(chan error, 1)
@@ -583,7 +590,7 @@ func TestPoolEvictShared(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "evict-starts.log")
 		slowStartSpec := mockSpec(t, "evict-inflight", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 
 		errCh1 := make(chan error, 1)
@@ -781,7 +788,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "pend-v1-starts.log")
 		v1 := mockSpec(t, "srv-pend-v1", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 		v1.MaxInflight = 2
 
@@ -808,9 +815,10 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 	t.Run("pending shared start with different spec is left uninterrupted", func(t *testing.T) {
 		p := newTestPool(t, Options{})
 		startsFile := filepath.Join(t.TempDir(), "pend-v2-starts.log")
+		release := filepath.Join(t.TempDir(), "release")
 		v2 := mockSpec(t, "srv-pend-v2", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "250",
+			"--start-after", release,
 		)
 		v2.MaxInflight = 4
 
@@ -828,6 +836,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 		waitForPendingSharedPID(t, p, "srv-pend-v2", startsFile)
 
 		require.NoError(t, p.EvictSharedIfSpec(ctx, "srv-pend-v2", v1))
+		require.NoError(t, os.WriteFile(release, nil, 0o600))
 
 		require.NoError(t, <-err2Ch)
 		u2 := <-u2Ch
@@ -902,7 +911,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "pend-cancel-starts.log")
 		v1 := mockSpec(t, "srv-pend-cancel", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 
 		acqErrCh := make(chan error, 1)

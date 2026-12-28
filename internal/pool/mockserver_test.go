@@ -276,6 +276,14 @@ func runNormalMockServer(extra []string) int {
 			time.Sleep(time.Duration(ms) * time.Millisecond)
 		}
 	}
+	// Bounded, so that a server whose test process died does not stay.
+	if release := flags["--start-after"]; release != "" {
+		for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+		}
+	}
 
 	fmt.Fprintln(os.Stderr, "mock-normal ready")
 
