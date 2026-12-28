@@ -28,6 +28,23 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type failingPutStore struct {
 	Store
 	putErr error
@@ -225,7 +242,7 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		var logBuf bytes.Buffer
+		var logBuf lockedBuffer // a later try to save may log while it is read
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		files := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		rec := TokenRecord{
@@ -705,6 +722,21 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		t.Cleanup(tokenSrv.Close)
 
 		store := NewFileStore(storePath)
+		// A failed save keeps the credential's lock file open until a later try,
+		// and Windows cannot remove an open file with the temporary directory.
+		// Without the token file there is nothing left to save, so Flush lets go.
+		t.Cleanup(func() {
+			if err := os.Remove(storePath); !errors.Is(err, os.ErrNotExist) {
+				assert.NoError(t, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			assert.NoError(t, store.Flush(ctx))
+			unlock, err := store.lockKey(ctx, "linear")
+			if assert.NoError(t, err, "the credential's lock is still held") {
+				unlock()
+			}
+		})
 		rec := TokenRecord{
 			Server:   "linear",
 			Endpoint: "https://mcp.linear.app/mcp",
@@ -721,7 +753,7 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		storedRec, err := store.Get("linear")
 		require.NoError(t, err)
 
-		var logBuf bytes.Buffer
+		var logBuf lockedBuffer // a later try to save may log while it is read
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		ts, err := NewPersistingTokenSource(store, *storedRec, tokenSrv.Client(), logger)
 		require.NoError(t, err)
