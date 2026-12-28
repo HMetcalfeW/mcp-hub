@@ -50,7 +50,17 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == e2eMockFlag {
 		os.Exit(runE2EMockMCP(os.Args[2], os.Args[3:]))
 	}
-	os.Exit(testutil.RunWithThrowawayHome(m.Run))
+	if len(os.Args) == 2 && os.Args[1] == e2eReaperFlag {
+		os.Exit(runReaper(os.Stdin))
+	}
+	stopReaper, err := startReaper()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "daemon reaper:", err)
+		os.Exit(1)
+	}
+	code := testutil.RunWithThrowawayHome(m.Run)
+	stopReaper()
+	os.Exit(code)
 }
 
 type e2eEchoPayload struct {
@@ -942,18 +952,25 @@ func stopDaemonInDir(t *testing.T, runtimeDir string) {
 		return
 	}
 
+	if !terminateDaemon(pid) {
+		t.Errorf("daemon pid %d did not exit cleanly after SIGTERM", pid)
+	}
+}
+
+// terminateDaemon stops pid, and reports whether SIGTERM was enough.
+func terminateDaemon(pid int) bool {
 	testutil.TerminatePID(pid)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if testutil.ProcessGone(pid) {
-			return
+			return true
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 
 	testutil.KillProcess(pid)
-	t.Errorf("daemon pid %d did not exit cleanly after SIGTERM", pid)
+	return false
 }
 
 func findDaemonPID(runtimeDir string) int {

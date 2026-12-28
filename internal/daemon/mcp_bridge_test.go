@@ -42,6 +42,8 @@ type bridgeMockFlags struct {
 	wireLog        string
 	failSubFile    string
 	hangSubFile    string
+	holdSubFile    string
+	holdUnsubFile  string
 	dieOnceSubFile string
 	subDelayMS     int
 	unsubDelayMS   int
@@ -79,6 +81,16 @@ func parseBridgeMockFlags(args []string) bridgeMockFlags {
 		case "--wire-log":
 			if i+1 < len(args) {
 				cfg.wireLog = args[i+1]
+				i++
+			}
+		case "--hold-sub-file":
+			if i+1 < len(args) {
+				cfg.holdSubFile = args[i+1]
+				i++
+			}
+		case "--hold-unsub-file":
+			if i+1 < len(args) {
+				cfg.holdUnsubFile = args[i+1]
 				i++
 			}
 		case "--hang-sub-file":
@@ -141,6 +153,20 @@ func runBridgeMockUpstream(args []string) int {
 	return 0
 }
 
+// waitWhileFileExists keeps a request in flight until the test removes path, so
+// that a test a busy machine holds up still finds it there. It is bounded, so
+// that a server whose test process died does not stay.
+func waitWhileFileExists(path string) {
+	if path == "" {
+		return
+	}
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(path); err != nil {
+			return
+		}
+	}
+}
+
 func buildBridgeMockMCPServer(cfg bridgeMockFlags) *mcp.Server {
 	caps := &mcp.ServerCapabilities{
 		Tools:     &mcp.ToolCapabilities{ListChanged: true},
@@ -176,6 +202,7 @@ func buildBridgeMockMCPServer(cfg bridgeMockFlags) *mcp.Server {
 			if cfg.subDelayMS > 0 {
 				time.Sleep(time.Duration(cfg.subDelayMS) * time.Millisecond)
 			}
+			waitWhileFileExists(cfg.holdSubFile)
 			if cfg.hangSubFile != "" {
 				if _, err := os.Stat(cfg.hangSubFile); err == nil {
 					appendCounterLine(cfg.subCounter, "HANG:"+req.Params.URI)
@@ -200,6 +227,7 @@ func buildBridgeMockMCPServer(cfg bridgeMockFlags) *mcp.Server {
 			if cfg.unsubDelayMS > 0 {
 				time.Sleep(time.Duration(cfg.unsubDelayMS) * time.Millisecond)
 			}
+			waitWhileFileExists(cfg.holdUnsubFile)
 			appendCounterLine(cfg.unsubCounter, req.Params.URI)
 			appendCounterLine(cfg.wireLog, "UNSUB:"+req.Params.URI)
 			return nil
@@ -2356,11 +2384,13 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 
 		tmpDir := shortTempDir(t)
 		wireLog := filepath.Join(tmpDir, "wire.log")
+		hold := filepath.Join(tmpDir, "hold-unsub")
+		require.NoError(t, os.WriteFile(hold, nil, 0o600))
 
 		cfg := config.Default()
 		cfg.Servers["alpha"] = bridgeMockServerConfig(config.ScopeShared,
 			"--tag", "ser-unsub",
-			"--unsub-delay-ms", "80",
+			"--hold-unsub-file", hold,
 			"--wire-log", wireLog,
 			"--legacy-only",
 		)
@@ -2396,6 +2426,8 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 			return entry != nil && entry.inFlight != nil
 		}, 3*time.Second, 5*time.Millisecond)
 
+		// Long enough for cs2's Subscribe to find the Unsubscribe still in flight.
+		time.AfterFunc(100*time.Millisecond, func() { _ = os.Remove(hold) })
 		require.NoError(t, cs2.Subscribe(ctx, &mcp.SubscribeParams{URI: hubURI}))
 		require.NoError(t, <-unsubDone)
 
@@ -2426,11 +2458,13 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 
 		tmpDir := shortTempDir(t)
 		wireLog := filepath.Join(tmpDir, "orphan-wire.log")
+		hold := filepath.Join(tmpDir, "hold-sub")
+		require.NoError(t, os.WriteFile(hold, nil, 0o600))
 
 		cfg := config.Default()
 		cfg.Servers["alpha"] = bridgeMockServerConfig(config.ScopeShared,
 			"--tag", "ser-orphan",
-			"--sub-delay-ms", "80",
+			"--hold-sub-file", hold,
 			"--unsub-delay-ms", "60",
 			"--wire-log", wireLog,
 			"--legacy-only",
@@ -2477,6 +2511,8 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 			sub2Done <- cs2.Subscribe(ctx, &mcp.SubscribeParams{URI: hubURI})
 		}()
 
+		// Long enough for cs2's Subscribe to find cs1's still in flight.
+		time.AfterFunc(100*time.Millisecond, func() { _ = os.Remove(hold) })
 		require.Error(t, <-sub1Done, "departed session subscribe must return canceled error")
 		require.NoError(t, <-sub2Done)
 
@@ -2581,11 +2617,12 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 
 		tmpDir := shortTempDir(t)
 		wireLog := filepath.Join(tmpDir, "resub-delegate-wire.log")
+		hold := filepath.Join(tmpDir, "hold-sub")
 
 		cfg := config.Default()
 		cfg.Servers["alpha"] = bridgeMockServerConfig(config.ScopeShared,
 			"--tag", "resub-del",
-			"--sub-delay-ms", "60",
+			"--hold-sub-file", hold,
 			"--wire-log", wireLog,
 			"--legacy-only",
 		)
@@ -2602,6 +2639,8 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 		waitForCounterLines(t, wireLog, 1)
 
 		// Crash upstream, then trigger respawn so recordLiveUpstream launches resubscribeKeys.
+		// The new server's subscribe stays in flight until the hold is removed.
+		require.NoError(t, os.WriteFile(hold, nil, 0o600))
 		_, _ = cs1.CallTool(ctx, &mcp.CallToolParams{
 			Name:      metaToolCallRead,
 			Arguments: map[string]any{"id": "alpha__crash_process"},
@@ -2626,6 +2665,7 @@ func TestMCPBridgeSubscribeUnsubscribeSerialization(t *testing.T) {
 		}, 3*time.Second, 5*time.Millisecond)
 
 		d.subHub.unsubscribe("del-1", "alpha", "file:///README.md", true)
+		require.NoError(t, os.Remove(hold))
 		require.NoError(t, <-readErr)
 
 		// finishResubscribe must detect len(entry.sessions)==0 and execute orphan Unsubscribe.

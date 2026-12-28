@@ -48,8 +48,12 @@ func TestDefaultFoldersAreTheThrowawayOnes(t *testing.T) {
 }
 
 func TestAWriteToADefaultFolderFailsTheRun(t *testing.T) {
-	for _, key := range []string{"HOME", "XDG_CACHE_HOME"} {
-		t.Setenv(key, os.Getenv(key))
+	// The runs below point the environment at homes that are gone when they
+	// return, so put all of it back for whatever runs after this test.
+	for _, entry := range os.Environ() {
+		if key, value, _ := strings.Cut(entry, "="); key != "" { // Windows lists "=C:" entries
+			t.Setenv(key, value)
+		}
 	}
 	clean := testutil.RunWithThrowawayHome(func() int { return 0 })
 	assert.Zero(t, clean)

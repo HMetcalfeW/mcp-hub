@@ -150,9 +150,10 @@ func TestPoolSharedSingleflight(t *testing.T) {
 
 	t.Run("caller-1 timeout does not abort shared start for concurrent waiter", func(t *testing.T) {
 		timeoutStarts := filepath.Join(t.TempDir(), "timeout-starts.log")
+		release := filepath.Join(t.TempDir(), "release")
 		slowSpec := mockSpec(t, "sf-timeout", ScopeShared, "normal",
 			"--starts-file", timeoutStarts,
-			"--start-delay-ms", "250",
+			"--start-after", release,
 		)
 
 		shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -180,6 +181,7 @@ func TestPoolSharedSingleflight(t *testing.T) {
 		}()
 
 		require.ErrorIs(t, <-c1Err, context.DeadlineExceeded)
+		require.NoError(t, os.WriteFile(release, nil, 0o600))
 		require.NoError(t, <-c2Err)
 		u := <-c2Up
 		require.NotNil(t, u)
@@ -225,7 +227,8 @@ func TestPoolSharedSpecChangeReplacesStale(t *testing.T) {
 		p := newTestPool(t, Options{})
 		ctx := context.Background()
 
-		spec1 := mockSpec(t, "spec-race", ScopeShared, "normal", "--start-delay-ms", "150")
+		release := filepath.Join(t.TempDir(), "release")
+		spec1 := mockSpec(t, "spec-race", ScopeShared, "normal", "--start-after", release)
 		spec1.MaxInflight = 2
 		spec2 := mockSpec(t, "spec-race", ScopeShared, "normal")
 		spec2.MaxInflight = 5
@@ -245,6 +248,8 @@ func TestPoolSharedSpecChangeReplacesStale(t *testing.T) {
 			return inFlight
 		}, 2*time.Second, 5*time.Millisecond)
 
+		// Long enough for the second caller to find the start still pending.
+		time.AfterFunc(100*time.Millisecond, func() { _ = os.WriteFile(release, nil, 0o600) })
 		u2, err := p.Acquire(ctx, "s2", "", spec2)
 		require.NoError(t, err)
 		require.NoError(t, <-err1Ch)
@@ -352,24 +357,29 @@ func TestPoolConcurrencySemaphoreAndCancellation(t *testing.T) {
 	_, err = u.CallTool(cancelledCtx, "sleep", json.RawMessage(`{"ms":50}`))
 	require.ErrorIs(t, err, context.Canceled)
 
-	// Launch 2 parallel calls occupying both semaphore slots.
-	const sleepMS = 250
+	// Launch 2 parallel calls occupying both semaphore slots until the test
+	// releases them.
+	release := filepath.Join(t.TempDir(), "release")
+	held, err := json.Marshal(map[string]string{"until": release})
+	require.NoError(t, err)
 	var wg sync.WaitGroup
 	slowRes := make([]*mcp.CallToolResult, 2)
 	slowErr := make([]error, 2)
-	start := time.Now()
 	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			slowRes[idx], slowErr[idx] = u.CallTool(context.Background(), "sleep", json.RawMessage(`{"ms":250}`))
+			slowRes[idx], slowErr[idx] = u.CallTool(context.Background(), "sleep", held)
 		}(i)
 	}
 
-	// Wait until both slots are visibly in-flight.
+	// Wait until both calls are in the server at once: calls that queued behind
+	// each other would not get there.
 	require.Eventually(t, func() bool {
-		return u.Inflight() == 2
+		data, readErr := os.ReadFile(release + ".entered")
+		return readErr == nil && strings.Count(string(data), "\n") == 2
 	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 2, u.Inflight())
 
 	statuses := p.Status()
 	require.Len(t, statuses, 1)
@@ -389,15 +399,16 @@ func TestPoolConcurrencySemaphoreAndCancellation(t *testing.T) {
 		queuedDone <- callErr
 	}()
 
+	// Long enough for the fourth caller to find both slots taken.
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
 	wg.Wait()
-	parallelElapsed := time.Since(start)
 	for i := range 2 {
 		require.NoError(t, slowErr[i])
 	}
 	p0 := decodeTextJSON[slowCallPayload](t, slowRes[0])
 	p1 := decodeTextJSON[slowCallPayload](t, slowRes[1])
 	assert.Equal(t, int64(2), max(p0.MaxConcurrent, p1.MaxConcurrent), "2 calls should execute in parallel")
-	assert.Less(t, parallelElapsed, time.Duration(sleepMS*2)*time.Millisecond, "calls must not serialize head-of-line")
 
 	require.NoError(t, <-queuedDone)
 	assert.Equal(t, 0, u.Inflight())
@@ -456,8 +467,18 @@ func TestPoolLegacyProtocolFallbackAndFailureCases(t *testing.T) {
 	})
 }
 
+// untilEnded is the --start-delay-ms of a server whose start the test ends
+// itself. A short delay would let the start finish before a test that a busy
+// machine holds up has seen it pending.
+const untilEnded = "60000"
+
+// cancelledWithin tells a cancelled start from one that the connect limit gave
+// up on, which looks the same otherwise. A test that uses it sets that limit to
+// a minute, so that a test held up before the cancel cannot mistake the two.
+const cancelledWithin = 4 * time.Second
+
 func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
-	p := newTestPool(t, Options{TerminateDuration: 150 * time.Millisecond})
+	p := newTestPool(t, Options{ConnectTimeout: time.Minute, TerminateDuration: 150 * time.Millisecond})
 	ctx := context.Background()
 
 	// Empty or unknown ReleaseSession is a no-op.
@@ -505,7 +526,7 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "sess-race-starts.log")
 		slowSpec := mockSpec(t, "sess-inflight-srv", ScopeSession, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 
 		acqErrCh := make(chan error, 1)
@@ -537,7 +558,9 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 			testutil.KillProcess(spawnedPID)
 		})
 
+		cancelledAt := time.Now()
 		require.NoError(t, p.ReleaseSession(ctx, "sess-race"))
+		assert.Less(t, time.Since(cancelledAt), cancelledWithin, "the start was not cancelled")
 		require.ErrorIs(t, <-acqErrCh, ErrUpstreamClosed)
 
 		p.mu.Lock()
@@ -554,7 +577,7 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 }
 
 func TestPoolEvictShared(t *testing.T) {
-	p := newTestPool(t, Options{})
+	p := newTestPool(t, Options{ConnectTimeout: time.Minute})
 	ctx := context.Background()
 
 	// Evicting a non-existent shared server is a no-op.
@@ -583,7 +606,7 @@ func TestPoolEvictShared(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "evict-starts.log")
 		slowStartSpec := mockSpec(t, "evict-inflight", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 
 		errCh1 := make(chan error, 1)
@@ -623,7 +646,9 @@ func TestPoolEvictShared(t *testing.T) {
 		}()
 		time.Sleep(25 * time.Millisecond)
 
+		cancelledAt := time.Now()
 		require.NoError(t, p.EvictShared(ctx, "evict-inflight"))
+		assert.Less(t, time.Since(cancelledAt), cancelledWithin, "the start was not cancelled")
 
 		// EvictShared must wait for teardown completion before returning.
 		p.mu.Lock()
@@ -777,11 +802,11 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 	})
 
 	t.Run("pending shared start matching oldSpec is canceled and awaited", func(t *testing.T) {
-		p := newTestPool(t, Options{})
+		p := newTestPool(t, Options{ConnectTimeout: time.Minute})
 		startsFile := filepath.Join(t.TempDir(), "pend-v1-starts.log")
 		v1 := mockSpec(t, "srv-pend-v1", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 		v1.MaxInflight = 2
 
@@ -793,7 +818,9 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 
 		spawnedPID, _ := waitForPendingSharedPID(t, p, "srv-pend-v1", startsFile)
 
+		cancelledAt := time.Now()
 		require.NoError(t, p.EvictSharedIfSpec(ctx, "srv-pend-v1", v1))
+		assert.Less(t, time.Since(cancelledAt), cancelledWithin, "the start was not cancelled")
 
 		p.mu.Lock()
 		_, stillStarting := p.starting["srv-pend-v1"]
@@ -808,9 +835,10 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 	t.Run("pending shared start with different spec is left uninterrupted", func(t *testing.T) {
 		p := newTestPool(t, Options{})
 		startsFile := filepath.Join(t.TempDir(), "pend-v2-starts.log")
+		release := filepath.Join(t.TempDir(), "release")
 		v2 := mockSpec(t, "srv-pend-v2", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "250",
+			"--start-after", release,
 		)
 		v2.MaxInflight = 4
 
@@ -828,6 +856,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 		waitForPendingSharedPID(t, p, "srv-pend-v2", startsFile)
 
 		require.NoError(t, p.EvictSharedIfSpec(ctx, "srv-pend-v2", v1))
+		require.NoError(t, os.WriteFile(release, nil, 0o600))
 
 		require.NoError(t, <-err2Ch)
 		u2 := <-u2Ch
@@ -902,7 +931,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 		startsFile := filepath.Join(t.TempDir(), "pend-cancel-starts.log")
 		v1 := mockSpec(t, "srv-pend-cancel", ScopeShared, "normal",
 			"--starts-file", startsFile,
-			"--start-delay-ms", "400",
+			"--start-delay-ms", untilEnded,
 		)
 
 		acqErrCh := make(chan error, 1)
