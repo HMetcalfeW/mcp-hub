@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -185,11 +186,17 @@ func TestNothingSecretIsLoggedOrSaid(t *testing.T) {
 	_, err := h.Tool(t.Context(), "fake__change")
 	require.ErrorIs(t, err, hub.ErrUnavailable)
 
+	// The hub logs after it has answered the callers, so the line may still be on its way.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(lines, any("server not usable"))
+	}, 10*time.Second, time.Millisecond)
+
 	var printed strings.Builder
 	printed.WriteString(err.Error())
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, lines, "server not usable")
 	for _, v := range lines {
 		fmt.Fprintf(&printed, " %+v", v)
 	}
