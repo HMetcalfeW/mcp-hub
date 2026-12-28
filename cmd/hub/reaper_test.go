@@ -105,8 +105,9 @@ func TestAbandonedDaemon(t *testing.T) {
 func TestKilledTestRunLeavesNoDaemon(t *testing.T) {
 	hubBin := buildHubBinary(t, e2eVersion)
 	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestAbandonedDaemon$")
-	// The killed process leaves its throwaway home behind.
-	tmp := t.TempDir()
+	// The killed process leaves its throwaway home behind. Short, because on
+	// Windows the daemon's socket goes in it, and a socket path has 107 bytes.
+	tmp := testutil.ShortTempDir(t, "k*")
 	cmd.Env = append(os.Environ(), e2eAbandonedEnv+"="+hubBin, "TMPDIR="+tmp, "TMP="+tmp)
 	out, err := cmd.StdoutPipe()
 	require.NoError(t, err)

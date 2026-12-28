@@ -399,6 +399,8 @@ func TestPoolConcurrencySemaphoreAndCancellation(t *testing.T) {
 		queuedDone <- callErr
 	}()
 
+	// Long enough for the fourth caller to find both slots taken.
+	time.Sleep(100 * time.Millisecond)
 	require.NoError(t, os.WriteFile(release, nil, 0o600))
 	wg.Wait()
 	for i := range 2 {
@@ -470,12 +472,13 @@ func TestPoolLegacyProtocolFallbackAndFailureCases(t *testing.T) {
 // machine holds up has seen it pending.
 const untilEnded = "60000"
 
-// cancelledWithin tells a cancelled start from one that newTestPool's connect
-// limit of 5 s gave up on, which looks the same otherwise.
+// cancelledWithin tells a cancelled start from one that the connect limit gave
+// up on, which looks the same otherwise. A test that uses it sets that limit to
+// a minute, so that a test held up before the cancel cannot mistake the two.
 const cancelledWithin = 4 * time.Second
 
 func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
-	p := newTestPool(t, Options{TerminateDuration: 150 * time.Millisecond})
+	p := newTestPool(t, Options{ConnectTimeout: time.Minute, TerminateDuration: 150 * time.Millisecond})
 	ctx := context.Background()
 
 	// Empty or unknown ReleaseSession is a no-op.
@@ -574,7 +577,7 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 }
 
 func TestPoolEvictShared(t *testing.T) {
-	p := newTestPool(t, Options{})
+	p := newTestPool(t, Options{ConnectTimeout: time.Minute})
 	ctx := context.Background()
 
 	// Evicting a non-existent shared server is a no-op.
@@ -799,7 +802,7 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 	})
 
 	t.Run("pending shared start matching oldSpec is canceled and awaited", func(t *testing.T) {
-		p := newTestPool(t, Options{})
+		p := newTestPool(t, Options{ConnectTimeout: time.Minute})
 		startsFile := filepath.Join(t.TempDir(), "pend-v1-starts.log")
 		v1 := mockSpec(t, "srv-pend-v1", ScopeShared, "normal",
 			"--starts-file", startsFile,
