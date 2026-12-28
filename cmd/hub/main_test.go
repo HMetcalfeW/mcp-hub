@@ -28,7 +28,9 @@ import (
 
 func shortTempDir(t *testing.T, prefix string) string {
 	t.Helper()
-	return testutil.ShortTempDir(t, prefix)
+	dir := testutil.ShortTempDir(t, prefix)
+	watchForDaemon(t, dir)
+	return dir
 }
 
 func setupIsolatedEnv(t *testing.T) (runtimeDir, cfgPath string) {
