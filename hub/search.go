@@ -10,6 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
+	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 )
 
 const (
@@ -61,10 +62,6 @@ type server struct {
 	link *link
 
 	// Guarded by link.mu.
-	read    uint64 // the list entries were made from
-	gen     uint64 // and its generation
-	entries map[string]*entry
-
 	listing    []Tool // List's copies, made at listingGen
 	listingGen uint64
 }
@@ -78,42 +75,20 @@ type entry struct {
 	doc    catalog.Doc
 }
 
-// list returns the server's tools that are not hidden, and false before a list was ever read.
+// list returns the server's tools that are not hidden, and false before a list
+// was ever read. The map is not to be changed.
 func (s *server) list() (map[string]*entry, bool) {
 	l := s.link
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return s.listLocked()
+	return l.tools.entries, l.read != nil
 }
 
-// listLocked is list for a caller that holds link.mu.
-func (s *server) listLocked() (map[string]*entry, bool) {
-	l := s.link
-	if s.read != l.read || s.gen != l.gen {
-		s.read, s.gen = l.read, l.gen
-		tools, _, _ := l.visible()
-		s.entries = make(map[string]*entry, len(tools))
-		for _, def := range tools {
-			if e := classify(l.set, def); e != nil {
-				s.entries[def.Name] = e
-			}
-		}
-	}
-	return s.entries, l.read > 0
-}
+// classifyTool is a variable so that a test can count what is classified.
+var classifyTool = engine.Classify
 
-// classification is the engine's, for a tool of set not being called.
-func classification(set Server, def *mcp.Tool) (catalog.Classification, error) {
-	target := (&server{cfg: set}).target(def.Name)
-	c, err := catalog.Classify(def, false, target.Overrides)
-	if err == nil && !set.TrustAnnotations {
-		c = c.Distrust(def.Name, false)
-	}
-	return c, err
-}
-
-func classify(set Server, def *mcp.Tool) *entry {
-	c, err := classification(set, def)
+func newEntry(set Server, def *mcp.Tool) *entry {
+	c, err := classifyTool((&server{cfg: set}).target(def.Name), def)
 	if err != nil {
 		return nil
 	}

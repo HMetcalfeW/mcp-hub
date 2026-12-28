@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -10,6 +11,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Listed is when the tools were last read.
+func (u *Upstream) Listed() time.Time { return u.Lists().ToolsReadAt() }
 
 // Run with -race: readers use the lists they hold while others are read.
 func TestAListHeldStaysAsItWas(t *testing.T) {
@@ -35,10 +39,9 @@ func TestAListHeldStaysAsItWas(t *testing.T) {
 		time.Sleep(time.Minute)
 		for range 4 {
 			wg.Go(func() {
-				_, err := u.RefreshTools(context.Background())
-				assert.NoError(t, err)
-				_, err = u.FreshLists(context.Background())
-				assert.NoError(t, err)
+				_, refreshed := u.RefreshTools(context.Background())
+				_, read := u.FreshLists(context.Background())
+				assert.NoError(t, errors.Join(refreshed, read))
 			})
 		}
 		wg.Wait()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"reflect"
@@ -13,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -41,13 +41,9 @@ type link struct {
 	retired bool                 // replaced before its first use, so never to connect
 	loading *load
 	up      *pool.Upstream
-	tools   []*mcp.Tool // those read within the size limit, each name once
-	raw     []*mcp.Tool // as read, to know a list already taken
-	tooBig  []string    // names of the definitions over it
-	unnamed int         // tools without a name of their own, or unreadable
-	listed  time.Time
-	read    uint64 // counts the lists taken
-	warned  bool   // about tools over Limits.Tools
+	read    *pool.Lists // the list last taken from up; nil before any
+	tools   toolSet     // what set makes of it
+	warned  bool        // about tools over Limits.Tools
 
 	failure error // of the last load
 	cause   Cause // of failure
@@ -55,8 +51,18 @@ type link struct {
 
 	changed func()         // tells the program; does not wait
 	gens    *atomic.Uint64 // the hub's
-	gen     uint64         // 0 before a list was read
-	hashes  string         // of the tools not hidden, when gen was taken
+}
+
+// toolSet is one list and what one Server's settings make of it. It is replaced
+// and never changed, so its slices and map are read without link.mu.
+type toolSet struct {
+	usable  []*mcp.Tool // those read within the size limit, each name once
+	tooBig  []string    // names of the definitions over it
+	unnamed int         // tools without a name of their own, or unreadable
+
+	entries      map[string]*entry // of those not hidden, up to Limits.Tools
+	hidden, over int               // of usable, those hidden and those past the limit
+	gen          uint64            // 0 before a list was read
 }
 
 // load is one connect and tools/list, shared by all who need it.
@@ -142,45 +148,37 @@ func (l *link) use(s Server) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.set, l.filter = s, s.filter()
-	return l.regenerate()
+	return l.read != nil && l.classify(l.tools)
 }
 
-// visible returns the tools a program sees: those not hidden, up to
-// Limits.Tools. hidden counts the others that are read, and over those left out
-// by the limit, which hidden tools do not use up. The caller holds mu.
-func (l *link) visible() (tools []*mcp.Tool, hidden, over int) {
-	for _, t := range l.tools {
+// classify makes l.tools of the list in next, and reports a new generation: the
+// definitions of the tools not hidden, or their tiers, are others than before.
+// Limits.Tools bounds those not hidden. The caller holds mu.
+func (l *link) classify(next toolSet) bool {
+	next.entries, next.hidden, next.over = map[string]*entry{}, 0, 0
+	visible := 0
+	for _, t := range next.usable {
 		switch {
 		case l.filter.Hidden(t.Name) != "":
-			hidden++
-		case len(tools) < l.limits.Tools:
-			tools = append(tools, t)
+			next.hidden++
+		case visible < l.limits.Tools:
+			visible++
+			if e := newEntry(l.set, t); e != nil {
+				next.entries[t.Name] = e
+			}
 		default:
-			over++
+			next.over++
 		}
 	}
-	return tools, hidden, over
-}
-
-// regenerate takes a new generation when the definitions of the tools not
-// hidden, or their tiers, are others than before, and reports that. The caller holds mu.
-func (l *link) regenerate() bool {
-	if l.read == 0 {
-		return false
+	next.gen = l.tools.gen
+	moved := next.gen == 0 || !maps.EqualFunc(l.tools.entries, next.entries, func(a, b *entry) bool {
+		return a.hash == b.hash && a.tier == b.tier && a.source == b.source
+	})
+	if moved {
+		next.gen = l.gens.Add(1)
 	}
-	tools, _, _ := l.visible()
-	hashes := make([]string, 0, len(tools))
-	for _, t := range tools {
-		if c, err := classification(l.set, t); err == nil {
-			hashes = append(hashes, c.Hash+string(c.Tier)+string(c.Source))
-		}
-	}
-	slices.Sort(hashes)
-	if joined := strings.Join(hashes, ""); l.gen == 0 || joined != l.hashes {
-		l.hashes, l.gen = joined, l.gens.Add(1)
-		return true
-	}
-	return false
+	l.tools = next
+	return moved
 }
 
 // hidden names the setting that hides the tool, or returns "".
@@ -337,21 +335,17 @@ func (l *link) take(up *pool.Upstream) {
 func (l *link) keep(up *pool.Upstream) bool {
 	l.mu.Lock()
 	// Asked for under the lock, so that an older list never replaces a newer one.
-	// Not told apart by time: two reads can be within one tick of the clock.
-	listed, tools := up.Listed(), up.Tools()
-	if up == l.up && slices.Equal(tools, l.raw) {
-		l.listed = listed
+	read := up.Lists()
+	if up == l.up && read.Version() == l.read.Version() {
+		l.read = read
 		l.mu.Unlock()
 		return false
 	}
-	l.raw = tools
-	first := l.read == 0
-	l.up, l.listed = up, listed
-	l.read++
-	l.tools, l.tooBig, l.unnamed = sift(tools, l.limits.DefinitionBytes)
-	moved := l.regenerate()
-	usable, _, over := l.visible()
-	count := len(usable)
+	first := l.read == nil
+	l.up, l.read = up, read
+	usable, tooBig, unnamed := sift(read.Tools(), l.limits.DefinitionBytes)
+	moved := l.classify(toolSet{usable: usable, tooBig: tooBig, unnamed: unnamed})
+	count, over := len(l.tools.entries), l.tools.over
 	warn := over > 0 && !l.warned
 	l.warned = l.warned || warn
 	l.mu.Unlock()
@@ -394,11 +388,12 @@ func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooBig []string, un
 func (l *link) status() ServerStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	tools, hidden, over := l.visible()
-	s := ServerStatus{Name: l.name, State: StateIdle, Tools: len(tools), Hidden: hidden, OverLimit: over, Unusable: l.unnamed, Listed: l.listed}
-	if l.read > 0 {
-		names := slices.Clone(l.tooBig)
-		for _, t := range l.tools {
+	set := l.tools
+	s := ServerStatus{Name: l.name, State: StateIdle, Tools: len(set.entries), Hidden: set.hidden, OverLimit: set.over, Unusable: set.unnamed}
+	if l.read != nil {
+		s.Listed = l.read.ToolsReadAt()
+		names := slices.Clone(set.tooBig)
+		for _, t := range set.usable {
 			names = append(names, t.Name)
 		}
 		s.Unmatched = l.filter.Unmatched(names)
@@ -426,12 +421,12 @@ func (l *link) status() ServerStatus {
 	}
 	if s.Reason == "" {
 		tooLarge := 0
-		for _, name := range l.tooBig {
+		for _, name := range set.tooBig {
 			if l.filter.Hidden(name) == "" {
 				tooLarge++
 			}
 		}
-		s.Reason = leftOut(over, tooLarge, l.unnamed)
+		s.Reason = leftOut(set.over, tooLarge, set.unnamed)
 	}
 	return s
 }

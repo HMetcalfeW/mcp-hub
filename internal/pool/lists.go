@@ -69,9 +69,6 @@ func (u *Upstream) toolCount() int { return len(u.Lists().tools) }
 // Tools returns a shallow copy of the cached tool definitions for this upstream.
 func (u *Upstream) Tools() []*mcp.Tool { return u.Lists().Tools() }
 
-// Listed is when the tools were last read, as Lists.ToolsReadAt.
-func (u *Upstream) Listed() time.Time { return u.Lists().ToolsReadAt() }
-
 // Resources returns a defensive copy of the cached resource definitions for this upstream.
 func (u *Upstream) Resources() []*mcp.Resource { return u.Lists().Resources() }
 
