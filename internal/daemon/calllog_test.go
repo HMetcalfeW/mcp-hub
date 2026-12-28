@@ -100,6 +100,11 @@ func TestCallRecord(t *testing.T) {
 			r.sending(ctx)
 			r.engineError(ctx, &engine.Refusal{Kind: engine.Hidden})
 		}, map[string]any{"outcome": "refused", "reason": "the server's settings hide the tool"}},
+		{"nor one whose list could not be read again as it was to go", func(r *callRecord) {
+			r.stdio = true
+			r.sending(ctx)
+			r.engineError(ctx, &engine.Failure{Stage: engine.StageList, Err: errors.New(long)})
+		}, map[string]any{"outcome": "unavailable"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

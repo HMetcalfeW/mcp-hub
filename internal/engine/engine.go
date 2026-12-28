@@ -92,9 +92,60 @@ type Confirmation struct {
 // Allowed is a call about to be sent.
 type Allowed struct {
 	Tier     guard.Tier
+	Source   catalog.TierSource // what set Tier
 	Args     json.RawMessage
 	Hash     string // of the definition the call is sent under
 	Approved bool
+}
+
+// Holds reports whether a still stands for its tool, classified as class now:
+// the same definition, in the same tier, set by the same thing.
+func (a Allowed) Holds(class catalog.Classification) bool {
+	return class.Hash == a.Hash && class.Tier == a.Tier && class.Source == a.Source
+}
+
+// AllowedAs is what a call decided without Run is held to: t's tool as it is in
+// tools. It is zero when tools has no such tool, or it cannot be classified.
+func AllowedAs(t Target, tools []*mcp.Tool) Allowed {
+	def := find(tools, t.Name)
+	if def == nil {
+		return Allowed{}
+	}
+	class, err := Classify(t, def)
+	if err != nil {
+		return Allowed{}
+	}
+	return Allowed{Tier: class.Tier, Source: class.Source, Hash: class.Hash}
+}
+
+// CheckBeforeSend refuses a call that has waited to be sent and no longer is
+// what a allowed. t has the server's settings as they are now, and tools is its
+// list as it is now. An a without a Hash, of a tool that was not listed, stands
+// while it still is not.
+func CheckBeforeSend(t Target, tools []*mcp.Tool, a Allowed) error {
+	if err := Check(t); err != nil {
+		return err
+	}
+	def := find(tools, t.Name)
+	if def == nil {
+		if a.Hash == "" {
+			return nil
+		}
+		return noLongerListed(t)
+	}
+	class, err := Classify(t, def)
+	if err != nil {
+		return refuse(Internal, "failed to classify live tool %q: %v", t.ID, err)
+	}
+	if !a.Holds(class) {
+		return refuse(Changed,
+			"tool %q changed while the call waited for the server, so it was not sent; read it again and retry", t.ID)
+	}
+	return nil
+}
+
+func noLongerListed(t Target) *Refusal {
+	return refuse(NotFound, "tool %q is no longer advertised by server %q", t.Name, t.Server)
 }
 
 // Request is one call.
@@ -199,8 +250,7 @@ type call struct {
 	def  *mcp.Tool
 	conn *pool.Upstream // set when finding the tool opened it
 
-	tier guard.Tier // of the last definition classified
-	hash string
+	class catalog.Classification // of the last definition classified
 }
 
 // Run runs one call.
@@ -209,7 +259,7 @@ func Run(ctx context.Context, h Host, r Request) (_ Reply, runErr error) {
 	defer func() {
 		var refusal *Refusal
 		if errors.As(runErr, &refusal) {
-			refusal.Tier, refusal.Hash = c.tier, c.hash
+			refusal.Tier, refusal.Hash = c.class.Tier, c.class.Hash
 		}
 	}()
 	if err := Check(r.Tool); err != nil {
@@ -287,7 +337,7 @@ func (c *call) resolve(ctx context.Context) error {
 func (c *call) classify(def *mcp.Tool) (catalog.Classification, error) {
 	class, err := Classify(c.Tool, def)
 	if err == nil {
-		c.tier, c.hash = class.Tier, class.Hash
+		c.class = class
 	}
 	return class, err
 }
@@ -346,7 +396,7 @@ func (c *call) prepare(ctx context.Context) (Prepared, error) {
 // open connects and compares the definition the server lists on that
 // connection with the one the policy saw.
 func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstream, Allowed, error) {
-	a := Allowed{Tier: p.Tier, Args: p.Args, Hash: p.Hash, Approved: approved}
+	a := Allowed{Tier: p.Tier, Source: c.class.Source, Args: p.Args, Hash: p.Hash, Approved: approved}
 	u := c.conn
 	if u == nil {
 		var err error
@@ -371,7 +421,7 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	live := find(tools, c.Tool.Name)
 	if live == nil {
 		c.host.Listed(c.Tool, u, tools)
-		return nil, a, refuse(NotFound, "tool %q is no longer advertised by server %q", c.Tool.Name, c.Tool.Server)
+		return nil, a, noLongerListed(c.Tool)
 	}
 	hash, err := catalog.DefinitionHash(live)
 	if err != nil {
@@ -406,7 +456,7 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	if dec.Action == guard.ActionAsk || approved {
 		return nil, a, refuse(Changed, "tool %q definition changed on upstream; inspect updated schema and retry", c.Tool.ID)
 	}
-	a.Tier, a.Hash = class.Tier, class.Hash
+	a.Tier, a.Source, a.Hash = class.Tier, class.Source, class.Hash
 	return u, a, nil
 }
 
