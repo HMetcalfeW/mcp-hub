@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -94,7 +96,8 @@ func TestAbandonedDaemon(t *testing.T) {
 		t.Skip("runs only as a child of TestKilledTestRunLeavesNoDaemon")
 	}
 	h := newE2EHarness(t, hubBin)
-	h.connectMCP(t, h.runtimeDir, nil, "--mode", "passthrough")
+	// No working folder of its own: Windows cannot delete one that a process is in.
+	h.connectMCP(t, "", nil, "--mode", "passthrough")
 	fmt.Println(findDaemonPID(h.runtimeDir), h.runtimeDir)
 	time.Sleep(time.Minute)
 }
@@ -107,6 +110,7 @@ func TestKilledTestRunLeavesNoDaemon(t *testing.T) {
 	cmd.Env = append(os.Environ(), e2eAbandonedEnv+"="+hubBin, "TMPDIR="+tmp, "TMP="+tmp)
 	out, err := cmd.StdoutPipe()
 	require.NoError(t, err)
+	cmd.Stderr = cmd.Stdout // a panic is written there
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
@@ -114,12 +118,17 @@ func TestKilledTestRunLeavesNoDaemon(t *testing.T) {
 	})
 
 	var pidText, dir string
-	_, err = fmt.Fscan(out, &pidText, &dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	var said strings.Builder
+	_, _ = fmt.Fscan(io.TeeReader(out, &said), &pidText, &dir)
 	pid, err := strconv.Atoi(pidText)
-	require.NoError(t, err, "the child said %q %q", pidText, dir)
-	require.Positive(t, pid)
+	if err != nil || pid <= 0 {
+		_, _ = io.Copy(&said, out)
+		require.FailNow(t, "the child started no daemon", "it said:\n%s", said.String())
+	}
+	// Only the harness's own folder is removed: in /tmp, or on Windows in tmp.
+	require.Contains(t, []string{"/tmp", tmp}, filepath.Dir(dir), "the child said %q", said.String())
+	require.True(t, strings.HasPrefix(filepath.Base(dir), "mcphub-"), "the child said %q", said.String())
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Cleanup(func() { testutil.KillProcess(pid) })
 	require.True(t, testutil.ProcessAlive(pid))
 

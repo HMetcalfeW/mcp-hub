@@ -227,7 +227,8 @@ func TestPoolSharedSpecChangeReplacesStale(t *testing.T) {
 		p := newTestPool(t, Options{})
 		ctx := context.Background()
 
-		spec1 := mockSpec(t, "spec-race", ScopeShared, "normal", "--start-delay-ms", "150")
+		release := filepath.Join(t.TempDir(), "release")
+		spec1 := mockSpec(t, "spec-race", ScopeShared, "normal", "--start-after", release)
 		spec1.MaxInflight = 2
 		spec2 := mockSpec(t, "spec-race", ScopeShared, "normal")
 		spec2.MaxInflight = 5
@@ -247,6 +248,8 @@ func TestPoolSharedSpecChangeReplacesStale(t *testing.T) {
 			return inFlight
 		}, 2*time.Second, 5*time.Millisecond)
 
+		// Long enough for the second caller to find the start still pending.
+		time.AfterFunc(100*time.Millisecond, func() { _ = os.WriteFile(release, nil, 0o600) })
 		u2, err := p.Acquire(ctx, "s2", "", spec2)
 		require.NoError(t, err)
 		require.NoError(t, <-err1Ch)
@@ -354,24 +357,29 @@ func TestPoolConcurrencySemaphoreAndCancellation(t *testing.T) {
 	_, err = u.CallTool(cancelledCtx, "sleep", json.RawMessage(`{"ms":50}`))
 	require.ErrorIs(t, err, context.Canceled)
 
-	// Launch 2 parallel calls occupying both semaphore slots.
-	const sleepMS = 250
+	// Launch 2 parallel calls occupying both semaphore slots until the test
+	// releases them.
+	release := filepath.Join(t.TempDir(), "release")
+	held, err := json.Marshal(map[string]string{"until": release})
+	require.NoError(t, err)
 	var wg sync.WaitGroup
 	slowRes := make([]*mcp.CallToolResult, 2)
 	slowErr := make([]error, 2)
-	start := time.Now()
 	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			slowRes[idx], slowErr[idx] = u.CallTool(context.Background(), "sleep", json.RawMessage(`{"ms":250}`))
+			slowRes[idx], slowErr[idx] = u.CallTool(context.Background(), "sleep", held)
 		}(i)
 	}
 
-	// Wait until both slots are visibly in-flight.
+	// Wait until both calls are in the server at once: calls that queued behind
+	// each other would not get there.
 	require.Eventually(t, func() bool {
-		return u.Inflight() == 2
+		data, readErr := os.ReadFile(release + ".entered")
+		return readErr == nil && strings.Count(string(data), "\n") == 2
 	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 2, u.Inflight())
 
 	statuses := p.Status()
 	require.Len(t, statuses, 1)
@@ -391,15 +399,14 @@ func TestPoolConcurrencySemaphoreAndCancellation(t *testing.T) {
 		queuedDone <- callErr
 	}()
 
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
 	wg.Wait()
-	parallelElapsed := time.Since(start)
 	for i := range 2 {
 		require.NoError(t, slowErr[i])
 	}
 	p0 := decodeTextJSON[slowCallPayload](t, slowRes[0])
 	p1 := decodeTextJSON[slowCallPayload](t, slowRes[1])
 	assert.Equal(t, int64(2), max(p0.MaxConcurrent, p1.MaxConcurrent), "2 calls should execute in parallel")
-	assert.Less(t, parallelElapsed, time.Duration(sleepMS*2)*time.Millisecond, "calls must not serialize head-of-line")
 
 	require.NoError(t, <-queuedDone)
 	assert.Equal(t, 0, u.Inflight())
@@ -462,6 +469,10 @@ func TestPoolLegacyProtocolFallbackAndFailureCases(t *testing.T) {
 // itself. A short delay would let the start finish before a test that a busy
 // machine holds up has seen it pending.
 const untilEnded = "60000"
+
+// cancelledWithin tells a cancelled start from one that newTestPool's connect
+// limit of 5 s gave up on, which looks the same otherwise.
+const cancelledWithin = 4 * time.Second
 
 func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 	p := newTestPool(t, Options{TerminateDuration: 150 * time.Millisecond})
@@ -544,7 +555,9 @@ func TestPoolGrandchildTeardownAndReleaseSession(t *testing.T) {
 			testutil.KillProcess(spawnedPID)
 		})
 
+		cancelledAt := time.Now()
 		require.NoError(t, p.ReleaseSession(ctx, "sess-race"))
+		assert.Less(t, time.Since(cancelledAt), cancelledWithin, "the start was not cancelled")
 		require.ErrorIs(t, <-acqErrCh, ErrUpstreamClosed)
 
 		p.mu.Lock()
@@ -630,7 +643,9 @@ func TestPoolEvictShared(t *testing.T) {
 		}()
 		time.Sleep(25 * time.Millisecond)
 
+		cancelledAt := time.Now()
 		require.NoError(t, p.EvictShared(ctx, "evict-inflight"))
+		assert.Less(t, time.Since(cancelledAt), cancelledWithin, "the start was not cancelled")
 
 		// EvictShared must wait for teardown completion before returning.
 		p.mu.Lock()
@@ -800,7 +815,9 @@ func TestPoolEvictSharedIfSpec(t *testing.T) {
 
 		spawnedPID, _ := waitForPendingSharedPID(t, p, "srv-pend-v1", startsFile)
 
+		cancelledAt := time.Now()
 		require.NoError(t, p.EvictSharedIfSpec(ctx, "srv-pend-v1", v1))
+		assert.Less(t, time.Since(cancelledAt), cancelledWithin, "the start was not cancelled")
 
 		p.mu.Lock()
 		_, stillStarting := p.starting["srv-pend-v1"]
