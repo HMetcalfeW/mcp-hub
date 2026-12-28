@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,4 +54,18 @@ func TestAListHeldStaysAsItWas(t *testing.T) {
 		assert.NotContains(t, names(old.Tools()), "late")
 		assert.Equal(t, readAt, old.ToolsReadAt())
 	})
+}
+
+// A read of one list must not undo another that was published while it was.
+func TestAListPublishedMeanwhileIsKept(t *testing.T) {
+	u, first := &Upstream{}, true
+	u.publish(func(l *Lists) {
+		if first {
+			first = false
+			u.publish(func(l *Lists) { l.prompts = []*mcp.Prompt{{Name: "p"}} })
+		}
+		l.tools = []*mcp.Tool{{Name: "t"}}
+	})
+	assert.Len(t, u.Tools(), 1)
+	assert.Len(t, u.Prompts(), 1)
 }

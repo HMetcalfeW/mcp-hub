@@ -84,11 +84,8 @@ func (s *server) list() (map[string]*entry, bool) {
 	return l.tools.entries, l.read != nil
 }
 
-// classifyTool is a variable so that a test can count what is classified.
-var classifyTool = engine.Classify
-
 func newEntry(set Server, def *mcp.Tool) *entry {
-	c, err := classifyTool((&server{cfg: set}).target(def.Name), def)
+	c, err := engine.Classify((&server{cfg: set}).target(def.Name), def)
 	if err != nil {
 		return nil
 	}

@@ -144,11 +144,21 @@ func sameValue(a, b any) bool {
 }
 
 // use takes the settings of the Server now set, and reports a new generation.
+// A list is classified again only for other settings than it was classified by.
 func (l *link) use(s Server) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	same := sameForTools(l.set, s)
 	l.set, l.filter = s, s.filter()
-	return l.read != nil && l.classify(l.tools)
+	return !same && l.read != nil && l.classify(l.tools)
+}
+
+// sameForTools reports that a and b make the same of a list: they agree in every
+// field that classify reads. Name and Limits are those of the link already.
+func sameForTools(a, b Server) bool {
+	return a.TrustAnnotations == b.TrustAnnotations && maps.Equal(a.Accepted, b.Accepted) &&
+		slices.Equal(a.Tags, b.Tags) &&
+		slices.Equal(a.OnlyTools, b.OnlyTools) && slices.Equal(a.HideTools, b.HideTools)
 }
 
 // classify makes l.tools of the list in next, and reports a new generation: the
@@ -337,7 +347,6 @@ func (l *link) keep(up *pool.Upstream) bool {
 	// Asked for under the lock, so that an older list never replaces a newer one.
 	read := up.Lists()
 	if up == l.up && read.Version() == l.read.Version() {
-		l.read = read
 		l.mu.Unlock()
 		return false
 	}

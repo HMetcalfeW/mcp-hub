@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,21 +9,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
-	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 )
 
+// An entry is what classifying a definition made, so a definition that gets
+// another one was classified again. Every read of a list makes new definitions,
+// so this holds however often the list is read.
 func TestAListIsClassifiedOnce(t *testing.T) {
-	var classified atomic.Int32
-	classifyTool = func(target engine.Target, def *mcp.Tool) (catalog.Classification, error) {
-		classified.Add(1)
-		return engine.Classify(target, def)
-	}
-	t.Cleanup(func() { classifyTool = engine.Classify })
-
 	tool := func(name string) hubtest.Tool { return hubtest.Tool{Definition: &mcp.Tool{Name: name}} }
 	s := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{tool("get"), tool("add")}})
-	h := internalHub(t, Options{}, Server{Name: "fake", URL: s.URL(), Transport: s.Transport()})
+	set := Server{Name: "fake", URL: s.URL(), Transport: s.Transport()}
+	h := internalHub(t, Options{}, set)
+	made := map[*mcp.Tool]*entry{}
 	use := func() {
 		t.Helper()
 		for range 3 {
@@ -35,14 +30,22 @@ func TestAListIsClassifiedOnce(t *testing.T) {
 			_, err = h.Tool(t.Context(), "fake__get")
 			require.NoError(t, err)
 			h.Status()
+			require.NoError(t, h.SetServers([]Server{set})) // the same settings again
+			entries, listed := h.inScope(nil)[0].list()
+			require.True(t, listed)
+			for name, e := range entries {
+				if first := made[e.def]; first != nil {
+					assert.Same(t, first, e, "%s was classified again", name)
+				}
+				made[e.def] = e
+			}
 		}
 	}
 	use()
-	assert.EqualValues(t, 2, classified.Load(), "two tools, one list")
 
 	s.SetTools(tool("get"), tool("add"), tool("new"))
 	_, err := h.Tool(t.Context(), "fake__new") // a name not held has the list read
 	require.NoError(t, err)
 	use()
-	assert.EqualValues(t, 5, classified.Load(), "and three more for the next list")
+	assert.GreaterOrEqual(t, len(made), 5, "two tools, then three")
 }
