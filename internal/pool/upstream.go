@@ -48,14 +48,8 @@ type Upstream struct {
 	sem      chan struct{}
 	inflight atomic.Int64
 
-	toolsMu sync.RWMutex
-	tools   []*mcp.Tool
-	// Guarded by toolsMu: when tools was read, as wall time, and the change count
-	// it covers.
-	toolsRead listMark // of the read that gave tools
-	allRead   listMark // of the last FreshLists that read every list
-	listedSeq uint64
-	readSeq   atomic.Uint64
+	lists   atomic.Pointer[Lists]
+	readSeq atomic.Uint64 // of the reads of tools begun
 
 	maxTools int
 	fresh    time.Duration
@@ -69,13 +63,6 @@ type Upstream struct {
 	failOnce   sync.Once
 	failed     atomic.Bool
 	countPanic func() int
-
-	resourcesMu       sync.RWMutex
-	resources         []*mcp.Resource
-	resourceTemplates []*mcp.ResourceTemplate
-
-	promptsMu sync.RWMutex
-	prompts   []*mcp.Prompt
 
 	lastErrMu sync.RWMutex
 	lastErr   string
@@ -186,12 +173,9 @@ func connectStdio(
 		bridgeDispatch:    bridgeDisp,
 		capabilities:      snap.capabilities,
 		sem:               make(chan struct{}, spec.MaxInflight),
-		tools:             snap.tools,
-		resources:         snap.resources,
-		resourceTemplates: snap.resourceTemplates,
-		prompts:           snap.prompts,
 		done:              make(chan struct{}),
 	}
+	u.lists.Store(&snap.lists)
 	u.healthy.Store(true)
 	return u, nil
 }
@@ -451,12 +435,6 @@ func (u *Upstream) lastError() string {
 	return u.lastErr
 }
 
-func (u *Upstream) toolCount() int {
-	u.toolsMu.RLock()
-	defer u.toolsMu.RUnlock()
-	return len(u.tools)
-}
-
 // Name returns the configured upstream server name.
 func (u *Upstream) Name() string {
 	return u.spec.Name
@@ -465,13 +443,6 @@ func (u *Upstream) Name() string {
 // Scope returns the normalized upstream scope ("session" or "shared").
 func (u *Upstream) Scope() string {
 	return u.spec.Scope
-}
-
-// Tools returns a shallow copy of the cached tool definitions for this upstream.
-func (u *Upstream) Tools() []*mcp.Tool {
-	u.toolsMu.RLock()
-	defer u.toolsMu.RUnlock()
-	return slices.Clone(u.tools)
 }
 
 // FreshTools returns the cached tool definitions, reading them again first when
@@ -544,18 +515,7 @@ func (u *Upstream) read(ctx context.Context, r *listRead) {
 
 func (u *Upstream) listStale(maxAge time.Duration) bool {
 	now := u.clock().Round(0)
-	u.toolsMu.RLock()
-	last := u.toolsRead
-	u.toolsMu.RUnlock()
-	return u.mayBeOld(last, now, maxAge)
-}
-
-// Listed is when the tool list was last read. After RereadTools went on with an
-// old one it is an earlier time that has the list read again in unheardFresh.
-func (u *Upstream) Listed() time.Time {
-	u.toolsMu.RLock()
-	defer u.toolsMu.RUnlock()
-	return u.toolsRead.at
+	return u.mayBeOld(u.Lists().toolsRead, now, maxAge)
 }
 
 // RefreshTools re-queries the upstream's paginated tools/list endpoint and updates the cache.
@@ -576,13 +536,12 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 		err = u.gate.explain(u.classifyCallError(ctx, err))
 		return nil, fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err)
 	}
-	u.toolsMu.Lock()
 	// A read that began earlier and finished later has the older list.
-	if seq > u.listedSeq {
-		u.tools, u.listedSeq = tools, seq
-		u.toolsRead = started
-	}
-	u.toolsMu.Unlock()
+	u.publish(func(l *Lists) {
+		if seq > l.version {
+			l.tools, l.toolsRead, l.version = tools, started, seq
+		}
+	})
 	return slices.Clone(tools), nil
 }
 
@@ -612,9 +571,7 @@ func (u *Upstream) CallToolWithOptions(
 	opts CallOptions,
 ) (*mcp.CallToolResult, error) {
 	// The caller decided on the list held now; the wait for a slot can be long.
-	u.toolsMu.RLock()
-	decidedOn := u.toolsRead.changes
-	u.toolsMu.RUnlock()
+	decidedOn := u.Lists().toolsRead.changes
 	ctx, release, err := u.startCall(ctx)
 	if err != nil {
 		return nil, err
