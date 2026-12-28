@@ -262,6 +262,7 @@ func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.S
 		switch srvRep.Status {
 		case catalog.SyncStatusOK:
 			d.clearServerError(poolKey)
+			d.pool.RetryNow(poolKey) // it answers: do not wait out an earlier failure
 		case catalog.SyncStatusAuthRequired:
 			d.setServerError(poolKey, srvRep.Error, true)
 		default:
@@ -481,6 +482,7 @@ func (d *Daemon) updateServerErrorState(poolKey, syncErr string, isAuthErr bool)
 		return
 	}
 	d.clearServerError(poolKey)
+	d.pool.RetryNow(poolKey) // it answers: do not wait out an earlier failure
 }
 
 func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog.SearchResponse {

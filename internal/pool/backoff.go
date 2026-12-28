@@ -12,11 +12,14 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
+// DefaultRetryMax is the longest pause of a pool that sets no Options.RetryMax.
+const DefaultRetryMax = 30 * time.Second
+
 const firstRetry = time.Second
 
 // ErrBackingOff is returned by Acquire while a server that failed to connect is
 // not tried again yet. The failure it waits out is wrapped with it.
-var ErrBackingOff = errors.New("upstream unavailable, not tried again yet")
+var ErrBackingOff = errors.New("server is down")
 
 type backoff struct {
 	spec     UpstreamSpec
@@ -38,10 +41,16 @@ func (b *backoff) left(now time.Time) time.Duration {
 // backoffClock reads the time for the back-off, before the lock is taken: Now is
 // the caller's code.
 func (p *Pool) backoffClock() time.Time {
-	if p.opts.retryMax <= 0 {
-		return time.Time{}
-	}
 	return p.opts.now().Round(0)
+}
+
+// RetryAllNow is RetryNow for every server.
+func (p *Pool) RetryAllNow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, b := range p.backoffs {
+		b.wait = 0
+	}
 }
 
 // RetryNow ends the pause before the next connect to the shared server, for a
@@ -87,7 +96,7 @@ type connectFailure struct {
 }
 
 func (p *Pool) describeFailure(err error) connectFailure {
-	if err == nil || p.opts.retryMax <= 0 {
+	if err == nil {
 		return connectFailure{}
 	}
 	return connectFailure{
@@ -101,7 +110,7 @@ func (p *Pool) describeFailure(err error) connectFailure {
 // the lock is released.
 func (p *Pool) connectFailedLocked(pending *pendingStart, f connectFailure) (log func()) {
 	// A refused sign-in is not an outage, and has to work as soon as it is fixed.
-	if p.opts.retryMax <= 0 || f.refused {
+	if f.refused {
 		delete(p.backoffs, pending.spec.Name)
 		return nil
 	}

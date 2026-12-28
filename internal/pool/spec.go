@@ -31,6 +31,8 @@ const (
 	ScopeShared = "shared"
 	// DefaultMaxInflight is the default concurrent CallTool limit per upstream.
 	DefaultMaxInflight = 8
+	// DefaultResponseBytes is the limit of an UpstreamSpec that sets no ResponseBytes.
+	DefaultResponseBytes = 64 << 20
 	// LegacyProtocolVersion is used when retrying a stdio server that fails SEP-2575 discovery
 	// or connecting to a legacy HTTP+SSE server.
 	LegacyProtocolVersion = "2025-11-25"
@@ -80,7 +82,7 @@ type UpstreamSpec struct {
 	// clone of the pool's transport.
 	RoundTripper http.RoundTripper
 	// ResponseBytes limits one HTTP response, or one event of an event stream
-	// (http only). <= 0 is no limit beyond go-sdk's own.
+	// (http only). <= 0 is DefaultResponseBytes.
 	ResponseBytes int64
 }
 
@@ -104,6 +106,9 @@ func (s UpstreamSpec) Normalized() UpstreamSpec {
 	}
 	if out.MaxInflight <= 0 {
 		out.MaxInflight = DefaultMaxInflight
+	}
+	if out.ResponseBytes <= 0 {
+		out.ResponseBytes = DefaultResponseBytes
 	}
 	out.Args = slices.Clone(s.Args)
 	out.Env = slices.Clone(s.Env)

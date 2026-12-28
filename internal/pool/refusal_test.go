@@ -145,7 +145,7 @@ func TestCallersCancelAfterTheLimit(t *testing.T) {
 			return nil, context.Canceled
 		}
 	})
-	explainErrors(client, limitSpec("https://mcp.example.com"), &httpStatusObserver{}, false)
+	explainErrors(client, &httpStatusObserver{}, false)
 	transport, _ := mcp.NewInMemoryTransports()
 
 	_, err := client.Connect(ctx, transport, nil)

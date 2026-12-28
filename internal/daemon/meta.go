@@ -557,7 +557,7 @@ func (d *Daemon) startUpstream(
 			}
 			if errors.Is(err, auth.ErrAuthRequired) {
 				d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
-			} else {
+			} else if !errors.Is(err, pool.ErrBackingOff) { // keep the failure, not the pause
 				d.setServerError(poolKey, redactServerError(err, srvCfg.URL), false)
 			}
 		}

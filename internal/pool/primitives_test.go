@@ -1141,6 +1141,7 @@ func TestPrimitivesUnitHelpers(t *testing.T) {
 		u := &Upstream{
 			sem:  make(chan struct{}, 1),
 			done: make(chan struct{}),
+			gate: newWorkGate(),
 		}
 		u.healthy.Store(true)
 		u.sem <- struct{}{} // occupy single slot

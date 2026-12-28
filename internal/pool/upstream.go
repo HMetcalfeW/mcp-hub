@@ -64,7 +64,7 @@ type Upstream struct {
 	readMu   sync.Mutex
 	reading  *listRead // the read FreshTools callers are waiting for
 
-	gate       *workGate     // nil without DrainOnClose
+	gate       *workGate     // what Close waits for
 	failClosed chan struct{} // closed once fail has closed the session
 	failOnce   sync.Once
 	failed     atomic.Bool

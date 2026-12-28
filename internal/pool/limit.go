@@ -24,11 +24,8 @@ type sizeWatchKey struct{}
 // explainErrors makes a request whose answer passed the limit fail with
 // ErrResponseTooLarge. A legacy SSE connection answers everything on one stream,
 // so there the limit ends every request that is waiting.
-func explainErrors(client *mcp.Client, spec UpstreamSpec, observer *httpStatusObserver, legacy bool) {
+func explainErrors(client *mcp.Client, observer *httpStatusObserver, legacy bool) {
 	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		if spec.ResponseBytes <= 0 {
-			return next
-		}
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			watched, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -57,15 +54,6 @@ func (o *httpStatusObserver) markTooLarge(err error) error {
 	return fmt.Errorf("%w: %w", ErrResponseTooLarge, err)
 }
 
-// sdkMaxEventSize turns go-sdk's event limit off when the pool has its own, which
-// also covers events and may be higher.
-func sdkMaxEventSize(spec UpstreamSpec) int {
-	if spec.ResponseBytes > 0 {
-		return -1
-	}
-	return 0
-}
-
 type limitedRoundTripper struct {
 	base     http.RoundTripper
 	limit    int64
@@ -89,8 +77,14 @@ func (rt *limitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	// whatever type they claim. A legacy SSE stream is read as events whatever
 	// type it claims.
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	events := resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-		(mediaType == "text/event-stream" || eventsAsked)
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	events := success && (mediaType == "text/event-stream" || eventsAsked)
+	if watch != nil && success && !events && resp.ContentLength > rt.limit {
+		// Refused unread: before protocol 2026-07-28 a body that fails on the way
+		// ends the connection, and with it every other call that is waiting.
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w (%d bytes)", ErrResponseTooLarge, rt.limit)
+	}
 	resp.Body = &limitedBody{
 		ReadCloser: resp.Body,
 		limit:      rt.limit,
