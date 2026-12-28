@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -24,11 +25,11 @@ import (
 )
 
 // waitingServer has tools to change while a call of one waits: slow holds a
-// slot until the test frees it, and get, write and ask are the others.
+// slot until the test frees it, and get, write, plain and ask are the others.
 type waitingServer struct {
 	mcp           *mcp.Server
 	url           string
-	ran           atomic.Int32 // calls of get, write and ask that ran
+	ran           atomic.Int32 // calls of get, write, plain and ask that ran
 	holding, free chan struct{}
 	release       func()                        // closes free, once
 	hold          atomic.Pointer[chan struct{}] // tools/list waits until it is closed
@@ -76,6 +77,7 @@ func startWaitingServer(t *testing.T, stateless bool) *waitingServer {
 		})
 	s.add("get", "answers", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	s.add("write", "answers", &mcp.ToolAnnotations{DestructiveHint: new(false)})
+	s.add("plain", "answers", nil) // a write, unless strict_destructive is set
 	s.addAsk(&mcp.ToolAnnotations{ReadOnlyHint: true})
 
 	serve := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp },
@@ -123,6 +125,7 @@ type waiting struct {
 	server *waitingServer
 	d      *Daemon // nil where the test starts the daemon on its socket
 	log    *lockedBuffer
+	cwd    string // of the sessions and calls, where a repository has the server
 	answer chan string
 }
 
@@ -169,13 +172,13 @@ func agrees(asked func()) *mcp.ClientOptions {
 // session is an MCP client of one mode that agrees whenever it is asked.
 func (w *waiting) session(mode, name string) *mcp.ClientSession {
 	w.t.Helper()
-	return connectInMemoryBridgeSession(w.t, w.d, mode, name, passthroughParams{}, "", agrees(nil))
+	return connectInMemoryBridgeSession(w.t, w.d, mode, name, passthroughParams{cwd: w.cwd}, "", agrees(nil))
 }
 
 // call makes one call through a door and returns what its caller reads.
 func (w *waiting) call(door string, session *mcp.ClientSession, tool string) string {
 	if door == "http" {
-		res, status, msg := w.d.execHTTPToolCall(w.ctx, ToolCallRequest{ID: "up__" + tool})
+		res, status, msg := w.d.execHTTPToolCall(w.ctx, ToolCallRequest{ID: "up__" + tool, Cwd: w.cwd})
 		if status != http.StatusOK {
 			return fmt.Sprint(status, " ", msg)
 		}
@@ -185,7 +188,7 @@ func (w *waiting) call(door string, session *mcp.ClientSession, tool string) str
 	params := &mcp.CallToolParams{Name: "up__" + tool}
 	if door == ModeMeta {
 		name := metaToolCallRead
-		if tool == "write" {
+		if tool == "write" || tool == "plain" {
 			name = metaToolCallWrite
 		}
 		params = &mcp.CallToolParams{Name: name, Arguments: map[string]any{"id": "up__" + tool}}
@@ -290,6 +293,13 @@ func TestAWaitingCallIsSentOnlyAsItWasAllowed(t *testing.T) {
 			want: changed, status: "403 ", line: `outcome=refused sent=false`,
 		},
 		"another tier by a setting": {
+			tool: "plain",
+			change: func(w *waiting, _ string) {
+				w.reconfigure(func(c *config.Config) { c.Policy.StrictDestructive = true })
+			},
+			want: changed, status: "403 ", line: `outcome=refused sent=false`,
+		},
+		"the same tier by another setting": {
 			change: func(w *waiting, _ string) {
 				def, found := findCatalogTool(w.d.catalogSnapshot().Servers["up"].Tools, "get")
 				require.True(w.t, found)
@@ -398,6 +408,89 @@ func TestAWaitingCallIsSentOnlyAsItWasAllowed(t *testing.T) {
 				assert.Regexp(t, `msg="tool call" door=`+door+` server=up tool=`+tool+` `+tc.line, w.log.String())
 			})
 		}
+	}
+}
+
+// The file that names a repository's server changes, or goes, while a call waits:
+// a new call would be refused, and so is this one.
+func TestAWaitingCallIsNotSentToAServerNoLongerTrusted(t *testing.T) {
+	for name, change := range map[string]func(path string) error{
+		"edited": func(path string) error {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(path, append(raw, "\n# edited\n"...), 0o600)
+		},
+		"removed": os.Remove,
+	} {
+		for _, door := range waitingDoors {
+			t.Run(name+"/"+door, func(t *testing.T) {
+				w, opts := prepareWaiting(t, false)
+				opts.ConfigPath = writeTestConfig(t, opts.RuntimeDir, config.Default())
+				w.cwd = createTestGitRepo(t, "repo")
+				path := writeRepoConfig(t, w.cwd, map[string]config.ServerConfig{
+					"up": {Transport: config.TransportHTTP, URL: w.server.url, MaxInflight: 1},
+				})
+				trustRepoConfig(t, config.TrustedPath(opts.RuntimeDir), path)
+				w.d = newTestDaemonDirect(t, opts)
+				var holder, caller *mcp.ClientSession
+				holder = w.session(ModePassthrough, "holder")
+				if door != "http" {
+					caller = w.session(door, "caller")
+				}
+				held := w.hold(ModePassthrough, holder)
+				go func() { w.answer <- w.call(door, caller, "get") }()
+				awaitQueued(t, w.answer)
+
+				require.NoError(t, change(path))
+				w.server.release()
+				got := <-w.answer
+				<-held
+
+				w.assertServerChanged(door, got)
+			})
+		}
+	}
+}
+
+func (w *waiting) assertServerChanged(door, got string) {
+	w.t.Helper()
+	assert.Contains(w.t, got, "changed or is no longer trusted, so the call was not sent")
+	assert.Zero(w.t, w.server.ran.Load(), "calls that arrived")
+	assert.Regexp(w.t, `msg="tool call" door=`+door+` server=up tool=get outcome=refused sent=false .*reason="the server's configuration changed or is no longer trusted"`, w.log.String())
+}
+
+// A session keeps its own connection when the server gets another address, so
+// a call that waits would go to the server the settings no longer name.
+func TestAWaitingCallIsNotSentToTheServerThatWasReplaced(t *testing.T) {
+	for _, door := range []string{ModeMeta, ModePassthrough} {
+		t.Run(door, func(t *testing.T) {
+			w := newWaiting(t)
+			other := startWaitingServer(t, false)
+			to := func(url string) {
+				w.reconfigure(func(c *config.Config) {
+					s := c.Servers["up"]
+					s.Scope, s.URL = config.ScopeSession, url
+					c.Servers["up"] = s
+				})
+			}
+			to(w.server.url)
+			caller := w.session(door, "caller")
+			held := w.hold(door, caller)
+			go func() { w.answer <- w.call(door, caller, "get") }()
+			awaitQueued(t, w.answer)
+
+			to(other.url)
+			w.server.release()
+			got := <-w.answer
+			<-held
+
+			w.assertServerChanged(door, got)
+			assert.Contains(t, w.call(door, caller, "get"), "pong", "the next call")
+			assert.Zero(t, w.server.ran.Load(), "calls the replaced server got")
+			assert.EqualValues(t, 1, other.ran.Load(), "calls the new server got")
+		})
 	}
 }
 

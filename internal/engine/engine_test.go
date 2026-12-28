@@ -299,6 +299,23 @@ func TestDefinitionChangedWhileAPersonDecided(t *testing.T) {
 	assert.EqualValues(t, 1, h.calls.Load())
 }
 
+// A call allowed again on a changed definition is held to that one, and to what
+// sets its tier now.
+func TestAllowedIsWhatWasDecidedOnLast(t *testing.T) {
+	h := newHost(t)
+	changed := definition("object", false)
+	changed.Annotations = nil
+	h.serve(changed)
+	r, sent := request(), 0
+	r.Send = func(_ context.Context, u *pool.Upstream, a Allowed) (*mcp.CallToolResult, bool, error) {
+		sent++
+		return &mcp.CallToolResult{}, false, CheckBeforeSend(r.Tool, u.Tools(), a)
+	}
+	_, err := Run(t.Context(), h, r)
+	require.NoError(t, err)
+	assert.Equal(t, 1, sent)
+}
+
 func TestUnknownToolIsFoundByListing(t *testing.T) {
 	h := newHost(t)
 	h.known = nil

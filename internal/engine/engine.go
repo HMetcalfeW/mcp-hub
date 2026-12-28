@@ -183,6 +183,7 @@ const (
 	NotFound
 	Internal
 	Hidden
+	ServerChanged // or it is no longer configured or trusted; from a program's own check
 )
 
 // Refusal is a call that was not sent.
