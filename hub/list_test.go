@@ -282,4 +282,23 @@ func TestNewTagsAndFiltersApplyToTheListHeld(t *testing.T) {
 	server.OnlyTools = []string{"get"}
 	require.NoError(t, h.SetServers([]hub.Server{server}))
 	assert.Len(t, listOne(t, h, "fake").Tools, 1)
+
+	// Changed in place, one at a time: the hub compares with a copy of its own.
+	server.Tags[0] = "yak"
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.Zero(t, tagged())
+
+	server.OnlyTools, server.HideTools = nil, []string{"add"}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	require.Len(t, listOne(t, h, "fake").Tools, 1)
+	server.HideTools[0] = "none"
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	require.Len(t, listOne(t, h, "fake").Tools, 2)
+
+	server.Accepted = map[string]string{"get": listOne(t, h, "fake").Tools[1].Hash}
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	require.Equal(t, hub.TierRead, listOne(t, h, "fake").Tools[1].Tier)
+	server.Accepted["get"] = "another hash"
+	require.NoError(t, h.SetServers([]hub.Server{server}))
+	assert.NotEqual(t, hub.TierRead, listOne(t, h, "fake").Tools[1].Tier)
 }
