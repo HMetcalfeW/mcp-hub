@@ -484,7 +484,8 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 }
 
 // acquireUpstream returns the upstream for a caller that is about to use it,
-// with its lists read again where a change may be missing from them.
+// with its tool list read again where that may be old. A prompt or a resource goes
+// to the server by name, so its lists are read again for a listing alone.
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
 	view effectiveView,
@@ -495,7 +496,7 @@ func (d *Daemon) acquireUpstream(
 	if err != nil {
 		return nil, err
 	}
-	if err := d.relistMissed(ctx, view, srvName, srvCfg, u); err != nil {
+	if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -604,10 +605,10 @@ type liveServer struct {
 	u    *pool.Upstream
 }
 
-// relistForListing reads the lists of live servers again, all at once and for at
+// relistForListing is relist for several live servers, all at once and for at
 // most relistWait. A server that does not answer in time is shown with the lists
-// read before, and is asked again at the next use.
-func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer) {
+// read before, and is asked again at the next use or listing.
+func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, servers []liveServer, lists reread) {
 	waited, cancel := context.WithTimeout(ctx, relistWait)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -615,7 +616,11 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := d.relistMissed(waited, view, server.name, server.cfg, server.u); err != nil {
+			read := d.relist
+			if lists.all {
+				read = d.relistToTheEnd
+			}
+			if err := read(waited, view, server.name, server.cfg, server.u, lists); err != nil {
 				d.logger.Info("showing lists that may be out of date",
 					"func", "daemon.relistForListing",
 					"server", server.name,
@@ -627,26 +632,104 @@ func (d *Daemon) relistForListing(ctx context.Context, view effectiveView, serve
 	wg.Wait()
 }
 
-// relistMissed reads u's lists again where a change may have gone unnoticed, so
-// that nothing is decided on the old ones.
-func (d *Daemon) relistMissed(
+// relistToTheEnd is relist where ctx ends the wait and not the read, which all
+// callers at that time share. Only a listing reads prompts and resources, so
+// for a server that needs longer than a listing waits, nobody else would finish.
+func (d *Daemon) relistToTheEnd(
 	ctx context.Context,
 	view effectiveView,
 	srvName string,
 	srvCfg config.ServerConfig,
 	u *pool.Upstream,
+	lists reread,
 ) error {
-	listed, err := u.RefreshMissed(ctx)
+	d.syncMu.Lock()
+	if d.syncShuttingDown {
+		d.syncMu.Unlock()
+		return context.Canceled
+	}
+	read := d.listReads[u]
+	if read == nil {
+		read = &listRead{done: make(chan struct{})}
+		d.listReads[u] = read
+		d.syncWG.Add(1)
+		go func() {
+			defer d.syncWG.Done()
+			read.err = d.relist(d.sessionCtx, view, srvName, srvCfg, u, lists)
+			d.syncMu.Lock()
+			delete(d.listReads, u)
+			d.syncMu.Unlock()
+			close(read.done)
+		}()
+	}
+	d.syncMu.Unlock()
+	select {
+	case <-read.done:
+		return read.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// listRead is a read of all of a server's lists, for those who wait for it.
+type listRead struct {
+	done chan struct{}
+	err  error
+}
+
+// reread is which of a server's lists to read again where they are old.
+type reread struct {
+	all    bool
+	maxAge time.Duration // of the tool list alone, as for pool.Upstream.RereadTools
+}
+
+var everyList = reread{all: true}
+
+// toolList is for a use of the server and for a listing of tools, which must not
+// wait on another list, or fail with it.
+func toolList(maxAge time.Duration) reread { return reread{maxAge: maxAge} }
+
+// relist reads u's lists again where they may be old. It fails where a change of
+// tools may be missing from them; lists that only aged stay in use when the server
+// does not give them again. What it reads goes to the catalog and to the open
+// passthrough sessions.
+func (d *Daemon) relist(
+	ctx context.Context,
+	view effectiveView,
+	srvName string,
+	srvCfg config.ServerConfig,
+	u *pool.Upstream,
+	lists reread,
+) error {
+	var (
+		listed bool
+		err    error
+	)
+	if lists.all {
+		// Tools first: another list that fails must not keep a change of them from the open sessions.
+		if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
+			return err
+		}
+		listed, err = u.FreshLists(ctx)
+	} else {
+		listed, err = u.RereadTools(ctx, lists.maxAge)
+	}
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolServerKey(view, srvName), srvName)
 		if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
 			d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
 		}
-		return fmt.Errorf("list again after a gap in the event stream: %w", err)
+		return fmt.Errorf("list again: %w", err)
 	}
-	if listed {
+	if !listed {
+		return nil
+	}
+	if lists.all {
 		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u, u.Tools())
+	} else {
+		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
 	}
+	d.offerListed(u)
 	return nil
 }
 

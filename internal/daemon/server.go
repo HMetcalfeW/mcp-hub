@@ -114,6 +114,7 @@ type Daemon struct {
 	syncMu           sync.Mutex
 	syncShuttingDown bool
 	syncInflight     map[string]*inflightSync
+	listReads        map[*pool.Upstream]*listRead
 	syncWG           sync.WaitGroup
 
 	errMu            sync.RWMutex
@@ -199,6 +200,7 @@ func New(opts Options) (*Daemon, error) {
 		trackedRepo:        make(map[string]trackedRepoServer),
 		repoSessions:       make(map[string]map[string]map[string]repoSessionEntry),
 		syncInflight:       make(map[string]*inflightSync),
+		listReads:          make(map[*pool.Upstream]*listRead),
 		serverErrors:       make(map[string]string),
 		serverAuthErrors:   make(map[string]bool),
 		serverErrorAt:      make(map[string]time.Time),

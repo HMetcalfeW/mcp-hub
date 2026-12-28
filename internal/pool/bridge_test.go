@@ -1301,7 +1301,7 @@ func TestSetLoggingLevelNegativeCasesAndColdSyncZeroStreams(t *testing.T) {
 	t.Run("cold sync with Events nil and bridge nil opens zero subscriptions/listen streams on 2026-07-28", func(t *testing.T) {
 		logBuf := &lockedBuffer{}
 		logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		p := newTestPool(t, Options{Logger: logger, Events: nil})
+		p := newTestPool(t, Options{Logger: logger, Events: nil, Fresh: -1})
 		ctx := context.Background()
 
 		for _, scope := range []string{ScopeShared, ScopeSession} {

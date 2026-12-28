@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/hub"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -57,6 +59,8 @@ type row struct {
 	// policy is what the server's side of the world is like, beyond fault.
 	server    string        // "", "dns", "refused", "certificate", "hidden"
 	change    bool          // the tool turns destructive after the door has seen it
+	silent    bool          // the server sends no notice of a change
+	old       bool          // by the next call the door's list is older than it goes by
 	wrongTier bool          // the caller says write for a read
 	cancel    bool          // the caller gives up once the server has the call
 	patience  time.Duration // the caller gives up this long after the server has the call
@@ -138,6 +142,14 @@ var rows = []row{
 		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "0 wrong_tier destructive:deny",
 			doorHTTP: "0 needs_approval destructive:ask", doorPassthrough: "0 needs_approval destructive:ask"},
 		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier"}},
+	// A list that is not old yet is gone by, whatever the server has done since.
+	{name: "a definition that changed without a notice, called at once", line: "ok sent", change: true, silent: true,
+		want: all("1 ok read:allow")},
+	{name: "a definition that changed without a notice, the list old", line: "refused", change: true, silent: true, old: true,
+		want: map[string]string{doorHub: "0 needs_approval destructive:ask", doorMeta: "0 wrong_tier destructive:deny",
+			doorHTTP: "0 failed destructive:ask", doorPassthrough: "0 needs_approval destructive:ask"},
+		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier",
+			doorHTTP: "it decides from the catalogue, and reads the old list only as it is about to send"}},
 	{name: "signed out (401)", line: "sign_in_required sign_in 401", fault: fault{status: http.StatusUnauthorized},
 		want: all("1 sign_in read:allow")},
 	{name: "403", line: "failed forbidden 403", fault: fault{status: http.StatusForbidden},
@@ -224,7 +236,7 @@ func TestDoors(t *testing.T) {
 // run makes the row's call through door and says what happened.
 func run(t *testing.T, r row, door string) string {
 	t.Helper()
-	srv := startServer(t, r.legacy, r.scoped)
+	srv := startServer(t, r.legacy, r.scoped, r.silent)
 	url := srv.url
 	switch r.server {
 	case "dns":
@@ -261,7 +273,12 @@ func run(t *testing.T, r row, door string) string {
 		first := c.call(t.Context(), id, r.args, r.wrongTier)
 		require.Equal(t, "ok", first)
 		srv.destroy()
-		c.awaitChange(t, id)
+		switch {
+		case !r.silent:
+			c.awaitChange(t, id)
+		case r.old:
+			c.age()
+		}
 		c.forget()
 		srv.sent.Store(0)
 	}
@@ -346,7 +363,7 @@ func TestDoorsQuestionMidCall(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := startServer(t, true, false)
+			srv := startServer(t, true, false, false)
 			srv.fault.Store(&tc.fault)
 			d := daemonCaller(t, doorMeta, srv.url, row{legacy: true, answer: "accept"}).(*daemonDoor)
 			_, err := d.session.CallTool(t.Context(), &mcp.CallToolParams{Name: "call_read",
@@ -367,6 +384,8 @@ type caller interface {
 	// asked is the tier and answer of the policy for the last call.
 	asked(t *testing.T) string
 	awaitChange(t *testing.T, id string)
+	// age makes the door's lists older than it goes by.
+	age()
 	forget()
 	// lists is every tool the door names to its caller.
 	lists(t *testing.T) string
@@ -411,6 +430,9 @@ func hubCaller(t *testing.T, url string, r row) caller {
 	t.Helper()
 	d := &hubDoor{approve: r.answer == "accept"}
 	limits := hub.Limits{Inflight: 1}
+	if r.old {
+		limits.Fresh = time.Nanosecond // the hub takes no clock, so every list is old
+	}
 	if r.patience > 0 {
 		limits.Call = 3 * time.Second // long enough for a busy machine to send the call
 	}
@@ -511,6 +533,13 @@ func (d *hubDoor) forget() {
 	d.answers = nil
 }
 
+// age waits for the clock to move, which makes a list a nanosecond old.
+func (d *hubDoor) age() {
+	for start := time.Now().Round(0); !time.Now().Round(0).After(start.Add(time.Nanosecond)); {
+		runtime.Gosched()
+	}
+}
+
 func (d *hubDoor) awaitChange(t *testing.T, id string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
@@ -547,7 +576,8 @@ type daemonDoor struct {
 	seen    int      // lines before the last call
 	mu      sync.Mutex
 	calls   int
-	perCall int // lines a call leaves: two where the client is asked and answers
+	later   atomic.Int64 // how far the daemon's clock is ahead
+	perCall int          // lines a call leaves: two where the client is asked and answers
 }
 
 func daemonCaller(t *testing.T, door, url string, r row) caller {
@@ -577,6 +607,7 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
 		TrustPath: config.TrustedPath(dir),
 		Logger:    slog.New(slog.NewJSONHandler(d.log, nil)),
+		PoolOpts:  pool.Options{Now: func() time.Time { return time.Now().Add(time.Duration(d.later.Load())) }},
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.Background())
@@ -722,6 +753,8 @@ func (d *daemonDoor) lists(t *testing.T) string {
 	require.NoError(t, err)
 	return string(raw)
 }
+
+func (d *daemonDoor) age() { d.later.Add(int64(pool.DefaultFresh + time.Minute)) }
 
 func (d *daemonDoor) forget() {
 	d.seen = len(d.log.calls())
@@ -877,9 +910,13 @@ func (s *server) destroy() {
 }
 
 // startServer starts it; a stateless one speaks protocol 2026-07-28.
-func startServer(t *testing.T, older, stateless bool) *server {
+func startServer(t *testing.T, older, stateless, silent bool) *server {
 	t.Helper()
-	s := &server{older: older, mcp: mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil),
+	var opts *mcp.ServerOptions
+	if silent {
+		opts = &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: false}}}
+	}
+	s := &server{older: older, mcp: mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, opts),
 		received: make(chan struct{}, 8), another: make(chan struct{}, 8), done: make(chan struct{})}
 	// ask puts a question to its caller before it answers.
 	s.mcp.AddTool(&mcp.Tool{Name: "ask", Description: "asks", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
@@ -930,7 +967,6 @@ func startServer(t *testing.T, older, stateless bool) *server {
 		if now := s.inside.Add(1); now > s.most.Load() {
 			s.most.Store(now)
 		}
-		defer s.inside.Add(-1)
 		if s.hold.Load() {
 			if s.inside.Load() > 1 {
 				s.another <- struct{}{}
@@ -940,6 +976,9 @@ func startServer(t *testing.T, older, stateless bool) *server {
 			case <-time.After(300 * time.Millisecond):
 			}
 		}
+		// Before the answer is written: the next call may arrive as soon as the
+		// caller has it, before this handler returns.
+		s.inside.Add(-1)
 		f := s.fault.Load()
 		switch {
 		case f != nil && f.hang:
