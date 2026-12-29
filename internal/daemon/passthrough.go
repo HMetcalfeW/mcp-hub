@@ -682,7 +682,9 @@ func (d *Daemon) handlePassthroughToolError(
 	}
 	if errors.Is(err, pool.ErrSessionReset) {
 		handle.clearIfSame(upstream)
-		return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
+		if !errors.Is(err, pool.ErrResponseTooLarge) { // as in daemonHost.sendFailure
+			return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
+		}
 	}
 	if errors.Is(err, pool.ErrUpstreamClosed) {
 		handle.clearIfSame(upstream)

@@ -489,6 +489,11 @@ func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error
 			msg:    fmt.Sprintf("upstream tool call %q forbidden: %s", t.ID, redactServerError(err, h.srvCfg.URL)),
 		}, nil
 	}
+	// Before the lost session, which the answer to the notice that this call was
+	// given up may have reported: the server ran the call.
+	if errors.Is(err, pool.ErrResponseTooLarge) {
+		return &toolCallError{status: http.StatusBadGateway, msg: formatTooLargeMessage(t.Server) + toolMayHaveRun}, nil
+	}
 	if errors.Is(err, pool.ErrSessionReset) {
 		return &toolCallError{
 			status: http.StatusBadGateway,
@@ -497,9 +502,6 @@ func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
-	}
-	if errors.Is(err, pool.ErrResponseTooLarge) {
-		return &toolCallError{status: http.StatusBadGateway, msg: formatTooLargeMessage(t.Server) + toolMayHaveRun}, nil
 	}
 	return &toolCallError{
 		status: http.StatusBadGateway,

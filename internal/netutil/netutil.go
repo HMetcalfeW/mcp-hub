@@ -304,11 +304,22 @@ func MessageMethod(req *http.Request) string {
 		return ""
 	}
 	defer func() { _ = body.Close() }()
-	var msg struct {
-		Method string `json:"method"`
-	}
-	if json.NewDecoder(body).Decode(&msg) != nil {
+	// Key by key, to stop at the method: go-sdk writes params, which can be large,
+	// after it.
+	dec := json.NewDecoder(body)
+	if start, _ := dec.Token(); start != json.Delim('{') {
 		return ""
 	}
-	return msg.Method
+	for dec.More() {
+		key, _ := dec.Token()
+		if key == "method" {
+			var method string
+			_ = dec.Decode(&method)
+			return method
+		}
+		if dec.Decode(new(json.RawMessage)) != nil {
+			return ""
+		}
+	}
+	return ""
 }

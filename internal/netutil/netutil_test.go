@@ -3,6 +3,8 @@ package netutil
 import (
 	"errors"
 	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -480,4 +482,25 @@ func TestDrainAndClose(t *testing.T) {
 			assert.True(t, body.closed)
 		})
 	}
+}
+
+func TestMessageMethod(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"method":"no"}}`: "tools/call",
+		`{"params":{"method":"no"},"method":"notifications/cancelled"}`:           "notifications/cancelled",
+		`{"jsonrpc":"2.0","id":1,"result":{"method":"no"}}`:                       "", // an answer
+		`[{"method":"tools/call"}]`:                                               "",
+		`{"method":1}`:                                                            "",
+		`{"id":`:                                                                  "",
+		`{"id" "method"`:                                                          "",
+		``:                                                                        "",
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://localhost/mcp", strings.NewReader(body))
+		require.NoError(t, err)
+		assert.Equal(t, want, MessageMethod(req), body)
+		sent, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		assert.Equal(t, body, string(sent), "what is sent")
+	}
+	assert.Empty(t, MessageMethod(&http.Request{Method: http.MethodPost}))
 }
