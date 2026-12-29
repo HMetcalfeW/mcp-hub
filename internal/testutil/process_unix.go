@@ -21,11 +21,10 @@ func ProcessGone(pid int) bool {
 	if collected(pid) {
 		return true
 	}
-	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec,noctx // G204: the argument is a number
-	if err != nil {
-		return collected(pid) // while ps ran
-	}
-	return strings.HasPrefix(string(state), "Z")
+	// Without the process ps fails and prints nothing.
+	state, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec,noctx // G204: the argument is a number
+	// X is how Linux shows it while its parent collects it.
+	return strings.HasPrefix(string(state), "Z") || strings.HasPrefix(string(state), "X") || collected(pid)
 }
 
 func collected(pid int) bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }

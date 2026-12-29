@@ -3,7 +3,9 @@
 package testutil_test
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -44,5 +46,15 @@ func TestAProcessCollectedMeanwhileIsGone(t *testing.T) {
 		time.AfterFunc(time.Duration(i)*time.Millisecond, func() { collected <- cmd.Wait() })
 		assert.True(t, testutil.ProcessGone(pid), "collected after %d ms", i)
 		require.NoError(t, <-collected)
+	}
+}
+
+// Linux shows that state for so short a time that the test above meets it once in many runs.
+func TestAProcessBeingCollectedIsGone(t *testing.T) {
+	for state, gone := range map[string]bool{"X+": true, "Z+": true, "S+": false} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\necho "+state+"\n"), 0o700))
+		t.Setenv("PATH", dir)
+		assert.Equal(t, gone, testutil.ProcessGone(os.Getpid()), state)
 	}
 }
