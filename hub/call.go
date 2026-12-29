@@ -16,7 +16,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
@@ -33,8 +33,8 @@ type CallRequest struct {
 	Progress func(*mcp.ProgressNotificationParams)
 }
 
-func (s *server) target(name string) engine.Target {
-	t := engine.Target{
+func (s *server) target(name string) core.Target {
+	t := core.Target{
 		ID:               catalog.CanonicalToolID(s.cfg.Name, name),
 		Server:           s.cfg.Name,
 		Name:             name,
@@ -105,7 +105,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 	c.record.Tier, c.record.TierSource = e.tier, e.source
 	c.record.ProtocolVersion = ld.up.ProtocolVersion()
 
-	reply, err := engine.Run(ctx, c, engine.Request{
+	reply, err := core.Run(ctx, c, core.Request{
 		Tool:    s.target(name),
 		Args:    args,
 		Confirm: c.confirm,
@@ -117,7 +117,7 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 	return &CallResult{Result: reply.Result, Unlisted: reply.Unlisted.Names, Repaired: c.repaired}, nil
 }
 
-// call is one Call, and the engine's Host for it.
+// call is one Call, and the core's Host for it.
 type call struct {
 	h      *Hub
 	req    CallRequest
@@ -134,9 +134,9 @@ type call struct {
 	changed  bool // the definition changed after the policy saw it
 }
 
-var _ engine.Host = (*call)(nil)
+var _ core.Host = (*call)(nil)
 
-// canonical is canonicalArgs, done once: the engine hands every step the same
+// canonical is canonicalArgs, done once: the core hands every step the same
 // bytes unless it has repaired them.
 func (c *call) canonical(raw json.RawMessage) (json.RawMessage, error) {
 	if c.to != nil && (bytes.Equal(raw, c.from) || bytes.Equal(raw, c.to)) {
@@ -149,15 +149,15 @@ func (c *call) canonical(raw json.RawMessage) (json.RawMessage, error) {
 	return out, err
 }
 
-func (c *call) Cached(context.Context, engine.Target) (*mcp.Tool, error) { return c.entry.def, nil }
+func (c *call) Cached(context.Context, core.Target) (*mcp.Tool, error) { return c.entry.def, nil }
 
-func (c *call) Connect(ctx context.Context, _ engine.Target) (*pool.Upstream, error) {
+func (c *call) Connect(ctx context.Context, _ core.Target) (*pool.Upstream, error) {
 	return c.h.connect(ctx, c.server.link)
 }
 
-func (c *call) Recheck(engine.Target, *pool.Upstream) error { return nil }
+func (c *call) Recheck(core.Target, *pool.Upstream) error { return nil }
 
-func (c *call) Listed(t engine.Target, u *pool.Upstream, _ []*mcp.Tool) *mcp.Tool {
+func (c *call) Listed(t core.Target, u *pool.Upstream, _ []*mcp.Tool) *mcp.Tool {
 	c.server.link.take(u)
 	entries, _ := c.server.list()
 	if e := entries[t.Name]; e != nil {
@@ -168,7 +168,7 @@ func (c *call) Listed(t engine.Target, u *pool.Upstream, _ []*mcp.Tool) *mcp.Too
 
 // Decide asks the policy the first time only. A definition that changed since
 // is refused, so that what runs is what the policy saw.
-func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision {
+func (c *call) Decide(ctx context.Context, cand core.Candidate) guard.Decision {
 	refuse := func(reason string) guard.Decision {
 		return guard.Decision{Action: guard.ActionDeny, Reason: reason}
 	}
@@ -210,40 +210,40 @@ func (c *call) Decide(ctx context.Context, cand engine.Candidate) guard.Decision
 	return c.decision
 }
 
-func (c *call) ListFailed(_ context.Context, _ engine.Target, err error) error { return err }
+func (c *call) ListFailed(_ context.Context, _ core.Target, err error) error { return err }
 
 // CallError passes on what send made of the failure.
-func (c *call) CallError(_ engine.Target, err error) (bool, error) { return true, err }
+func (c *call) CallError(_ core.Target, err error) (bool, error) { return true, err }
 
-func (c *call) Redact(engine.Target, error) string { return "" }
+func (c *call) Redact(core.Target, error) string { return "" }
 
-func (c *call) StaleOverride(t engine.Target, _ guard.Tier) {
+func (c *call) StaleOverride(t core.Target, _ guard.Tier) {
 	c.h.log(LevelInfo, "an accepted tool has another definition now", "server", t.Server, "tool", t.Name)
 }
 
-func (c *call) Drifted(t engine.Target, _, _ string) {
+func (c *call) Drifted(t core.Target, _, _ string) {
 	c.changed = true
 	c.h.log(LevelWarn, "a tool's definition changed during a call", "server", t.Server, "tool", t.Name)
 }
 
-func (c *call) RefreshFailed(engine.Target, error) {}
+func (c *call) RefreshFailed(core.Target, error) {}
 
 // confirm redeems the approval the caller brought, or says one is needed.
-func (c *call) confirm(p engine.Prepared) (engine.Confirmation, error) {
+func (c *call) confirm(p core.Prepared) (core.Confirmation, error) {
 	needs := p.Decision.Action == guard.ActionAsk
 	// The arguments as the program gave them, which are what it shows a person.
 	if (needs || c.req.Approval != "") && len(c.req.Args) > 0 {
 		if err := guard.CheckRepeatedKeys(c.req.Args); err != nil {
-			return engine.Confirmation{}, failed(c.server.cfg.Name, "the arguments cannot be approved: "+err.Error(),
+			return core.Confirmation{}, failed(c.server.cfg.Name, "the arguments cannot be approved: "+err.Error(),
 				"give each key once", ErrInvalidArgs)
 		}
 	}
 	if !needs {
-		return engine.Confirmation{}, nil
+		return core.Confirmation{}, nil
 	}
 	args, err := c.canonical(p.Args)
 	if err != nil {
-		return engine.Confirmation{}, err
+		return core.Confirmation{}, err
 	}
 	subject := guard.Subject{
 		Caller: c.req.Caller, Tool: c.id(), Hash: p.Hash, Tier: p.Tier, Args: args,
@@ -253,20 +253,20 @@ func (c *call) confirm(p engine.Prepared) (engine.Confirmation, error) {
 		err := c.h.confirm.Redeem(c.req.Approval, subject)
 		if err == nil {
 			c.record.Approved = true
-			return engine.Confirmation{Approved: true}, nil
+			return core.Confirmation{Approved: true}, nil
 		}
 		reason += " (the approval given cannot be used: " + err.Error() + ")"
 	}
 	state, err := c.h.confirm.Mint(subject)
 	if err != nil {
-		return engine.Confirmation{}, err
+		return core.Confirmation{}, err
 	}
 	def := c.entry.def
 	entries, _ := c.server.list()
 	if e := entries[c.record.Tool]; e != nil && e.hash == p.Hash {
 		def = e.def
 	}
-	return engine.Confirmation{}, &ApprovalError{
+	return core.Confirmation{}, &ApprovalError{
 		Server:   c.server.cfg.Name,
 		Tool:     c.server.tool(def, c.record.Tier, c.record.TierSource, p.Hash),
 		Reason:   reason,
@@ -291,7 +291,7 @@ func (c *call) callError(sent bool, err error) *CallError {
 
 // unchanged runs once the call holds its slot, which may have taken long: what
 // is sent must still be what the policy saw.
-func (c *call) unchanged(ctx context.Context, up *pool.Upstream, a engine.Allowed) error {
+func (c *call) unchanged(ctx context.Context, up *pool.Upstream, a core.Allowed) error {
 	name, tool := c.server.cfg.Name, c.record.Tool
 	// Reads the list again only if it may be old, by the pool's one rule.
 	if err := c.server.link.freshen(ctx, up); err != nil {
@@ -314,7 +314,7 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, a engine.Allowe
 
 // send makes the request. It makes it again only when the server said it did
 // not run it, because the session was gone.
-func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
+func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mcp.CallToolResult, bool, error) {
 	args, err := c.canonical(a.Args)
 	if err != nil {
 		return nil, false, c.callError(false, err)
@@ -438,11 +438,11 @@ func fromServer(e *jsonrpc.Error) bool {
 	return true
 }
 
-// explain turns what engine.Run returned into the package's errors.
+// explain turns what core.Run returned into the package's errors.
 func (c *call) explain(ctx context.Context, err error) error {
 	var (
-		refusal *engine.Refusal
-		failure *engine.Failure
+		refusal *core.Refusal
+		failure *core.Failure
 		callErr *CallError
 		ask     *ApprovalError
 	)
@@ -454,13 +454,13 @@ func (c *call) explain(ctx context.Context, err error) error {
 		switch {
 		case ctx.Err() != nil:
 			return c.h.unusable(ctx, c.server, ctx.Err())
-		case c.changed || refusal.Kind == engine.Changed:
+		case c.changed || refusal.Kind == core.Changed:
 			return toolChanged(name, tool)
-		case refusal.Kind == engine.BadArgs:
+		case refusal.Kind == core.BadArgs:
 			return failed(name, refusal.Reason, "correct the arguments", ErrInvalidArgs)
-		case refusal.Kind == engine.NotFound:
+		case refusal.Kind == core.NotFound:
 			return unknownTool(name, refusal.Reason)
-		case refusal.Kind == engine.Denied:
+		case refusal.Kind == core.Denied:
 			return &RefusedError{ID: c.id(), Server: name, Reason: refusal.Reason, Rule: c.record.Rule}
 		default:
 			return failed(name, refusal.Reason, "report this as a bug", refusal)

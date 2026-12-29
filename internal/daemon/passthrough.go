@@ -21,7 +21,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -622,7 +622,7 @@ func (d *Daemon) execPassthroughToolCall(
 	res, needsInput, err := d.execToolCallWithMRTRConfirmed(
 		rec.sending(callCtx), handle.sessionID, upstream, meta, approved, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
-		host.beforeSend(callCtx, target, upstream, engine.AllowedAs(target, tools)),
+		host.beforeSend(callCtx, target, upstream, core.AllowedAs(target, tools)),
 	)
 	if err != nil {
 		rec.engineError(callCtx, err)
@@ -656,8 +656,8 @@ func (d *Daemon) handlePassthroughToolError(
 	err error,
 ) (*mcp.CallToolResult, error) {
 	var (
-		refusal *engine.Refusal
-		unread  *engine.Failure
+		refusal *core.Refusal
+		unread  *core.Failure
 	)
 	if errors.As(err, &refusal) { // changed while the call waited for its slot
 		return toolErrorResult(refusal.Reason), nil

@@ -15,7 +15,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -117,10 +117,10 @@ func TestACallHoldingARemovedServerIsNotSent(t *testing.T) {
 	require.NoError(t, ld.err)
 
 	require.NoError(t, h.SetServers(nil))
-	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, engine.Allowed{}), ErrUnknownTool)
+	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, core.Allowed{}), ErrUnknownTool)
 	set.Limits.Call = time.Hour
 	require.NoError(t, h.SetServers([]Server{set}))
-	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, engine.Allowed{}), ErrUnavailable)
+	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, core.Allowed{}), ErrUnavailable)
 }
 
 func TestWhichSettingsKeepTheConnection(t *testing.T) {

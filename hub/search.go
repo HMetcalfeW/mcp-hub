@@ -10,7 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 )
 
 const (
@@ -85,7 +85,7 @@ func (s *server) list() (map[string]*entry, bool) {
 }
 
 func newEntry(set Server, def *mcp.Tool) *entry {
-	c, err := engine.Classify((&server{cfg: set}).target(def.Name), def)
+	c, err := core.Classify((&server{cfg: set}).target(def.Name), def)
 	if err != nil {
 		return nil
 	}

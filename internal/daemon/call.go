@@ -13,7 +13,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -64,20 +64,20 @@ func (d *Daemon) execMetaToolCall(
 		targetKey:  target.ID,
 	}
 	sent := false
-	reply, err := engine.Run(callCtx, host, engine.Request{
+	reply, err := core.Run(callCtx, host, core.Request{
 		Tool: target,
 		As:   calledTier,
 		Args: rawArgs,
-		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
+		Confirm: func(p core.Prepared) (core.Confirmation, error) {
 			mrtrMeta.argsHash = canonicalJSONHash(p.Args)
 			mrtrMeta.defHash = p.Hash
 			subject := guard.Subject{Caller: sessionID, Tool: target.ID, Hash: p.Hash, Tier: p.Tier, Args: p.Args, Note: p.Unlisted.Note, Override: p.Decision.Override}
 			confirmedViaAsk, confirmRes, protoErr := d.confirmCall(
 				rec, req, sessionID, p.Decision, subject, mrtrMeta, reqState, inResp,
 			)
-			return engine.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
+			return core.Confirmation{Approved: confirmedViaAsk, Reply: confirmRes}, protoErr
 		},
-		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
+		Send: func(ctx context.Context, u *pool.Upstream, a core.Allowed) (*mcp.CallToolResult, bool, error) {
 			sent = true
 			mrtrMeta.argsHash, mrtrMeta.defHash = canonicalJSONHash(a.Args), a.Hash
 			mrtrState, mrtrResp := "", mcp.InputResponseMap(nil)
@@ -114,14 +114,14 @@ func (d *Daemon) execMetaToolCall(
 	return guarded, nil
 }
 
-// answered records a reply of engine.Run.
-func (r *callRecord) answered(reply engine.Reply) {
+// answered records a reply of core.Run.
+func (r *callRecord) answered(reply core.Reply) {
 	r.tier = string(reply.Tier)
 	switch {
 	case reply.FromServer:
 		r.result(reply.Result, reply.NeedsInput)
 	case r.call != nil:
-		// The engine's own answer to a call the server rejected.
+		// The core's own answer to a call the server rejected.
 		r.outcome, r.reason = outcomeFailed, "the server refused the arguments"
 	}
 }
@@ -129,7 +129,7 @@ func (r *callRecord) answered(reply engine.Reply) {
 // noteInResult adds the note after the server's own content. It stays out of a
 // question from the server, and of a result that has only structured content,
 // where a client may read that because there is no content.
-func noteInResult(res *mcp.CallToolResult, reply engine.Reply) {
+func noteInResult(res *mcp.CallToolResult, reply core.Reply) {
 	note := reply.Unlisted.Note
 	if note == "" || reply.NeedsInput || (len(res.Content) == 0 && res.StructuredContent != nil) {
 		return
@@ -141,8 +141,8 @@ func noteInResult(res *mcp.CallToolResult, reply engine.Reply) {
 // and pass through.
 func (d *Daemon) guardReply(
 	view effectiveView,
-	target engine.Target,
-	reply engine.Reply,
+	target core.Target,
+	reply core.Reply,
 	reqMaxBytes int,
 ) (*mcp.CallToolResult, string) {
 	if !reply.FromServer {
@@ -248,7 +248,7 @@ func (d *Daemon) checkToolConfirmation(
 	return false, nil, nil
 }
 
-// daemonHost is the engine's view of one call: the servers its directory sees
+// daemonHost is the core's view of one call: the servers its directory sees
 // and the session that asks.
 type daemonHost struct {
 	d         *Daemon
@@ -263,18 +263,18 @@ type daemonHost struct {
 func (d *Daemon) callTarget(
 	view effectiveView,
 	sessionID, profile, cwd, rawID string,
-) (*daemonHost, engine.Target, *toolCallError) {
+) (*daemonHost, core.Target, *toolCallError) {
 	srvName, toolName, canonicalID, srvCfg, callErr := lookupServerForTool(view, profile, rawID)
 	if callErr != nil {
-		return nil, engine.Target{}, callErr
+		return nil, core.Target{}, callErr
 	}
 	host := &daemonHost{d: d, view: view, sessionID: sessionID, cwd: cwd, srvCfg: srvCfg}
 	return host, serverTarget(view.cfg, srvCfg, canonicalID, srvName, toolName), nil
 }
 
 // serverTarget is a tool of one of the daemon's servers, under its settings in cfg.
-func serverTarget(cfg *config.Config, srv config.ServerConfig, id, server, tool string) engine.Target {
-	return engine.Target{
+func serverTarget(cfg *config.Config, srv config.ServerConfig, id, server, tool string) core.Target {
+	return core.Target{
 		ID:        id,
 		Server:    server,
 		Name:      tool,
@@ -321,26 +321,26 @@ func lookupServerForTool(
 
 // beforeSend runs once a call holds its slot, which may have taken long, for
 // both MCP modes and HTTP: what is sent on u must still be what a allowed.
-func (h *daemonHost) beforeSend(ctx context.Context, t engine.Target, u *pool.Upstream, a engine.Allowed) func() error {
+func (h *daemonHost) beforeSend(ctx context.Context, t core.Target, u *pool.Upstream, a core.Allowed) func() error {
 	return func() error {
 		d := h.d
 		// Reads the list again only if it may be old. A change the server has
 		// announced makes it so, whether or not the catalog has the new list yet.
 		if err := d.relist(ctx, h.view, t.Server, h.srvCfg, u, toolList(0)); err != nil {
-			return &engine.Failure{Stage: engine.StageList, Err: err}
+			return &core.Failure{Stage: core.StageList, Err: err}
 		}
 		srv, cfg, ok := d.currentServer(h.view.isRepoServer(t.Server), h.cwd, t.Server)
 		// u is a connection to the server as it was configured when the call arrived.
 		if !ok || !serverConfigToSpec(t.Server, srv).Equal(serverConfigToSpec(t.Server, h.srvCfg)) {
-			return &engine.Refusal{Kind: engine.ServerChanged, Reason: fmt.Sprintf(
+			return &core.Refusal{Kind: core.ServerChanged, Reason: fmt.Sprintf(
 				"the configuration of server %q changed or is no longer trusted, so the call was not sent", t.Server)}
 		}
-		return engine.CheckBeforeSend(serverTarget(cfg, srv, t.ID, t.Server, t.Name), u.Tools(), a)
+		return core.CheckBeforeSend(serverTarget(cfg, srv, t.ID, t.Server, t.Name), u.Tools(), a)
 	}
 }
 
 // Cached reads the catalog, syncing a server that was never indexed.
-func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, error) {
+func (h *daemonHost) Cached(ctx context.Context, t core.Target) (*mcp.Tool, error) {
 	d := h.d
 	status, entry := catalog.ServerIndexStatus(d.catalogForView(h.view), t.Server, h.srvCfg)
 	justSynced := false
@@ -370,11 +370,11 @@ func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, er
 	return nil, nil
 }
 
-func (h *daemonHost) Connect(ctx context.Context, t engine.Target) (*pool.Upstream, error) {
+func (h *daemonHost) Connect(ctx context.Context, t core.Target) (*pool.Upstream, error) {
 	return h.d.acquireUpstream(ctx, h.view, h.sessionID, h.cwd, t.Server, h.srvCfg)
 }
 
-func (h *daemonHost) Recheck(t engine.Target, u *pool.Upstream) error {
+func (h *daemonHost) Recheck(t core.Target, u *pool.Upstream) error {
 	d, view := h.d, h.view
 	if view.isRepoServer(t.Server) && !d.isRepoServerCurrent(view.repoPath, view.repoHash, t.Server, h.srvCfg) {
 		poolKey := poolServerKey(view, t.Server)
@@ -387,19 +387,19 @@ func (h *daemonHost) Recheck(t engine.Target, u *pool.Upstream) error {
 	return nil
 }
 
-func (h *daemonHost) Listed(t engine.Target, _ *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
+func (h *daemonHost) Listed(t core.Target, _ *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
 	entry := h.d.updateServerCatalogTools(h.view, t.Server, h.srvCfg, tools)
 	te, _ := findCatalogTool(entry.Tools, t.Name)
 	return te.Tool
 }
 
-func (h *daemonHost) Decide(_ context.Context, c engine.Candidate) guard.Decision {
+func (h *daemonHost) Decide(_ context.Context, c core.Candidate) guard.Decision {
 	dec := h.view.rules().Evaluate(c.Tool.ID, c.Tool.Server, c.Tier, c.As)
 	h.rec.decided(c.Tier, dec)
 	return dec
 }
 
-func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error) error {
+func (h *daemonHost) ListFailed(ctx context.Context, t core.Target, err error) error {
 	err = sanitizeRepoKeyError(err, poolServerKey(h.view, t.Server), t.Server)
 	if errors.Is(err, auth.ErrAuthRequired) && ctx.Err() == nil {
 		h.d.recordAuthRequired(h.view, t.Server, h.srvCfg, formatAuthRequiredMessage(t.Server, h.srvCfg, err))
@@ -407,10 +407,10 @@ func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error)
 	return err
 }
 
-func (h *daemonHost) CallError(t engine.Target, err error) (bool, error) {
+func (h *daemonHost) CallError(t core.Target, err error) (bool, error) {
 	var (
-		refusal *engine.Refusal
-		failure *engine.Failure
+		refusal *core.Refusal
+		failure *core.Failure
 	)
 	// Both from beforeSend: the hub's own, and nothing was sent.
 	if errors.As(err, &refusal) {
@@ -429,11 +429,11 @@ func (h *daemonHost) CallError(t engine.Target, err error) (bool, error) {
 	return false, err
 }
 
-func (h *daemonHost) Redact(_ engine.Target, err error) string {
+func (h *daemonHost) Redact(_ core.Target, err error) string {
 	return redactServerError(err, h.srvCfg.URL)
 }
 
-func (h *daemonHost) StaleOverride(t engine.Target, tier guard.Tier) {
+func (h *daemonHost) StaleOverride(t core.Target, tier guard.Tier) {
 	h.d.logger.Warn("read_only_override hash mismatch; falling back to fail-safe classification",
 		"func", "daemon.classifyAndPrepareCall",
 		"tool_id", t.ID,
@@ -441,7 +441,7 @@ func (h *daemonHost) StaleOverride(t engine.Target, tier guard.Tier) {
 	)
 }
 
-func (h *daemonHost) Drifted(t engine.Target, oldHash, newHash string) {
+func (h *daemonHost) Drifted(t core.Target, oldHash, newHash string) {
 	h.d.logger.Warn("detected call-time tool definition drift; refreshing catalog and re-evaluating policy",
 		"func", "daemon.handleLiveToolDrift",
 		"tool_id", t.ID,
@@ -450,7 +450,7 @@ func (h *daemonHost) Drifted(t engine.Target, oldHash, newHash string) {
 	)
 }
 
-func (h *daemonHost) RefreshFailed(t engine.Target, err error) {
+func (h *daemonHost) RefreshFailed(t core.Target, err error) {
 	h.d.logger.Warn("failed to refresh tools after -32602 invalid params",
 		"func", "daemon.handleInvalidParamsRefresh",
 		"tool_id", t.ID,
@@ -458,27 +458,27 @@ func (h *daemonHost) RefreshFailed(t engine.Target, err error) {
 	)
 }
 
-// callFailure words an error from engine.Run. A non-nil second result goes to
+// callFailure words an error from core.Run. A non-nil second result goes to
 // the client as it is, not as a tool error.
-func (h *daemonHost) callFailure(ctx context.Context, t engine.Target, err error) (*toolCallError, error) {
+func (h *daemonHost) callFailure(ctx context.Context, t core.Target, err error) (*toolCallError, error) {
 	var (
-		failure *engine.Failure
-		refusal *engine.Refusal
+		failure *core.Failure
+		refusal *core.Refusal
 		worded  *toolCallError
 	)
 	switch {
 	case errors.As(err, &refusal):
 		out := &toolCallError{status: refusalStatus(refusal.Kind), msg: refusal.Reason}
-		if refusal.Kind == engine.Hidden {
+		if refusal.Kind == core.Hidden {
 			out.code = CodeToolHidden
 		}
 		return out, nil
 	case errors.As(err, &failure):
 		doing := "failed to connect to server"
 		switch failure.Stage {
-		case engine.StageList:
+		case core.StageList:
 			doing = "failed to refresh tools for server"
-		case engine.StageCall:
+		case core.StageCall:
 			return h.sendFailure(ctx, t, failure.Err)
 		}
 		lead := fmt.Sprintf("%s %q: ", doing, t.Server)
@@ -490,20 +490,20 @@ func (h *daemonHost) callFailure(ctx context.Context, t engine.Target, err error
 	}
 }
 
-func refusalStatus(kind engine.Kind) int {
+func refusalStatus(kind core.Kind) int {
 	switch kind {
-	case engine.TierMismatch, engine.BadArgs:
+	case core.TierMismatch, core.BadArgs:
 		return http.StatusBadRequest
-	case engine.NotFound:
+	case core.NotFound:
 		return http.StatusNotFound
-	case engine.Internal:
+	case core.Internal:
 		return http.StatusInternalServerError
 	default:
 		return http.StatusForbidden
 	}
 }
 
-func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error) (*toolCallError, error) {
+func (h *daemonHost) sendFailure(ctx context.Context, t core.Target, err error) (*toolCallError, error) {
 	call := fmt.Sprintf("upstream tool call %q", t.ID)
 	sent := h.rec == nil || h.rec.wasSent()
 	out := failureWords(t.Server, h.srvCfg, call+" failed: ", call+" forbidden: ", sent, err)

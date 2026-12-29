@@ -24,7 +24,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/resultcache"
@@ -1694,9 +1694,9 @@ func TestMetaModePerServerStrictDestructive(t *testing.T) {
 		defer d.releaseSessionUpstreams("sess-inv")
 		host, target, callErr := d.callTarget(d.resolveEffectiveView(""), "sess-inv", "", "", "strict_srv__unannotated_get")
 		require.Nil(t, callErr)
-		reply, err := engine.Run(ctx, host, engine.Request{
+		reply, err := core.Run(ctx, host, core.Request{
 			Tool: target,
-			Send: func(context.Context, *pool.Upstream, engine.Allowed) (*mcp.CallToolResult, bool, error) {
+			Send: func(context.Context, *pool.Upstream, core.Allowed) (*mcp.CallToolResult, bool, error) {
 				return nil, false, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad param"}
 			},
 		})

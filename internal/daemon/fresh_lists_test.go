@@ -640,7 +640,7 @@ func TestAReadOfToolsKeepsTheCatalogsOtherLists(t *testing.T) {
 	require.Greater(t, up.lists.Load(), before)
 	assert.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
 
-	// A definition that changed goes to the catalog once more, from the engine.
+	// A definition that changed goes to the catalog once more, from the core.
 	up.mcp.AddTool(&mcp.Tool{
 		Name: "get", Description: "says something else", InputSchema: map[string]any{"type": "object"},
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},

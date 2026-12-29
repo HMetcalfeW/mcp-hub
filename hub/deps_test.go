@@ -13,7 +13,7 @@ import (
 func TestPublicPackagesBuildNoTOMLOrJQ(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", ".", "../hubtest").Output()
 	require.NoError(t, err)
-	assert.Contains(t, string(out), "internal/engine")
+	assert.Contains(t, string(out), "internal/core")
 	assert.NotContains(t, string(out), "toml")
 	assert.NotContains(t, string(out), "gojq")
 }
