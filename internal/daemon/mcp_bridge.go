@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -836,9 +837,7 @@ func (d *Daemon) handleBridgeUpstreamError(
 	if errors.Is(err, auth.ErrAuthRequired) {
 		msg := formatAuthRequiredMessage(target.srvName, target.srvCfg, err)
 		d.recordAuthRequired(target.view, target.srvName, target.srvCfg, msg)
-		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: msg}
-	}
-	if errors.Is(err, pool.ErrSessionReset) || errors.Is(err, pool.ErrUpstreamClosed) {
+	} else if errors.Is(err, pool.ErrSessionReset) || errors.Is(err, pool.ErrUpstreamClosed) {
 		if target.handle != nil {
 			target.handle.clearIfSame(target.upstream)
 		}
@@ -856,23 +855,15 @@ func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.Se
 	if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(srvName, err); isURLElicit {
 		return sanitized
 	}
-	switch {
-	case errors.Is(err, auth.ErrAuthRequired):
-		return &jsonrpc.Error{
-			Code:    jsonrpc.CodeInvalidRequest,
-			Message: formatAuthRequiredMessage(srvName, srvCfg, err),
+	if out := failureWords(srvName, srvCfg, "", "", err); out != nil {
+		if errors.Is(err, errRepoUntrusted) {
+			return invalidParamsError(out.msg)
 		}
-	case errors.Is(err, auth.ErrForbidden):
-		return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: redactServerError(err, srvCfg.URL)}
-	case errors.Is(err, errRepoUntrusted):
-		return invalidParamsError(err.Error())
-	case errors.Is(err, pool.ErrSessionReset):
-		return &jsonrpc.Error{
-			Code:    jsonrpc.CodeInternalError,
-			Message: redactServerErrorText(formatSessionResetMessage(srvName, err), srvCfg.URL),
+		code := int64(jsonrpc.CodeInternalError)
+		if out.status == http.StatusUnauthorized {
+			code = jsonrpc.CodeInvalidRequest
 		}
-	case errors.Is(err, pool.ErrResponseTooLarge):
-		return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: formatTooLargeMessage(srvName)}
+		return &jsonrpc.Error{Code: code, Message: out.msg}
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) && rpcErr != nil {

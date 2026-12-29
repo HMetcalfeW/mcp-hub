@@ -13,6 +13,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -468,14 +469,15 @@ func (h *daemonHost) callFailure(ctx context.Context, t engine.Target, err error
 		}
 		return out, nil
 	case errors.As(err, &failure):
+		doing := "failed to connect to server"
 		switch failure.Stage {
-		case engine.StageConnect:
-			return mapUpstreamCallError(t.Server, h.srvCfg, "failed to connect to server", failure.Err), nil
 		case engine.StageList:
-			return mapUpstreamCallError(t.Server, h.srvCfg, "failed to refresh tools for server", failure.Err), nil
-		default:
+			doing = "failed to refresh tools for server"
+		case engine.StageCall:
 			return h.sendFailure(ctx, t, failure.Err)
 		}
+		lead := fmt.Sprintf("%s %q: ", doing, t.Server)
+		return failureWords(t.Server, h.srvCfg, lead, lead, failure.Err), nil
 	case errors.As(err, &worded):
 		return worded, nil
 	default:
@@ -497,44 +499,23 @@ func refusalStatus(kind engine.Kind) int {
 }
 
 func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error) (*toolCallError, error) {
-	if errors.Is(err, auth.ErrAuthRequired) {
-		msg := formatAuthRequiredMessage(t.Server, h.srvCfg, err)
-		if ctx.Err() == nil {
-			h.d.recordAuthRequired(h.view, t.Server, h.srvCfg, msg)
-		}
-		return &toolCallError{status: http.StatusUnauthorized, msg: msg}, nil
-	}
-	if errors.Is(err, auth.ErrForbidden) {
-		return &toolCallError{
-			status: http.StatusForbidden,
-			msg:    fmt.Sprintf("upstream tool call %q forbidden: %s", t.ID, redactServerError(err, h.srvCfg.URL)),
-		}, nil
-	}
-	if errors.Is(err, pool.ErrSessionReset) {
-		return &toolCallError{
-			status: http.StatusBadGateway,
-			msg:    redactServerErrorText(formatSessionResetMessage(t.Server, err), h.srvCfg.URL),
-		}, nil
-	}
-	if ctx.Err() != nil {
+	call := fmt.Sprintf("upstream tool call %q", t.ID)
+	out := failureWords(t.Server, h.srvCfg, call+" failed: ", call+" forbidden: ", err)
+	// What the server said of the call stands. Else a caller that gave up has no use for words.
+	switch cause, _ := core.CauseOf(err, nil, 0); {
+	case cause == "sign_in" && ctx.Err() == nil:
+		h.d.recordAuthRequired(h.view, t.Server, h.srvCfg, out.msg)
+	case cause == "sign_in", cause == "forbidden", errors.Is(err, pool.ErrSessionReset):
+	case ctx.Err() != nil:
 		return nil, ctx.Err()
+	case cause == "too_large":
+		out.msg += toolMayHaveRun
 	}
-	if errors.Is(err, pool.ErrResponseTooLarge) {
-		return &toolCallError{status: http.StatusBadGateway, msg: formatTooLargeMessage(t.Server) + toolMayHaveRun}, nil
-	}
-	return &toolCallError{
-		status: http.StatusBadGateway,
-		msg:    fmt.Sprintf("upstream tool call %q failed: %s", t.ID, redactServerError(err, h.srvCfg.URL)),
-	}, nil
+	return out, nil
 }
 
 // toolMayHaveRun ends the message for a call whose answer was lost.
 const toolMayHaveRun = "; the tool may have run"
-
-func formatTooLargeMessage(serverName string) string {
-	return fmt.Sprintf("server %q sent an answer over the limit of %d MiB, which was dropped",
-		serverName, pool.DefaultResponseBytes>>20)
-}
 
 func knownServerNamesForProfile(view effectiveView, profile string) []string {
 	active := matchingServerNames(view.cfg, profile)
@@ -574,34 +555,30 @@ func authRequiredMessageFromEntry(serverName string, srvCfg config.ServerConfig,
 	return auth.NewAuthRequiredError(serverName, redactedURL, hint, reason).Error()
 }
 
-func mapUpstreamCallError(serverName string, srvCfg config.ServerConfig, prefix string, err error) *toolCallError {
-	switch {
+// failureWords is what a caller of any way in is told of err, a request to a
+// server that did not succeed, and the status the HTTP API answers with. lead
+// begins the sentence where the error's own text follows it, and refused does
+// where the server refuses the account. A way in with no lead passes any other
+// error on as it is, and gets nil.
+func failureWords(server string, srvCfg config.ServerConfig, lead, refused string, err error) *toolCallError {
+	out := &toolCallError{status: http.StatusBadGateway}
+	switch cause, _ := core.CauseOf(err, nil, 0); {
 	case errors.Is(err, errRepoUntrusted):
-		return &toolCallError{
-			status: http.StatusForbidden,
-			msg:    err.Error(),
-		}
-	case errors.Is(err, auth.ErrAuthRequired):
-		return &toolCallError{
-			status: http.StatusUnauthorized,
-			msg:    formatAuthRequiredMessage(serverName, srvCfg, err),
-		}
-	case errors.Is(err, auth.ErrForbidden):
-		return &toolCallError{
-			status: http.StatusForbidden,
-			msg:    fmt.Sprintf("%s %q: %s", prefix, serverName, redactServerError(err, srvCfg.URL)),
-		}
-	case errors.Is(err, pool.ErrResponseTooLarge):
-		return &toolCallError{status: http.StatusBadGateway, msg: formatTooLargeMessage(serverName)}
+		out.status, out.msg = http.StatusForbidden, err.Error()
+	case cause == "sign_in":
+		out.status, out.msg = http.StatusUnauthorized, formatAuthRequiredMessage(server, srvCfg, err)
+	case cause == "forbidden":
+		out.status, out.msg = http.StatusForbidden, refused+redactServerError(err, srvCfg.URL)
 	case errors.Is(err, pool.ErrSessionReset):
-		return &toolCallError{
-			status: http.StatusBadGateway,
-			msg:    redactServerErrorText(formatSessionResetMessage(serverName, err), srvCfg.URL),
-		}
+		out.msg = redactServerErrorText(fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect",
+			server, redactServerError(err, "")), srvCfg.URL)
+	case cause == "too_large":
+		out.msg = fmt.Sprintf("server %q sent an answer over the limit of %d MiB, which was dropped",
+			server, pool.DefaultResponseBytes>>20)
+	case lead == "":
+		return nil
 	default:
-		return &toolCallError{
-			status: http.StatusBadGateway,
-			msg:    fmt.Sprintf("%s %q: %s", prefix, serverName, redactServerError(err, srvCfg.URL)),
-		}
+		out.msg = lead + redactServerError(err, srvCfg.URL)
 	}
+	return out
 }

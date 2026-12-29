@@ -1394,10 +1394,6 @@ func actionableAuthHint(serverName string, srvCfg config.ServerConfig) string {
 	}
 }
 
-func formatSessionResetMessage(serverName string, err error) string {
-	return fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect", serverName, redactServerError(err, ""))
-}
-
 func decodeJSONBody(r *http.Request, dst any, optional bool) error {
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxHTTPRequestBytes+1))
 	if err != nil {
