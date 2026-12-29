@@ -27,17 +27,21 @@ type tokenTransport struct {
 	// taken from its own requests. The notice that a request was cancelled does not
 	// count.
 	mu       sync.Mutex
-	err      error
+	gone     Cause // why it did not get to the server; see goneBy
 	status   int
 	unsigned bool // the last answer asked for a sign-in
 }
 
-// unreached is why the last POST did not get to the server, and empty when it
-// did or when the failure does not say the server is gone.
+// unreached is goneBy of the last POST.
 func (t *tokenTransport) unreached() Cause {
 	t.mu.Lock()
-	err := t.err
-	t.mu.Unlock()
+	defer t.mu.Unlock()
+	return t.gone
+}
+
+// goneBy is why a POST that failed with err did not get to the server, and empty
+// when err is nil or does not say the server is gone.
+func goneBy(err error) Cause {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return ""
 	}
@@ -55,14 +59,18 @@ func (t *tokenTransport) signedOut() (bool, int) {
 }
 
 func (t *tokenTransport) record(resp *http.Response, err error) {
+	// Before the lock: errors.Is and As run the methods of the program's errors,
+	// which may ask the hub for its status.
+	var noToken *tokenError
+	signIn := errors.As(err, &noToken) && !errors.Is(err, ErrUnavailable)
+	gone := goneBy(err)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.err, t.status = err, 0
-	var noToken *tokenError
+	t.gone, t.status = gone, 0
 	switch {
 	case err == nil:
 		t.status, t.unsigned = resp.StatusCode, refused(resp)
-	case errors.As(err, &noToken) && !errors.Is(err, ErrUnavailable):
+	case signIn:
 		t.unsigned = true
 	}
 }
@@ -92,6 +100,7 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 	if a == nil {
 		return
 	}
+	unsent := failure.Unsent(err) // before the lock, as in record
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.err = err
@@ -100,7 +109,7 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 		a.status = resp.StatusCode
 		a.scope = resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header)
 		a.session = req.Header.Get("Mcp-Session-Id") != ""
-	case failure.Unsent(err):
+	case unsent:
 		a.posted = false
 	}
 }
