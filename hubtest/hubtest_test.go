@@ -42,7 +42,8 @@ func connected(t *testing.T, s *Server, o hub.Options) *hub.Hub {
 }
 
 func TestCheckLeaksReportsAHubLeftOpen(t *testing.T) {
-	defer func(was time.Duration) { leakWait = was }(leakWait)
+	was := leakWait
+	defer func() { leakWait = was }()
 	leakWait = 10 * time.Millisecond
 	CheckLeaks(t)
 	s := NewServer(t, ServerOptions{Tools: []Tool{{Definition: &mcp.Tool{Name: "a"}}}})
@@ -54,6 +55,7 @@ func TestCheckLeaksReportsAHubLeftOpen(t *testing.T) {
 	require.Len(t, open.errors, 1)
 	assert.Contains(t, open.errors[0], "is Hub.Close called?")
 
+	leakWait = was // the network needs a moment to end after a close
 	require.NoError(t, h.Close(context.Background()))
 	closed := &ended{TB: t}
 	CheckLeaks(closed)
