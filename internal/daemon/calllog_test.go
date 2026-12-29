@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -251,9 +252,12 @@ func TestCallLogReconnect(t *testing.T) {
 	for _, tc := range []struct {
 		name, url string
 		want      map[string]any
+		said      string // how the sentence begins
 	}{
-		{"a 401", signedOut.URL, map[string]any{"outcome": "sign_in_required", "cause": "sign_in", "http_status": 401.0}},
-		{"a refused connection", gone.URL, map[string]any{"outcome": "unavailable", "cause": "unreachable"}},
+		{"a 401", signedOut.URL, map[string]any{"outcome": "sign_in_required", "cause": "sign_in", "http_status": 401.0},
+			`authentication required for server "srv"`},
+		{"a refused connection", gone.URL, map[string]any{"outcome": "unavailable", "cause": "unreachable"},
+			`failed to reconnect to server "srv": `},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -280,7 +284,9 @@ func TestCallLogReconnect(t *testing.T) {
 			writeTestConfig(t, dir, cfg)
 			_, err := NewClient(sock).Reload(context.Background())
 			require.NoError(t, err)
-			_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
+			res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
+			require.NoError(t, err)
+			assert.Regexp(t, "^"+regexp.QuoteMeta(tc.said), extractResultText(t, res))
 
 			want := map[string]any{"door": "passthrough", "server": "srv", "tool": "read", "sent": false}
 			maps.Copy(want, tc.want)
