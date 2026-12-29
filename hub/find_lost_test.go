@@ -2,11 +2,17 @@ package hub_test
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -43,32 +49,128 @@ func TestAToolIsLookedUpAgainWhenTheConnectionWasLost(t *testing.T) {
 	}
 }
 
-// A list answered with nothing ends the connection a moment later. A second question asked in that moment
-// sends no request on it, and must not be told that the server cannot be reached.
+// A list answered with nothing ends the connection, once the calls on it have ended. A question asked
+// before that sends no request on it, and must not be told that the server cannot be reached.
 func TestAnEmptyListIsNamedAlikeEachTime(t *testing.T) {
-	var broken atomic.Bool
+	synctest.Test(t, func(t *testing.T) {
+		var broken atomic.Bool
+		release := make(chan struct{})
+		slow := hubtest.Tool{Definition: &mcp.Tool{Name: "slow"}, Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			<-release
+			return &mcp.CallToolResult{}, nil
+		}}
+		server := hubtest.NewServer(t, hubtest.ServerOptions{
+			Tools: []hubtest.Tool{slow},
+			Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+				body, _ := io.ReadAll(r.Body)
+				if !broken.Load() || !bytes.Contains(body, []byte(`"tools/list"`)) {
+					return false
+				}
+				w.WriteHeader(http.StatusOK)
+				return true
+			},
+		})
+		h := newHub(t, hub.Options{Policy: allow}, fake(server))
+		ran, asked := make(chan error, 1), make(chan error, 2)
+		go func() {
+			_, err := h.Call(t.Context(), hub.CallRequest{ID: "fake__slow"})
+			ran <- err
+		}()
+		synctest.Wait() // the call holds the connection open
+		broken.Store(true)
+		for range 2 {
+			go func() {
+				_, err := h.Tool(t.Context(), "fake__absent")
+				asked <- err
+			}()
+			synctest.Wait()
+		}
+		close(release)
+		require.NoError(t, <-ran)
+		for range 2 {
+			var failure *hub.ServerError
+			require.ErrorAs(t, <-asked, &failure)
+			assert.Equal(t, hub.CauseProtocol, failure.Cause)
+			assert.Equal(t, http.StatusOK, failure.HTTPStatus)
+		}
+	})
+}
+
+// A server that ends the session after every list is given a second connection, and no third.
+func TestALookupGivesUpAfterTheSecondConnection(t *testing.T) {
+	var (
+		listed sync.Map
+		reads  atomic.Int64
+	)
 	server := hubtest.NewServer(t, hubtest.ServerOptions{
 		Tools: []hubtest.Tool{named("a", "")},
 		Intercept: func(w http.ResponseWriter, r *http.Request) bool {
 			body, _ := io.ReadAll(r.Body)
-			if !broken.Load() || !bytes.Contains(body, []byte(`"tools/list"`)) {
+			if !bytes.Contains(body, []byte(`"tools/list"`)) {
 				return false
 			}
-			w.WriteHeader(http.StatusOK)
-			return true
+			reads.Add(1)
+			_, again := listed.LoadOrStore(r.Header.Get("Mcp-Session-Id"), true)
+			if again {
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return again
 		},
 	})
-	for range 25 { // each round meets that moment about one time in three
-		broken.Store(false)
-		h := newHub(t, hub.Options{}, fake(server))
+	h := newHub(t, hub.Options{}, fake(server))
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	_, err := h.Tool(ctx, "fake__absent")
+	var failure *hub.ServerError
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, http.StatusNotFound, failure.HTTPStatus)
+	assert.EqualValues(t, 4, reads.Load())
+}
+
+// A server replaced while a tool is looked up on it is not reported as one that cannot be used.
+func TestAServerReplacedDuringALookupIsNoServerDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lost atomic.Bool
+		answer := make(chan struct{})
+		server := hubtest.NewServer(t, hubtest.ServerOptions{
+			Tools: []hubtest.Tool{named("a", "")},
+			Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+				body, _ := io.ReadAll(r.Body)
+				if !bytes.Contains(body, []byte(`"tools/list"`)) || !lost.CompareAndSwap(true, false) {
+					return false
+				}
+				<-answer
+				w.WriteHeader(http.StatusNotFound)
+				return true
+			},
+		})
+		var (
+			mu    sync.Mutex
+			lines []string
+		)
+		h := newHub(t, hub.Options{Log: func(_ hub.Level, msg string, _ ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			lines = append(lines, msg)
+		}}, fake(server))
 		listOne(t, h, "fake")
-		broken.Store(true)
-		for range 3 {
+		lost.Store(true)
+		asked := make(chan error, 1)
+		go func() {
 			_, err := h.Tool(t.Context(), "fake__absent")
-			var failure *hub.ServerError
-			require.ErrorAs(t, err, &failure)
-			assert.Equal(t, hub.CauseProtocol, failure.Cause)
-			assert.Equal(t, http.StatusOK, failure.HTTPStatus)
-		}
-	}
+			asked <- err
+		}()
+		synctest.Wait()
+
+		other := fake(server)
+		other.URL += "/other"
+		require.NoError(t, h.SetServers([]hub.Server{other}))
+		close(answer)
+
+		require.ErrorContains(t, <-asked, "its settings were replaced")
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		assert.False(t, slices.Contains(lines, "server not usable"), "%v", lines)
+	})
 }
