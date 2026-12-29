@@ -181,7 +181,7 @@ func TestAnAnswerOverTheLimitIsNotCalledALostSession(t *testing.T) {
 
 	lost := &pool.Upstream{}
 	handle := &passthroughServerHandle{serverName: "srv", upstream: lost}
-	res, protoErr := (&Daemon{}).handlePassthroughToolError(effectiveView{}, config.ServerConfig{}, handle, lost, err)
+	res, protoErr := (&Daemon{}).handlePassthroughToolError(effectiveView{}, config.ServerConfig{}, handle, lost, true, err)
 	require.NoError(t, protoErr)
 	assert.Equal(t, want, extractResultText(t, res))
 	assert.Nil(t, handle.upstream, "the next call connects again")

@@ -482,7 +482,7 @@ func (h *daemonHost) callFailure(ctx context.Context, t engine.Target, err error
 			return h.sendFailure(ctx, t, failure.Err)
 		}
 		lead := fmt.Sprintf("%s %q: ", doing, t.Server)
-		return failureWords(t.Server, h.srvCfg, lead, lead, failure.Err), nil
+		return failureWords(t.Server, h.srvCfg, lead, lead, false, failure.Err), nil
 	case errors.As(err, &worded):
 		return worded, nil
 	default:
@@ -505,15 +505,13 @@ func refusalStatus(kind engine.Kind) int {
 
 func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error) (*toolCallError, error) {
 	call := fmt.Sprintf("upstream tool call %q", t.ID)
-	out := failureWords(t.Server, h.srvCfg, call+" failed: ", call+" forbidden: ", err)
+	sent := h.rec == nil || h.rec.wasSent()
+	out := failureWords(t.Server, h.srvCfg, call+" failed: ", call+" forbidden: ", sent, err)
 	// What the server said of the call stands. Else a caller that gave up has no use for words.
 	switch cause, _ := core.CauseOf(err, nil, 0); {
 	case cause == "sign_in" && ctx.Err() == nil:
 		h.d.recordAuthRequired(h.view, t.Server, h.srvCfg, out.msg)
-	case cause == "sign_in", cause == "forbidden":
-	case cause == "too_large":
-		out.msg += toolMayHaveRun
-	case errors.Is(err, pool.ErrSessionReset):
+	case cause == "sign_in", cause == "forbidden", cause == "too_large", errors.Is(err, pool.ErrSessionReset):
 	case ctx.Err() != nil:
 		return nil, ctx.Err()
 	}
@@ -565,8 +563,9 @@ func authRequiredMessageFromEntry(serverName string, srvCfg config.ServerConfig,
 // server that did not succeed, and the status the HTTP API answers with. lead
 // begins the sentence where the error's own text follows it, and refused does
 // where the server refuses the account. A way in with no lead passes any other
-// error on as it is, and gets nil.
-func failureWords(server string, srvCfg config.ServerConfig, lead, refused string, err error) *toolCallError {
+// error on as it is, and gets nil. sent says that the server may have run the
+// request.
+func failureWords(server string, srvCfg config.ServerConfig, lead, refused string, sent bool, err error) *toolCallError {
 	out := &toolCallError{status: http.StatusBadGateway}
 	switch cause, _ := core.CauseOf(err, nil, 0); {
 	case errors.Is(err, errRepoUntrusted):
@@ -580,6 +579,9 @@ func failureWords(server string, srvCfg config.ServerConfig, lead, refused strin
 	case cause == "too_large":
 		out.msg = fmt.Sprintf("server %q sent an answer over the limit of %d MiB, which was dropped",
 			server, pool.DefaultResponseBytes>>20)
+		if sent {
+			out.msg += toolMayHaveRun
+		}
 	case errors.Is(err, pool.ErrSessionReset):
 		out.msg = redactServerErrorText(fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect",
 			server, redactServerError(err, "")), srvCfg.URL)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -289,4 +291,66 @@ func TestCallLogReconnect(t *testing.T) {
 			assert.Equal(t, want, lines[0])
 		})
 	}
+}
+
+// A call that is running when another request of its session is told the session
+// is gone may have run, so its line does not call the server unavailable.
+func TestCallLogASessionLostByAnotherCall(t *testing.T) {
+	t.Parallel()
+	started, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	upstream := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil)
+	for _, name := range []string{"slow", "read"} {
+		upstream.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				close(started) // only slow gets here
+				<-finish
+				return nil, errors.New("it broke")
+			})
+	}
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upstream }, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"name":"read"`)) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() { release(); ts.CloseClientConnections(); ts.Close() })
+
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["srv"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL}
+	out := &callLines{}
+	sock, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), CacheDir: filepath.Join(dir, "cache"),
+		Version: "1.0.0", Logger: slog.New(slog.NewJSONHandler(out, nil)),
+	})
+	_, sess := connectUDSMCPClient(t, sock, ModePassthrough, modernProtocolVersion, nil)
+
+	running := make(chan struct{})
+	go func() {
+		defer close(running)
+		_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__slow"})
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the slow call did not reach the server")
+	}
+	_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
+	release() // the server answers the slow call, over a session now held to be lost
+	select {
+	case <-running:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the slow call did not end")
+	}
+
+	said := map[any][]any{}
+	for _, line := range out.calls(t) {
+		said[line["tool"]] = []any{line["outcome"], line["sent"]}
+	}
+	assert.Equal(t, map[any][]any{"slow": {"failed", true}, "read": {"unavailable", false}}, said)
 }

@@ -3752,7 +3752,7 @@ func TestNonAuthSyncAndToolCallErrorsRedactQueryURLs(t *testing.T) {
 	mapped := failureWords("ex", config.ServerConfig{
 		Transport: config.TransportHTTP,
 		URL:       "https://example.com/mcp?api_key=supersecret",
-	}, "lead: ", "refused: ", wrappedURLErr)
+	}, "lead: ", "refused: ", false, wrappedURLErr)
 	assert.Equal(t, http.StatusBadGateway, mapped.status)
 	assert.NotContains(t, mapped.msg, "supersecret")
 	assert.NotContains(t, mapped.msg, "nested_secret")

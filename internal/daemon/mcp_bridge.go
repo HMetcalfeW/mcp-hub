@@ -855,7 +855,9 @@ func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.Se
 	if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(srvName, err); isURLElicit {
 		return sanitized
 	}
-	if out := failureWords(srvName, srvCfg, "", "", err); out != nil {
+	// Nothing is recorded of a resource or a prompt. Both are reads, so asking
+	// again does no harm.
+	if out := failureWords(srvName, srvCfg, "", "", false, err); out != nil {
 		if errors.Is(err, errRepoUntrusted) {
 			return invalidParamsError(out.msg)
 		}

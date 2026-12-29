@@ -89,7 +89,6 @@ type callRecord struct {
 	status                 int
 	tier, policy           string
 	rule, reason           string
-	sent                   bool
 	argsBytes, resultBytes int
 	started                time.Time
 
@@ -206,7 +205,9 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		r.outcome, r.cause = outcomeCancelled, ""
 	case errors.Is(err, auth.ErrAuthRequired):
 		r.outcome = outcomeSignIn
-	case unready, errors.Is(err, pool.ErrSessionReset): // the server ran nothing
+	// The server ran nothing. A session that another request found gone says
+	// that only of a call which was not sent.
+	case unready, errors.Is(err, pool.ErrSessionReset) && !core.Sent(posted, status, true):
 		r.outcome = outcomeUnavailable
 	default:
 		r.outcome = outcomeFailed
@@ -259,20 +260,26 @@ func (r *callRecord) decided(tier guard.Tier, dec guard.Decision) {
 	r.tier, r.policy, r.rule = string(tier), string(dec.Action), dec.Rule
 }
 
+// wasSent says whether the server may have run the call, by what the call's own
+// requests met. It is false until the call is handed to the connection.
+func (r *callRecord) wasSent() bool {
+	if r.call == nil {
+		return false
+	}
+	posted, status, _ := r.call.Result()
+	// The daemon's trace does not say whether the request named a session, so any
+	// 404 counts as a session that is gone.
+	return r.stdio || core.Sent(posted, status, true)
+}
+
 // logCall writes the line.
 func (d *Daemon) logCall(r *callRecord) {
 	if r.outcome == "" { // a panic
 		r.outcome, r.reason = outcomeFailed, "the call did not finish"
 	}
-	if r.call != nil && r.outcome != outcomeRefused {
-		posted, _, _ := r.call.Result()
-		// The daemon's trace does not say whether the request named a session, so
-		// any 404 counts as a session that is gone.
-		r.sent = r.stdio || core.Sent(posted, r.status, true)
-	}
 	attrs := []any{
 		"door", r.door, "server", r.server, "tool", r.tool,
-		"outcome", r.outcome, "sent", r.sent,
+		"outcome", r.outcome, "sent", r.outcome != outcomeRefused && r.wasSent(),
 		"duration_ms", time.Since(r.started).Milliseconds(),
 		"args_bytes", r.argsBytes, "result_bytes", r.resultBytes,
 	}

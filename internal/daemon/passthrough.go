@@ -319,7 +319,7 @@ func (d *Daemon) resolveForUse(
 		}
 		// The list could not be read again, so the request is not sent.
 		lead := fmt.Sprintf("server %q: ", handle.serverName)
-		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, err).msg, err
+		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, false, err).msg, err
 	}
 	return view, srvCfg, u, "", nil
 }
@@ -381,7 +381,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
 		lead := fmt.Sprintf("failed to reconnect to server %q: ", handle.serverName)
-		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, err).msg, err
+		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, false, err).msg, err
 	}
 
 	handle.mu.Lock()
@@ -626,7 +626,7 @@ func (d *Daemon) execPassthroughToolCall(
 	)
 	if err != nil {
 		rec.engineError(callCtx, err)
-		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
+		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, rec.wasSent(), err)
 	}
 	d.clearServerError(poolKey)
 	rec.result(res, needsInput)
@@ -652,6 +652,7 @@ func (d *Daemon) handlePassthroughToolError(
 	curSrvCfg config.ServerConfig,
 	handle *passthroughServerHandle,
 	upstream *pool.Upstream,
+	sent bool,
 	err error,
 ) (*mcp.CallToolResult, error) {
 	var (
@@ -677,15 +678,12 @@ func (d *Daemon) handlePassthroughToolError(
 	if errors.As(err, &failure) { // the list could not be read again: not sent
 		lead = server + ": "
 	}
-	out := failureWords(handle.serverName, curSrvCfg, lead, server+" refused the call: ", err)
+	out := failureWords(handle.serverName, curSrvCfg, lead, server+" refused the call: ", sent, err)
 	if out == nil {
 		return nil, err
 	}
-	switch cause, _ := core.CauseOf(err, nil, 0); {
-	case cause == "sign_in":
+	if cause, _ := core.CauseOf(err, nil, 0); cause == "sign_in" {
 		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, out.msg)
-	case cause == "too_large" && failure == nil:
-		out.msg += toolMayHaveRun
 	}
 	return toolErrorResult(out.msg), nil
 }
