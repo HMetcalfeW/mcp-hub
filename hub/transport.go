@@ -84,7 +84,7 @@ func (a *attempt) sending() {
 	if a != nil {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.posted, a.status = true, 0
+		a.posted, a.status, a.scope = true, 0, false
 	}
 }
 
@@ -176,6 +176,13 @@ func (t *tokenTransport) send(req *http.Request, a *attempt, token string) (*htt
 	if token != "" {
 		req = req.Clone(req.Context())
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	// A call that is over does not leave, and the server's last answer stands.
+	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
 	}
 	a.sending()
 	resp, err := t.next.RoundTrip(req)

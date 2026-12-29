@@ -120,6 +120,25 @@ func TestACallSentAgainWithANewTokenMayHaveRun(t *testing.T) {
 	assert.Equal(t, int32(2), w.calls.Load())
 }
 
+// slowRenewal has the new token only once the caller has given up.
+type slowRenewal struct{ *tokens }
+
+func (s slowRenewal) Rejected(ctx context.Context, token string, r hub.Rejection) error {
+	<-ctx.Done()
+	return s.tokens.Rejected(ctx, token, r)
+}
+
+func TestACallGivenUpBeforeItIsSentAgainHasNotRun(t *testing.T) {
+	w := newWire(t)
+	w.on(func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(http.StatusUnauthorized) })
+	h := newHub(t, hub.Options{Policy: allow, Limits: hub.Limits{Call: 200 * time.Millisecond}},
+		hub.Server{Name: "fake", URL: w.URL, Tokens: slowRenewal{&tokens{list: []string{"old", "new"}}}})
+	_, err := call(t, h, "fake__change", "")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, callError(t, err).Sent)
+	assert.Equal(t, int32(1), w.calls.Load())
+}
+
 func TestSignInRequired(t *testing.T) {
 	for name, src := range map[string]*tokens{
 		"refused":             {list: []string{"bad"}},

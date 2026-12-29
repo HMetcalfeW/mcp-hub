@@ -34,6 +34,5 @@ func causeOf(err, wire error, status int) (Cause, int) {
 // met. What else its connection sends, such as an event stream, is not among them.
 func causeOfUnready(err error) (Cause, int) {
 	_, status, wire := pool.TraceOf(err, &pool.Trace{}).Result()
-	cause, status := core.CauseOfTraced(err, wire, status)
-	return Cause(cause), status
+	return causeOf(err, wire, status)
 }

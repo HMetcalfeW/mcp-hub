@@ -1,6 +1,10 @@
 package pool
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -8,13 +12,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 func TestTraceKeepsTheLastAnswer(t *testing.T) {
 	ctx, trace := WithTrace(t.Context())
-	trace.record(&http.Response{StatusCode: http.StatusUnauthorized}, nil)
-	trace.record(&http.Response{StatusCode: http.StatusOK}, nil)
+	trace.record(&http.Response{StatusCode: http.StatusUnauthorized}, nil, false)
+	trace.record(&http.Response{StatusCode: http.StatusOK}, nil, false)
 
 	posted, status, err := trace.Result()
 	assert.True(t, posted)
@@ -48,4 +53,38 @@ func TestTraceLeavesOutTheCancelledNotice(t *testing.T) {
 
 	_, got, _ := trace.Result()
 	assert.Equal(t, http.StatusOK, got)
+}
+
+// A request whose context is over does not leave.
+func TestTraceKeepsAnAnswerWhereTheNextRequestNeverLeft(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	ctx, trace := WithTrace(ctx)
+	trace.record(&http.Response{StatusCode: http.StatusUnauthorized}, nil, false)
+	cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/mcp", strings.NewReader(`{"method":"tools/call"}`))
+	require.NoError(t, err)
+	_, err = traceRoundTripper{http.DefaultTransport}.RoundTrip(req) //nolint:bodyclose // there is no answer
+	require.ErrorIs(t, err, context.Canceled)
+
+	posted, status, _ := trace.Result()
+	assert.False(t, core.Sent(posted, status, true))
+}
+
+// The server may have run the call on the first request, and the second says nothing of that.
+func TestTraceKeepsThatAnEarlierRequestMayHaveRunTheCall(t *testing.T) {
+	for name, first := range map[string]func(*Trace){
+		"no answer":  func(trace *Trace) { trace.record(nil, io.ErrUnexpectedEOF, false) },
+		"a question": func(trace *Trace) { trace.record(&http.Response{StatusCode: http.StatusOK}, nil, false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, trace := WithTrace(t.Context())
+			first(trace)
+			refused := &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+			trace.record(nil, refused, false)
+
+			posted, status, err := trace.Result()
+			require.ErrorIs(t, err, refused)
+			assert.True(t, core.Sent(posted, status, true))
+		})
+	}
 }

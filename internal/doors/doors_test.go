@@ -27,14 +27,17 @@ import (
 	"testing"
 	"time"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/hub"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
@@ -98,10 +101,7 @@ func run(t *testing.T, r row, door string) string {
 	case "dns":
 		url = "https://no-such-host.invalid/mcp"
 	case "refused":
-		l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		url = "http://" + l.Addr().String() + "/mcp"
-		require.NoError(t, l.Close())
+		url = "http://" + closedAddress(t) + "/mcp"
 	case "certificate":
 		ts := httptest.NewUnstartedServer(http.NotFoundHandler())
 		ts.Config.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
@@ -404,7 +404,12 @@ func hubCaller(t *testing.T, url string, r row) caller {
 	t.Cleanup(func() { _ = h.Close(context.Background()) })
 	d.set = hub.Server{Name: "s", URL: url, TrustAnnotations: true, HideTools: []string{"veiled"}}
 	if r.fault.token {
-		d.set.Tokens = &rotating{}
+		tokens := &rotating{}
+		if r.fault.noRedial {
+			wire := newRedial(t)
+			d.set.Transport, tokens.then = wire, wire.lose
+		}
+		d.set.Tokens = tokens
 	}
 	if r.server != "hidden" {
 		require.NoError(t, h.SetServers([]hub.Server{d.set}))
@@ -414,7 +419,10 @@ func hubCaller(t *testing.T, url string, r row) caller {
 }
 
 // rotating is a token source that has another token once the first is refused.
-type rotating struct{ refused atomic.Bool }
+type rotating struct {
+	refused atomic.Bool
+	then    func() // runs as the token is refused; nil does nothing
+}
 
 func (s *rotating) Token(context.Context) (string, error) {
 	if s.refused.Load() {
@@ -425,7 +433,58 @@ func (s *rotating) Token(context.Context) (string, error) {
 
 func (s *rotating) Rejected(context.Context, string, hub.Rejection) error {
 	s.refused.Store(true)
+	if s.then != nil {
+		s.then()
+	}
 	return nil
+}
+
+// renewing is rotating as an OAuth handler of the daemon's. Unlike the one the
+// daemon ships, it has the call sent again.
+type renewing struct{ *rotating }
+
+func (h renewing) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	token, err := h.Token(ctx)
+	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token}), err
+}
+
+func (h renewing) Authorize(ctx context.Context, _ *http.Request, resp *http.Response) error {
+	_ = resp.Body.Close()
+	return h.Rejected(ctx, "", hub.Rejection{})
+}
+
+// redial carries the requests, and after lose sends the next call to where
+// nothing listens, so that its dial is refused.
+type redial struct {
+	base    *http.Transport
+	nowhere string
+	lost    atomic.Bool
+}
+
+func newRedial(t *testing.T) *redial {
+	t.Helper()
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(base.CloseIdleConnections)
+	return &redial{base: base, nowhere: closedAddress(t)}
+}
+
+func (r *redial) lose() { r.lost.Store(true) }
+
+func (r *redial) RoundTrip(req *http.Request) (*http.Response, error) {
+	if netutil.MessageMethod(req) == "tools/call" && r.lost.CompareAndSwap(true, false) {
+		req = req.Clone(req.Context())
+		req.URL.Host = r.nowhere
+	}
+	return r.base.RoundTrip(req)
+}
+
+// closedAddress is an address of this machine where nothing listens.
+func closedAddress(t *testing.T) string {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+	return l.Addr().String()
 }
 
 func (d *hubDoor) whileAsked(during func()) { d.during = during }
@@ -626,6 +685,18 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	if r.fault.token {
 		server.Auth, server.AuthEnv = config.AuthBearer, "DOORS_TOKEN"
 	}
+	// Only the rows with renews have the daemon sign in by OAuth: its handler is
+	// not the one it ships.
+	pooled := pool.Options{EnvLookup: func(string) (string, bool) { return oldToken, true }}
+	if r.renews {
+		server.Auth, server.AuthEnv = config.AuthOAuth, ""
+		handler := renewing{&rotating{}}
+		if r.fault.noRedial {
+			wire := newRedial(t)
+			pooled.HTTPClient, handler.then = &http.Client{Transport: wire}, wire.lose
+		}
+		pooled.OAuthHandlerFactory = func(pool.UpstreamSpec) mcpauth.OAuthHandler { return handler }
+	}
 	if r.legacy || r.scoped {
 		server.Scope = config.ScopeSession
 	}
@@ -644,13 +715,13 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	if r.badLevel {
 		d.meta = mcp.Meta{"io.modelcontextprotocol/logLevel": "loud"}
 	}
+	pooled.Now = func() time.Time { return time.Now().Add(time.Duration(d.later.Load())) }
 	dm, err := daemon.New(daemon.Options{
 		Version: "1", RuntimeDir: dir, ConfigPath: path,
 		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
 		TrustPath: config.TrustedPath(dir),
 		Logger:    slog.New(slog.NewJSONHandler(d.log, nil)),
-		PoolOpts: pool.Options{Now: func() time.Time { return time.Now().Add(time.Duration(d.later.Load())) },
-			EnvLookup: func(string) (string, bool) { return oldToken, true }},
+		PoolOpts:  pooled,
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.Background())
@@ -973,7 +1044,8 @@ type fault struct {
 	toolError bool
 	size      int  // of the answer
 	die       bool // the connection closes after the server has read the call
-	token     bool // the first token is refused (401); the server takes another
+	token     bool // the first token is refused (401, or 403 with scope); the server takes another
+	noRedial  bool // with token: the dial to send the call again is refused
 }
 
 // oldToken is the token every door has at first.
@@ -1165,8 +1237,12 @@ func startServer(t *testing.T, older, stateless, silent bool) *server {
 		f := s.fault.Load()
 		switch {
 		case f != nil && f.token && r.Header.Get("Authorization") == "Bearer "+oldToken:
-			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-			w.WriteHeader(http.StatusUnauthorized)
+			status, problem := http.StatusUnauthorized, "invalid_token"
+			if f.scope {
+				status, problem = http.StatusForbidden, "insufficient_scope"
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer error="`+problem+`"`)
+			w.WriteHeader(status)
 		case f != nil && f.die:
 			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
 				_ = conn.Close()
