@@ -26,7 +26,8 @@ const (
 	overrun = pool.CloseOverrun + 200*time.Millisecond
 )
 
-// Options are plain values.
+// Options are plain values. Every function and method the program supplies,
+// those of the errors they return included, may call Status.
 type Options struct {
 	Name    string // sent to servers as clientInfo; required
 	Version string // sent with Name; required
