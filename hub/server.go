@@ -81,7 +81,9 @@ type ServerStatus struct {
 func (h *Hub) Status() []ServerStatus {
 	var out []ServerStatus
 	for _, s := range h.inScope(nil) {
-		out = append(out, s.link.status())
+		out = append(out, s.status())
 	}
 	return out
 }
+
+func (s *server) status() ServerStatus { return serverStatus(s.link.status()) }

@@ -120,16 +120,18 @@ func (h *Hub) SetServers(servers []Server) error {
 		s.Tags, s.Accepted = slices.Clone(s.Tags), maps.Clone(s.Accepted)
 		s.OnlyTools, s.HideTools = slices.Clone(s.OnlyTools), slices.Clone(s.HideTools)
 		limits := resolveLimits(s.Limits, h.opts.Limits)
+		settings := h.coreServer(s, limits)
 		var l *link
-		if old := h.servers[s.Name]; old != nil && old.link.same(s, limits) {
+		// The limits too: not all of them are in what a link is made from.
+		if old := h.servers[s.Name]; old != nil && old.limits == limits && old.link.same(settings) {
 			l = old.link
 		} else {
-			l = h.newLink(s, limits)
+			l = h.pooledLink(settings, limits)
 		}
-		if l.use(s) {
+		if l.use(settings) {
 			h.changed(s.Name) // on a goroutine, so h.mu is not held for it
 		}
-		next[s.Name] = &server{cfg: s, link: l}
+		next[s.Name] = &server{cfg: s, settings: settings, limits: limits, link: l}
 	}
 	for name, old := range h.servers {
 		if now := next[name]; now == nil || now.link != old.link {
