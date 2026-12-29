@@ -292,7 +292,7 @@ func (l *link) finishLoad(ld *load, up *pool.Upstream, err error) {
 	close(ld.done)
 
 	switch {
-	case !changed || l.ctx.Err() != nil:
+	case !changed || l.ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed): // closed by the hub or by SetServers
 	case err != nil:
 		_, reason := describe(cause, code)
 		l.log(slog.LevelWarn, "server not usable", "server", l.name, "reason", reason)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/core"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 const (
@@ -207,13 +208,16 @@ func hiddenTool(server, name, by string) error {
 }
 
 // find returns a tool from a list that is current, reading the list once more
-// for a name it does not hold.
+// for a name it does not hold, on a new connection if the old one was lost.
 func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, error) {
 	if by := s.link.hidden(name); by != "" {
 		return nil, nil, hiddenTool(s.cfg.Name, name, by)
 	}
-	var ld *load
-	for again := false; ; again = true {
+	var (
+		ld   *load
+		lost *pool.Upstream
+	)
+	for {
 		ld = s.link.load()
 		select {
 		case <-ld.done:
@@ -223,6 +227,9 @@ func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, 
 		if ld.err != nil {
 			return nil, ld, h.unusable(ctx, s, ld.err)
 		}
+		if lost != nil && ld.up == lost {
+			continue // that load began before the connection was lost; the next one connects
+		}
 		entries, _ := s.list()
 		if e := entries[name]; e != nil {
 			return e, ld, nil
@@ -231,10 +238,11 @@ func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, 
 		if err == nil {
 			break
 		}
-		if again || ld.up.Healthy() {
+		if lost != nil || ld.up.Healthy() {
 			return nil, ld, h.unusable(ctx, s, err)
 		}
 		// The connection was lost. Listing again, on a new one, is safe.
+		lost = ld.up
 	}
 	entries, _ := s.list()
 	if e := entries[name]; e != nil {
