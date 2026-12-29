@@ -12,6 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -182,7 +183,7 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		trace = r.call
 	}
 	_, status, wire := trace.Result()
-	cause, status := engine.CauseOf(err, wire, status)
+	cause, status := core.CauseOf(err, wire, status)
 	// These two say only that nothing more is known.
 	if cause == "protocol" || (cause == "network" && wire == nil) {
 		cause = ""
@@ -260,10 +261,9 @@ func (d *Daemon) logCall(r *callRecord) {
 	}
 	if r.call != nil && r.outcome != outcomeRefused {
 		posted, _, _ := r.call.Result()
-		// A server that refused the token, the account or the session did not
-		// run the call.
-		refused := r.status == http.StatusUnauthorized || r.status == http.StatusForbidden || r.status == http.StatusNotFound
-		r.sent = r.stdio || (posted && !refused)
+		// The daemon's trace does not say whether the request named a session, so
+		// any 404 counts as a session that is gone.
+		r.sent = r.stdio || core.Sent(posted, r.status, true)
 	}
 	attrs := []any{
 		"door", r.door, "server", r.server, "tool", r.tool,

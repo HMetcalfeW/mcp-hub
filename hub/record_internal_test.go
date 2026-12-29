@@ -44,3 +44,16 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	last, _ = wire.last()
 	assert.Equal(t, http.StatusUnauthorized, last)
 }
+
+// A server that refused a call did not run it, also where the caller gave up
+// before the hub came to read the answer.
+func TestARefusedCallWasNotSent(t *testing.T) {
+	c := &call{h: &Hub{ctx: t.Context()}, server: &server{cfg: Server{Name: "s"}}}
+	gaveUp, cancel := context.WithCancel(t.Context())
+	cancel()
+	for status, want := range map[int]bool{http.StatusForbidden: false, http.StatusBadGateway: true} {
+		sent, err := c.sendFailure(gaveUp, &attempt{posted: true, status: status}, context.Canceled)
+		assert.Equal(t, want, sent, status)
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}

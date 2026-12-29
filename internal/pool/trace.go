@@ -2,12 +2,10 @@ package pool
 
 import (
 	"context"
-	"crypto/tls"
-	"errors"
-	"net"
 	"net/http"
 	"sync"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -59,12 +57,7 @@ func (t *Trace) record(resp *http.Response, err error) {
 	defer t.mu.Unlock()
 	if err != nil {
 		t.err = err
-		var (
-			op   *net.OpError
-			cert *tls.CertificateVerificationError
-		)
-		// Neither a failed dial nor a refused certificate lets the request leave.
-		if unsent := errors.As(err, &op) && op.Op == "dial" || errors.As(err, &cert); !unsent {
+		if !core.Unsent(err) {
 			t.posted = true
 		}
 		return

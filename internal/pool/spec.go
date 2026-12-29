@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -60,7 +61,7 @@ var (
 	// ErrSessionReset is returned when a stateful upstream HTTP session expires (HTTP 404).
 	ErrSessionReset = errors.New("upstream HTTP session expired")
 	// ErrResponseTooLarge is returned when a server's answer passes UpstreamSpec.ResponseBytes.
-	ErrResponseTooLarge = errors.New("upstream response over the size limit")
+	ErrResponseTooLarge = core.ErrTooLarge
 )
 
 // UpstreamSpec describes how to connect to and manage a stdio or HTTP/SSE MCP upstream.
