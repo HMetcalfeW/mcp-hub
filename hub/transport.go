@@ -23,7 +23,8 @@ type tokenTransport struct {
 	tokens TokenSource // nil adds nothing
 	next   http.RoundTripper
 
-	// What became of the last POST, to say why a server is not usable.
+	// What became of the last POST, to say why a server is not usable. The
+	// notice that a request was cancelled does not count.
 	mu       sync.Mutex
 	err      error
 	status   int
@@ -69,7 +70,8 @@ func (t *tokenTransport) record(resp *http.Response, err error) {
 	}
 }
 
-// attempt is what happened to one tool call's request.
+// attempt is what happened to one tool call's request: to its tools/call
+// message alone, each time it was posted.
 type attempt struct {
 	mu      sync.Mutex
 	posted  bool  // the request may have reached the server
@@ -118,20 +120,26 @@ func (a *attempt) sessionLost() bool {
 }
 
 func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.authorized(req)
-	if req.Method == http.MethodPost {
+	if req.Method != http.MethodPost {
+		return t.authorized(req, nil)
+	}
+	// The context of a call also carries what is not the call: the notice that it
+	// was cancelled, and a new read of the list.
+	method := netutil.MessageMethod(req)
+	var a *attempt
+	if method == "tools/call" {
+		a, _ = req.Context().Value(attemptKey{}).(*attempt)
+	}
+	resp, err := t.authorized(req, a)
+	if method != netutil.CancelledNotice {
 		t.record(resp, err)
 	}
 	return resp, err
 }
 
 // authorized sends req with a token, and once more with a new one if the server
-// refuses the first.
-func (t *tokenTransport) authorized(req *http.Request) (*http.Response, error) {
-	var a *attempt
-	if req.Method == http.MethodPost {
-		a, _ = req.Context().Value(attemptKey{}).(*attempt)
-	}
+// refuses the first. What req meets is recorded in a, which may be nil.
+func (t *tokenTransport) authorized(req *http.Request, a *attempt) (*http.Response, error) {
 	token, err := t.token(req.Context())
 	if err != nil {
 		if req.Body != nil {

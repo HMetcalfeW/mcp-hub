@@ -99,6 +99,27 @@ func TestRefusedCallTokenDoesNotRunTwice(t *testing.T) {
 	assert.Len(t, s.calls(), 1)
 }
 
+// The server refused the first token and may have run the call that came with
+// the next one.
+func TestACallSentAgainWithANewTokenMayHaveRun(t *testing.T) {
+	w := newWire(t)
+	w.on(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer old" {
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		rw.WriteHeader(http.StatusInternalServerError)
+	})
+	h := newHub(t, hub.Options{Policy: allow},
+		hub.Server{Name: "fake", URL: w.URL, Tokens: &tokens{list: []string{"old", "new"}}})
+	_, err := call(t, h, "fake__change", "")
+	require.ErrorIs(t, err, hub.ErrNoAnswer)
+	ce := callError(t, err)
+	assert.True(t, ce.Sent)
+	assert.Equal(t, http.StatusInternalServerError, ce.HTTPStatus)
+	assert.Equal(t, int32(2), w.calls.Load())
+}
+
 func TestSignInRequired(t *testing.T) {
 	for name, src := range map[string]*tokens{
 		"refused":             {list: []string{"bad"}},

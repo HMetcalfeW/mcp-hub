@@ -1,14 +1,16 @@
 // Package netutil provides secret-safe HTTP URL, loopback address/header, and
-// environment-variable-name validation plus bounded HTTP response body draining
-// shared across config, auth, daemon, and pool without creating cross-package
-// dependencies.
+// environment-variable-name validation, bounded HTTP response body draining and
+// the method of an outgoing message, shared across config, auth, daemon, pool,
+// and hub without creating cross-package dependencies.
 package netutil
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -284,4 +286,40 @@ func isValidEnvName(name string) bool {
 		}
 	}
 	return true
+}
+
+// CancelledNotice is the method of the notice that a request was cancelled.
+// go-sdk posts it on that request's context, at any moment, so what it meets is
+// not to be taken for what the request met.
+const CancelledNotice = "notifications/cancelled"
+
+// MessageMethod is the method of the JSON-RPC message req carries, or "" when it
+// carries none. It reads a copy of the body, and leaves req's own to be sent.
+func MessageMethod(req *http.Request) string {
+	if req.GetBody == nil {
+		return ""
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = body.Close() }()
+	// Key by key, to stop at the method: go-sdk writes params, which can be large,
+	// after it.
+	dec := json.NewDecoder(body)
+	if start, _ := dec.Token(); start != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		key, _ := dec.Token()
+		if key == "method" {
+			var method string
+			_ = dec.Decode(&method)
+			return method
+		}
+		if dec.Decode(new(json.RawMessage)) != nil {
+			return ""
+		}
+	}
+	return ""
 }
