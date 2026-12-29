@@ -1,6 +1,7 @@
-// Package core holds what the hub and the daemon have to say alike of a tool
-// call. Both import it, and it knows neither.
-package core
+// Package failure says why a request to a server failed, and whether the server
+// may have run it. The pool, the hub and the daemon import it, so that they
+// answer alike, and it knows none of them.
+package failure
 
 import (
 	"context"

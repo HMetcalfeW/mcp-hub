@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -60,7 +60,7 @@ func (t *Trace) record(resp *http.Response, err error, ended bool) {
 	if err != nil {
 		// One that never left changes nothing: what the last answer said of the
 		// call stands, and its status says nothing of err.
-		t.posted = !ended && !core.Unsent(err) || core.Sent(t.posted, t.status, true)
+		t.posted = !ended && !failure.Unsent(err) || failure.Sent(t.posted, t.status, true)
 		t.err, t.status = err, 0
 		return
 	}

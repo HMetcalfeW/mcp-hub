@@ -17,7 +17,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 )
 
@@ -120,19 +120,19 @@ func TestWhatAFailedRequestSays(t *testing.T) {
 	t.Parallel()
 	broke := errors.New("it broke")
 	host := &daemonHost{}
-	target := engine.Target{Server: "srv", ID: "srv__read"}
-	for stage, want := range map[engine.Stage]string{
-		engine.StageList: `failed to refresh tools for server "srv": it broke`,
-		engine.StageCall: `upstream tool call "srv__read" failed: it broke`,
+	target := core.Target{Server: "srv", ID: "srv__read"}
+	for stage, want := range map[core.Stage]string{
+		core.StageList: `failed to refresh tools for server "srv": it broke`,
+		core.StageCall: `upstream tool call "srv__read" failed: it broke`,
 	} {
-		failed, err := host.callFailure(t.Context(), target, &engine.Failure{Stage: stage, Err: broke})
+		failed, err := host.callFailure(t.Context(), target, &core.Failure{Stage: stage, Err: broke})
 		require.NoError(t, err)
 		assert.Equal(t, want, failed.msg)
 	}
 
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
-	failed, err := host.callFailure(gone, target, &engine.Failure{Stage: engine.StageCall, Err: broke})
+	failed, err := host.callFailure(gone, target, &core.Failure{Stage: core.StageCall, Err: broke})
 	assert.Nil(t, failed)
 	require.ErrorIs(t, err, context.Canceled)
 

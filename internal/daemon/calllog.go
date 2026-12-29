@@ -13,7 +13,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/core"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -46,15 +46,15 @@ const (
 	reasonCannotAsk    = "this client cannot ask the person"
 )
 
-var refusalReasons = map[engine.Kind]string{
-	engine.TierMismatch:  "the tool is of another tier than the one called",
-	engine.Denied:        "the policy denies it",
-	engine.Unconfirmed:   "it was not confirmed",
-	engine.Changed:       "the tool's definition changed",
-	engine.BadArgs:       "the arguments do not fit the tool",
-	engine.NotFound:      "the server has no such tool",
-	engine.Hidden:        "the server's settings hide the tool",
-	engine.ServerChanged: "the server's configuration changed or is no longer trusted",
+var refusalReasons = map[core.Kind]string{
+	core.TierMismatch:  "the tool is of another tier than the one called",
+	core.Denied:        "the policy denies it",
+	core.Unconfirmed:   "it was not confirmed",
+	core.Changed:       "the tool's definition changed",
+	core.BadArgs:       "the arguments do not fit the tool",
+	core.NotFound:      "the server has no such tool",
+	core.Hidden:        "the server's settings hide the tool",
+	core.ServerChanged: "the server's configuration changed or is no longer trusted",
 }
 
 // targetRefusal is why lookupServerForTool refused.
@@ -182,7 +182,7 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		trace = r.call
 	}
 	posted, status, wire := pool.TraceOf(err, trace).Result()
-	cause, status := core.CauseOf(err, wire, status)
+	cause, status := failure.CauseOf(err, wire, status)
 	switch {
 	case cause == "protocol" && !unready: // the server's own answer to the call
 		cause = ""
@@ -207,19 +207,19 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		r.outcome = outcomeSignIn
 	// The server ran nothing. A session that another request found gone says
 	// that only of a call which was not sent.
-	case unready, errors.Is(err, pool.ErrSessionReset) && !core.Sent(posted, status, true):
+	case unready, errors.Is(err, pool.ErrSessionReset) && !failure.Sent(posted, status, true):
 		r.outcome = outcomeUnavailable
 	default:
 		r.outcome = outcomeFailed
 	}
 }
 
-// engineError records what engine.Run returned. An outcome that is recorded
+// engineError records what core.Run returned. An outcome that is recorded
 // already, by what asked for approval, stands.
 func (r *callRecord) engineError(ctx context.Context, err error) {
 	var (
-		failure *engine.Failure
-		refusal *engine.Refusal
+		failure *core.Failure
+		refusal *core.Refusal
 		worded  *toolCallError
 	)
 	if errors.As(err, &refusal) && refusal.Tier != "" {
@@ -227,12 +227,12 @@ func (r *callRecord) engineError(ctx context.Context, err error) {
 	}
 	switch {
 	case r.outcome != "":
-	case refusal != nil && refusal.Kind == engine.Internal:
+	case refusal != nil && refusal.Kind == core.Internal:
 		r.outcome, r.reason = outcomeFailed, "the definition could not be read"
 	case refusal != nil:
 		r.refuse(refusalReasons[refusal.Kind])
 	case errors.As(err, &failure):
-		unready := failure.Stage != engine.StageCall
+		unready := failure.Stage != core.StageCall
 		if unready {
 			r.call = nil // it is set where the list is read again as the call is about to go
 		}
@@ -269,7 +269,7 @@ func (r *callRecord) wasSent() bool {
 	posted, status, _ := r.call.Result()
 	// The daemon's trace does not say whether the request named a session, so any
 	// 404 counts as a session that is gone.
-	return r.stdio || core.Sent(posted, status, true)
+	return r.stdio || failure.Sent(posted, status, true)
 }
 
 // logCall writes the line.

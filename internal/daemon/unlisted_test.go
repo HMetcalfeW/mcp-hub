@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 )
 
 func TestUnlistedArgumentsReachTheCaller(t *testing.T) {
@@ -116,7 +116,7 @@ func TestUnlistedArgumentsReachTheCaller(t *testing.T) {
 func TestNoteStaysOutWhereItCouldMislead(t *testing.T) {
 	t.Parallel()
 
-	reply := engine.Reply{Unlisted: engine.Unlisted{Note: "note"}}
+	reply := core.Reply{Unlisted: core.Unlisted{Note: "note"}}
 	for name, tc := range map[string]struct {
 		res   mcp.CallToolResult
 		asks  bool

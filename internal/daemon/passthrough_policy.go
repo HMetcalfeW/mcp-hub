@@ -10,7 +10,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 )
 
@@ -52,12 +52,12 @@ func (d *Daemon) applyWrittenPolicy(
 	}
 	rec.decided(class.Tier, dec)
 	if dec.Action == guard.ActionDeny {
-		rec.refuse(refusalReasons[engine.Denied])
+		rec.refuse(refusalReasons[core.Denied])
 		return false, toolErrorResult(dec.Reason), nil
 	}
 	if dec.Action == guard.ActionAsk {
-		if err := engine.Approvable(meta.targetKey, args); err != nil {
-			rec.refuse(refusalReasons[engine.BadArgs])
+		if err := core.Approvable(meta.targetKey, args); err != nil {
+			rec.refuse(refusalReasons[core.BadArgs])
 			return false, toolErrorResult(err.Error()), nil
 		}
 	}
@@ -79,11 +79,11 @@ func applyToUnlisted(rec *callRecord, rules guard.Policy, toolID, serverName str
 		case guard.ActionAllow:
 			return nil
 		case guard.ActionAsk:
-			rec.refuse(refusalReasons[engine.NotFound])
+			rec.refuse(refusalReasons[core.NotFound])
 			return toolErrorResult(fmt.Sprintf("tool %q is refused: %s, so the hub cannot ask about it as %s requires; %s",
 				toolID, gone, dec.Setting, dec.Override))
 		}
-		rec.refuse(refusalReasons[engine.Denied])
+		rec.refuse(refusalReasons[core.Denied])
 		return toolErrorResult(dec.Reason)
 	}
 
@@ -99,7 +99,7 @@ func applyToUnlisted(rec *callRecord, rules guard.Policy, toolID, serverName str
 	if len(needed) == 0 {
 		return nil
 	}
-	rec.refuse(refusalReasons[engine.NotFound])
+	rec.refuse(refusalReasons[core.NotFound])
 	return toolErrorResult(fmt.Sprintf("tool %q is refused: %s, so its tier is unknown and %s cannot be applied; %s",
 		toolID, gone, strings.Join(needed, " and "), override))
 }

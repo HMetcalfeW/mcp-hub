@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -175,7 +175,7 @@ func TestAnAnswerOverTheLimitIsNotCalledALostSession(t *testing.T) {
 	err := fmt.Errorf("%w: %w", pool.ErrSessionReset, pool.ErrResponseTooLarge) // as pool.Upstream returns it
 	want := `server "srv" sent an answer over the limit of 64 MiB, which was dropped` + toolMayHaveRun
 
-	failed, protoErr := (&daemonHost{}).sendFailure(t.Context(), engine.Target{Server: "srv"}, err)
+	failed, protoErr := (&daemonHost{}).sendFailure(t.Context(), core.Target{Server: "srv"}, err)
 	require.NoError(t, protoErr)
 	assert.Equal(t, want, failed.msg)
 

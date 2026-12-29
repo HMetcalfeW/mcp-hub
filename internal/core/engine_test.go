@@ -1,4 +1,4 @@
-package engine
+package core
 
 import (
 	"context"
@@ -378,7 +378,7 @@ func TestRejectedArguments(t *testing.T) {
 func TestNoTOMLOrJQDependency(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", ".").Output()
 	require.NoError(t, err)
-	assert.Contains(t, string(out), "internal/engine")
+	assert.Contains(t, string(out), "internal/core")
 	assert.NotContains(t, string(out), "toml")
 	assert.NotContains(t, string(out), "gojq")
 }

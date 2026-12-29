@@ -52,16 +52,16 @@ func TestCallersChooseTheLogger(t *testing.T) {
 		}
 		rel, library := strings.CutPrefix(filepath.ToSlash(path), "../")
 		library = library && !strings.HasPrefix(rel, "../")
-		// The engine logs only through what its caller gives it: it has no
+		// The core logs only through what its caller gives it: it has no
 		// global logger to choose, and no exception in the list above.
-		engine := library && strings.HasPrefix(rel, "engine/")
-		seen["engine"] = seen["engine"] || engine
+		core := library && strings.HasPrefix(rel, "core/")
+		seen["core"] = seen["core"] || core
 		ast.Inspect(file, func(n ast.Node) bool {
 			at := func() token.Position { return files.Position(n.Pos()) }
 			switch n := n.(type) {
 			case *ast.SelectorExpr:
-				if engine {
-					assert.NotContains(t, globalLogFuncs, types.ExprString(n), "%s: the engine uses the global logger", at())
+				if core {
+					assert.NotContains(t, globalLogFuncs, types.ExprString(n), "%s: the core uses the global logger", at())
 				}
 			case *ast.CompositeLit:
 				if n.Type != nil && types.ExprString(n.Type) == "auth.LoginOptions" {
@@ -72,7 +72,7 @@ func TestCallersChooseTheLogger(t *testing.T) {
 				name := types.ExprString(n.Fun)
 				short := name[strings.LastIndex(name, ".")+1:]
 				for _, want := range takeLogger {
-					if !engine && (want == name || want == short) {
+					if !core && (want == name || want == short) {
 						assert.Equal(t, "slog.Default()", lastArg(n), "%s: wrong logger", at())
 						seen[want] = true
 					}
@@ -93,7 +93,7 @@ func TestCallersChooseTheLogger(t *testing.T) {
 	require.NoError(t, filepath.WalkDir("../../cmd", check))
 
 	// A renamed function would otherwise leave its check matching nothing.
-	for _, name := range append([]string{"auth.LoginOptions", "startCallbackServer", "engine"}, takeLogger...) {
+	for _, name := range append([]string{"auth.LoginOptions", "startCallbackServer", "core"}, takeLogger...) {
 		assert.True(t, seen[name], "no call of %s found", name)
 	}
 }

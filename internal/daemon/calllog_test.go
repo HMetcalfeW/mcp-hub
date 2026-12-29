@@ -23,7 +23,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -79,7 +79,7 @@ func TestCallRecord(t *testing.T) {
 			r.result(&mcp.CallToolResult{}, false)
 		}, map[string]any{"outcome": "ok", "tier": "read", "policy": "allow", "rule": "read"}},
 		{"a refusal's words are the hub's", func(r *callRecord) {
-			r.engineError(ctx, &engine.Refusal{Kind: engine.Denied, Reason: long, Tier: guard.TierWrite})
+			r.engineError(ctx, &core.Refusal{Kind: core.Denied, Reason: long, Tier: guard.TierWrite})
 		}, map[string]any{"outcome": "refused", "reason": "the policy denies it", "tier": "write"}},
 		{"what was recorded stands", func(r *callRecord) {
 			r.refuse(reasonCannotAsk)
@@ -89,7 +89,7 @@ func TestCallRecord(t *testing.T) {
 			r.engineError(ctx, &toolCallError{status: http.StatusUnauthorized, msg: long})
 		}, map[string]any{"outcome": "sign_in_required", "cause": "sign_in"}},
 		{"no connection", func(r *callRecord) {
-			r.engineError(ctx, &engine.Failure{Stage: engine.StageConnect, Err: errors.New(long)})
+			r.engineError(ctx, &core.Failure{Stage: core.StageConnect, Err: errors.New(long)})
 		}, map[string]any{"outcome": "unavailable"}},
 		{"not signed in", func(r *callRecord) {
 			r.failed(ctx, auth.ErrAuthRequired, false)
@@ -102,12 +102,12 @@ func TestCallRecord(t *testing.T) {
 		{"but not a refused one", func(r *callRecord) {
 			r.stdio = true
 			r.sending(ctx)
-			r.engineError(ctx, &engine.Refusal{Kind: engine.Hidden})
+			r.engineError(ctx, &core.Refusal{Kind: core.Hidden})
 		}, map[string]any{"outcome": "refused", "reason": "the server's settings hide the tool"}},
 		{"nor one whose list could not be read again as it was to go", func(r *callRecord) {
 			r.stdio = true
 			r.sending(ctx)
-			r.engineError(ctx, &engine.Failure{Stage: engine.StageList, Err: errors.New(long)})
+			r.engineError(ctx, &core.Failure{Stage: core.StageList, Err: errors.New(long)})
 		}, map[string]any{"outcome": "unavailable"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

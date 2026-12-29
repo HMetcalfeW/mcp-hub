@@ -1,7 +1,8 @@
-// Package engine runs one tool call: it finds the tool's definition, classifies
-// it, asks the policy and then a person, checks that the definition has not
-// changed, and calls it.
-package engine
+// Package core is what the hub and the daemon share of a tool call: it finds the
+// tool's definition, classifies it, asks the policy and then a person, checks
+// that the definition has not changed, and calls it. Both import it, and it
+// knows neither.
+package core
 
 import (
 	"context"

@@ -19,7 +19,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -396,13 +396,13 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 	if explicitTier {
 		as = calledTier
 	}
-	reply, err := engine.Run(ctx, host, engine.Request{
+	reply, err := core.Run(ctx, host, core.Request{
 		Tool: target,
 		As:   as,
 		Args: rawArgs,
-		Confirm: func(p engine.Prepared) (engine.Confirmation, error) {
+		Confirm: func(p core.Prepared) (core.Confirmation, error) {
 			if p.Decision.Action != guard.ActionAsk {
-				return engine.Confirmation{}, nil
+				return core.Confirmation{}, nil
 			}
 			msg := fmt.Sprintf(
 				"%s; HTTP /v1/tools/call has no interactive confirmation channel, an MCP client has; %s",
@@ -412,9 +412,9 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				msg += "\n" + p.Unlisted.Note
 			}
 			rec.refuse(reasonCannotAsk)
-			return engine.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: msg}
+			return core.Confirmation{}, &toolCallError{status: http.StatusForbidden, msg: msg}
 		},
-		Send: func(ctx context.Context, u *pool.Upstream, a engine.Allowed) (*mcp.CallToolResult, bool, error) {
+		Send: func(ctx context.Context, u *pool.Upstream, a core.Allowed) (*mcp.CallToolResult, bool, error) {
 			meta := mrtrCallMeta{
 				method:     mcpMethodCallTool,
 				poolKey:    poolServerKey(view, target.Server),
