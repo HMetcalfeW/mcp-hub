@@ -61,7 +61,7 @@ type ServerStatus struct {
 	State      State
 	Reason     string // the hub's own words, never the server's
 	Cause      Cause  // empty when nothing failed
-	HTTPStatus int    // of the failing answer, where there was one
+	HTTPStatus int    // of the failing answer; see ServerError
 	Tools      int    // those not hidden
 	Hidden     int    // listed, and removed by OnlyTools or HideTools
 	// Unmatched are the OnlyTools and HideTools patterns that match no tool of

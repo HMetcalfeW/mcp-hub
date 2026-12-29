@@ -53,7 +53,7 @@ type CallError struct {
 	Server     string
 	Sent       bool  // it may have run; do not send it again without asking
 	Cause      Cause // empty when the server was not the trouble
-	HTTPStatus int   // of the failing answer, where there was one
+	HTTPStatus int   // of the failing answer; see ServerError
 	Err        error
 }
 
@@ -69,7 +69,7 @@ func (e *CallError) Unwrap() error { return e.Err }
 type ServerError struct {
 	Server     string
 	Cause      Cause // empty when the server was not the trouble
-	HTTPStatus int   // of the failing answer, where there was one
+	HTTPStatus int   // of the failing answer; a connect or tool list gives none of a success
 
 	what, next string
 	causes     []error

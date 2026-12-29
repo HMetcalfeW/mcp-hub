@@ -284,8 +284,7 @@ func (h *Hub) finishLoad(l *link, ld *load, up *pool.Upstream, err error) {
 	changed := (l.failure == nil) != (err == nil)
 	l.loading, l.failure, l.cause, l.code = nil, err, "", 0
 	if err != nil {
-		code, wire := l.wire.last()
-		l.cause, l.code = causeOf(err, wire, code)
+		l.cause, l.code = causeOfUnready(err)
 	}
 	cause, code := l.cause, l.code
 	ld.up, ld.err = up, err

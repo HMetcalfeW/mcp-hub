@@ -493,7 +493,7 @@ func (s *server) gone(now *server, causes ...error) error {
 // unusable words why a server could not be connected to or listed. Nothing of
 // the call was sent.
 func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
-	name, l := s.cfg.Name, s.link
+	name := s.cfg.Name
 	as := func(cause Cause, what, next string, causes ...error) error {
 		e := failed(name, what, next, causes...)
 		e.Cause = cause
@@ -508,13 +508,7 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 	case gone != nil:
 		return gone
 	}
-	code, wire := l.wire.last()
-	cause, code := causeOf(err, wire, code)
-	l.mu.Lock()
-	if l.failure != nil {
-		cause, code = l.cause, l.code
-	}
-	l.mu.Unlock()
+	cause, code := causeOfUnready(err)
 	_, reason := describe(cause, code)
 	next, sentinel := "call again later", ErrUnavailable
 	switch cause {
