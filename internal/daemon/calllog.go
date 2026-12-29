@@ -12,8 +12,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -182,7 +182,7 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		trace = r.call
 	}
 	posted, status, wire := pool.TraceOf(err, trace).Result()
-	cause, status := core.CauseOf(err, wire, status)
+	cause, status := failure.CauseOf(err, wire, status)
 	switch {
 	case cause == "protocol" && !unready: // the server's own answer to the call
 		cause = ""
@@ -207,7 +207,7 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		r.outcome = outcomeSignIn
 	// The server ran nothing. A session that another request found gone says
 	// that only of a call which was not sent.
-	case unready, errors.Is(err, pool.ErrSessionReset) && !core.Sent(posted, status, true):
+	case unready, errors.Is(err, pool.ErrSessionReset) && !failure.Sent(posted, status, true):
 		r.outcome = outcomeUnavailable
 	default:
 		r.outcome = outcomeFailed
@@ -269,7 +269,7 @@ func (r *callRecord) wasSent() bool {
 	posted, status, _ := r.call.Result()
 	// The daemon's trace does not say whether the request named a session, so any
 	// 404 counts as a session that is gone.
-	return r.stdio || core.Sent(posted, status, true)
+	return r.stdio || failure.Sent(posted, status, true)
 }
 
 // logCall writes the line.

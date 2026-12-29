@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -100,7 +100,7 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 		a.status = resp.StatusCode
 		a.scope = resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header)
 		a.session = req.Header.Get("Mcp-Session-Id") != ""
-	case core.Unsent(err):
+	case failure.Unsent(err):
 		a.posted = false
 	}
 }

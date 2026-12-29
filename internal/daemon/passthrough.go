@@ -21,8 +21,8 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -657,7 +657,7 @@ func (d *Daemon) handlePassthroughToolError(
 ) (*mcp.CallToolResult, error) {
 	var (
 		refusal *engine.Refusal
-		failure *engine.Failure
+		unread  *engine.Failure
 	)
 	if errors.As(err, &refusal) { // changed while the call waited for its slot
 		return toolErrorResult(refusal.Reason), nil
@@ -675,14 +675,14 @@ func (d *Daemon) handlePassthroughToolError(
 	server := fmt.Sprintf("server %q", handle.serverName)
 	// A proxy passes the server's own error on as it is, so such a call has no lead.
 	var lead string
-	if errors.As(err, &failure) { // the list could not be read again: not sent
+	if errors.As(err, &unread) { // the list could not be read again: not sent
 		lead = server + ": "
 	}
 	out := failureWords(handle.serverName, curSrvCfg, lead, server+" refused the call: ", sent, err)
 	if out == nil {
 		return nil, err
 	}
-	if cause, _ := core.CauseOf(err, nil, 0); cause == "sign_in" {
+	if cause, _ := failure.CauseOf(err, nil, 0); cause == "sign_in" {
 		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, out.msg)
 	}
 	return toolErrorResult(out.msg), nil

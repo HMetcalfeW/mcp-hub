@@ -16,8 +16,8 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -383,7 +383,7 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 	// Whether the server ran it is unknown, unless the request never left.
 	lost := func(why Cause, what string, causes ...error) (bool, error) {
 		// Not sent also where the answer refused the call, whatever ended it then.
-		if !core.Sent(a.posted, a.status, a.session) {
+		if !failure.Sent(a.posted, a.status, a.session) {
 			return notSent(why, what, "call again later", causes...)
 		}
 		return true, as(why, what, "it may have run: check before calling again", append(causes, ErrNoAnswer)...)

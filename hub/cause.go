@@ -1,7 +1,7 @@
 package hub
 
 import (
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -23,9 +23,9 @@ const (
 	CauseClosed      Cause = "closed"      // the hub or SetServers closed the connection
 )
 
-// causeOf is core.CauseOf in this package's type.
+// causeOf is failure.CauseOf in this package's type.
 func causeOf(err, wire error, status int) (Cause, int) {
-	cause, status := core.CauseOf(err, wire, status)
+	cause, status := failure.CauseOf(err, wire, status)
 	return Cause(cause), status
 }
 

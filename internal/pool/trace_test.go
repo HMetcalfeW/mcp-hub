@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -67,7 +67,7 @@ func TestTraceKeepsAnAnswerWhereTheNextRequestNeverLeft(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 
 	posted, status, _ := trace.Result()
-	assert.False(t, core.Sent(posted, status, true))
+	assert.False(t, failure.Sent(posted, status, true))
 }
 
 // The server may have run the call on the first request, and the second says nothing of that.
@@ -84,7 +84,7 @@ func TestTraceKeepsThatAnEarlierRequestMayHaveRunTheCall(t *testing.T) {
 
 			posted, status, err := trace.Result()
 			require.ErrorIs(t, err, refused)
-			assert.True(t, core.Sent(posted, status, true))
+			assert.True(t, failure.Sent(posted, status, true))
 		})
 	}
 }

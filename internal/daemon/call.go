@@ -13,8 +13,8 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -508,7 +508,7 @@ func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error
 	sent := h.rec == nil || h.rec.wasSent()
 	out := failureWords(t.Server, h.srvCfg, call+" failed: ", call+" forbidden: ", sent, err)
 	// What the server said of the call stands. Else a caller that gave up has no use for words.
-	switch cause, _ := core.CauseOf(err, nil, 0); {
+	switch cause, _ := failure.CauseOf(err, nil, 0); {
 	case cause == "sign_in" && ctx.Err() == nil:
 		h.d.recordAuthRequired(h.view, t.Server, h.srvCfg, out.msg)
 	case cause == "sign_in", cause == "forbidden", cause == "too_large", errors.Is(err, pool.ErrSessionReset):
@@ -567,7 +567,7 @@ func authRequiredMessageFromEntry(serverName string, srvCfg config.ServerConfig,
 // request.
 func failureWords(server string, srvCfg config.ServerConfig, lead, refused string, sent bool, err error) *toolCallError {
 	out := &toolCallError{status: http.StatusBadGateway}
-	switch cause, _ := core.CauseOf(err, nil, 0); {
+	switch cause, _ := failure.CauseOf(err, nil, 0); {
 	case errors.Is(err, errRepoUntrusted):
 		out.status, out.msg = http.StatusForbidden, err.Error()
 	case cause == "sign_in":
