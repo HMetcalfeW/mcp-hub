@@ -45,9 +45,8 @@ type link struct {
 	tools   toolSet     // what set makes of it
 	warned  bool        // about tools over Limits.Tools
 
-	failure error // of the last load
-	cause   Cause // of failure
-	code    int   // of failure, the HTTP status
+	cause Cause // why the last load failed; empty when it did not
+	code  int   // the HTTP status of that failure
 
 	changed func()         // tells the program; does not wait
 	gens    *atomic.Uint64 // the hub's
@@ -280,13 +279,18 @@ func (h *Hub) runLoad(l *link, ld *load) {
 }
 
 func (h *Hub) finishLoad(l *link, ld *load, up *pool.Upstream, err error) {
-	l.mu.Lock()
-	changed := (l.failure == nil) != (err == nil)
-	l.loading, l.failure, l.cause, l.code = nil, err, "", 0
+	// Before the lock: this reads err, which runs the methods of the program's
+	// errors.
+	var (
+		cause Cause
+		code  int
+	)
 	if err != nil {
-		l.cause, l.code = causeOfUnready(err)
+		cause, code = causeOfUnready(err)
 	}
-	cause, code := l.cause, l.code
+	l.mu.Lock()
+	changed := (l.cause == "") != (err == nil)
+	l.loading, l.cause, l.code = nil, cause, code
 	ld.up, ld.err = up, err
 	l.mu.Unlock()
 	close(ld.done)
@@ -414,7 +418,7 @@ func (l *link) status() ServerStatus {
 	signedOut, code := l.wire.signedOut()
 	gone := l.wire.unreached()
 	switch {
-	case l.failure != nil:
+	case l.cause != "":
 		s.Cause, s.HTTPStatus = l.cause, l.code
 		s.State, s.Reason = describe(l.cause, l.code)
 		s.NextTry = l.pool.NextTry(l.name)

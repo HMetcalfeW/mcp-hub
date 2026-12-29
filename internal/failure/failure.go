@@ -18,7 +18,7 @@ var ErrTooLarge = errors.New("upstream response over the size limit")
 
 // CauseOf sorts a failure by the error, else by wire, the failure of the last
 // HTTP request, and by status, that of its answer. Both may be unset. The words
-// are those of hub.Cause.
+// are those of hub.Cause, and never empty.
 func CauseOf(err, wire error, status int) (string, int) {
 	all := errors.Join(err, wire)
 	var (

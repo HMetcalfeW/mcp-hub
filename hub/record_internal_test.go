@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -55,5 +56,40 @@ func TestARefusedCallWasNotSent(t *testing.T) {
 		sent, err := c.sendFailure(gaveUp, &attempt{posted: true, status: status}, context.Canceled)
 		assert.Equal(t, want, sent, status)
 		require.ErrorIs(t, err, context.Canceled)
+	}
+}
+
+// lockProbe is an error that notes whether mu was held while it was read.
+type lockProbe struct {
+	mu         *sync.Mutex
+	read, held *bool
+}
+
+func (lockProbe) Error() string { return "probe" }
+
+func (p lockProbe) As(any) bool {
+	*p.read = true
+	if p.mu.TryLock() {
+		p.mu.Unlock()
+	} else {
+		*p.held = true
+	}
+	return false
+}
+
+// A Transport's error runs the program's methods while it is read.
+func TestAnAttemptIsNotLockedWhileItsErrorIsRead(t *testing.T) {
+	c := &call{h: &Hub{ctx: t.Context()}, server: &server{cfg: Server{Name: "s"}}}
+	for name, read := range map[string]func(a *attempt, err error){
+		"answered":    func(a *attempt, err error) { a.answered(nil, nil, err) },
+		"sendFailure": func(a *attempt, err error) { _, _ = c.sendFailure(t.Context(), a, err) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var ran, held bool
+			a := &attempt{posted: true}
+			read(a, lockProbe{mu: &a.mu, read: &ran, held: &held})
+			assert.True(t, ran, "the error was not read")
+			assert.False(t, held)
+		})
 	}
 }

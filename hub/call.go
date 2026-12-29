@@ -368,10 +368,12 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 
 // sendFailure says whether the server may have run the call, and why it failed.
 func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent bool, cause error) {
+	// A copy: the reads of the errors below run the program's methods.
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	posted, wire, status, scope, session := a.posted, a.err, a.status, a.scope, a.session
+	a.mu.Unlock()
 	name := c.server.cfg.Name
-	why, code := causeOf(err, a.err, a.status)
+	why, code := causeOf(err, wire, status)
 	as := func(why Cause, what, next string, causes ...error) *ServerError {
 		e := failed(name, what, next, append(causes, err)...)
 		e.Cause, e.HTTPStatus = why, code
@@ -383,7 +385,7 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 	// Whether the server ran it is unknown, unless the request never left.
 	lost := func(why Cause, what string, causes ...error) (bool, error) {
 		// Not sent also where the answer refused the call, whatever ended it then.
-		if !failure.Sent(a.posted, a.status, a.session) {
+		if !failure.Sent(posted, status, session) {
 			return notSent(why, what, "call again later", causes...)
 		}
 		return true, as(why, what, "it may have run: check before calling again", append(causes, ErrNoAnswer)...)
@@ -402,11 +404,11 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 		return lost("", "the call was cancelled", context.Canceled)
 	case errors.As(err, &tokenErr) && errors.Is(err, ErrUnavailable):
 		return notSent("", "no access token can be had now", "call again later")
-	case errors.As(err, &tokenErr), a.status == http.StatusUnauthorized, a.scope:
+	case errors.As(err, &tokenErr), status == http.StatusUnauthorized, scope:
 		return notSent(CauseSignIn, "sign-in required", signIn, ErrSignInRequired)
-	case a.status == http.StatusForbidden:
+	case status == http.StatusForbidden:
 		return notSent(CauseForbidden, "it refuses this account (HTTP 403)", "ask its owner for access", ErrServer)
-	case a.status == http.StatusNotFound && a.session:
+	case status == http.StatusNotFound && session:
 		return notSent(CauseHTTP, "it lost the session", "call again later", ErrUnavailable)
 	case errors.Is(err, pool.ErrResponseTooLarge):
 		return lost(CauseTooLarge, "its answer is over the size limit", ErrTooLarge)
@@ -414,7 +416,7 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 		return notSent(CauseSignIn, "sign-in required", signIn, ErrSignInRequired)
 	case errors.Is(err, pool.ErrPoolClosed):
 		return lost(CauseClosed, "its connection was closed", ErrUnavailable)
-	case a.status/100 == 2 && errors.As(err, &rpc) && fromServer(rpc):
+	case status/100 == 2 && errors.As(err, &rpc) && fromServer(rpc):
 		code = 0 // the server's own answer, not a failing one
 		causes := []error{ErrServer}
 		if rpc.Code == jsonrpc.CodeInvalidParams {
@@ -422,7 +424,7 @@ func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent boo
 		}
 		return true, as("", "it answered with JSON-RPC error "+strconv.FormatInt(rpc.Code, 10),
 			"correct the call, or see the server's error", causes...)
-	case !a.posted:
+	case !posted:
 		return notSent(why, "it cannot be reached", "call again later", ErrUnavailable)
 	default:
 		return lost(why, "the connection failed before it answered")
