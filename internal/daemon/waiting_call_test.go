@@ -539,3 +539,20 @@ func TestAContinuedCallThatWaitedIsSentOnlyAsItWasAllowed(t *testing.T) {
 		}
 	}
 }
+
+// A call that finds its list old and unreadable, after the server said it
+// changed, is told which server that is.
+func TestACallOverAListThatCannotBeReadNamesTheServer(t *testing.T) {
+	w := newWaiting(t)
+	caller := w.session(ModePassthrough, "caller")
+	require.NoError(t, w.d.syncServerSingleflight(w.ctx, w.d.resolveEffectiveView(""), "up", ""))
+	require.Contains(t, w.call(ModePassthrough, caller, "get"), "pong")
+	for len(w.server.listAsked) > 0 {
+		<-w.server.listAsked
+	}
+	w.server.refuseList.Store(true)
+	w.server.add("get", "answers otherwise", nil)
+	await(t, w.server.listAsked, "the daemon to read because of the notice")
+
+	assert.Contains(t, w.call(ModePassthrough, caller, "get"), `"text":"server \"up\": `)
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -88,7 +89,6 @@ type callRecord struct {
 	status                 int
 	tier, policy           string
 	rule, reason           string
-	sent                   bool
 	argsBytes, resultBytes int
 	started                time.Time
 
@@ -181,11 +181,16 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 	if r.call != nil && !unready {
 		trace = r.call
 	}
-	_, status, wire := trace.Result()
-	cause, status := engine.CauseOf(err, wire, status)
-	// These two say only that nothing more is known.
-	if cause == "protocol" || (cause == "network" && wire == nil) {
+	posted, status, wire := pool.ConnectTrace(err, trace).Result()
+	cause, status := core.CauseOf(err, wire, status)
+	switch {
+	case cause == "protocol" && !unready: // the server's own answer to the call
 		cause = ""
+	case cause == "network" && wire == nil: // no request failed
+		cause = ""
+		if unready && posted && status == 0 {
+			cause = "protocol" // the server answered, and not with what was asked for
+		}
 	}
 	r.cause, r.status = cause, status
 	var rpc *mrtrProtocolError
@@ -200,7 +205,9 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		r.outcome, r.cause = outcomeCancelled, ""
 	case errors.Is(err, auth.ErrAuthRequired):
 		r.outcome = outcomeSignIn
-	case unready:
+	// The server ran nothing. A session that another request found gone says
+	// that only of a call which was not sent.
+	case unready, errors.Is(err, pool.ErrSessionReset) && !core.Sent(posted, status, true):
 		r.outcome = outcomeUnavailable
 	default:
 		r.outcome = outcomeFailed
@@ -253,21 +260,26 @@ func (r *callRecord) decided(tier guard.Tier, dec guard.Decision) {
 	r.tier, r.policy, r.rule = string(tier), string(dec.Action), dec.Rule
 }
 
+// wasSent says whether the server may have run the call, by what the call's own
+// requests met. It is false until the call is handed to the connection.
+func (r *callRecord) wasSent() bool {
+	if r.call == nil {
+		return false
+	}
+	posted, status, _ := r.call.Result()
+	// The daemon's trace does not say whether the request named a session, so any
+	// 404 counts as a session that is gone.
+	return r.stdio || core.Sent(posted, status, true)
+}
+
 // logCall writes the line.
 func (d *Daemon) logCall(r *callRecord) {
 	if r.outcome == "" { // a panic
 		r.outcome, r.reason = outcomeFailed, "the call did not finish"
 	}
-	if r.call != nil && r.outcome != outcomeRefused {
-		posted, _, _ := r.call.Result()
-		// A server that refused the token, the account or the session did not
-		// run the call.
-		refused := r.status == http.StatusUnauthorized || r.status == http.StatusForbidden || r.status == http.StatusNotFound
-		r.sent = r.stdio || (posted && !refused)
-	}
 	attrs := []any{
 		"door", r.door, "server", r.server, "tool", r.tool,
-		"outcome", r.outcome, "sent", r.sent,
+		"outcome", r.outcome, "sent", r.outcome != outcomeRefused && r.wasSent(),
 		"duration_ms", time.Since(r.started).Milliseconds(),
 		"args_bytes", r.argsBytes, "result_bytes", r.resultBytes,
 	}

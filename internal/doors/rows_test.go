@@ -15,7 +15,7 @@ type row struct {
 	args  string // default {"n":1}
 	fault fault
 	// server is what the server's side of the world is like, beyond fault.
-	server string // "", "dns", "refused", "certificate", "401", "403", "hidden", "no list"
+	server string // "", "dns", "refused", "certificate", "401", "403", "hidden", "no list", "list error"
 	// change is what happens to the tool after the door has seen it:
 	// "destructive", "reworded" (another definition of the same tier), "removed"
 	// or "hidden".
@@ -173,17 +173,13 @@ var rows = []row{
 	{name: "a certificate that is not trusted", httpStatus: "502", line: "unavailable tls", passLine: "refused", server: "certificate",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	// The daemon's line has no status where connecting failed; the hub's record
-	// has it, and is right.
-	{name: "401 when connecting", httpStatus: "401", line: "sign_in_required sign_in", hubLine: "sign_in_required sign_in 401",
-		passLine: "refused", server: "401",
+	{name: "401 when connecting", httpStatus: "401", line: "sign_in_required sign_in 401", passLine: "refused", server: "401",
 		want:    passing(all("0 sign_in -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	{name: "403 when connecting", httpStatus: "403", line: "unavailable forbidden", hubLine: "unavailable forbidden 403",
-		passLine: "refused", server: "403",
+	{name: "403 when connecting", httpStatus: "403", line: "unavailable forbidden 403", passLine: "refused", server: "403",
 		want:    passing(all("0 forbidden -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
-	{name: "a session lost", httpStatus: "502", line: "failed http 404", hubLine: "ok sent", fault: fault{status: http.StatusNotFound, once: true},
+	{name: "a session lost", httpStatus: "502", line: "unavailable http 404", hubLine: "ok sent", fault: fault{status: http.StatusNotFound, once: true},
 		want: map[string]string{doorHub: "2 ok read:allow", doorMeta: "1 session_lost read:allow",
 			doorHTTP: "1 session_lost read:allow", doorPassthrough: "1 session_lost read:allow"},
 		differs: map[string]string{doorMeta: noResend, doorHTTP: noResend, doorPassthrough: noResend}},
@@ -300,18 +296,17 @@ var rows = []row{
 		differs: map[string]string{doorMeta: ownDefault, doorHTTP: ownDefault, doorPassthrough: agentAsks}},
 
 	// A server that fails.
-	// The daemon's line does not say why the list could not be read; the hub's
-	// record does, and is right.
-	{name: "a server that cannot list its tools", httpStatus: "502", line: "unavailable", passLine: "refused",
-		hubLine: "unavailable http 502", server: "no list",
+	{name: "a server that cannot list its tools", httpStatus: "502", line: "unavailable http 502", passLine: "refused",
+		server: "no list", want: passing(all("0 unreachable -"), "0 unknown -"),
+		differs: map[string]string{doorPassthrough: noListing}},
+	{name: "a server that answers the tool list with an error", httpStatus: "502", line: "unavailable protocol",
+		hubLine: "unavailable protocol 200", passLine: "refused", server: "list error",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a server that dies during the call", httpStatus: "502", line: "failed network sent", fault: fault{die: true},
 		want:    passing(all("1 failed read:allow"), "1 protocol:failed read:allow"),
 		differs: map[string]string{doorPassthrough: protocol}},
-	// The hub's record says "unavailable" and the daemon's line "failed"; the hub
-	// is right, the server ran nothing.
-	{name: "a session lost again and again", httpStatus: "502", line: "failed http 404", hubLine: "unavailable http 404",
+	{name: "a session lost again and again", httpStatus: "502", line: "unavailable http 404",
 		fault: fault{status: http.StatusNotFound},
 		want: map[string]string{doorHub: "2 unreachable read:allow", doorMeta: "1 session_lost read:allow",
 			doorHTTP: "1 session_lost read:allow", doorPassthrough: "1 session_lost read:allow"},
