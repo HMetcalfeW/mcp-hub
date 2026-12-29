@@ -46,7 +46,7 @@ func MarkSent(ctx context.Context) {
 }
 
 // Result says whether a request may have reached the server, the status of the
-// last answer if it was not a success, and the last failure to get an answer.
+// last answer, and the failure of the last request where that got no answer.
 func (t *Trace) Result() (posted bool, status int, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -64,24 +64,23 @@ func (t *Trace) record(resp *http.Response, err error) {
 		return
 	}
 	// An answer replaces what an earlier request met.
-	t.posted, t.err, t.status = true, nil, 0
-	if resp.StatusCode >= http.StatusMultipleChoices {
-		t.status = resp.StatusCode
-	}
+	t.posted, t.err, t.status = true, nil, resp.StatusCode
 }
 
-// connectError keeps with a failed connect what its requests met: a connection
-// that callers share is made on the pool's context, so no caller's Trace has it.
-type connectError struct {
+// tracedError keeps with a failed connect or tool list read what its own requests
+// met. Callers share both, so a caller's Trace need not have them, and a
+// connection's other requests are not among them.
+type tracedError struct {
 	error
 	trace *Trace
 }
 
-func (e connectError) Unwrap() error { return e.error }
+func (e tracedError) Unwrap() error { return e.error }
 
-// ConnectTrace returns the Trace of the connect that err comes of, else t.
-func ConnectTrace(err error, t *Trace) *Trace {
-	var failed connectError
+// TraceOf returns the Trace of the connect or tool list read that err comes of,
+// else t.
+func TraceOf(err error, t *Trace) *Trace {
+	var failed tracedError
 	if errors.As(err, &failed) {
 		return failed.trace
 	}

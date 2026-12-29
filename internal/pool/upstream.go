@@ -115,7 +115,7 @@ func connectUpstreamWithSession(
 	if spec.Transport == TransportHTTP {
 		ctx, trace := WithTrace(ctx)
 		if u, err = connectHTTP(ctx, spec, sessionID, opts); err != nil {
-			err = connectError{err, trace}
+			err = tracedError{err, trace}
 		}
 	} else {
 		u, err = connectStdio(ctx, spec, sessionID, cwd, opts)
@@ -534,10 +534,11 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	// Read before listing, so a change reported during the read stays unseen.
 	started := u.listNow()
 	seq := u.readSeq.Add(1)
+	ctx, met := WithTrace(ctx) // for the error: see tracedError
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout, u.maxTools)
 	if err != nil {
 		err = u.gate.explain(u.classifyCallError(ctx, err))
-		return nil, fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err)
+		return nil, tracedError{fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err), met}
 	}
 	// A read that began earlier and finished later has the older list.
 	u.publish(func(l *Lists) {

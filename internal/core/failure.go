@@ -52,6 +52,15 @@ func CauseOf(err, wire error, status int) (string, int) {
 	}
 }
 
+// CauseOfTraced is CauseOf for what a trace of several requests keeps. Where the
+// last one got no answer, the status is an earlier one's and says nothing of err.
+func CauseOfTraced(err, wire error, status int) (string, int) {
+	if wire != nil {
+		status = 0
+	}
+	return CauseOf(err, wire, status)
+}
+
 // Unsent says that err kept a request from leaving: neither a failed dial nor a
 // refused certificate lets it.
 func Unsent(err error) bool {

@@ -521,14 +521,17 @@ func TestFreshToolsSharesAFailedRead(t *testing.T) {
 		for range 50 {
 			wg.Go(func() {
 				if _, err := u.FreshTools(t.Context()); err != nil {
-					failed.Add(1)
+					// Also who waited for another's read, and sent nothing.
+					if posted, _, _ := TraceOf(err, &Trace{}).Result(); posted {
+						failed.Add(1)
+					}
 				}
 			})
 		}
 		synctest.Wait()
 		close(st.open)
 		wg.Wait()
-		assert.EqualValues(t, 50, failed.Load())
+		assert.EqualValues(t, 50, failed.Load(), "each failed, and can say what the read met")
 		assert.EqualValues(t, 2, m.lists.Load())
 	})
 }

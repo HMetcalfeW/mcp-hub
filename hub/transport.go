@@ -22,24 +22,22 @@ type tokenTransport struct {
 	tokens TokenSource // nil adds nothing
 	next   http.RoundTripper
 
-	// What became of the last POST, to say why a server is not usable. The
-	// notice that a request was cancelled does not count.
+	// What became of the last POST, for Status to say of a connection at rest that
+	// it is signed out or cannot be reached. Why a connect or a list failed is
+	// taken from its own requests. The notice that a request was cancelled does not
+	// count.
 	mu       sync.Mutex
 	err      error
 	status   int
 	unsigned bool // the last answer asked for a sign-in
 }
 
-func (t *tokenTransport) last() (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.status, t.err
-}
-
 // unreached is why the last POST did not get to the server, and empty when it
 // did or when the failure does not say the server is gone.
 func (t *tokenTransport) unreached() Cause {
-	_, err := t.last()
+	t.mu.Lock()
+	err := t.err
+	t.mu.Unlock()
 	if err == nil || errors.Is(err, context.Canceled) {
 		return ""
 	}

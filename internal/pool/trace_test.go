@@ -18,7 +18,7 @@ func TestTraceKeepsTheLastAnswer(t *testing.T) {
 
 	posted, status, err := trace.Result()
 	assert.True(t, posted)
-	assert.Zero(t, status)
+	assert.Equal(t, http.StatusOK, status)
 	require.NoError(t, err)
 
 	other, sent := WithTrace(t.Context())
@@ -47,5 +47,5 @@ func TestTraceLeavesOutTheCancelledNotice(t *testing.T) {
 	post(`{"jsonrpc":"2.0","method":"notifications/cancelled"}`, http.StatusUnauthorized)
 
 	_, got, _ := trace.Result()
-	assert.Zero(t, got)
+	assert.Equal(t, http.StatusOK, got)
 }
