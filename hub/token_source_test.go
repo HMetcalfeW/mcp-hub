@@ -154,16 +154,28 @@ func TestATokenThatCannotBeHadNowKeepsItsErrors(t *testing.T) {
 	}
 }
 
-// panics is a source whose Rejected panics.
-type panics struct{ valueSource }
+// panics is a source whose Rejected panics, and unreadable one whose error panics when it is asked what it is.
+type (
+	panics          struct{ valueSource }
+	unreadable      struct{ valueSource }
+	unreadableError struct{}
+)
 
-func (panics) Rejected(context.Context, string, hub.Rejection) error { panic("rejected") }
+func (panics) Rejected(context.Context, string, hub.Rejection) error     { panic("rejected") }
+func (unreadable) Rejected(context.Context, string, hub.Rejection) error { return unreadableError{} }
+
+func (unreadableError) Error() string { return "unreadable" }
+func (unreadableError) Is(error) bool { panic("is") }
 
 func TestAPanicOfRejectedIsRecovered(t *testing.T) {
-	server := hubtest.NewServer(t, hubtest.ServerOptions{Authorize: func(string) bool { return false }})
-	h := newHub(t, hub.Options{}, withTokens(server, panics{"t"}))
-	_, err := h.Tool(t.Context(), "fake__change")
-	require.ErrorIs(t, err, hub.ErrSignInRequired)
+	for name, src := range map[string]hub.TokenSource{"in Rejected": panics{"t"}, "in its error": unreadable{"t"}} {
+		t.Run(name, func(t *testing.T) {
+			server := hubtest.NewServer(t, hubtest.ServerOptions{Authorize: func(string) bool { return false }})
+			h := newHub(t, hub.Options{}, withTokens(server, src))
+			_, err := h.Tool(t.Context(), "fake__change")
+			require.ErrorIs(t, err, hub.ErrSignInRequired)
+		})
+	}
 }
 
 func TestCloseNamesATokenSourceThatDoesNotReturn(t *testing.T) {
