@@ -250,7 +250,7 @@ func TestCallLogReconnect(t *testing.T) {
 		name, url string
 		want      map[string]any
 	}{
-		{"a 401", signedOut.URL, map[string]any{"outcome": "sign_in_required", "cause": "sign_in"}},
+		{"a 401", signedOut.URL, map[string]any{"outcome": "sign_in_required", "cause": "sign_in", "http_status": 401.0}},
 		{"a refused connection", gone.URL, map[string]any{"outcome": "unavailable", "cause": "unreachable"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

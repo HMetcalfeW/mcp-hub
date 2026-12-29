@@ -51,7 +51,9 @@ func SyncServer(
 
 	snap, err := introspectServerSnapshot(ctx, name, norm, cwd, poolOpts, logger)
 	if err != nil {
-		return handleSyncAcquireError(logger, name, norm, now, err)
+		entry, report := handleSyncAcquireError(logger, name, norm, now, err)
+		report.Err = err
+		return entry, report
 	}
 
 	// The cold sync is the command's and the daemon's, and this warning has

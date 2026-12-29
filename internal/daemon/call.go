@@ -344,13 +344,18 @@ func (h *daemonHost) Cached(ctx context.Context, t engine.Target) (*mcp.Tool, er
 	d := h.d
 	status, entry := catalog.ServerIndexStatus(d.catalogForView(h.view), t.Server, h.srvCfg)
 	justSynced := false
+	var syncErr error
 	if status == catalog.StatusUnindexed {
-		_ = d.syncServerSingleflight(ctx, h.view, t.Server, h.cwd)
+		syncErr = d.syncServerSingleflight(ctx, h.view, t.Server, h.cwd)
 		justSynced = true
 		status, entry = catalog.ServerIndexStatus(d.catalogForView(h.view), t.Server, h.srvCfg)
 	}
 
 	if justSynced && status == catalog.StatusAuthRequired {
+		// The line is to have the status the server answered with.
+		if h.rec != nil && syncErr != nil {
+			h.rec.failed(ctx, syncErr, true)
+		}
 		return nil, &toolCallError{
 			status: http.StatusUnauthorized,
 			msg:    authRequiredMessageFromEntry(t.Server, h.srvCfg, entry),

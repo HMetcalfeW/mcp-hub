@@ -88,6 +88,7 @@ func run(t *testing.T, r row, door string) string {
 	t.Helper()
 	srv := startServer(t, r.legacy, r.scoped, r.silent)
 	srv.noList.Store(r.server == "no list")
+	srv.badList.Store(r.server == "list error")
 	url := srv.url
 	switch r.server {
 	case "401":
@@ -989,6 +990,7 @@ type server struct {
 	mcp      *mcp.Server
 	fault    atomic.Pointer[fault]
 	noList   atomic.Bool  // tools/list meets 502
+	badList  atomic.Bool  // tools/list is answered with a JSON-RPC error
 	down     atomic.Int32 // the status every request but tools/call meets
 	sent     atomic.Int32
 	args     atomic.Pointer[string] // of the last call to arrive
@@ -1129,6 +1131,15 @@ func startServer(t *testing.T, older, stateless, silent bool) *server {
 		}
 		if s.noList.Load() && bytes.Contains(body, []byte(`"method":"tools/list"`)) {
 			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if s.badList.Load() && bytes.Contains(body, []byte(`"method":"tools/list"`)) {
+			var list struct {
+				ID json.RawMessage `json:"id"`
+			}
+			_ = json.Unmarshal(body, &list)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"the list is broken"}}`, list.ID)
 			return
 		}
 		if !bytes.Contains(body, []byte(`"method":"tools/call"`)) {
