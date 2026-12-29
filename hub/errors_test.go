@@ -20,14 +20,16 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
 )
 
-// wire is an MCP server on a loopback port whose answers to tool calls a test
-// can replace.
+// wire is an MCP server on a loopback port whose answers to tool calls, and to
+// the notices that one was cancelled, a test can replace.
 type wire struct {
-	URL    string
-	mcp    *mcp.Server
-	onCall atomic.Pointer[http.HandlerFunc]
-	calls  atomic.Int32
-	starts atomic.Int32
+	URL     string
+	mcp     *mcp.Server
+	onCall  atomic.Pointer[http.HandlerFunc]
+	notice  atomic.Pointer[http.HandlerFunc]
+	calls   atomic.Int32
+	notices atomic.Int32
+	starts  atomic.Int32
 }
 
 func newWire(t *testing.T) *wire {
@@ -54,6 +56,12 @@ func newWire(t *testing.T) *wire {
 				(*h)(rw, r)
 				return
 			}
+		case "notifications/cancelled":
+			w.notices.Add(1)
+			if h := w.notice.Load(); h != nil {
+				(*h)(rw, r)
+				return
+			}
 		}
 		backend.ServeHTTP(rw, r)
 	}))
@@ -63,6 +71,8 @@ func newWire(t *testing.T) *wire {
 }
 
 func (w *wire) on(h http.HandlerFunc) { w.onCall.Store(&h) }
+
+func (w *wire) onNotice(h http.HandlerFunc) { w.notice.Store(&h) }
 
 // answer replies to the call with a JSON-RPC error.
 func answer(code int) http.HandlerFunc {
