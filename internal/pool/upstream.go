@@ -58,11 +58,12 @@ type Upstream struct {
 	readMu   sync.Mutex
 	reading  *listRead // the read FreshTools callers are waiting for
 
-	gate       *workGate     // what Close waits for
-	failClosed chan struct{} // closed once fail has closed the session
-	failOnce   sync.Once
-	failed     atomic.Bool
-	countPanic func() int
+	gate           *workGate     // what Close waits for
+	sessionClosing atomic.Bool   // closeSession has been called
+	sessionClosed  chan struct{} // closed once it has closed the session
+	failOnce       sync.Once
+	failed         atomic.Bool
+	countPanic     func() int
 
 	lastErrMu sync.RWMutex
 	lastErr   string
@@ -361,7 +362,8 @@ func (u *Upstream) monitor() {
 	}
 	u.closeDone()
 
-	if !u.closed.Load() {
+	// A session given up as lost is logged even where a Close has begun since.
+	if !u.closed.Load() || u.sessionClosing.Load() {
 		switch {
 		case err != nil:
 			u.setLastErrorIfEmpty(err.Error())
@@ -641,9 +643,7 @@ func (u *Upstream) markSessionReset(err error) {
 		u.subs.failAll(err)
 	}
 	u.closeDone()
-	if u.session != nil {
-		_ = u.session.Close()
-	}
+	u.closeSession()
 }
 
 // SpecEqual reports whether this upstream was created from a spec equivalent to spec.

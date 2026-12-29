@@ -79,7 +79,7 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 	if count := opts.countPanic; count != nil {
 		u.countPanic = func() int { return count(u.spec.Name) }
 	}
-	u.failClosed = make(chan struct{})
+	u.sessionClosed = make(chan struct{})
 	u.gate = newWorkGate()
 	if u.progress != nil {
 		u.progress.hook.set(u.fail)
@@ -97,13 +97,21 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 	}
 }
 
-// retire closes an upstream that is being replaced. One that failed is already
-// closing, and waiting for its calls would hold up the connection replacing it.
+// retire closes an upstream that is being replaced. A command's process is gone
+// when this returns, as two of one server can fight over files or ports. An HTTP
+// connection closes in the background: that takes as long as its slowest call,
+// which would hold up the connection replacing it. Pool.Close waits for it.
 func (u *Upstream) retire() {
-	if u.failed.Load() && u.monDone != nil {
-		return
+	// Only one that was in the pool is monitored; no other has calls to outlast.
+	inPool := u.monDone != nil
+	switch {
+	case inPool && u.failed.Load(): // already closing
+	case inPool && u.spec.Transport == TransportHTTP:
+		u.closed.Store(true) // so that it is not quiet before Close has begun
+		goSafe(u.logger, u.spec.Name, "close", nil, func() { _ = u.Close() })
+	default:
+		_ = u.Close()
 	}
-	_ = u.Close()
 }
 
 // fail takes the upstream out of use after a panic, so the next Acquire connects
@@ -121,14 +129,23 @@ func (u *Upstream) fail() (earlier int) {
 			u.subs.failAll(errPanicked)
 		}
 		u.closeDone()
-		goSafe(u.logger, u.spec.Name, "close after a panic", nil, func() {
-			defer close(u.failClosed)
-			if u.session != nil {
-				_ = u.session.Close()
-			}
-		})
+		u.closeSession()
 	})
 	return earlier
+}
+
+// closeSession closes the session without waiting for it, which would be as long
+// as for the slowest call still running on it. Those calls are left to finish.
+func (u *Upstream) closeSession() {
+	if !u.sessionClosing.CompareAndSwap(false, true) {
+		return
+	}
+	goSafe(u.logger, u.spec.Name, "session close", nil, func() {
+		defer close(u.sessionClosed)
+		if u.session != nil {
+			_ = u.session.Close()
+		}
+	})
 }
 
 func (u *Upstream) namedLogger() *slog.Logger {

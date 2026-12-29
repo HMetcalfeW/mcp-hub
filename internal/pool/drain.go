@@ -106,8 +106,8 @@ func (u *Upstream) tasks() []task {
 		}
 		t.mu.RUnlock()
 	}
-	if u.failed.Load() {
-		add("session close", u.failClosed)
+	if u.sessionClosing.Load() {
+		add("session close", u.sessionClosed)
 	}
 	return out
 }
