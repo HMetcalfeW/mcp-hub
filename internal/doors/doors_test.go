@@ -454,11 +454,7 @@ func (d *hubDoor) line() string {
 	if last.Cause != "" {
 		words = append(words, string(last.Cause))
 	}
-	// A status that says success is not why a call failed, and which one is there
-	// depends on timing: when a call is ended early (by its caller, a time limit
-	// or the size limit), the SDK sends "cancelled" on a goroutine of its own,
-	// and if the 202 for that comes first, it replaces the call's 200, or none.
-	if last.HTTPStatus >= http.StatusMultipleChoices {
+	if last.HTTPStatus != 0 {
 		words = append(words, strconv.Itoa(last.HTTPStatus))
 	}
 	if last.Sent {
