@@ -230,23 +230,31 @@ func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, 
 	if by := s.link.hidden(name); by != "" {
 		return nil, nil, hiddenTool(s.cfg.Name, name, by)
 	}
-	ld := h.load(s.link)
-	select {
-	case <-ld.done:
-	case <-ctx.Done():
-		return nil, nil, h.unusable(ctx, s, ctx.Err())
-	}
-	if ld.err != nil {
-		return nil, ld, h.unusable(ctx, s, ld.err)
+	var ld *load
+	for again := false; ; again = true {
+		ld = h.load(s.link)
+		select {
+		case <-ld.done:
+		case <-ctx.Done():
+			return nil, nil, h.unusable(ctx, s, ctx.Err())
+		}
+		if ld.err != nil {
+			return nil, ld, h.unusable(ctx, s, ld.err)
+		}
+		entries, _ := s.list()
+		if e := entries[name]; e != nil {
+			return e, ld, nil
+		}
+		err := s.link.refresh(ctx, ld.up)
+		if err == nil {
+			break
+		}
+		if again || ld.up.Healthy() {
+			return nil, ld, h.unusable(ctx, s, err)
+		}
+		// The connection was lost. Listing again, on a new one, is safe.
 	}
 	entries, _ := s.list()
-	if e := entries[name]; e != nil {
-		return e, ld, nil
-	}
-	if err := s.link.refresh(ctx, ld.up); err != nil {
-		return nil, ld, h.unusable(ctx, s, err)
-	}
-	entries, _ = s.list()
 	if e := entries[name]; e != nil {
 		return e, ld, nil
 	}
