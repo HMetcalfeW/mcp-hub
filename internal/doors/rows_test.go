@@ -303,7 +303,7 @@ var rows = []row{
 		server: "no list", scoped: true, want: passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a server that answers the tool list with an error", httpStatus: "502", line: "unavailable protocol",
-		passLine: "refused", server: "list error",
+		hubLine: "unavailable protocol 200", passLine: "refused", server: "list error",
 		want:    passing(all("0 unreachable -"), "0 unknown -"),
 		differs: map[string]string{doorPassthrough: noListing}},
 	{name: "a server that dies during the call", httpStatus: "502", line: "failed network sent", fault: fault{die: true},

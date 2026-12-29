@@ -64,12 +64,9 @@
 //
 // ServerError is in every error that concerns one server and gives its HTTP
 // status and its Cause: dns, unreachable, tls, timeout, network, http, protocol,
-// too_large, sign_in, forbidden or closed. Of a connect or a tool list that
-// failed, the status is given only when it is not a success: one that was
-// answered wrongly, or with too much, has Cause protocol or too_large and
-// HTTPStatus 0. CallError is a call that failed after it was allowed; its Sent
-// says whether the server may have run it. A tool that ran and reports failure
-// is no error: its result has IsError set.
+// too_large, sign_in, forbidden or closed. CallError is a call that failed after
+// it was allowed; its Sent says whether the server may have run it. A tool that
+// ran and reports failure is no error: its result has IsError set.
 //
 // # A tool is missing
 //

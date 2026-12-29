@@ -182,10 +182,15 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		trace = r.call
 	}
 	posted, status, wire := pool.TraceOf(err, trace).Result()
-	// The answer to a call is the server's own, so only an unready one is wrong.
-	cause, status := core.CauseOfTraced(err, wire, status, unready && posted)
-	if cause == "network" && wire == nil { // no request failed
+	cause, status := core.CauseOfTraced(err, wire, status)
+	switch {
+	case cause == "protocol" && !unready: // the server's own answer to the call
 		cause = ""
+	case cause == "network" && wire == nil: // no request failed
+		cause = ""
+	}
+	if status < http.StatusMultipleChoices {
+		status = 0 // the line has none of a success
 	}
 	r.cause, r.status = cause, status
 	var rpc *mrtrProtocolError

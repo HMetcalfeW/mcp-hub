@@ -33,7 +33,7 @@ func causeOf(err, wire error, status int) (Cause, int) {
 // status it answered with. err carries what the requests of that connect or list
 // met. What else its connection sends, such as an event stream, is not among them.
 func causeOfUnready(err error) (Cause, int) {
-	posted, status, wire := pool.TraceOf(err, &pool.Trace{}).Result()
-	cause, status := core.CauseOfTraced(err, wire, status, posted)
+	_, status, wire := pool.TraceOf(err, &pool.Trace{}).Result()
+	cause, status := core.CauseOfTraced(err, wire, status)
 	return Cause(cause), status
 }

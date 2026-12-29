@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -183,8 +184,8 @@ func TestAListReadAgainNamesItsOwnAnswer(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, failure.HTTPStatus)
 }
 
-// A list over the size limit came with a success, which is no status to give.
-func TestAListOverTheLimitHasNoStatus(t *testing.T) {
+// A list over the size limit has the status it came with, as a call has.
+func TestAListOverTheLimitHasItsStatus(t *testing.T) {
 	server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{named("a", strings.Repeat("x", 4096))}})
 	h := newHub(t, hub.Options{Limits: hub.Limits{ResponseBytes: 2048}}, fake(server))
 	_, err := call(t, h, "fake__a", "")
@@ -192,5 +193,70 @@ func TestAListOverTheLimitHasNoStatus(t *testing.T) {
 	var failure *hub.ServerError
 	require.ErrorAs(t, err, &failure)
 	assert.Equal(t, hub.CauseTooLarge, failure.Cause)
+	assert.Equal(t, http.StatusOK, failure.HTTPStatus)
+}
+
+// A server of an older protocol answers server/discover with 400, and initialize, sent next, with
+// nothing. The 400 is not why the connect failed.
+func TestAConnectWithoutAnAnswerHasNoStatus(t *testing.T) {
+	h := newHub(t, hub.Options{}, hub.Server{Name: "s", URL: "http://localhost/mcp",
+		Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Contains(body, []byte(`"server/discover"`)) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Request: r, Body: http.NoBody}, nil
+		})})
+	_, err := call(t, h, "s__a", "")
+	var failure *hub.ServerError
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, hub.CauseNetwork, failure.Cause)
 	assert.Zero(t, failure.HTTPStatus)
+}
+
+// While a call waits for its slot the list fails for another caller with 500. The list the call then
+// reads itself fails with 502.
+func TestAFailedCallNamesItsOwnListRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var status atomic.Int64
+		release := make(chan struct{})
+		slow := hubtest.Tool{Definition: &mcp.Tool{Name: "slow"}, Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			<-release
+			return &mcp.CallToolResult{}, nil
+		}}
+		server := hubtest.NewServer(t, hubtest.ServerOptions{
+			Tools: []hubtest.Tool{slow, named("change", "")},
+			Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+				body, _ := io.ReadAll(r.Body)
+				code := int(status.Load())
+				if code == 0 || !bytes.Contains(body, []byte(`"tools/list"`)) {
+					return false
+				}
+				w.WriteHeader(code)
+				return true
+			},
+		})
+		h := newHub(t, hub.Options{Policy: allow, Limits: hub.Limits{Inflight: 1, Fresh: time.Second}}, fake(server))
+		first, queued := make(chan error, 1), make(chan error, 1)
+		run := func(id string, out chan<- error) {
+			_, err := h.Call(t.Context(), hub.CallRequest{ID: id})
+			out <- err
+		}
+		go run("fake__slow", first)
+		synctest.Wait()
+		go run("fake__change", queued)
+		synctest.Wait() // it waits for the one slot
+		require.Empty(t, queued)
+
+		time.Sleep(2 * time.Second) // fake time: the list is old
+		status.Store(http.StatusInternalServerError)
+		_, err := h.Tool(t.Context(), "fake__change")
+		require.Error(t, err)
+		require.Equal(t, http.StatusInternalServerError, h.Status()[0].HTTPStatus)
+
+		status.Store(http.StatusBadGateway)
+		close(release)
+		assert.Equal(t, http.StatusBadGateway, callError(t, <-queued).HTTPStatus)
+		require.NoError(t, <-first)
+	})
 }

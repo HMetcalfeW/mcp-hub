@@ -52,15 +52,13 @@ func CauseOf(err, wire error, status int) (string, int) {
 	}
 }
 
-// CauseOfTraced is CauseOf for what a trace of requests keeps, which is no status
-// of a success. answered says that the server answered a connect or a list: a
-// failure that no request met is then in what it said.
-func CauseOfTraced(err, wire error, status int, answered bool) (string, int) {
-	cause, status := CauseOf(err, wire, status)
-	if cause == "network" && wire == nil && answered {
-		cause = "protocol"
+// CauseOfTraced is CauseOf for what a trace of several requests keeps. Where the
+// last one got no answer, the status is an earlier one's and says nothing of err.
+func CauseOfTraced(err, wire error, status int) (string, int) {
+	if wire != nil {
+		status = 0
 	}
-	return cause, status
+	return CauseOf(err, wire, status)
 }
 
 // Unsent says that err kept a request from leaving: neither a failed dial nor a

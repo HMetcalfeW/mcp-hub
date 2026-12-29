@@ -39,7 +39,7 @@ type CallRecord struct {
 	Outcome                    Outcome
 	Sent                       bool   // the request may have reached the server
 	Cause                      Cause  // why the server could not be used
-	HTTPStatus                 int    // of the failing answer; see ServerError
+	HTTPStatus                 int    // of the failing answer, where there was one
 	ProtocolVersion            string // agreed with the server
 	Started                    time.Time
 	Duration                   time.Duration

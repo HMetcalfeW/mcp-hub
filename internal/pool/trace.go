@@ -46,7 +46,7 @@ func MarkSent(ctx context.Context) {
 }
 
 // Result says whether a request may have reached the server, the status of the
-// last answer if it was not a success, and the last failure to get an answer.
+// last answer, and the failure of the last request where that got no answer.
 func (t *Trace) Result() (posted bool, status int, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -64,10 +64,7 @@ func (t *Trace) record(resp *http.Response, err error) {
 		return
 	}
 	// An answer replaces what an earlier request met.
-	t.posted, t.err, t.status = true, nil, 0
-	if resp.StatusCode >= http.StatusMultipleChoices {
-		t.status = resp.StatusCode
-	}
+	t.posted, t.err, t.status = true, nil, resp.StatusCode
 }
 
 // tracedError keeps with a failed connect or tool list read what its own requests
