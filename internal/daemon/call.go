@@ -510,11 +510,12 @@ func (h *daemonHost) sendFailure(ctx context.Context, t engine.Target, err error
 	switch cause, _ := core.CauseOf(err, nil, 0); {
 	case cause == "sign_in" && ctx.Err() == nil:
 		h.d.recordAuthRequired(h.view, t.Server, h.srvCfg, out.msg)
-	case cause == "sign_in", cause == "forbidden", errors.Is(err, pool.ErrSessionReset):
-	case ctx.Err() != nil:
-		return nil, ctx.Err()
+	case cause == "sign_in", cause == "forbidden":
 	case cause == "too_large":
 		out.msg += toolMayHaveRun
+	case errors.Is(err, pool.ErrSessionReset):
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
 	}
 	return out, nil
 }
@@ -574,12 +575,14 @@ func failureWords(server string, srvCfg config.ServerConfig, lead, refused strin
 		out.status, out.msg = http.StatusUnauthorized, formatAuthRequiredMessage(server, srvCfg, err)
 	case cause == "forbidden":
 		out.status, out.msg = http.StatusForbidden, refused+redactServerError(err, srvCfg.URL)
-	case errors.Is(err, pool.ErrSessionReset):
-		out.msg = redactServerErrorText(fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect",
-			server, redactServerError(err, "")), srvCfg.URL)
+	// Before the lost session, which the answer to the notice that a call was
+	// given up may have reported: the server ran the call.
 	case cause == "too_large":
 		out.msg = fmt.Sprintf("server %q sent an answer over the limit of %d MiB, which was dropped",
 			server, pool.DefaultResponseBytes>>20)
+	case errors.Is(err, pool.ErrSessionReset):
+		out.msg = redactServerErrorText(fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect",
+			server, redactServerError(err, "")), srvCfg.URL)
 	case lead == "":
 		return nil
 	default:

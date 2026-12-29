@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -164,6 +166,25 @@ func TestAnAnswerOverTheLimitSaysSoAndTheNextCallWorks(t *testing.T) {
 		require.NoError(t, err, door.mode)
 		assert.False(t, res.IsError, door.mode)
 	}
+}
+
+// The notice that such a call was given up can be answered with a 404, which
+// loses the session. The server ran the call all the same, so no door tells its
+// caller to retry.
+func TestAnAnswerOverTheLimitIsNotCalledALostSession(t *testing.T) {
+	err := fmt.Errorf("%w: %w", pool.ErrSessionReset, pool.ErrResponseTooLarge) // as pool.Upstream returns it
+	want := `server "srv" sent an answer over the limit of 64 MiB, which was dropped` + toolMayHaveRun
+
+	failed, protoErr := (&daemonHost{}).sendFailure(t.Context(), engine.Target{Server: "srv"}, err)
+	require.NoError(t, protoErr)
+	assert.Equal(t, want, failed.msg)
+
+	lost := &pool.Upstream{}
+	handle := &passthroughServerHandle{serverName: "srv", upstream: lost}
+	res, protoErr := (&Daemon{}).handlePassthroughToolError(effectiveView{}, config.ServerConfig{}, handle, lost, err)
+	require.NoError(t, protoErr)
+	assert.Equal(t, want, extractResultText(t, res))
+	assert.Nil(t, handle.upstream, "the next call connects again")
 }
 
 // A server whose list of tools is over the limit cannot be connected to, and the
