@@ -3733,7 +3733,7 @@ func TestNonAuthSyncAndToolCallErrorsRedactQueryURLs(t *testing.T) {
 		assert.NotContains(t, s.LastError, "supersecret_500")
 	}
 
-	// 4. Unit test redactServerError and mapUpstreamCallError on wrapped *url.Error chains.
+	// 4. Unit test redactServerError and failureWords on wrapped *url.Error chains.
 	wrappedURLErr := fmt.Errorf("connect upstream: %w", &url.Error{
 		Op:  "Post",
 		URL: "https://example.com/mcp?api_key=supersecret",
@@ -3749,10 +3749,10 @@ func TestNonAuthSyncAndToolCallErrorsRedactQueryURLs(t *testing.T) {
 	assert.NotContains(t, redacted, "supersecret")
 	assert.NotContains(t, redacted, "nested_secret")
 
-	mapped := mapUpstreamCallError("ex", config.ServerConfig{
+	mapped := failureWords("ex", config.ServerConfig{
 		Transport: config.TransportHTTP,
 		URL:       "https://example.com/mcp?api_key=supersecret",
-	}, "failed to connect to server", wrappedURLErr)
+	}, "lead: ", "refused: ", false, wrappedURLErr)
 	assert.Equal(t, http.StatusBadGateway, mapped.status)
 	assert.NotContains(t, mapped.msg, "supersecret")
 	assert.NotContains(t, mapped.msg, "nested_secret")

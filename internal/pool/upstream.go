@@ -113,7 +113,10 @@ func connectUpstreamWithSession(
 		err error
 	)
 	if spec.Transport == TransportHTTP {
-		u, err = connectHTTP(ctx, spec, sessionID, opts)
+		ctx, trace := WithTrace(ctx)
+		if u, err = connectHTTP(ctx, spec, sessionID, opts); err != nil {
+			err = connectError{err, trace}
+		}
 	} else {
 		u, err = connectStdio(ctx, spec, sessionID, cwd, opts)
 	}

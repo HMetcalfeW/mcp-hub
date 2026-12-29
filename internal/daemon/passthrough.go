@@ -19,9 +19,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -317,21 +317,11 @@ func (d *Daemon) resolveForUse(
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
-		if errors.Is(err, auth.ErrAuthRequired) {
-			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
-		}
-		if errors.Is(err, pool.ErrSessionReset) {
-			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
-		}
-		return view, srvCfg, nil, formatListFailedMessage(handle.serverName, srvCfg, err), err
+		// The list could not be read again, so the request is not sent.
+		lead := fmt.Sprintf("server %q: ", handle.serverName)
+		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, false, err).msg, err
 	}
 	return view, srvCfg, u, "", nil
-}
-
-// formatListFailedMessage is for a server whose list could not be read again, so
-// that the call was not sent.
-func formatListFailedMessage(serverName string, srvCfg config.ServerConfig, err error) string {
-	return fmt.Sprintf("server %q: %s", serverName, redactServerError(err, srvCfg.URL))
 }
 
 // resolvePassthroughUpstream is a session's connection to one server, made again
@@ -387,19 +377,11 @@ func (d *Daemon) resolvePassthroughUpstream(
 
 	fresh, err := d.connectUpstream(callCtx, view, handle.sessionID, handle.cwd, handle.serverName, srvCfg)
 	if err != nil {
-		if errors.Is(err, auth.ErrAuthRequired) {
-			return view, srvCfg, nil, formatAuthRequiredMessage(handle.serverName, srvCfg, err), err
-		}
-		if errors.Is(err, errRepoUntrusted) {
-			return view, srvCfg, nil, err.Error(), err
-		}
-		if errors.Is(err, pool.ErrSessionReset) {
-			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
-		}
 		if callCtx.Err() != nil {
 			return view, srvCfg, nil, "", callCtx.Err()
 		}
-		return view, srvCfg, nil, fmt.Sprintf("failed to reconnect to server %q: %v", handle.serverName, err), err
+		lead := fmt.Sprintf("failed to reconnect to server %q: ", handle.serverName)
+		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, false, err).msg, err
 	}
 
 	handle.mu.Lock()
@@ -644,7 +626,7 @@ func (d *Daemon) execPassthroughToolCall(
 	)
 	if err != nil {
 		rec.engineError(callCtx, err)
-		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, err)
+		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, rec.wasSent(), err)
 	}
 	d.clearServerError(poolKey)
 	rec.result(res, needsInput)
@@ -670,6 +652,7 @@ func (d *Daemon) handlePassthroughToolError(
 	curSrvCfg config.ServerConfig,
 	handle *passthroughServerHandle,
 	upstream *pool.Upstream,
+	sent bool,
 	err error,
 ) (*mcp.CallToolResult, error) {
 	var (
@@ -686,30 +669,23 @@ func (d *Daemon) handlePassthroughToolError(
 	if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(handle.serverName, err); isURLElicit {
 		return nil, sanitized
 	}
-	if errors.Is(err, auth.ErrAuthRequired) {
-		msg := formatAuthRequiredMessage(handle.serverName, curSrvCfg, err)
-		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, msg)
-		return toolErrorResult(msg), nil
-	}
-	if errors.Is(err, auth.ErrForbidden) {
-		return toolErrorResult(fmt.Sprintf("server %q refused the call: %s", handle.serverName, redactServerError(err, curSrvCfg.URL))), nil
-	}
-	if errors.Is(err, pool.ErrSessionReset) {
-		handle.clearIfSame(upstream)
-		if !errors.Is(err, pool.ErrResponseTooLarge) { // as in daemonHost.sendFailure
-			return toolErrorResult(formatSessionResetMessage(handle.serverName, err)), nil
-		}
-	}
-	if errors.Is(err, pool.ErrUpstreamClosed) {
+	if errors.Is(err, pool.ErrSessionReset) || errors.Is(err, pool.ErrUpstreamClosed) {
 		handle.clearIfSame(upstream)
 	}
+	server := fmt.Sprintf("server %q", handle.serverName)
+	// A proxy passes the server's own error on as it is, so such a call has no lead.
+	var lead string
 	if errors.As(err, &failure) { // the list could not be read again: not sent
-		return toolErrorResult(formatListFailedMessage(handle.serverName, curSrvCfg, failure.Err)), nil
+		lead = server + ": "
 	}
-	if errors.Is(err, pool.ErrResponseTooLarge) {
-		return toolErrorResult(formatTooLargeMessage(handle.serverName) + toolMayHaveRun), nil
+	out := failureWords(handle.serverName, curSrvCfg, lead, server+" refused the call: ", sent, err)
+	if out == nil {
+		return nil, err
 	}
-	return nil, err
+	if cause, _ := core.CauseOf(err, nil, 0); cause == "sign_in" {
+		d.recordAuthRequired(curView, handle.serverName, curSrvCfg, out.msg)
+	}
+	return toolErrorResult(out.msg), nil
 }
 
 func normalizeProgressToken(raw any) (any, bool) {

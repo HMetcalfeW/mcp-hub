@@ -1,6 +1,6 @@
 package hub
 
-import "github.com/HMetcalfeW/mcp-hub/internal/engine"
+import "github.com/HMetcalfeW/mcp-hub/internal/core"
 
 // Cause is why a server could not be used, for a program to group failures by.
 type Cause string
@@ -20,8 +20,8 @@ const (
 	CauseClosed      Cause = "closed"      // the hub or SetServers closed the connection
 )
 
-// causeOf is engine.CauseOf in this package's type.
+// causeOf is core.CauseOf in this package's type.
 func causeOf(err, wire error, status int) (Cause, int) {
-	cause, status := engine.CauseOf(err, wire, status)
+	cause, status := core.CauseOf(err, wire, status)
 	return Cause(cause), status
 }

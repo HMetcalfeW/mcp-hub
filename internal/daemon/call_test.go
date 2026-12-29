@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 )
 
@@ -110,4 +112,33 @@ func TestListFailedRecordsThatSignInIsNeeded(t *testing.T) {
 
 	require.ErrorIs(t, host.ListFailed(context.Background(), target, refused), auth.ErrAuthRequired)
 	assert.True(t, d.catalogSnapshot().Servers["srv"].AuthRequired)
+}
+
+// The words each way in puts before the error of a failed request, and that a
+// caller who gave up is told none.
+func TestWhatAFailedRequestSays(t *testing.T) {
+	t.Parallel()
+	broke := errors.New("it broke")
+	host := &daemonHost{}
+	target := engine.Target{Server: "srv", ID: "srv__read"}
+	for stage, want := range map[engine.Stage]string{
+		engine.StageList: `failed to refresh tools for server "srv": it broke`,
+		engine.StageCall: `upstream tool call "srv__read" failed: it broke`,
+	} {
+		failed, err := host.callFailure(t.Context(), target, &engine.Failure{Stage: stage, Err: broke})
+		require.NoError(t, err)
+		assert.Equal(t, want, failed.msg)
+	}
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	failed, err := host.callFailure(gone, target, &engine.Failure{Stage: engine.StageCall, Err: broke})
+	assert.Nil(t, failed)
+	require.ErrorIs(t, err, context.Canceled)
+
+	handle := &passthroughServerHandle{serverName: "srv"}
+	refused := fmt.Errorf("%w: it broke", auth.ErrForbidden)
+	res, err := (&Daemon{}).handlePassthroughToolError(effectiveView{}, config.ServerConfig{}, handle, nil, true, refused)
+	require.NoError(t, err)
+	assert.Equal(t, `server "srv" refused the call: `+refused.Error(), extractResultText(t, res))
 }

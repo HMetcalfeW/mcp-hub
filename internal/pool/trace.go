@@ -2,12 +2,11 @@ package pool
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
-	"net"
 	"net/http"
 	"sync"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -59,12 +58,7 @@ func (t *Trace) record(resp *http.Response, err error) {
 	defer t.mu.Unlock()
 	if err != nil {
 		t.err = err
-		var (
-			op   *net.OpError
-			cert *tls.CertificateVerificationError
-		)
-		// Neither a failed dial nor a refused certificate lets the request leave.
-		if unsent := errors.As(err, &op) && op.Op == "dial" || errors.As(err, &cert); !unsent {
+		if !core.Unsent(err) {
 			t.posted = true
 		}
 		return
@@ -74,6 +68,24 @@ func (t *Trace) record(resp *http.Response, err error) {
 	if resp.StatusCode >= http.StatusMultipleChoices {
 		t.status = resp.StatusCode
 	}
+}
+
+// connectError keeps with a failed connect what its requests met: a connection
+// that callers share is made on the pool's context, so no caller's Trace has it.
+type connectError struct {
+	error
+	trace *Trace
+}
+
+func (e connectError) Unwrap() error { return e.error }
+
+// ConnectTrace returns the Trace of the connect that err comes of, else t.
+func ConnectTrace(err error, t *Trace) *Trace {
+	var failed connectError
+	if errors.As(err, &failed) {
+		return failed.trace
+	}
+	return t
 }
 
 type traceRoundTripper struct{ base http.RoundTripper }

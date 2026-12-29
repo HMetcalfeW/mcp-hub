@@ -173,7 +173,7 @@ func TestAnAnswerOverTheLimitSaysSoAndTheNextCallWorks(t *testing.T) {
 // caller to retry.
 func TestAnAnswerOverTheLimitIsNotCalledALostSession(t *testing.T) {
 	err := fmt.Errorf("%w: %w", pool.ErrSessionReset, pool.ErrResponseTooLarge) // as pool.Upstream returns it
-	want := formatTooLargeMessage("srv") + toolMayHaveRun
+	want := `server "srv" sent an answer over the limit of 64 MiB, which was dropped` + toolMayHaveRun
 
 	failed, protoErr := (&daemonHost{}).sendFailure(t.Context(), engine.Target{Server: "srv"}, err)
 	require.NoError(t, protoErr)
@@ -181,7 +181,7 @@ func TestAnAnswerOverTheLimitIsNotCalledALostSession(t *testing.T) {
 
 	lost := &pool.Upstream{}
 	handle := &passthroughServerHandle{serverName: "srv", upstream: lost}
-	res, protoErr := (&Daemon{}).handlePassthroughToolError(effectiveView{}, config.ServerConfig{}, handle, lost, err)
+	res, protoErr := (&Daemon{}).handlePassthroughToolError(effectiveView{}, config.ServerConfig{}, handle, lost, true, err)
 	require.NoError(t, protoErr)
 	assert.Equal(t, want, extractResultText(t, res))
 	assert.Nil(t, handle.upstream, "the next call connects again")

@@ -799,4 +799,5 @@ func (d *Daemon) runLazyServerSync(
 		entry.LastError = clean
 	}
 	d.commitServerCatalogEntry(view, serverName, entry, report.Error, isAuthErr)
+	in.err = report.Err
 }

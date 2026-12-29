@@ -2,13 +2,12 @@ package hub
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
-	"net"
 	"net/http"
 	"sync"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -98,17 +97,12 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.err = err
-	var (
-		op   *net.OpError
-		cert *tls.CertificateVerificationError
-	)
 	switch {
 	case err == nil:
 		a.status = resp.StatusCode
 		a.scope = resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header)
 		a.session = req.Header.Get("Mcp-Session-Id") != ""
-	// Neither a failed dial nor a refused certificate lets the request leave.
-	case errors.As(err, &op) && op.Op == "dial", errors.As(err, &cert):
+	case core.Unsent(err):
 		a.posted = false
 	}
 }
