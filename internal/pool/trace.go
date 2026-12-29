@@ -45,24 +45,23 @@ func MarkSent(ctx context.Context) {
 	}
 }
 
-// Result says whether a request may have reached the server, the status of the
-// last answer, and the failure of the last request where that got no answer. The
-// status is 0 where such a request may have left: the server may have run it,
-// whatever it answered before.
+// Result says whether a request may have reached the server, and of the last one
+// the status of its answer, or the failure where it got none.
 func (t *Trace) Result() (posted bool, status int, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.posted, t.status, t.err
 }
 
-func (t *Trace) record(resp *http.Response, err error) {
+// record takes what a request met. ended says its context was over before it left.
+func (t *Trace) record(resp *http.Response, err error, ended bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err != nil {
-		t.err = err
-		if !core.Unsent(err) {
-			t.posted, t.status = true, 0
-		}
+		// One that never left changes nothing: what the last answer said of the
+		// call stands, and its status says nothing of err.
+		t.posted = !ended && !core.Unsent(err) || core.Sent(t.posted, t.status, true)
+		t.err, t.status = err, 0
 		return
 	}
 	// An answer replaces what an earlier request met.
@@ -92,10 +91,11 @@ func TraceOf(err error, t *Trace) *Trace {
 type traceRoundTripper struct{ base http.RoundTripper }
 
 func (rt traceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	ended := req.Context().Err() != nil
 	resp, err := rt.base.RoundTrip(req)
 	t, ok := req.Context().Value(traceKey{}).(*Trace)
 	if ok && req.Method == http.MethodPost && netutil.MessageMethod(req) != netutil.CancelledNotice {
-		t.record(resp, err)
+		t.record(resp, err, ended)
 	}
 	return resp, err
 }

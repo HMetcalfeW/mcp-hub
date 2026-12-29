@@ -182,7 +182,7 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		trace = r.call
 	}
 	posted, status, wire := pool.TraceOf(err, trace).Result()
-	cause, status := core.CauseOfTraced(err, wire, status)
+	cause, status := core.CauseOf(err, wire, status)
 	switch {
 	case cause == "protocol" && !unready: // the server's own answer to the call
 		cause = ""
