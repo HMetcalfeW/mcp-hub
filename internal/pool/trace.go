@@ -7,9 +7,12 @@ import (
 	"net"
 	"net/http"
 	"sync"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
-// Trace is what the HTTP POSTs made with one context met.
+// Trace is what the HTTP POSTs made with one context met, the notice that a
+// request was cancelled left out.
 type Trace struct {
 	mu     sync.Mutex
 	posted bool
@@ -77,7 +80,8 @@ type traceRoundTripper struct{ base http.RoundTripper }
 
 func (rt traceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := rt.base.RoundTrip(req)
-	if t, ok := req.Context().Value(traceKey{}).(*Trace); ok && req.Method == http.MethodPost {
+	t, ok := req.Context().Value(traceKey{}).(*Trace)
+	if ok && req.Method == http.MethodPost && netutil.MessageMethod(req) != netutil.CancelledNotice {
 		t.record(resp, err)
 	}
 	return resp, err
