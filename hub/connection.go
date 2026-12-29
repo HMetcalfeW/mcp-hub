@@ -349,7 +349,7 @@ func (l *link) keep(up *pool.Upstream) bool {
 	l.mu.Lock()
 	// Asked for under the lock, so that an older list never replaces a newer one.
 	read := up.Lists()
-	if up == l.up && read.Version() == l.read.Version() {
+	if up == l.up && l.read != nil && read.Version() == l.read.Version() {
 		l.mu.Unlock()
 		return false
 	}
