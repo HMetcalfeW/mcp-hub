@@ -12,7 +12,6 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
-	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // applyWrittenPolicy holds a passthrough call to the rules written in the
@@ -24,7 +23,7 @@ func (d *Daemon) applyWrittenPolicy(
 	sessionID string,
 	view effectiveView,
 	srvCfg config.ServerConfig,
-	u *pool.Upstream,
+	tools []*mcp.Tool,
 	toolName string,
 	meta *mrtrCallMeta,
 	args json.RawMessage,
@@ -37,7 +36,6 @@ func (d *Daemon) applyWrittenPolicy(
 	}
 	rules := view.rules()
 
-	tools := u.Tools()
 	i := slices.IndexFunc(tools, func(t *mcp.Tool) bool { return t != nil && t.Name == toolName })
 	if i < 0 {
 		return false, applyToUnlisted(rec, rules, meta.targetKey, meta.serverName), nil

@@ -92,7 +92,7 @@ func (d *Daemon) execMetaToolCall(
 			}
 			return d.execToolCallWithMRTRConfirmed(
 				rec.sending(ctx), sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
-				d.beforeSend(view.isRepoServer(target.Server), params.cwd, target),
+				host.beforeSend(ctx, target, u, a),
 			)
 		},
 	})
@@ -268,16 +268,21 @@ func (d *Daemon) callTarget(
 		return nil, engine.Target{}, callErr
 	}
 	host := &daemonHost{d: d, view: view, sessionID: sessionID, cwd: cwd, srvCfg: srvCfg}
-	return host, engine.Target{
-		ID:        canonicalID,
-		Server:    srvName,
-		Name:      toolName,
-		Strict:    view.cfg.Policy.EffectiveStrictDestructive(srvName),
-		Overrides: srvCfg.ReadOnlyOverrides,
+	return host, serverTarget(view.cfg, srvCfg, canonicalID, srvName, toolName), nil
+}
+
+// serverTarget is a tool of one of the daemon's servers, under its settings in cfg.
+func serverTarget(cfg *config.Config, srv config.ServerConfig, id, server, tool string) engine.Target {
+	return engine.Target{
+		ID:        id,
+		Server:    server,
+		Name:      tool,
+		Strict:    cfg.Policy.EffectiveStrictDestructive(server),
+		Overrides: srv.ReadOnlyOverrides,
 		// The daemon's servers are the ones its user configured and trusts.
 		TrustAnnotations: true,
-		Filter:           srvCfg.ToolFilter(),
-	}, nil
+		Filter:           srv.ToolFilter(),
+	}
 }
 
 func lookupServerForTool(
@@ -313,14 +318,23 @@ func lookupServerForTool(
 	return srvName, toolName, canonicalID, srvCfg, nil
 }
 
-// beforeSend refuses a tool that was hidden while its call waited for a slot,
-// for both MCP modes and HTTP.
-func (d *Daemon) beforeSend(isRepo bool, cwd string, t engine.Target) func() error {
+// beforeSend runs once a call holds its slot, which may have taken long, for
+// both MCP modes and HTTP: what is sent on u must still be what a allowed.
+func (h *daemonHost) beforeSend(ctx context.Context, t engine.Target, u *pool.Upstream, a engine.Allowed) func() error {
 	return func() error {
-		if filter, ok := d.currentFilter(isRepo, cwd, t.Server); ok {
-			t.Filter = filter
+		d := h.d
+		// Reads the list again only if it may be old. A change the server has
+		// announced makes it so, whether or not the catalog has the new list yet.
+		if err := d.relist(ctx, h.view, t.Server, h.srvCfg, u, toolList(0)); err != nil {
+			return &engine.Failure{Stage: engine.StageList, Err: err}
 		}
-		return engine.Check(t)
+		srv, cfg, ok := d.currentServer(h.view.isRepoServer(t.Server), h.cwd, t.Server)
+		// u is a connection to the server as it was configured when the call arrived.
+		if !ok || !serverConfigToSpec(t.Server, srv).Equal(serverConfigToSpec(t.Server, h.srvCfg)) {
+			return &engine.Refusal{Kind: engine.ServerChanged, Reason: fmt.Sprintf(
+				"the configuration of server %q changed or is no longer trusted, so the call was not sent", t.Server)}
+		}
+		return engine.CheckBeforeSend(serverTarget(cfg, srv, t.ID, t.Server, t.Name), u.Tools(), a)
 	}
 }
 
@@ -388,9 +402,16 @@ func (h *daemonHost) ListFailed(ctx context.Context, t engine.Target, err error)
 }
 
 func (h *daemonHost) CallError(t engine.Target, err error) (bool, error) {
-	var refusal *engine.Refusal
-	if errors.As(err, &refusal) { // from beforeSend: the hub's own
+	var (
+		refusal *engine.Refusal
+		failure *engine.Failure
+	)
+	// Both from beforeSend: the hub's own, and nothing was sent.
+	if errors.As(err, &refusal) {
 		return true, refusal
+	}
+	if errors.As(err, &failure) {
+		return true, failure
 	}
 	if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
 		return true, mrtrRPC

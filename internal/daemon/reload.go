@@ -110,7 +110,7 @@ func (d *Daemon) warnNewlyUnmatched(ref liveUpstreamRef, before, after []*mcp.To
 	if ref.repoPath != "" {
 		cwd = filepath.Dir(ref.repoPath)
 	}
-	srv, ok := d.currentServer(ref.repoPath != "", cwd, ref.serverName)
+	srv, _, ok := d.currentServer(ref.repoPath != "", cwd, ref.serverName)
 	if !ok {
 		return
 	}

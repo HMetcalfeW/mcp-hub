@@ -290,7 +290,7 @@ func (c *call) callError(sent bool, err error) *CallError {
 
 // unchanged runs once the call holds its slot, which may have taken long: what
 // is sent must still be what the policy saw.
-func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) error {
+func (c *call) unchanged(ctx context.Context, up *pool.Upstream, a engine.Allowed) error {
 	name, tool := c.server.cfg.Name, c.record.Tool
 	// Reads the list again only if it may be old, by the pool's one rule.
 	if err := c.server.link.freshen(ctx, up); err != nil {
@@ -304,7 +304,8 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, hash string) er
 		return hiddenTool(name, tool, by)
 	}
 	entries, _ := now.list()
-	if e := entries[tool]; e == nil || e.hash != hash || e.tier != c.record.Tier || e.source != c.record.TierSource {
+	e := entries[tool]
+	if e == nil || !a.Holds(catalog.Classification{Tier: guard.Tier(e.tier), Source: catalog.TierSource(e.source), Hash: e.hash}) {
 		return toolChanged(name, tool)
 	}
 	return nil
@@ -320,7 +321,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a engine.Allowed) (*
 	ctx, cancel := context.WithTimeout(ctx, c.server.link.limits.Call)
 	defer cancel()
 
-	opts := pool.CallOptions{Before: func() error { return c.unchanged(ctx, up, a.Hash) }}
+	opts := pool.CallOptions{Before: func() error { return c.unchanged(ctx, up, a) }}
 	if progress := c.req.Progress; progress != nil {
 		opts.Progress = func(_ context.Context, u pool.ProgressUpdate) {
 			if c.h.background.add("progress") {

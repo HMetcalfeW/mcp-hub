@@ -46,13 +46,14 @@ const (
 )
 
 var refusalReasons = map[engine.Kind]string{
-	engine.TierMismatch: "the tool is of another tier than the one called",
-	engine.Denied:       "the policy denies it",
-	engine.Unconfirmed:  "it was not confirmed",
-	engine.Changed:      "the tool's definition changed",
-	engine.BadArgs:      "the arguments do not fit the tool",
-	engine.NotFound:     "the server has no such tool",
-	engine.Hidden:       "the server's settings hide the tool",
+	engine.TierMismatch:  "the tool is of another tier than the one called",
+	engine.Denied:        "the policy denies it",
+	engine.Unconfirmed:   "it was not confirmed",
+	engine.Changed:       "the tool's definition changed",
+	engine.BadArgs:       "the arguments do not fit the tool",
+	engine.NotFound:      "the server has no such tool",
+	engine.Hidden:        "the server's settings hide the tool",
+	engine.ServerChanged: "the server's configuration changed or is no longer trusted",
 }
 
 // targetRefusal is why lookupServerForTool refused.
@@ -224,7 +225,11 @@ func (r *callRecord) engineError(ctx context.Context, err error) {
 	case refusal != nil:
 		r.refuse(refusalReasons[refusal.Kind])
 	case errors.As(err, &failure):
-		r.failed(ctx, failure.Err, failure.Stage != engine.StageCall)
+		unready := failure.Stage != engine.StageCall
+		if unready {
+			r.call = nil // it is set where the list is read again as the call is about to go
+		}
+		r.failed(ctx, failure.Err, unready)
 	case errors.As(err, &worded):
 		switch worded.status {
 		case http.StatusUnauthorized:
