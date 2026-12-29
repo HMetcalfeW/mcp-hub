@@ -72,12 +72,19 @@ func TestTraceKeepsAnAnswerWhereTheNextRequestNeverLeft(t *testing.T) {
 
 // The server may have run the call on the first request, and the second says nothing of that.
 func TestTraceKeepsThatAnEarlierRequestMayHaveRunTheCall(t *testing.T) {
-	_, trace := WithTrace(t.Context())
-	trace.record(nil, io.ErrUnexpectedEOF, false)
-	refused := &net.OpError{Op: "dial", Err: errors.New("connection refused")}
-	trace.record(nil, refused, false)
+	for name, first := range map[string]func(*Trace){
+		"no answer":  func(trace *Trace) { trace.record(nil, io.ErrUnexpectedEOF, false) },
+		"a question": func(trace *Trace) { trace.record(&http.Response{StatusCode: http.StatusOK}, nil, false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, trace := WithTrace(t.Context())
+			first(trace)
+			refused := &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+			trace.record(nil, refused, false)
 
-	posted, status, err := trace.Result()
-	require.ErrorIs(t, err, refused)
-	assert.True(t, core.Sent(posted, status, true))
+			posted, status, err := trace.Result()
+			require.ErrorIs(t, err, refused)
+			assert.True(t, core.Sent(posted, status, true))
+		})
+	}
 }

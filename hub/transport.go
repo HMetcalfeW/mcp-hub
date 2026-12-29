@@ -177,7 +177,7 @@ func (t *tokenTransport) send(req *http.Request, a *attempt, token string) (*htt
 		req = req.Clone(req.Context())
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	// A call that is over does not leave again, and the server's last answer stands.
+	// A call that is over does not leave, and the server's last answer stands.
 	if err := req.Context().Err(); err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
