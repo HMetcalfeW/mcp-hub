@@ -36,6 +36,9 @@ type row struct {
 	question  bool          // the server asks the person before it answers
 	unasked   bool          // the person would agree, and no door asks
 	unwritten bool          // no policy is written, so each door goes by its own default
+	// renews has the daemon sign in by OAuth and, as hub.Call does, send a refused
+	// call again with another token. The handler the daemon ships never does.
+	renews bool
 
 	// line is the daemon's log line: outcome, cause, status, and "sent" if the
 	// server may have run the call. passLine is passthrough's where it differs.
@@ -90,6 +93,8 @@ const (
 	noRelay   = "the HTTP API cannot ask a person and blames the arguments for it; hub.Call is right, it says why"
 	oneToken  = "hub.Call asks its token source for another and sends again; both right, " +
 		"the daemon's token comes from the environment and there is no other"
+	resendFailed = "the daemon says the call failed, hub.Call that the server cannot be reached; " +
+		"both right, neither says it may have run"
 	looksLate  = "it decides from the catalogue, and reads the old list only as it is about to send; hub.Call is right"
 	describes  = "the daemon lists again and describes the tool as it is now; both right, a model can call again at once"
 	ownDefault = "with no policy written the daemon allows a write and denies a destructive call, where hub.Call " +
@@ -319,6 +324,28 @@ var rows = []row{
 		want: map[string]string{doorHub: "2 ok read:allow", doorMeta: "1 sign_in read:allow",
 			doorHTTP: "1 sign_in read:allow", doorPassthrough: "1 sign_in read:allow"},
 		differs: map[string]string{doorMeta: oneToken, doorHTTP: oneToken, doorPassthrough: oneToken}},
+	// A call whose token was refused is sent again, and it is the second sending
+	// that says whether the server may have run it.
+	{name: "a token refused, and the connection cut as the call is sent again", httpStatus: "502",
+		line: "failed network sent", renews: true, fault: fault{token: true, die: true},
+		want:    passing(all("2 failed read:allow"), "2 protocol:failed read:allow"),
+		differs: map[string]string{doorPassthrough: protocol}},
+	{name: "a token refused for its scope, and the connection cut as the call is sent again", httpStatus: "502",
+		line: "failed network sent", renews: true, fault: fault{token: true, scope: true, die: true},
+		want:    passing(all("2 failed read:allow"), "2 protocol:failed read:allow"),
+		differs: map[string]string{doorPassthrough: protocol}},
+	{name: "a token refused, and no connection to send the call again", httpStatus: "502",
+		line: "failed unreachable", hubLine: "unavailable unreachable", renews: true,
+		fault: fault{token: true, noRedial: true},
+		want: map[string]string{doorHub: "1 unreachable read:allow", doorMeta: "1 failed read:allow",
+			doorHTTP: "1 failed read:allow", doorPassthrough: "1 protocol:failed read:allow"},
+		differs: map[string]string{doorMeta: resendFailed, doorHTTP: resendFailed, doorPassthrough: protocol}},
+	{name: "a token refused for its scope, and no connection to send the call again", httpStatus: "502",
+		line: "failed unreachable", hubLine: "unavailable unreachable", renews: true,
+		fault: fault{token: true, scope: true, noRedial: true},
+		want: map[string]string{doorHub: "1 unreachable read:allow", doorMeta: "1 failed read:allow",
+			doorHTTP: "1 failed read:allow", doorPassthrough: "1 protocol:failed read:allow"},
+		differs: map[string]string{doorMeta: resendFailed, doorHTTP: resendFailed, doorPassthrough: protocol}},
 	{name: "a server that asks a question before it answers", line: "ok sent", httpLine: "failed sent",
 		hubLine: "failed sent", tool: "confirm", scoped: true, answer: "accept", question: true,
 		want: map[string]string{doorHub: "1 needs_input read:allow", doorMeta: "2 ok read:allow",

@@ -84,7 +84,7 @@ func (a *attempt) sending() {
 	if a != nil {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.posted, a.status = true, 0
+		a.posted, a.status, a.scope = true, 0, false
 	}
 }
 

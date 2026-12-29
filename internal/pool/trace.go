@@ -46,7 +46,9 @@ func MarkSent(ctx context.Context) {
 }
 
 // Result says whether a request may have reached the server, the status of the
-// last answer, and the failure of the last request where that got no answer.
+// last answer, and the failure of the last request where that got no answer. The
+// status is 0 where such a request may have left: the server may have run it,
+// whatever it answered before.
 func (t *Trace) Result() (posted bool, status int, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -59,7 +61,7 @@ func (t *Trace) record(resp *http.Response, err error) {
 	if err != nil {
 		t.err = err
 		if !core.Unsent(err) {
-			t.posted = true
+			t.posted, t.status = true, 0
 		}
 		return
 	}

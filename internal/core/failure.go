@@ -53,7 +53,8 @@ func CauseOf(err, wire error, status int) (string, int) {
 }
 
 // CauseOfTraced is CauseOf for what a trace of several requests keeps. Where the
-// last one got no answer, the status is an earlier one's and says nothing of err.
+// last one got no answer, a status is an earlier one's and says nothing of err.
+// The trace holds on to one where that request never left, for Sent to go by.
 func CauseOfTraced(err, wire error, status int) (string, int) {
 	if wire != nil {
 		status = 0
