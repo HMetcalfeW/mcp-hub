@@ -583,8 +583,12 @@ func failureWords(server string, srvCfg config.ServerConfig, lead, refused strin
 			out.msg += toolMayHaveRun
 		}
 	case errors.Is(err, pool.ErrSessionReset):
-		out.msg = redactServerErrorText(fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s); retry the call to reconnect",
-			server, redactServerError(err, "")), srvCfg.URL)
+		next := "; retry the call to reconnect"
+		if sent { // another request found the session gone while the server had this one
+			next = toolMayHaveRun
+		}
+		out.msg = redactServerErrorText(fmt.Sprintf("upstream HTTP session for server %q expired and was reset (%s)%s",
+			server, redactServerError(err, ""), next), srvCfg.URL)
 	case lead == "":
 		return nil
 	default:

@@ -25,6 +25,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/engine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // callLines keeps the "tool call" lines of a logger.
@@ -247,8 +248,17 @@ func TestCallLogReconnect(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(signedOut.Close)
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(broken.Close)
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
+	fat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(make([]byte, pool.DefaultResponseBytes+1))
+	}))
+	t.Cleanup(fat.Close)
 	for _, tc := range []struct {
 		name, url string
 		want      map[string]any
@@ -258,6 +268,10 @@ func TestCallLogReconnect(t *testing.T) {
 			`authentication required for server "srv"`},
 		{"a refused connection", gone.URL, map[string]any{"outcome": "unavailable", "cause": "unreachable"},
 			`failed to reconnect to server "srv": `},
+		{"a 502", broken.URL, map[string]any{"outcome": "unavailable", "cause": "http", "http_status": 502.0},
+			`failed to reconnect to server "srv": `},
+		{"an answer over the limit", fat.URL, map[string]any{"outcome": "unavailable", "cause": "too_large"},
+			`server "srv" sent an answer over the limit of 64 MiB, which was dropped`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -284,30 +298,47 @@ func TestCallLogReconnect(t *testing.T) {
 			writeTestConfig(t, dir, cfg)
 			_, err := NewClient(sock).Reload(context.Background())
 			require.NoError(t, err)
-			res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
-			require.NoError(t, err)
-			assert.Regexp(t, "^"+regexp.QuoteMeta(tc.said), extractResultText(t, res))
+			for range 2 { // the second time in the pause after a failed connect, but for a 401
+				res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
+				require.NoError(t, err)
+				assert.Regexp(t, "^"+regexp.QuoteMeta(tc.said), extractResultText(t, res))
+				assert.NotContains(t, extractResultText(t, res), toolMayHaveRun)
+			}
 
 			want := map[string]any{"door": "passthrough", "server": "srv", "tool": "read", "sent": false}
 			maps.Copy(want, tc.want)
 			lines := out.calls(t)
-			require.Len(t, lines, 1)
-			delete(lines[0], "args_bytes")
-			delete(lines[0], "result_bytes")
-			assert.Equal(t, want, lines[0])
+			require.Len(t, lines, 2)
+			for _, line := range lines {
+				delete(line, "args_bytes")
+				delete(line, "result_bytes")
+				assert.Equal(t, want, line)
+			}
 		})
 	}
 }
 
 // A call that is running when another request of its session is told the session
-// is gone may have run, so its line does not call the server unavailable.
-func TestCallLogASessionLostByAnotherCall(t *testing.T) {
+// is gone may have run: its line does not call the server unavailable, and its
+// caller is not told to retry.
+func TestASessionLostByAnotherCall(t *testing.T) {
 	t.Parallel()
+	for _, door := range []string{ModeMeta, ModePassthrough} {
+		t.Run(door, func(t *testing.T) {
+			t.Parallel()
+			sessionLostByAnotherCall(t, door)
+		})
+	}
+}
+
+func sessionLostByAnotherCall(t *testing.T, door string) {
+	t.Helper()
 	started, finish := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(finish) })
 	upstream := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "1"}, nil)
 	for _, name := range []string{"slow", "read"} {
-		upstream.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}},
+		upstream.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				close(started) // only slow gets here
 				<-finish
@@ -334,22 +365,32 @@ func TestCallLogASessionLostByAnotherCall(t *testing.T) {
 		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), CacheDir: filepath.Join(dir, "cache"),
 		Version: "1.0.0", Logger: slog.New(slog.NewJSONHandler(out, nil)),
 	})
-	_, sess := connectUDSMCPClient(t, sock, ModePassthrough, modernProtocolVersion, nil)
+	_, sess := connectUDSMCPClient(t, sock, door, modernProtocolVersion, nil)
+	call := func(id string) string {
+		params := &mcp.CallToolParams{Name: id}
+		if door == ModeMeta {
+			params = &mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{"id": id}}
+		}
+		res, err := sess.CallTool(context.Background(), params)
+		if err != nil {
+			return err.Error()
+		}
+		return extractResultText(t, res)
+	}
 
-	running := make(chan struct{})
-	go func() {
-		defer close(running)
-		_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__slow"})
-	}()
+	slow := make(chan string, 1)
+	go func() { slow <- call("srv__slow") }()
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "the slow call did not reach the server")
 	}
-	_, _ = sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "srv__read"})
+	assert.Contains(t, call("srv__read"), "; retry the call to reconnect")
 	release() // the server answers the slow call, over a session now held to be lost
 	select {
-	case <-running:
+	case answer := <-slow:
+		assert.Contains(t, answer, toolMayHaveRun)
+		assert.NotContains(t, answer, "retry")
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "the slow call did not end")
 	}
