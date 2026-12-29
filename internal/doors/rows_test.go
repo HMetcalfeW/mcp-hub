@@ -149,6 +149,9 @@ var rows = []row{
 			doorHTTP: "0 changed destructive:ask", doorPassthrough: "0 needs_approval destructive:ask"},
 		differs: map[string]string{doorMeta: "call_read is no longer the tool's tier; both right, neither sends",
 			doorHTTP: looksLate}},
+	// The policy allows the new definition too, so the call goes on under that one.
+	{name: "a read reworded without a notice, the list old", line: "ok sent", change: "reworded", silent: true, old: true,
+		want: all("1 ok read:allow")},
 	{name: "signed out (401)", httpStatus: "401", line: "sign_in_required sign_in 401", fault: fault{status: http.StatusUnauthorized},
 		want: all("1 sign_in read:allow")},
 	{name: "403", httpStatus: "403", line: "failed forbidden 403", fault: fault{status: http.StatusForbidden},

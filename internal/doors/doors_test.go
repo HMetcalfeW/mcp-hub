@@ -585,9 +585,12 @@ func said(res *mcp.CallToolResult) string {
 	size := 0
 	_, _ = fmt.Sscanf(text, "size %d ", &size) // "pong" names none
 	whole := answer(size)
+	added, found := strings.CutPrefix(text, textOf(whole.Content[0]))
 	switch {
-	case strings.HasPrefix(text, textOf(whole.Content[0])) &&
-		fmt.Sprint(res.StructuredContent) == fmt.Sprint(whole.StructuredContent):
+	case found && fmt.Sprint(res.StructuredContent) == fmt.Sprint(whole.StructuredContent):
+		if added != "" || len(res.Content) > 1 {
+			return "ok+more"
+		}
 		return "ok"
 	case size > 0 && len(text) < size:
 		return "ok+cut"
@@ -759,7 +762,7 @@ func (d *daemonDoor) call(ctx context.Context, id, args string, wrongTier bool) 
 			return "protocol:" + class(err.Error())
 		}
 		saw := said(res)
-		if strings.HasPrefix(saw, "ok") && len(res.Content) > 1 && strings.Contains(textOf(res.Content[len(res.Content)-1]), "extra") {
+		if saw == "ok+more" && strings.Contains(textOf(res.Content[len(res.Content)-1]), "extra") {
 			saw = "ok+note"
 		}
 		return saw
@@ -1047,10 +1050,10 @@ func (s *server) destroy(name string) {
 	s.add(name, described, &mcp.ToolAnnotations{DestructiveHint: &yes})
 }
 
-// reword gives the write name another description.
+// reword gives name, a read or the write, another description.
 func (s *server) reword(name string) {
 	no := false
-	s.add(name, "answers otherwise", &mcp.ToolAnnotations{DestructiveHint: &no})
+	s.add(name, "answers otherwise", &mcp.ToolAnnotations{DestructiveHint: &no, ReadOnlyHint: name == "read"})
 }
 
 // startServer starts it; a stateless one speaks protocol 2026-07-28.
