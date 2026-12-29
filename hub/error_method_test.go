@@ -57,8 +57,8 @@ func boundedHub(t *testing.T, s hub.Server) *hub.Hub {
 	return h
 }
 
-// within fails the test if fn does not return. A hung fn is left behind: nothing
-// ends a goroutine that waits for its own lock.
+// within ends the test run if fn does not return. Nothing ends a goroutine that
+// waits for its own lock, and with one left behind every later leak check fails.
 func within(t *testing.T, what string, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
@@ -69,7 +69,7 @@ func within(t *testing.T, what string, fn func()) {
 	select {
 	case <-done:
 	case <-time.After(hungAfter):
-		t.Fatalf("%s did not return", what)
+		panic(t.Name() + ": " + what + " did not return")
 	}
 }
 

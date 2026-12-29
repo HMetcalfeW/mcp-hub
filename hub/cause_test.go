@@ -23,6 +23,7 @@ func TestCauseOf(t *testing.T) {
 		"deadline":    {context.DeadlineExceeded, http.StatusOK, CauseTimeout},
 		"slow dial":   {&net.OpError{Op: "dial", Err: context.DeadlineExceeded}, 0, CauseTimeout},
 		"reset":       {io.ErrUnexpectedEOF, 0, CauseNetwork},
+		"cancelled":   {context.Canceled, 0, CauseNetwork},
 		"not MCP":     {io.ErrUnexpectedEOF, http.StatusOK, CauseProtocol},
 	} {
 		cause, status := causeOf(nil, tc.err, tc.status)
