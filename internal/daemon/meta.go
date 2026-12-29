@@ -423,7 +423,7 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				argsHash:   canonicalJSONHash(a.Args),
 			}
 			return d.execToolCallWithMRTRConfirmed(
-				rec.sending(ctx), "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil, d.beforeSend(host.view.isRepoServer(target.Server), host.cwd, target),
+				rec.sending(ctx), "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil, host.beforeSend(ctx, target, u, a),
 			)
 		},
 	})

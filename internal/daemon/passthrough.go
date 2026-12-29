@@ -323,9 +323,15 @@ func (d *Daemon) resolveForUse(
 		if errors.Is(err, pool.ErrSessionReset) {
 			return view, srvCfg, nil, formatSessionResetMessage(handle.serverName, err), err
 		}
-		return view, srvCfg, nil, fmt.Sprintf("server %q: %s", handle.serverName, redactServerError(err, srvCfg.URL)), err
+		return view, srvCfg, nil, formatListFailedMessage(handle.serverName, srvCfg, err), err
 	}
 	return view, srvCfg, u, "", nil
+}
+
+// formatListFailedMessage is for a server whose list could not be read again, so
+// that the call was not sent.
+func formatListFailedMessage(serverName string, srvCfg config.ServerConfig, err error) string {
+	return fmt.Sprintf("server %q: %s", serverName, redactServerError(err, srvCfg.URL))
 }
 
 // resolvePassthroughUpstream is a session's connection to one server, made again
@@ -500,18 +506,19 @@ func (d *Daemon) handleFilter(handle *passthroughServerHandle) (config.ToolFilte
 
 // currentFilter is the tool filter a server has now.
 func (d *Daemon) currentFilter(isRepo bool, cwd, serverName string) (config.ToolFilter, bool) {
-	srv, ok := d.currentServer(isRepo, cwd, serverName)
+	srv, _, ok := d.currentServer(isRepo, cwd, serverName)
 	return srv.ToolFilter(), ok
 }
 
-// currentServer is a server's settings now; a repository's are read for cwd.
-func (d *Daemon) currentServer(isRepo bool, cwd, serverName string) (config.ServerConfig, bool) {
+// currentServer is a server's settings now, and the configuration that has them;
+// a repository's are read for cwd.
+func (d *Daemon) currentServer(isRepo bool, cwd, serverName string) (config.ServerConfig, *config.Config, bool) {
 	cfg := d.configSnapshot()
 	if isRepo {
 		cfg = d.resolveEffectiveView(cwd).cfg
 	}
 	srv, ok := cfg.Servers[serverName]
-	return srv, ok
+	return srv, cfg, ok
 }
 
 // offerChangedTools applies changed only_tools and hide_tools settings to the open
@@ -612,7 +619,9 @@ func (d *Daemon) execPassthroughToolCall(
 		clientCaps = req.ClientCapabilities()
 	}
 
-	approved, reply, err := d.applyWrittenPolicy(rec, req, handle.sessionID, curView, curSrvCfg, upstream,
+	// What the call is decided on, by the written rules here or by the client's own.
+	tools := upstream.Tools()
+	approved, reply, err := d.applyWrittenPolicy(rec, req, handle.sessionID, curView, curSrvCfg, tools,
 		origName, &meta, rawArgs, reqState, inResp)
 	if err != nil {
 		return nil, err
@@ -626,10 +635,12 @@ func (d *Daemon) execPassthroughToolCall(
 	}
 
 	rec.stdio = curSrvCfg.Transport != config.TransportHTTP
+	host := &daemonHost{d: d, view: curView, cwd: handle.cwd, srvCfg: curSrvCfg}
+	target := serverTarget(curView.cfg, curSrvCfg, toolID, handle.serverName, origName)
 	res, needsInput, err := d.execToolCallWithMRTRConfirmed(
 		rec.sending(callCtx), handle.sessionID, upstream, meta, approved, origName, rawArgs,
 		reqState, inResp, sink, metaLogLevel, clientCaps,
-		d.beforeSend(handle.isRepo, handle.cwd, engine.Target{ID: toolID, Server: handle.serverName, Name: origName}),
+		host.beforeSend(callCtx, target, upstream, engine.AllowedAs(target, tools)),
 	)
 	if err != nil {
 		rec.engineError(callCtx, err)
@@ -661,8 +672,11 @@ func (d *Daemon) handlePassthroughToolError(
 	upstream *pool.Upstream,
 	err error,
 ) (*mcp.CallToolResult, error) {
-	var refusal *engine.Refusal
-	if errors.As(err, &refusal) { // hidden while the call waited for its slot
+	var (
+		refusal *engine.Refusal
+		failure *engine.Failure
+	)
+	if errors.As(err, &refusal) { // changed while the call waited for its slot
 		return toolErrorResult(refusal.Reason), nil
 	}
 	if mrtrRPC, ok := unwrapMRTRProtocolError(err); ok {
@@ -688,6 +702,9 @@ func (d *Daemon) handlePassthroughToolError(
 	}
 	if errors.Is(err, pool.ErrUpstreamClosed) {
 		handle.clearIfSame(upstream)
+	}
+	if errors.As(err, &failure) { // the list could not be read again: not sent
+		return toolErrorResult(formatListFailedMessage(handle.serverName, curSrvCfg, failure.Err)), nil
 	}
 	if errors.Is(err, pool.ErrResponseTooLarge) {
 		return toolErrorResult(formatTooLargeMessage(handle.serverName) + toolMayHaveRun), nil

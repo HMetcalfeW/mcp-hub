@@ -299,6 +299,23 @@ func TestDefinitionChangedWhileAPersonDecided(t *testing.T) {
 	assert.EqualValues(t, 1, h.calls.Load())
 }
 
+// A call allowed again on a changed definition is held to that one, and to what
+// sets its tier now.
+func TestAllowedIsWhatWasDecidedOnLast(t *testing.T) {
+	h := newHost(t)
+	changed := definition("object", false)
+	changed.Annotations = nil
+	h.serve(changed)
+	r, sent := request(), 0
+	r.Send = func(_ context.Context, u *pool.Upstream, a Allowed) (*mcp.CallToolResult, bool, error) {
+		sent++
+		return &mcp.CallToolResult{}, false, CheckBeforeSend(r.Tool, u.Tools(), a)
+	}
+	_, err := Run(t.Context(), h, r)
+	require.NoError(t, err)
+	assert.Equal(t, 1, sent)
+}
+
 func TestUnknownToolIsFoundByListing(t *testing.T) {
 	h := newHost(t)
 	h.known = nil
@@ -573,4 +590,38 @@ func TestChangedDefinitionOfAServerThatAlwaysReportsAChange(t *testing.T) {
 	_, err := Run(t.Context(), h, r)
 	requireRefused(t, err, Changed)
 	assert.Zero(t, h.calls.Load())
+}
+
+func TestCheckBeforeSend(t *testing.T) {
+	target := Target{ID: toolID, Server: "srv", Name: "change", TrustAnnotations: true}
+	listed := []*mcp.Tool{definition("object", true)}
+	allowed := AllowedAs(target, listed)
+	require.Equal(t, guard.TierRead, allowed.Tier)
+	require.NoError(t, CheckBeforeSend(target, append(listed, &mcp.Tool{Name: "other"}), allowed))
+	// A tool that was not listed when the call was decided stands while it is not.
+	require.NoError(t, CheckBeforeSend(target, nil, AllowedAs(target, nil)))
+
+	hidden := target
+	hidden.Filter = servercfg.ToolFilter{Hide: []string{"change"}}
+	distrusted := target
+	distrusted.TrustAnnotations = false
+	pinned := target
+	pinned.Overrides = []servercfg.ReadOnlyOverride{{Tool: "change", DefinitionHash: allowed.Hash}}
+	for name, tc := range map[string]struct {
+		target  Target
+		tools   []*mcp.Tool
+		allowed Allowed
+		kind    Kind
+	}{
+		"definition":        {target, []*mcp.Tool{definition("string", true)}, allowed, Changed},
+		"tier":              {distrusted, listed, allowed, Changed},
+		"what set the tier": {pinned, listed, allowed, Changed},
+		"removed":           {target, nil, allowed, NotFound},
+		"listed meanwhile":  {target, listed, AllowedAs(target, nil), Changed},
+		"hidden":            {hidden, listed, allowed, Hidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireRefused(t, CheckBeforeSend(tc.target, tc.tools, tc.allowed), tc.kind)
+		})
+	}
 }
