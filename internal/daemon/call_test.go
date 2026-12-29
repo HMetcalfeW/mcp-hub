@@ -134,7 +134,7 @@ func TestWhatAFailedRequestSays(t *testing.T) {
 	cancel()
 	failed, err := host.callFailure(gone, target, &engine.Failure{Stage: engine.StageCall, Err: broke})
 	assert.Nil(t, failed)
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 
 	handle := &passthroughServerHandle{serverName: "srv"}
 	refused := fmt.Errorf("%w: it broke", auth.ErrForbidden)
