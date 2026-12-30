@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -196,6 +197,85 @@ func TestLostSessionIsStartedAgain(t *testing.T) {
 	res, err := call(t, h, "fake__change", "")
 	require.NoError(t, err)
 	assert.Equal(t, "done", text(t, res))
+}
+
+// A call that meets a lost session does not wait for one still running on it.
+func TestALostSessionDoesNotWaitForARunningCall(t *testing.T) {
+	holding, release := make(chan struct{}), make(chan struct{})
+	var latest, forgotten atomic.Value
+	server := hubtest.NewServer(t, hubtest.ServerOptions{
+		Tools: []hubtest.Tool{
+			{Definition: &mcp.Tool{Name: "change"}},
+			{Definition: &mcp.Tool{Name: "hold"}, Handler: func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				close(holding)
+				<-release
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "held"}}}, nil
+			}},
+		},
+		Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+			sid := r.Header.Get("Mcp-Session-Id")
+			if sid == "" {
+				return false
+			}
+			latest.Store(sid)
+			if sid != forgotten.Load() {
+				return false
+			}
+			// In JSON-RPC, so that go-sdk fails this request and no other.
+			var msg struct{ ID any }
+			_ = json.NewDecoder(r.Body).Decode(&msg)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32001, "message": "session not found"},
+			})
+			return true
+		},
+	})
+	var (
+		mu   sync.Mutex
+		lost [][]any // of the line about the loss
+	)
+	h := newHub(t, hub.Options{Policy: allow, Log: func(_ hub.Level, msg string, kv ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if msg == "HTTP session lost; the next call connects again" {
+			lost = append(lost, kv)
+		}
+	}}, fake(server))
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free) // before the hub closes, which waits for the call
+
+	type answered struct {
+		res *hub.CallResult
+		err error
+	}
+	start := func(id string) <-chan answered {
+		out := make(chan answered, 1)
+		go func() {
+			res, err := h.Call(context.Background(), hub.CallRequest{ID: id})
+			out <- answered{res, err}
+		}()
+		return out
+	}
+	held := start("fake__hold")
+	<-holding
+	forgotten.Store(latest.Load())
+
+	select {
+	case got := <-start("fake__change"):
+		require.NoError(t, got.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call waits for the one on the lost session")
+	}
+	assert.Empty(t, held, "which still runs")
+	mu.Lock()
+	assert.Equal(t, [][]any{{"server", "fake", "scope", "shared", "calls_in_flight", int64(2)}}, lost, "the held call and the one that met the loss")
+	mu.Unlock()
+	free()
+	got := <-held
+	require.NoError(t, got.err)
+	assert.Equal(t, "held", text(t, got.res))
 }
 
 func TestCancelledCall(t *testing.T) {

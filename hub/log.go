@@ -54,6 +54,7 @@ var logKeys = map[string]slog.Kind{
 	"tools":            slog.KindInt64,
 	"wait":             slog.KindDuration,
 	"limit":            slog.KindInt64,
+	"calls_in_flight":  slog.KindInt64,
 }
 
 func (l *logHandler) Enabled(context.Context, slog.Level) bool { return true }
