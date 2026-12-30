@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -84,8 +85,8 @@ func (justOver) Deadline() (time.Time, bool) { return time.Now().Add(-time.Nanos
 
 type noTokens struct{}
 
-func (noTokens) Token(context.Context) (string, error)             { return "", errors.New("i/o timeout") }
-func (noTokens) Rejected(context.Context, string, Rejection) error { return nil }
+func (noTokens) Token(context.Context) (string, error)                  { return "", errors.New("i/o timeout") }
+func (noTokens) Rejected(context.Context, string, auth.Rejection) error { return nil }
 
 func TestATokenThatCameTooLateIsNotASignIn(t *testing.T) {
 	const url = "http://server.invalid/mcp"
@@ -105,4 +106,22 @@ func TestATokenThatCameTooLateIsNotASignIn(t *testing.T) {
 
 	err = get(t.Context())
 	assert.True(t, auth.NeedsSignIn(err))
+}
+
+// The guard below the token layer: what an address elsewhere refuses is not a
+// sign-in, and a redirect there is not followed.
+func TestARefusalFromElsewhereIsNotASignIn(t *testing.T) {
+	wire := newTransport(Server{Spec: pool.UpstreamSpec{Name: "a", URL: "https://a.example/mcp"}, Tokens: auth.EnvTokens{Server: "a", Variable: "TOK", Lookup: func(string) (string, bool) { return "tok", true }}},
+		testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: http.NoBody}, nil
+		}))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://elsewhere.example/messages", nil)
+	require.NoError(t, err)
+	resp, err := wire.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorIs(t, err, auth.ErrOffOrigin)
+	signedOut, _ := wire.signedOut()
+	require.False(t, signedOut)
 }

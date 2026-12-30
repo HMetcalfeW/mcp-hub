@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -60,6 +64,34 @@ func TestTokensOptionGivesAServersToken(t *testing.T) {
 	source.mu.Lock()
 	defer source.mu.Unlock()
 	assert.Equal(t, []int{http.StatusUnauthorized}, source.refusals)
+}
+
+// The line about a stream that a server refuses names the variable to look at.
+func TestARefusedEventStreamNamesTheVariable(t *testing.T) {
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return newTestHTTPMCPServer(nil) }, nil)
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if r.Method == http.MethodGet || bytes.Contains(body, []byte(`"subscriptions/listen"`)) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	var logs lockedBuffer
+	p := newTestPool(t, Options{
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+		EnvLookup: func(string) (string, bool) { return "tok", true },
+		Events:    &UpstreamEventCallbacks{OnToolListChanged: func(string, string) {}},
+	})
+
+	_, err := p.Acquire(t.Context(), "", "", bearerSpec(ts.URL))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "event stream not received") },
+		5*time.Second, 10*time.Millisecond)
+	assert.Contains(t, logs.String(), "TOK")
+	assert.NotContains(t, logs.String(), "reason=Unauthorized")
 }
 
 // What a server answers a token with that it does not take.

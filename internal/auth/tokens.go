@@ -91,8 +91,7 @@ type tokenRoundTripper struct {
 }
 
 func (t tokenRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Another origin gets no token, and what it refuses says nothing of one.
-	if t.tokens == nil || !sameOrigin(t.origin, req.URL) {
+	if t.tokens == nil {
 		return t.send(req, "")
 	}
 	token, err := t.token(req.Context())
@@ -101,6 +100,11 @@ func (t tokenRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 			_ = req.Body.Close()
 		}
 		return nil, err
+	}
+	// Another origin gets no token, and what it refuses says nothing of one. The
+	// source is asked all the same: a call to a signed-out server is not sent.
+	if !sameOrigin(t.origin, req.URL) {
+		return t.send(req, "")
 	}
 	resp, err := t.send(req, token)
 	if err != nil || !RefusedToken(resp) {

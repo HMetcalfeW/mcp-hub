@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -162,3 +164,120 @@ func TestTokenErrorKeepsASourcesWordsToItself(t *testing.T) {
 		})
 	}
 }
+
+// renewing gives "new" once "old" was refused.
+type renewing struct {
+	token string
+	err   error // of Rejected
+	told  []Rejection
+}
+
+func (s *renewing) Token(context.Context) (string, error) { return s.token, nil }
+
+func (s *renewing) Rejected(_ context.Context, _ string, r Rejection) error {
+	s.told = append(s.told, r)
+	s.token = "new"
+	return s.err
+}
+
+func TestTokenLayerSendsOnceMore(t *testing.T) {
+	t.Parallel()
+	const scope = `Bearer error="insufficient_scope"`
+	for name, tc := range map[string]struct {
+		status    int
+		challenge string
+		once      bool  // the body cannot be read again
+		later     error // of Rejected
+		sent      []string
+		told      int
+	}{
+		"401":                              {status: 401, challenge: "Bearer", sent: []string{"Bearer old", "Bearer new"}, told: 1},
+		"403 for a scope":                  {status: 403, challenge: scope, sent: []string{"Bearer old", "Bearer new"}, told: 1},
+		"403":                              {status: 403, challenge: `Bearer error="invalid_token"`, sent: []string{"Bearer old"}},
+		"a body that cannot be read again": {status: 401, challenge: "Bearer", once: true, sent: []string{"Bearer old"}, told: 1},
+		"no token now":                     {status: 401, challenge: "Bearer", later: ErrLater, sent: []string{"Bearer old"}, told: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tokenEndpoint, strings.NewReader("{}"))
+			require.NoError(t, err)
+			if tc.once {
+				req.GetBody = nil
+			}
+			first := testutil.NewTrackingReadCloser("no")
+			var sent []string
+			source := &renewing{token: "old", err: tc.later}
+			resp, err := NewTokenLayer(tokenEndpoint, source).Over(testutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				sent = append(sent, r.Header.Get("Authorization"))
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.Equal(t, "{}", string(body))
+				if len(sent) > 1 {
+					assert.True(t, first.Closed(), "the first answer is closed before the second send")
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: http.Header{}}, nil
+				}
+				return &http.Response{StatusCode: tc.status, Header: http.Header{"Www-Authenticate": {tc.challenge}}, Body: first}, nil
+			})).RoundTrip(req)
+
+			assert.Equal(t, tc.sent, sent)
+			require.Len(t, source.told, tc.told)
+			if tc.told > 0 {
+				assert.Equal(t, Rejection{Status: tc.status, Challenge: []string{tc.challenge}}, source.told[0])
+			}
+			if tc.later != nil {
+				require.ErrorIs(t, err, tc.later)
+				assert.True(t, first.Closed())
+				return
+			}
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			if len(tc.sent) == 1 {
+				assert.Equal(t, tc.status, resp.StatusCode, "the server's answer stands")
+			}
+		})
+	}
+}
+
+// The source is asked for every request, and one without a token sends nothing,
+// also to an address the server named elsewhere.
+func TestNoTokenSendsNothingToAnotherOrigin(t *testing.T) {
+	t.Parallel()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://elsewhere.example.com/messages", nil)
+	require.NoError(t, err)
+	resp, err := NewTokenLayer(tokenEndpoint, &refusals{err: context.Canceled}).Over(testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("the request was sent")
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})).RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorIs(t, err, ErrAuthRequired)
+}
+
+// A call that ends between its token and its send leaves no body open.
+func TestACallThatEndsBeforeItIsSentClosesItsBody(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	body := testutil.NewTrackingReadCloser("{}")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, body)
+	require.NoError(t, err)
+	resp, err := NewTokenLayer(tokenEndpoint, endsTheCall{cancel}).Over(testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("the request was sent")
+		return nil, errors.New("sent")
+	})).RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorIs(t, err, context.Canceled)
+	assert.True(t, body.Closed())
+}
+
+// endsTheCall has a token, and the call is over once it is given.
+type endsTheCall struct{ cancel context.CancelFunc }
+
+func (s endsTheCall) Token(context.Context) (string, error) {
+	s.cancel()
+	return "tok", nil
+}
+
+func (endsTheCall) Rejected(context.Context, string, Rejection) error { return nil }

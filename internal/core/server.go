@@ -15,7 +15,7 @@ type Server struct {
 	// Spec is its name, its URL and the bounds on one connection. The
 	// connection sets its RoundTripper.
 	Spec      pool.UpstreamSpec
-	Tokens    TokenSource       // nil sends none
+	Tokens    auth.TokenSource  // nil sends none
 	Transport http.RoundTripper // nil is a clone of http.DefaultTransport
 
 	Tags             []string          // extra search words
@@ -40,17 +40,3 @@ func (s Server) Target(name string) Target {
 	}
 	return t
 }
-
-// The token layer carries the requests, and the core goes by its names.
-type (
-	// TokenSource is auth.TokenSource.
-	TokenSource = auth.TokenSource
-	// Rejection is auth.Rejection.
-	Rejection = auth.Rejection
-	// TokenError is auth.TokenError.
-	TokenError = auth.TokenError
-)
-
-// ErrLater is in the error of a TokenSource that cannot give a token now, where
-// signing in would not help.
-var ErrLater = auth.ErrLater

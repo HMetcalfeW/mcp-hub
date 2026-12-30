@@ -193,8 +193,9 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		// A client does not cancel initialize. The notice would ask for a token
-		// once more, and closing the failed connect waits for it.
+		// A client does not cancel the handshake (server/discover, initialize). The
+		// notice would ask for a token once more, and closing the failed connect
+		// waits for it.
 		if netutil.MessageMethod(req) == netutil.CancelledNotice {
 			return nil, context.Canceled
 		}
@@ -544,7 +545,7 @@ func connectLegacySSE(
 	innerRT := baseRT
 	switch spec.Auth {
 	case AuthBearer:
-		innerRT = bearerTransport(spec.URL, tokens, baseRT, sseObserver)
+		innerRT = auth.NewTokenLayer(spec.URL, tokens).Over(baseRT)
 	case AuthOAuth:
 		var handler mcpauth.OAuthHandler
 		if rawOAuth != nil {

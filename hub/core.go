@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
@@ -100,7 +101,7 @@ func (t tokens) Token(ctx context.Context) (token string, err error) {
 	return token, err
 }
 
-func (t tokens) Rejected(ctx context.Context, token string, r core.Rejection) error {
+func (t tokens) Rejected(ctx context.Context, token string, r auth.Rejection) error {
 	return t.ask(func() error { return t.src.Rejected(ctx, token, Rejection(r)) })
 }
 
@@ -117,7 +118,7 @@ func (t tokens) ask(method func() error) (err error) {
 		}
 	}()
 	if err = method(); errors.Is(err, ErrUnavailable) {
-		err = errors.Join(core.ErrLater, err)
+		err = errors.Join(auth.ErrLater, err)
 	}
 	return err
 }
