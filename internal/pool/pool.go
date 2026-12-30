@@ -767,9 +767,11 @@ func (p *Pool) Evict(ctx context.Context, match func(UpstreamSpec) bool) error {
 		}
 	}
 	for _, byName := range p.sessions {
-		for name, u := range byName {
+		for _, u := range byName {
 			if match(u.spec) {
-				delete(byName, name)
+				// It leaves the list as its process ends, so that a session which
+				// starts the server again meanwhile waits for that: see retire.
+				u.closed.Store(true)
 				upstreams = append(upstreams, u)
 			}
 		}

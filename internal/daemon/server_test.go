@@ -2347,8 +2347,9 @@ func TestUntrustStopsAServerThatStillStarts(t *testing.T) {
 }
 
 // A repository's server is taken away, and is back and started again before the old
-// process has ended. The daemon must know the new one, or no untrust stops it.
-func TestUntrustStopsAServerThatStartedAsTheOldOneStopped(t *testing.T) {
+// process has ended. The daemon must know the new one, or it runs on once it is taken
+// out of the file. An untrust stops it known or not.
+func TestAServerThatStartedAsTheOldOneStoppedStaysKnown(t *testing.T) {
 	t.Parallel()
 	for _, taken := range []string{"untrusted", "out_of_the_file", "changed", "refused_to_a_caller"} {
 		t.Run(taken, func(t *testing.T) {
@@ -2405,9 +2406,11 @@ func TestUntrustStopsAServerThatStartedAsTheOldOneStopped(t *testing.T) {
 			require.NoError(t, <-stopped)
 			require.Len(t, d.pool.Status(), 1)
 
-			untrustAndReload(ctx, t, sock, trustPath, repoCfgPath)
+			write("other", up)
+			_, err := NewClient(sock).Reload(ctx)
+			require.NoError(t, err)
 
-			assert.Empty(t, d.pool.Status(), "the server of an untrusted repository runs")
+			assert.Empty(t, d.pool.Status(), "a server that its file no longer has runs")
 		})
 	}
 }

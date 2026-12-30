@@ -2,9 +2,11 @@ package pool
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,4 +107,30 @@ func TestEvictReturnsOnceTheProcessOfAnEndedStartIsGone(t *testing.T) {
 			require.ErrorIs(t, within(t, call, "the call").err, ErrUpstreamClosed)
 		})
 	}
+}
+
+// A session calls a server again, with new settings, while the old one still stops.
+func TestASessionsEvictedServerEndsBeforeTheSessionStartsItAgain(t *testing.T) {
+	ctx := context.Background()
+	p := newTestPool(t, Options{TerminateDuration: time.Second})
+	// It ignores its closed input and SIGTERM, so it runs on for two seconds.
+	old, err := p.Acquire(ctx, "s", "", mockSpec(t, "one", ScopeSession, "linger"))
+	require.NoError(t, err)
+	evicted := make(chan error, 1)
+	go func() { evicted <- p.Evict(ctx, old.spec.Equal) }()
+	require.Eventually(t, func() bool { return !old.Healthy() }, 5*time.Second, time.Millisecond)
+
+	// The new one notes that it has started, then waits to go on.
+	starts, begin := filepath.Join(t.TempDir(), "starts"), filepath.Join(t.TempDir(), "begin")
+	again := acquiring(ctx, t, p, "s", mockSpec(t, "one", ScopeSession, "normal", "--starts-file", starts, "--start-after", begin))
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(starts)
+		return err == nil
+	}, 10*time.Second, time.Millisecond)
+
+	assert.True(t, testutil.ProcessGone(old.pgid), "the old process still runs beside the new one")
+	require.NoError(t, os.WriteFile(begin, nil, 0o600))
+	require.NoError(t, within(t, again, "the new one").err)
+	require.NoError(t, within(t, evicted, "the end of the old one"))
+	assert.Len(t, p.Status(), 1)
 }
