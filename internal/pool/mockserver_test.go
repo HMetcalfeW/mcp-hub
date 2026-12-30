@@ -91,6 +91,9 @@ func newTestPool(t *testing.T, opts Options) *Pool {
 	if opts.TerminateDuration == 0 {
 		opts.TerminateDuration = 300 * time.Millisecond
 	}
+	// Cleanups run last first: the servers end before the folders they run in are
+	// removed. Windows does not remove a folder that is in use.
+	_ = t.TempDir()
 	p := New(opts)
 	t.Cleanup(func() {
 		_ = p.Close(context.Background())
