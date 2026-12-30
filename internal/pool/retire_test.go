@@ -343,8 +343,8 @@ func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
 	require.NoError(t, within(t, got, "the connection that is kept"))
 	within(t, deleting, "the other to close")
 	select {
-	case <-got:
-		t.Fatal("Acquire returned with its connection still closing")
+	case err := <-got:
+		t.Fatalf("Acquire returned %v with its connection still closing", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 	free()
