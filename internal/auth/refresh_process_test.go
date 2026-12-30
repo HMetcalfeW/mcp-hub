@@ -28,7 +28,8 @@ const (
 )
 
 // TestRefreshHelper is one of the other processes: each line on stdin asks for
-// the access token the way the daemon does, and the answer goes to stdout.
+// the access token the way the daemon does, and the answer goes to stdout. A
+// line "refused <token>" first says that the server would not take that one.
 func TestRefreshHelper(t *testing.T) {
 	path := os.Getenv(refreshHelperEnv)
 	if path == "" {
@@ -37,7 +38,14 @@ func TestRefreshHelper(t *testing.T) {
 	handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: processServer, Store: NewFileStore(path)})
 	fmt.Println("ready")
 	for asked := bufio.NewScanner(os.Stdin); asked.Scan(); {
-		source, err := handler.TokenSource(context.Background())
+		var err error
+		if old, refused := strings.CutPrefix(asked.Text(), "refused "); refused {
+			err = handler.tokens.Rejected(context.Background(), old, unauthorized)
+		}
+		var source oauth2.TokenSource
+		if err == nil {
+			source, err = handler.TokenSource(context.Background())
+		}
 		var tok *oauth2.Token
 		if err == nil {
 			tok, err = source.Token()
@@ -77,7 +85,12 @@ func startRefreshProcess(t *testing.T, path string) *refreshProcess {
 
 func (p *refreshProcess) ask(t *testing.T) {
 	t.Helper()
-	_, err := io.WriteString(p.stdin, "token\n")
+	p.say(t, "token")
+}
+
+func (p *refreshProcess) say(t *testing.T, line string) {
+	t.Helper()
+	_, err := io.WriteString(p.stdin, line+"\n")
 	require.NoError(t, err)
 }
 
@@ -200,5 +213,22 @@ func TestKilledLockHolderBlocksNobody(t *testing.T) {
 
 	assert.Equal(t, "token access-1", waiter.line(t))
 	_, reused := issuer.counts()
+	assert.Zero(t, reused)
+}
+
+// Two processes send the same token and are both refused.
+func TestOneRefreshAcrossProcessesAfterARefusal(t *testing.T) {
+	issuer, store := signedInFor(t, 2*time.Minute)
+	processes := []*refreshProcess{startRefreshProcess(t, store.Path()), startRefreshProcess(t, store.Path())}
+
+	for _, p := range processes {
+		p.say(t, "refused access-0")
+	}
+	for _, p := range processes {
+		require.Equal(t, "token access-1", p.line(t))
+	}
+
+	succeeded, reused := issuer.counts()
+	assert.Equal(t, 1, succeeded)
 	assert.Zero(t, reused)
 }

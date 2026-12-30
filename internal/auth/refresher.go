@@ -22,6 +22,9 @@ const (
 	endDelay       = time.Second
 	firstSaveRetry = time.Second
 	maxSaveRetry   = time.Minute
+	// refusedAge is how old an access token is before a refusal has it replaced,
+	// so that a server that refuses every token costs one refresh a minute.
+	refusedAge = time.Minute
 )
 
 // RefresherOptions configures a Refresher.
@@ -84,7 +87,7 @@ func newRefresher(opts RefresherOptions, client *http.Client, state *credentialS
 // Token returns the credential with a usable access token, refreshing it first
 // when it has run out.
 func (r *Refresher) Token(ctx context.Context) (Credential, error) {
-	return r.token(ctx, nil)
+	return r.token(ctx, nil, "")
 }
 
 // SavePending reports that the newest refresh token is not in the store yet.
@@ -145,8 +148,9 @@ func (r *Refresher) lock(ctx context.Context) error {
 	return nil
 }
 
-// token is Token, taking what its owner offers the state first.
-func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, error) {
+// token is Token, taking what its owner offers the state first. refused is an
+// access token that a server would not take, or "".
+func (r *Refresher) token(ctx context.Context, offered *seed, refused string) (Credential, error) {
 	if err := r.acquire(ctx); err != nil {
 		return Credential{}, err
 	}
@@ -163,13 +167,25 @@ func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, error
 		offered.used = true
 		r.offer(ctx, offered.cred)
 	}
-	if st.cred.oauth2Token().Valid() {
+	if !r.due(refused) {
 		return st.cred.clone(), nil
 	}
-	if err := r.refresh(ctx); err != nil {
+	if err := r.refresh(ctx, refused); err != nil {
 		return Credential{}, err
 	}
 	return st.cred.clone(), nil
+}
+
+// due says that the refresh token is to be spent: the access token has run out,
+// or it is the one refused and not a new one. The date of a credential is kept in
+// the store, so its age holds for every process. One dated later than now is
+// left alone. The caller holds the turn.
+func (r *Refresher) due(refused string) bool {
+	c := r.state.cred
+	if refused == "" {
+		return !c.oauth2Token().Valid()
+	}
+	return c.AccessToken == refused && time.Since(c.Saved) >= refusedAge
 }
 
 // offer takes a record that its reader has just seen. One dated before the last
@@ -210,7 +226,7 @@ func (r *Refresher) forget() {
 
 // refresh leaves a usable access token in the state, from the store when another
 // process got there first.
-func (r *Refresher) refresh(ctx context.Context) error {
+func (r *Refresher) refresh(ctx context.Context, refused string) error {
 	st := r.state
 	if r.opts.Store != nil {
 		lockCtx, cancel := context.WithTimeout(ctx, lockWait)
@@ -241,7 +257,7 @@ func (r *Refresher) refresh(ctx context.Context) error {
 			// Another process may have spent the token in memory.
 			return r.storeError("load", err)
 		}
-		if st.cred.oauth2Token().Valid() {
+		if !r.due(refused) {
 			return nil
 		}
 	}
@@ -257,9 +273,16 @@ func (r *Refresher) refresh(ctx context.Context) error {
 
 	next, err := requestRefresh(ctx, r.client, st.cred)
 	if err != nil {
-		return r.refreshFailed(ctx, err)
+		return r.refreshFailed(ctx, refused, err)
 	}
 	st.cred = next
+	st.cred.Saved = time.Now().UTC() // its age counts from here, saved or not
+	if refused != "" {
+		r.logger.Info("the server refused the access token; it has been refreshed",
+			"func", "auth.Refresher.refresh",
+			"server", r.opts.Server,
+		)
+	}
 	if r.opts.Store == nil {
 		return nil
 	}
@@ -269,7 +292,7 @@ func (r *Refresher) refresh(ctx context.Context) error {
 }
 
 // refreshFailed returns nil when the access token in hand still serves.
-func (r *Refresher) refreshFailed(ctx context.Context, err error) error {
+func (r *Refresher) refreshFailed(ctx context.Context, refused string, err error) error {
 	st := r.state
 	failure := classifyRefresh(err, st.cred)
 	switch failure.kind {
@@ -279,7 +302,8 @@ func (r *Refresher) refreshFailed(ctx context.Context, err error) error {
 	case refreshRejected:
 		return r.authRequired(failure.reason)
 	default:
-		if st.cred.AccessToken != "" && time.Now().Before(st.cred.Expiry) {
+		// A refused token does not serve, whatever its expiry says.
+		if st.cred.AccessToken != refused && time.Now().Before(st.cred.Expiry) {
 			return nil
 		}
 		return &opaqueError{

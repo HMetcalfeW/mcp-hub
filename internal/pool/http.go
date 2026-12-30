@@ -475,6 +475,11 @@ type refusalRoundTripper struct {
 }
 
 func (rt refusalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// No call waits for the end of a session, and the event stream is asked for
+	// again for as long as the connection lasts: neither spends a refresh token.
+	if req.Method == http.MethodDelete || isStandaloneStream(req) {
+		req = req.WithContext(auth.KeepRefreshToken(req.Context()))
+	}
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
 		return nil, err

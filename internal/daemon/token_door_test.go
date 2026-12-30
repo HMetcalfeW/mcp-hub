@@ -41,6 +41,8 @@ type tokenedServer struct {
 
 	mu        sync.Mutex
 	want      string
+	older     bool                // only the older SSE transport
+	never     bool                // no renewed token is taken either
 	held      chan struct{}       // a renewal waits for it, where set
 	onRefused func()              // runs before a refusal is sent
 	sent      map[string][]string // the Authorization headers, by method
@@ -55,6 +57,7 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 	server := mcp.NewServer(&mcp.Implementation{Name: "tokened", Version: "1"}, nil)
 	addPong(server, "ping", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	sse := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	s := &tokenedServer{
 		want: want, sent: map[string][]string{}, status: http.StatusUnauthorized,
 		drop: make(chan struct{}), entered: make(chan struct{}, 8),
@@ -68,7 +71,7 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 		s.mu.Lock()
 		s.sent[r.Method] = append(s.sent[r.Method], got)
 		taken, onRefused := got == "Bearer "+s.want, s.onRefused
-		status, challenge := s.status, s.challenge
+		status, challenge, older := s.status, s.challenge, s.older
 		s.mu.Unlock()
 		switch {
 		case !taken:
@@ -79,6 +82,10 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 				w.Header().Set("WWW-Authenticate", challenge)
 			}
 			w.WriteHeader(status)
+		case older && r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "":
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case older:
+			sse.ServeHTTP(w, r)
 		case r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "retry: 10\n\n")
@@ -120,7 +127,11 @@ func (s *tokenedServer) renew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := fmt.Sprintf("renewed-%d", s.refreshes.Add(1))
-	s.takes(token)
+	s.mu.Lock()
+	if !s.never {
+		s.want = token
+	}
+	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = fmt.Fprintf(w, `{"access_token":%q,"refresh_token":"r","token_type":"Bearer","expires_in":3600}`, token)
 }
@@ -481,7 +492,7 @@ func TestTokenTheServerRefuses(t *testing.T) {
 			assert.EqualValues(t, tc.status, line["http_status"])
 			assert.Equal(t, false, line["sent"])
 			assert.Equal(t, tc.state, d.state(t))
-			assert.Zero(t, srv.asked.Load(), "a token with time left is not refreshed")
+			assert.Zero(t, srv.asked.Load(), "a token saved within the minute is not refreshed")
 
 			srv.takes("first")
 			posts := srv.posts()

@@ -8,14 +8,17 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
@@ -191,4 +194,46 @@ func TestErrorsNameAServerByItsLabel(t *testing.T) {
 			assert.NotContains(t, err.Error(), "key")
 		})
 	}
+}
+
+// Nobody waits for the end of a session, and the event stream is asked for again
+// for as long as the connection lasts: a server that refuses their token spends
+// no refresh token.
+func TestARefusedStreamOrSessionEndSpendsNoRefreshToken(t *testing.T) {
+	defer requireNoLeak(t)
+	fastStream(t)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return newTestHTTPMCPServer(nil) }, nil)
+	var asked, gets, deletes atomic.Int32
+	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			asked.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"new","refresh_token":"r","token_type":"Bearer","expires_in":3600}`)
+		case r.Method == http.MethodGet:
+			gets.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		case r.Method == http.MethodDelete:
+			deletes.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			handler.ServeHTTP(w, r)
+		}
+	}))
+	store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+	require.NoError(t, store.Put(auth.TokenRecord{
+		Server: "srv", Endpoint: ts.URL + "/mcp", ClientID: "c", TokenURL: ts.URL + "/token",
+		Token:     &oauth2.Token{AccessToken: "first", RefreshToken: "r", Expiry: time.Now().Add(time.Hour)},
+		UpdatedAt: time.Now().Add(-2 * time.Minute), // old enough to be refreshed
+	}))
+	p := New(Options{TokenStore: store})
+	_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{
+		Name: "srv", Transport: TransportHTTP, URL: ts.URL + "/mcp", Auth: AuthOAuth,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return gets.Load() >= 5 }, 5*time.Second, 10*time.Millisecond)
+	require.ErrorIs(t, p.Close(context.Background()), auth.ErrAuthRequired, "the DELETE is refused")
+
+	assert.EqualValues(t, 1, deletes.Load())
+	assert.Zero(t, asked.Load(), "requests to the token endpoint")
 }
