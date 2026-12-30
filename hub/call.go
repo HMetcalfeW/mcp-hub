@@ -108,7 +108,7 @@ type call struct {
 	h      *Hub
 	req    CallRequest
 	server *server
-	entry  *Entry
+	entry  *core.Entry
 	record CallRecord
 
 	unlisted []string
@@ -318,7 +318,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 		}
 	}
 	for try := 0; ; try++ {
-		recorded, at := WithAttempt(ctx)
+		recorded, at := core.WithAttempt(ctx)
 		var res *mcp.CallToolResult
 		goroutine.Do(recorded, func(ctx context.Context) {
 			res, err = up.CallToolWithOptions(ctx, c.record.Tool, args, opts)
@@ -353,7 +353,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 }
 
 // sendFailure says whether the server may have run the call, and why it failed.
-func (c *call) sendFailure(ctx context.Context, a AttemptState, err error) (sent bool, cause error) {
+func (c *call) sendFailure(ctx context.Context, a core.AttemptState, err error) (sent bool, cause error) {
 	name := c.server.cfg.Name
 	why, code := causeOf(err, a.Wire, a.Status)
 	as := func(why Cause, what, next string, causes ...error) *ServerError {
@@ -375,7 +375,7 @@ func (c *call) sendFailure(ctx context.Context, a AttemptState, err error) (sent
 	const signIn = "sign in to it and call again"
 	var (
 		rpc      *jsonrpc.Error
-		tokenErr *TokenError
+		tokenErr *core.TokenError
 	)
 	switch {
 	case c.h.ctx.Err() != nil:
@@ -492,7 +492,7 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 	case gone != nil:
 		return gone
 	}
-	word, code, reason := WhyUnready(err)
+	word, code, reason := core.WhyUnready(err)
 	cause := Cause(word)
 	next, sentinel := "call again later", ErrUnavailable
 	switch cause {

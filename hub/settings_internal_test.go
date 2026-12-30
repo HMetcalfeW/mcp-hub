@@ -130,7 +130,7 @@ func TestARefusedCallWasNotSent(t *testing.T) {
 	gaveUp, cancel := context.WithCancel(t.Context())
 	cancel()
 	for status, want := range map[int]bool{http.StatusForbidden: false, http.StatusBadGateway: true} {
-		sent, err := c.sendFailure(gaveUp, AttemptState{Posted: true, Status: status}, context.Canceled)
+		sent, err := c.sendFailure(gaveUp, core.AttemptState{Posted: true, Status: status}, context.Canceled)
 		assert.Equal(t, want, sent, status)
 		require.ErrorIs(t, err, context.Canceled)
 	}

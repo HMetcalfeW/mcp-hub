@@ -1,4 +1,4 @@
-package hub
+package core
 
 import (
 	"context"
@@ -17,7 +17,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
@@ -40,16 +39,16 @@ type ConnOptions struct {
 type Conn struct {
 	ConnOptions
 	Name      string
-	made      core.Server // what the connection was made from
-	Pool      *pool.Pool  // of this server alone; the owner sets it before any use
+	made      Server     // what the connection was made from
+	Pool      *pool.Pool // of this server alone; the owner sets it before any use
 	spec      pool.UpstreamSpec
 	wire      *tokenTransport
 	closeIdle func()
 
 	mu      sync.Mutex
 	used    bool
-	set     core.Server // as now set; its filter and classification
-	retired bool        // replaced before its first use, so never to connect
+	set     Server // as now set; its filter and classification
+	retired bool   // replaced before its first use, so never to connect
 	loading *Load
 	up      *pool.Upstream
 	read    *pool.Lists // the list last taken from up; nil before any
@@ -81,8 +80,8 @@ type Entry struct {
 	Doc    catalog.Doc
 }
 
-func newEntry(set core.Server, def *mcp.Tool) *Entry {
-	c, err := core.Classify(set.Target(def.Name), def)
+func newEntry(set Server, def *mcp.Tool) *Entry {
+	c, err := Classify(set.Target(def.Name), def)
 	if err != nil {
 		return nil
 	}
@@ -100,7 +99,7 @@ type Load struct {
 }
 
 // NewConn is a connection to s, which connects at its first load.
-func NewConn(s core.Server, o ConnOptions) *Conn {
+func NewConn(s Server, o ConnOptions) *Conn {
 	base, closeIdle := s.Transport, func() {}
 	if base == nil {
 		base = http.DefaultTransport
@@ -117,7 +116,7 @@ func NewConn(s core.Server, o ConnOptions) *Conn {
 
 // Same reports that l is a connection for s: s differs at most in what a list is
 // classified by.
-func (l *Conn) Same(s core.Server) bool {
+func (l *Conn) Same(s Server) bool {
 	return l.made.Spec.Equal(s.Spec) && l.made.Tools == s.Tools && l.made.DefinitionBytes == s.DefinitionBytes &&
 		sameValue(l.made.Tokens, s.Tokens) && sameValue(l.made.Transport, s.Transport)
 }
@@ -132,7 +131,7 @@ func sameValue(a, b any) bool {
 
 // Use takes the settings of the Server now set, and reports a new generation.
 // A list is classified again only for other settings than it was classified by.
-func (l *Conn) Use(s core.Server) bool {
+func (l *Conn) Use(s Server) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	same := sameForTools(l.set, s)
@@ -142,7 +141,7 @@ func (l *Conn) Use(s core.Server) bool {
 
 // sameForTools reports that a and b make the same of a list: they agree in every
 // field that classify reads and that same lets differ.
-func sameForTools(a, b core.Server) bool {
+func sameForTools(a, b Server) bool {
 	return a.TrustAnnotations == b.TrustAnnotations && maps.Equal(a.Accepted, b.Accepted) &&
 		slices.Equal(a.Tags, b.Tags) &&
 		slices.Equal(a.Filter.Only, b.Filter.Only) && slices.Equal(a.Filter.Hide, b.Filter.Hide)
@@ -294,7 +293,7 @@ func (l *Conn) finishLoad(ld *Load, up *pool.Upstream, err error) {
 	close(ld.Done)
 
 	switch {
-	case !changed || l.Ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed): // closed by the hub or by SetServers
+	case !changed || l.Ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed): // its owner closed it
 	case err != nil:
 		_, reason := describe(cause, code)
 		l.Log(slog.LevelWarn, "server not usable", "server", l.Name, "reason", reason)
@@ -396,11 +395,11 @@ func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooBig []string, un
 }
 
 // Status is the server now, without touching the network.
-func (l *Conn) Status() core.Status {
+func (l *Conn) Status() Status {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	set := l.tools
-	s := core.Status{Name: l.Name, State: core.StateIdle, Tools: len(set.entries), Hidden: set.hidden, OverLimit: set.over, Unusable: set.unnamed}
+	s := Status{Name: l.Name, State: StateIdle, Tools: len(set.entries), Hidden: set.hidden, OverLimit: set.over, Unusable: set.unnamed}
 	if l.read != nil {
 		s.Listed = l.read.ToolsReadAt()
 		names := slices.Clone(set.tooBig)
@@ -412,7 +411,7 @@ func (l *Conn) Status() core.Status {
 	if l.up != nil {
 		s.ProtocolVersion = l.up.ProtocolVersion()
 		name, version := l.up.ServerInfo()
-		s.ServerInfo = core.ServerInfo{Name: clip(name), Version: clip(version)}
+		s.ServerInfo = ServerInfo{Name: clip(name), Version: clip(version)}
 	}
 	signedOut, code := l.wire.signedOut()
 	gone := l.wire.unreached()
@@ -428,7 +427,7 @@ func (l *Conn) Status() core.Status {
 		s.Cause = gone
 		s.State, s.Reason = describe(gone, 0)
 	case l.up != nil && l.up.Healthy():
-		s.State = core.StateReady
+		s.State = StateReady
 	}
 	for _, name := range set.tooBig {
 		if l.set.Filter.Hidden(name) == "" {
@@ -464,9 +463,9 @@ func causeOfUnready(err error) (string, int) {
 }
 
 // describe says what a cause means, without the server's text.
-func describe(cause string, code int) (core.State, string) {
+func describe(cause string, code int) (State, string) {
 	if cause == "sign_in" {
-		return core.StateSignInRequired, "sign-in required"
+		return StateSignInRequired, "sign-in required"
 	}
 	reason := map[string]string{
 		"dns":         "its host name does not resolve",
@@ -484,5 +483,5 @@ func describe(cause string, code int) (core.State, string) {
 	case reason == "":
 		reason = "it cannot be reached"
 	}
-	return core.StateUnavailable, reason
+	return StateUnavailable, reason
 }

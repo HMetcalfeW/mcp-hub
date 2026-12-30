@@ -43,9 +43,9 @@ func (h *Hub) coreServer(s Server, limits Limits) core.Server {
 }
 
 // pooledLink is a link to s over a pool of its own, for its own limits.
-func (h *Hub) pooledLink(s core.Server, limits Limits) *Conn {
+func (h *Hub) pooledLink(s core.Server, limits Limits) *core.Conn {
 	name := s.Spec.Name
-	l := NewConn(s, ConnOptions{
+	l := core.NewConn(s, core.ConnOptions{
 		Ctx:     h.ctx,
 		Spawn:   h.spawn,
 		Log:     func(level slog.Level, msg string, kv ...any) { h.log(Level(level), msg, kv...) },

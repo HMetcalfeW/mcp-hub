@@ -1,4 +1,4 @@
-package hub
+package core
 
 import (
 	"context"
@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -94,7 +93,7 @@ func TestLinkKeep(t *testing.T) {
 			}
 
 			s := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{tool("get")}})
-			set := core.Server{
+			set := Server{
 				Spec:      pool.UpstreamSpec{Name: "fake", Transport: pool.TransportHTTP, URL: s.URL()},
 				Transport: s.Transport(), Tools: 100, DefinitionBytes: 1 << 20,
 			}

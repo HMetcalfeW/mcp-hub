@@ -1,8 +1,11 @@
 // Package core is what the hub and the daemon share of a tool call: it finds the
 // tool's definition, classifies it, asks the policy and then a person, checks
-// that the definition has not changed, and calls it. It also has the settings
-// and the status of a server, as the hub's connections use them. Both import
-// it, and it knows neither.
+// that the definition has not changed, and calls it. It also has the connection
+// to a server reached over HTTP: its settings, the transport that carries its
+// requests and their token, the tool list last read on it and what the settings
+// make of it, its status and why it failed. The hub connects through it; the
+// daemon still has connections of its own. Both import the package, and it
+// knows neither.
 package core
 
 import (

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
@@ -121,7 +122,7 @@ func (h *Hub) SetServers(servers []Server) error {
 		s.OnlyTools, s.HideTools = slices.Clone(s.OnlyTools), slices.Clone(s.HideTools)
 		limits := resolveLimits(s.Limits, h.opts.Limits)
 		settings := h.coreServer(s, limits)
-		var l *Conn
+		var l *core.Conn
 		// The limits too: not all of them are in what a link is made from.
 		if old := h.servers[s.Name]; old != nil && old.limits == limits && old.link.Same(settings) {
 			l = old.link
@@ -171,7 +172,7 @@ func (s Server) filter() servercfg.ToolFilter {
 }
 
 // retire closes a connection that is no longer used, once its calls have ended.
-func (h *Hub) retire(l *Conn) {
+func (h *Hub) retire(l *core.Conn) {
 	if l.RetireUnused() {
 		return
 	}
@@ -180,7 +181,7 @@ func (h *Hub) retire(l *Conn) {
 
 // disconnect closes a connection, and keeps the name of one that Close could not
 // close in time.
-func (h *Hub) disconnect(ctx context.Context, l *Conn) {
+func (h *Hub) disconnect(ctx context.Context, l *core.Conn) {
 	err := l.Close(ctx)
 	if err == nil {
 		return

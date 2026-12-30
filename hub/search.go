@@ -62,7 +62,7 @@ type server struct {
 	cfg      Server
 	settings core.Server // cfg as the core takes it
 	limits   Limits      // resolved
-	link     *Conn
+	link     *core.Conn
 
 	// Guarded by Hub.mu.
 	listing    []Tool // List's copies, made at listingGen
@@ -71,12 +71,12 @@ type server struct {
 
 // list returns the server's tools that are not hidden, and false before a list
 // was ever read. The map is not to be changed.
-func (s *server) list() (map[string]*Entry, bool) {
+func (s *server) list() (map[string]*core.Entry, bool) {
 	entries, _, listed := s.link.List()
 	return entries, listed
 }
 
-func (s *server) toolOf(e *Entry) Tool {
+func (s *server) toolOf(e *core.Entry) Tool {
 	return s.tool(e.Def, Tier(e.Tier), TierSource(e.Source), e.Hash)
 }
 
@@ -153,7 +153,7 @@ func (h *Hub) await(ctx context.Context, op string, servers []*server, wait time
 	if wait == 0 {
 		wait = defaultWait
 	}
-	loads := make([]*Load, len(servers))
+	loads := make([]*core.Load, len(servers))
 	for i, s := range servers {
 		loads[i] = s.link.Load()
 	}
@@ -209,12 +209,12 @@ func hiddenTool(server, name, by string) error {
 
 // find returns a tool from a list that is current, reading the list once more
 // for a name it does not hold, on a new connection if the old one was lost.
-func (h *Hub) find(ctx context.Context, s *server, name string) (*Entry, *Load, error) {
+func (h *Hub) find(ctx context.Context, s *server, name string) (*core.Entry, *core.Load, error) {
 	if by := s.link.Hidden(name); by != "" {
 		return nil, nil, hiddenTool(s.cfg.Name, name, by)
 	}
 	var (
-		ld   *Load
+		ld   *core.Load
 		lost *pool.Upstream
 	)
 	for {

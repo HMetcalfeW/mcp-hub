@@ -1,4 +1,4 @@
-package hub
+package core
 
 import (
 	"context"
@@ -7,19 +7,18 @@ import (
 	"sync"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
-	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 // newTransport carries one server's requests. The token is added above a guard
 // that keeps it on the server's origin, redirects included.
-func newTransport(s core.Server, base http.RoundTripper) *tokenTransport {
+func newTransport(s Server, base http.RoundTripper) *tokenTransport {
 	return &tokenTransport{tokens: s.Tokens, next: auth.NewOriginRoundTripper(s.Spec.Name, s.Spec.URL, base)}
 }
 
 type tokenTransport struct {
-	tokens core.TokenSource // nil adds nothing
+	tokens TokenSource // nil adds nothing
 	next   http.RoundTripper
 
 	// What became of the last POST, for Status to say of a connection at rest that
@@ -60,9 +59,9 @@ func (t *tokenTransport) signedOut() (bool, int) {
 
 func (t *tokenTransport) record(resp *http.Response, err error) {
 	// Before the lock: errors.Is and As run the methods of the program's errors,
-	// which may ask the hub for its status.
+	// which may ask for the status.
 	var noToken *TokenError
-	signIn := errors.As(err, &noToken) && !errors.Is(err, core.ErrLater)
+	signIn := errors.As(err, &noToken) && !errors.Is(err, ErrLater)
 	gone := goneBy(err)
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -179,9 +178,9 @@ func (t *tokenTransport) authorized(req *http.Request, a *Attempt) (*http.Respon
 	}
 
 	// The server did not run a request whose token it refused.
-	r := core.Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
+	r := Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
 	if err := t.tokens.Rejected(req.Context(), token, r); err != nil {
-		if errors.Is(err, core.ErrLater) {
+		if errors.Is(err, ErrLater) {
 			netutil.DrainAndClose(resp.Body, 0)
 			return nil, &TokenError{err}
 		}
@@ -244,7 +243,7 @@ func (e *TokenError) Error() string { return "no access token" }
 
 // Unwrap says whether signing in or waiting will help.
 func (e *TokenError) Unwrap() []error {
-	if errors.Is(e.cause, core.ErrLater) {
+	if errors.Is(e.cause, ErrLater) {
 		return []error{e.cause}
 	}
 	return []error{auth.ErrAuthRequired, e.cause}
