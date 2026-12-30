@@ -152,12 +152,11 @@ func TestARefusedTokenWithoutARefreshToken(t *testing.T) {
 	changeRecord(t, store, func(rec *TokenRecord) { rec.Token.RefreshToken = "" })
 	tokens := tokensIn(store)
 
-	err := tokens.Rejected(t.Context(), "access-0", unauthorized)
+	// Nothing is spent, so nothing waits for the lock either.
+	require.NoError(t, os.Mkdir(keyLockPath(store.Path(), processServer), 0o700))
 
-	if err != nil { // the layer above hands on the server's answer either way
-		require.ErrorIs(t, err, ErrAuthRequired)
-		require.NotErrorIs(t, err, ErrLater)
-	}
+	require.NoError(t, tokens.Rejected(t.Context(), "access-0", unauthorized))
+
 	requireToken(t, tokens, store, issuer, "access-0", 0)
 }
 

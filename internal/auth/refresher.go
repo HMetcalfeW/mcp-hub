@@ -177,7 +177,7 @@ func (r *Refresher) token(ctx context.Context, offered *seed, refused string) (C
 }
 
 // due says that the refresh token is to be spent: the access token has run out,
-// or it is the one refused and not a new one. The date of a credential is kept in
+// or it is the one refused, not a new one, and can be refreshed. The date of a credential is kept in
 // the store, so its age holds for every process. One dated later than now is
 // left alone. The caller holds the turn.
 func (r *Refresher) due(refused string) bool {
@@ -185,7 +185,7 @@ func (r *Refresher) due(refused string) bool {
 	if refused == "" {
 		return !c.oauth2Token().Valid()
 	}
-	return c.AccessToken == refused && time.Since(c.Saved) >= refusedAge
+	return c.AccessToken == refused && c.RefreshToken != "" && time.Since(c.Saved) >= refusedAge
 }
 
 // offer takes a record that its reader has just seen. One dated before the last
@@ -295,6 +295,14 @@ func (r *Refresher) refresh(ctx context.Context, refused string) error {
 func (r *Refresher) refreshFailed(ctx context.Context, refused string, err error) error {
 	st := r.state
 	failure := classifyRefresh(err, st.cred)
+	if refused != "" && failure.kind != refreshUnavailable {
+		// The caller is told of the server's refusal, not of this one.
+		r.logger.Warn("the server refused the access token, and it could not be refreshed",
+			"func", "auth.Refresher.refreshFailed",
+			"server", r.opts.Server,
+			"reason", failure.reason,
+		)
+	}
 	switch failure.kind {
 	case refreshEnded:
 		r.end(ctx)

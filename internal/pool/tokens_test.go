@@ -226,13 +226,19 @@ func TestARefusedStreamOrSessionEndSpendsNoRefreshToken(t *testing.T) {
 		Token:     &oauth2.Token{AccessToken: "first", RefreshToken: "r", Expiry: time.Now().Add(time.Hour)},
 		UpdatedAt: time.Now().Add(-2 * time.Minute), // old enough to be refreshed
 	}))
-	p := New(Options{TokenStore: store})
+	var logs lockedBuffer
+	p := New(Options{TokenStore: store, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{
 		Name: "srv", Transport: TransportHTTP, URL: ts.URL + "/mcp", Auth: AuthOAuth,
 	})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return gets.Load() >= 5 }, 5*time.Second, 10*time.Millisecond)
-	require.ErrorIs(t, p.Close(context.Background()), auth.ErrAuthRequired, "the DELETE is refused")
+	err = p.Close(context.Background())
+	require.ErrorIs(t, err, auth.ErrAuthRequired, "the DELETE is refused")
+	for _, said := range []string{logs.String(), err.Error()} {
+		assert.Contains(t, said, "HTTP 401 Unauthorized; the next call refreshes the token, or says to sign in")
+		assert.NotContains(t, said, "hub login", "the next call may do without")
+	}
 
 	assert.EqualValues(t, 1, deletes.Load())
 	assert.Zero(t, asked.Load(), "requests to the token endpoint")

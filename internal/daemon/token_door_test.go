@@ -42,6 +42,7 @@ type tokenedServer struct {
 	mu        sync.Mutex
 	want      string
 	older     bool                // only the older SSE transport
+	postless  bool                // with older: 405 to a POST before the token is looked at
 	never     bool                // no renewed token is taken either
 	held      chan struct{}       // a renewal waits for it, where set
 	onRefused func()              // runs before a refusal is sent
@@ -72,8 +73,11 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 		s.sent[r.Method] = append(s.sent[r.Method], got)
 		taken, onRefused := got == "Bearer "+s.want, s.onRefused
 		status, challenge, older := s.status, s.challenge, s.older
+		postless := s.postless && r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == ""
 		s.mu.Unlock()
 		switch {
+		case postless:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		case !taken:
 			if onRefused != nil {
 				onRefused()
@@ -321,6 +325,7 @@ func TestCallGivenUpDuringATokenRefresh(t *testing.T) {
 
 	require.NoError(t, d.call(t.Context()))
 	assert.EqualValues(t, 1, srv.refreshes.Load())
+	assert.NotContains(t, d.lines.text(), refreshedAfterARefusal, "the token ran out, nobody refused it")
 	stored, err := d.store.Get("s")
 	require.NoError(t, err)
 	assert.Equal(t, "renewed-1", stored.Token.AccessToken)

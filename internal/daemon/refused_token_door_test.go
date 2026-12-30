@@ -148,10 +148,13 @@ func TestRefusedTokenThatCannotBeRefreshed(t *testing.T) {
 		state         string
 		asked         int // token requests of the two calls
 		stored        bool
+		cause         any    // in the call log
+		logged        string // why the token was not refreshed, where the answer does not say
 	}{
 		"no refresh token": {
 			change:   func(rec *auth.TokenRecord) { rec.Token.RefreshToken = "" },
 			answered: http.StatusUnauthorized, first: refused, second: refused, state: StateAuthRequired, stored: true,
+			cause: "sign_in",
 		},
 		"503": {
 			status: http.StatusServiceUnavailable, answered: http.StatusBadGateway,
@@ -162,6 +165,7 @@ func TestRefusedTokenThatCannotBeRefreshed(t *testing.T) {
 		"invalid_grant": {
 			status: http.StatusBadRequest, body: `{"error":"invalid_grant"}`, answered: http.StatusUnauthorized,
 			first: refused, second: "no stored OAuth token; run `hub login s`", state: StateAuthRequired, asked: 1,
+			cause: "sign_in", logged: "token refresh failed (invalid_grant)",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -182,7 +186,11 @@ func TestRefusedTokenThatCannotBeRefreshed(t *testing.T) {
 				assert.Equal(t, tc.answered, answer.StatusCode)
 				assert.Contains(t, answer.Message, want)
 				assert.Equal(t, false, line["sent"])
+				assert.Equal(t, tc.cause, line["cause"])
 				assert.Equal(t, tc.state, d.state(t))
+			}
+			if tc.logged != "" {
+				assert.Equal(t, 1, strings.Count(d.lines.text(), tc.logged))
 			}
 			assert.EqualValues(t, tc.asked, srv.asked.Load())
 			stored, err := d.store.Get("s")
@@ -258,4 +266,18 @@ func TestStreamCutByARevocationComesBackAfterTheNextCall(t *testing.T) {
 	require.NoError(t, d.call(t.Context()))
 	requireRefreshed(t, srv, d)
 	require.Eventually(t, func() bool { return srv.last(http.MethodGet) == "Bearer renewed-1" }, 20*time.Second, 20*time.Millisecond)
+}
+
+// Such a server has no answer for a POST to its address, so the refused request
+// is the GET that opens its stream, and a call waits for that one.
+func TestOlderServerThatRefusesOnlyTheStreamIsRefreshed(t *testing.T) {
+	t.Parallel()
+	srv, d := startOverTransport(t, true)
+	srv.postless = true
+	require.NoError(t, d.store.Put(srv.agedRecord()))
+	srv.takes("revoked")
+
+	require.NoError(t, d.call(t.Context()))
+
+	requireRefreshed(t, srv, d)
 }
