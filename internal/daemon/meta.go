@@ -594,7 +594,7 @@ func (d *Daemon) startUpstream(
 	if isRepo {
 		repoPath = view.repoPath
 	}
-	return u, d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u), nil
+	return u, d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, u), nil
 }
 
 // stillUsable refuses a server that may no longer be used as srvCfg: a

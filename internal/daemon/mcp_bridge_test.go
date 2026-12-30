@@ -2907,7 +2907,7 @@ func TestMCPBridgePassthroughListSourcesEvictionAndReconnect(t *testing.T) {
 		require.True(t, globalU.Healthy())
 
 		// Re-seed the repo live key so we specifically observe passthroughListSources evicting ONLY the repo key.
-		d.subHub.recordLiveUpstream(repoPoolKey, sessionID, "docs", loaded.Path, cfg.Servers["docs"], globalU)
+		d.subHub.recordLiveUpstream(repoPoolKey, sessionID, "docs", loaded.Path, globalU)
 
 		resList, err := cs.ListResources(ctx, nil)
 		require.NoError(t, err)
@@ -3507,11 +3507,9 @@ func TestMCPBridgeRepoProfileReloadListChangedPreservesProfiles(t *testing.T) {
 
 	repoRef, hasRepoRef := d.subHub.liveUpstreamByOwner(repoPoolKey, "")
 	require.True(t, hasRepoRef)
-	assert.Equal(t, []string{"ops"}, repoRef.srvCfg.Profiles, "repo liveUpstreamRef profiles must update on reload")
 
 	globRef, hasGlobRef := d.subHub.liveUpstreamByOwner("glob", "")
 	require.True(t, hasGlobRef)
-	assert.Equal(t, []string{"ops"}, globRef.srvCfg.Profiles, "global liveUpstreamRef profiles must update on reload")
 
 	// Emit list_changed on shared repo upstream -> commitRefSnapshotToCatalog must NOT clobber profiles!
 	_, err = cs.CallTool(ctx, &mcp.CallToolParams{

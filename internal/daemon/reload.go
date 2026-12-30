@@ -303,7 +303,6 @@ func (d *Daemon) reconcileTrackedRepoRecord(
 	newSpec := serverConfigToSpec(rec.poolKey, newSrv)
 	if rec.spec.Equal(newSpec) {
 		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
-		d.subHub.updateLiveUpstreamConfig(rec.poolKey, newSrv)
 		if !slices.Equal(rec.srvCfg.Profiles, newSrv.Profiles) {
 			d.subHub.dropIneligibleProfileSubscriptions(rec.poolKey, newSrv)
 		}
