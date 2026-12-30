@@ -242,7 +242,7 @@ func SyncAll(
 
 	failed := 0
 	for i, name := range targets {
-		nextCat.Servers[name] = entries[i]
+		nextCat.Servers[name] = KeepLists(nextCat.Servers[name], entries[i])
 		if reports[i].Status != SyncStatusOK {
 			failed++
 		}
@@ -335,6 +335,23 @@ func serverToUpstreamSpec(name string, srv servercfg.ServerConfig) pool.Upstream
 		Env:         slices.Clone(srv.Env),
 		MaxInflight: srv.MaxInflight,
 	}
+}
+
+// KeepLists is what the catalog holds after a read of a server's lists: entry,
+// or the lists of prev where that read failed and the settings are the same.
+// They are marked stale: what a server offers after a failure is not assumed.
+//
+// A stale entry is what an earlier call of KeepLists made of a failed read, so
+// it does not take the place of lists stored since.
+func KeepLists(prev, entry ServerEntry) ServerEntry {
+	failed := func(e ServerEntry) bool { return e.AuthRequired || e.LastError != "" }
+	unread := failed(entry) || entry.ToolsStale
+	if !unread || failed(prev) || prev.StaticConfigHash != entry.StaticConfigHash {
+		return entry
+	}
+	kept := prev.Clone()
+	kept.ToolsStale = true
+	return kept
 }
 
 func authRequiredSyncResult(name string, srv servercfg.ServerConfig, syncedAt time.Time, errMsg string) (ServerEntry, ServerSyncReport) {

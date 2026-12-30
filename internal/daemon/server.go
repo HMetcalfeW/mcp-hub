@@ -996,6 +996,10 @@ func buildServerStatus(
 		}
 		return st
 	}
+	// What was found before this daemon started is in the catalog alone.
+	if acquireErr == "" && catStatus == catalog.StatusError && catEntry != nil {
+		acquireErr = redactServerErrorText(catEntry.LastError, srvCfg.URL)
+	}
 	if acquireErr != "" {
 		st.State = pool.StateError
 		st.LastError = acquireErr
@@ -1046,6 +1050,20 @@ func (d *Daemon) setServerError(poolKey, msg string, authRequired bool) {
 		delete(d.serverAuthErrors, poolKey)
 	}
 	d.errMu.Unlock()
+}
+
+// failedSince reports that the server's last failure came after at.
+func (d *Daemon) failedSince(poolKey string, at time.Time) bool {
+	d.errMu.RLock()
+	defer d.errMu.RUnlock()
+	return d.serverErrorAt[poolKey].After(at)
+}
+
+// signInNeeded reports that the server's last failure was a refused sign-in.
+func (d *Daemon) signInNeeded(poolKey string) bool {
+	d.errMu.RLock()
+	defer d.errMu.RUnlock()
+	return d.serverAuthErrors[poolKey]
 }
 
 func (d *Daemon) clearServerError(poolKey string) {

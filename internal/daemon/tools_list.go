@@ -91,7 +91,7 @@ func (d *Daemon) listTools(ctx context.Context, req ToolsListRequest) ToolsListR
 		if _, ok := view.cfg.Servers[name]; !ok {
 			out.Servers = append(out.Servers, ServerTools{
 				Name: name, Status: catalog.StatusUntrusted,
-				Reason: &Reason{Code: catalog.StatusUntrusted, Detail: UntrustedServerMessage(name, config.TrustStatusUntrusted)},
+				Reason: &Reason{Code: catalog.StatusUntrusted, Detail: UntrustedServerMessage(name, view.trustStatus)},
 			})
 			continue
 		}

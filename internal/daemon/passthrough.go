@@ -261,6 +261,7 @@ func (d *Daemon) acquireSessionUpstreams(
 				return
 			}
 			d.relistForListing(ctx, view, []liveServer{{name: serverName, cfg: cfg, u: u}}, toolList(pool.SessionListAge))
+			d.keepSessionTools(view, serverName, cfg, u)
 			results[idx] = u
 		}(i, name, srvCfg)
 	}
@@ -282,6 +283,17 @@ func (d *Daemon) acquireSessionUpstreams(
 		}
 	}
 	return out
+}
+
+// keepSessionTools gives a server's tools to the catalog where its lists could
+// not be read and a session's connection has read its tools since.
+func (d *Daemon) keepSessionTools(view effectiveView, name string, srvCfg config.ServerConfig, u *pool.Upstream) {
+	// A connection that listed before the failure says nothing about it.
+	if !listFailed(d.catalogForView(view), name, srvCfg) ||
+		d.failedSince(poolServerKey(view, name), u.Lists().ToolsReadAt()) {
+		return
+	}
+	d.updateServerCatalogTools(view, name, srvCfg, u.Tools())
 }
 
 func matchingServerNames(cfg *config.Config, profile string) []string {
