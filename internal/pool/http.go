@@ -10,10 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
@@ -180,9 +178,8 @@ func (o *httpStatusObserver) rehint(err error) error {
 }
 
 type observingRoundTripper struct {
-	base          http.RoundTripper
-	observer      *httpStatusObserver
-	delegateOAuth bool
+	base     http.RoundTripper
+	observer *httpStatusObserver
 }
 
 func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -214,13 +211,10 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		if !rt.delegateOAuth {
-			authErr := rt.observer.classifyAuthStatus(resp)
-			netutil.DrainAndClose(resp.Body, 0)
-			rt.observer.recordAuthError(authErr)
-			return nil, rt.observer.keepSession(authErr)
-		}
-		return resp, nil
+		authErr := rt.observer.classifyAuthStatus(resp)
+		netutil.DrainAndClose(resp.Body, 0)
+		rt.observer.recordAuthError(authErr)
+		return nil, rt.observer.keepSession(authErr)
 	}
 
 	if rt.observer.isConnecting() {
@@ -240,90 +234,6 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	}
 	return resp, nil
 }
-
-type observingOAuthHandler struct {
-	inner    mcpauth.OAuthHandler
-	observer *httpStatusObserver
-}
-
-var _ mcpauth.OAuthHandler = (*observingOAuthHandler)(nil)
-
-func (h *observingOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
-	if h.observer.isConnecting() {
-		if authErr := h.observer.AuthErr(); authErr != nil {
-			return nil, authErr
-		}
-	}
-	ts, err := h.inner.TokenSource(ctx)
-	if err != nil {
-		err = h.observer.rehint(err)
-		if isAuthError(err) {
-			h.observer.recordAuthError(err)
-		}
-		return nil, err
-	}
-	if ts == nil {
-		return nil, nil
-	}
-	return &observingTokenSource{inner: ts, observer: h.observer}, nil
-}
-
-func (h *observingOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
-	// Once connected, a plain 403 refuses the request and says nothing about
-	// the token, so the handler is not asked about it.
-	if !h.observer.isConnecting() && resp != nil &&
-		resp.StatusCode == http.StatusForbidden && !auth.IsInsufficientScope(resp.Header) {
-		err := h.observer.classifyAuthStatus(resp)
-		netutil.DrainAndClose(resp.Body, 0)
-		return err
-	}
-	err := h.observer.rehint(h.inner.Authorize(ctx, req, resp))
-	if err != nil && isAuthError(err) {
-		h.observer.recordAuthError(err)
-	}
-	return err
-}
-
-// accessToken reads h's current token without recording a failure, which the
-// standalone stream may have and the session not.
-func accessToken(h mcpauth.OAuthHandler) func(context.Context) (string, error) {
-	return func(ctx context.Context) (string, error) {
-		source, err := h.TokenSource(ctx)
-		if err != nil || source == nil {
-			return "", err
-		}
-		token, err := source.Token()
-		if err != nil || token == nil {
-			return "", err
-		}
-		return token.AccessToken, nil
-	}
-}
-
-type observingTokenSource struct {
-	inner    oauth2.TokenSource
-	observer *httpStatusObserver
-}
-
-func (s *observingTokenSource) Token() (*oauth2.Token, error) {
-	if s.observer.isConnecting() {
-		if authErr := s.observer.AuthErr(); authErr != nil {
-			return nil, authErr
-		}
-	}
-	tok, err := s.inner.Token()
-	err = s.observer.rehint(err)
-	if err != nil && isAuthError(err) {
-		s.observer.recordAuthError(err)
-	}
-	return tok, err
-}
-
-type idleConnectionCloser interface {
-	CloseIdleConnections()
-}
-
-var _ idleConnectionCloser = (*auth.DaemonOAuthHandler)(nil)
 
 type httpConnectResult struct {
 	client    *mcp.Client
@@ -395,24 +305,14 @@ func connectHTTPSession(
 	connectCtx, cancelConnect := context.WithTimeout(ctx, opts.connectTimeout)
 	defer cancelConnect()
 
-	rawOAuth := buildOAuthHandler(spec, opts)
-	closeOAuthIdle := oauthCloseIdleFunc(rawOAuth)
-	succeeded := false
-	defer func() {
-		if !succeeded && closeOAuthIdle != nil {
-			closeOAuthIdle()
-		}
-	}()
-
 	var tokens auth.TokenSource
-	if spec.Auth == AuthBearer {
+	switch spec.Auth {
+	case AuthBearer, AuthOAuth:
 		tokens = opts.tokens(spec)
 	}
 
-	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth, tokens)
+	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, bridgeDisp, tokens)
 	if err == nil {
-		res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
-		succeeded = true
 		return res, nil
 	}
 	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.Name, observer, err); nonFallbackErr != nil {
@@ -424,13 +324,7 @@ func connectHTTPSession(
 		"server", spec.Name,
 		"error", err,
 	)
-	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth, tokens)
-	if err != nil {
-		return nil, err
-	}
-	res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
-	succeeded = true
-	return res, nil
+	return connectLegacySSE(connectCtx, spec, opts, tracker, events, bridgeDisp, tokens)
 }
 
 func streamableFailureWithoutFallback(
@@ -455,7 +349,6 @@ func connectStreamableHTTP(
 	tracker *progressTracker,
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
-	rawOAuth mcpauth.OAuthHandler,
 	tokens auth.TokenSource,
 ) (*httpConnectResult, *httpStatusObserver, error) {
 	probeCtx, cancelProbe := context.WithCancel(connectCtx)
@@ -468,17 +361,9 @@ func connectStreamableHTTP(
 	baseRT = newAbortRoundTripper(baseRT, observer, opts)
 
 	innerRT := baseRT
-	var oauthHandler mcpauth.OAuthHandler
-	delegateOAuth := false
-
 	switch spec.Auth {
-	case AuthBearer:
-		innerRT = bearerTransport(spec.URL, tokens, baseRT, observer)
-	case AuthOAuth:
-		if rawOAuth != nil {
-			oauthHandler = &observingOAuthHandler{inner: rawOAuth, observer: observer}
-			delegateOAuth = true
-		}
+	case AuthBearer, AuthOAuth:
+		innerRT = tokenTransport(spec.URL, tokens, baseRT, observer)
 	}
 
 	guard := &standaloneStreamGuard{
@@ -487,24 +372,16 @@ func connectStreamableHTTP(
 		logger:   opts.logger,
 		count:    opts.countPanic,
 	}
-	if delegateOAuth {
-		guard.token = accessToken(rawOAuth)
-	}
-	obsRT := &observingRoundTripper{
-		base:          guard,
-		observer:      observer,
-		delegateOAuth: delegateOAuth,
-	}
+	obsRT := &observingRoundTripper{base: guard, observer: observer}
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:     spec.URL,
-		HTTPClient:   newStreamingHTTPClient(opts.httpClient, obsRT),
-		OAuthHandler: oauthHandler,
-		MaxRetries:   streamableMaxRetries,
+		Endpoint:   spec.URL,
+		HTTPClient: newStreamingHTTPClient(opts.httpClient, obsRT),
+		MaxRetries: streamableMaxRetries,
 		// The pool's own limit covers events, and may allow more than go-sdk's.
 		MaxEventSize: -1,
 	}
 
-	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp)
+	client := newMCPClient(spec.Name, spec.URL, opts, tracker, events, bridgeDisp, bareTokenErrors)
 	explainErrors(client, observer, false)
 	client.AddSendingMiddleware(markRequests(observer, opts.logger))
 	session, err := client.Connect(context.WithValue(probeCtx, connectionKey{}, true), tracker.tap(transport), nil)
@@ -530,7 +407,6 @@ func connectLegacySSE(
 	tracker *progressTracker,
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
-	rawOAuth mcpauth.OAuthHandler,
 	tokens auth.TokenSource,
 ) (*httpConnectResult, error) {
 	sseCtx, cancelSSE := context.WithCancel(connectCtx)
@@ -544,26 +420,11 @@ func connectLegacySSE(
 
 	innerRT := baseRT
 	switch spec.Auth {
-	case AuthBearer:
+	case AuthBearer, AuthOAuth:
 		innerRT = auth.NewTokenLayer(spec.URL, tokens).Over(baseRT)
-	case AuthOAuth:
-		var handler mcpauth.OAuthHandler
-		if rawOAuth != nil {
-			handler = &observingOAuthHandler{inner: rawOAuth, observer: sseObserver}
-		}
-		innerRT = auth.NewOAuthRoundTripper(auth.OAuthRoundTripperOptions{
-			Server:   spec.Name,
-			Endpoint: spec.URL,
-			Handler:  handler,
-			Base:     baseRT,
-		})
 	}
 
-	obsRT := &observingRoundTripper{
-		base:          innerRT,
-		observer:      sseObserver,
-		delegateOAuth: false,
-	}
+	obsRT := &observingRoundTripper{base: innerRT, observer: sseObserver}
 	transport := &mcp.SSEClientTransport{
 		Endpoint:     spec.URL,
 		HTTPClient:   newStreamingHTTPClient(opts.httpClient, obsRT),
@@ -593,10 +454,10 @@ func connectLegacySSE(
 	}, nil
 }
 
-// bearerTransport adds the source's token for the server at endpoint, and turns a
+// tokenTransport adds the source's token for the server at endpoint, and turns a
 // refused answer into the error that says what to do. That happens here, below
 // the stream guard, whose line about a lost stream quotes the error.
-func bearerTransport(
+func tokenTransport(
 	endpoint string, tokens auth.TokenSource, base http.RoundTripper, observer *httpStatusObserver,
 ) http.RoundTripper {
 	return refusalRoundTripper{base: auth.NewTokenLayer(endpoint, tokens).Over(base), observer: observer}
@@ -617,49 +478,6 @@ func (rt refusalRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return nil, authErr
 	}
 	return resp, nil
-}
-
-func buildOAuthHandler(spec UpstreamSpec, opts resolvedOptions) mcpauth.OAuthHandler {
-	if spec.Auth != AuthOAuth {
-		return nil
-	}
-	if opts.oauthHandlerFactory != nil {
-		return opts.oauthHandlerFactory(spec)
-	}
-	return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-		Server:     spec.Name,
-		Endpoint:   spec.URL,
-		Store:      opts.tokenStore,
-		HTTPClient: opts.httpClient,
-		Logger:     opts.logger,
-	})
-}
-
-func oauthCloseIdleFunc(h mcpauth.OAuthHandler) func() {
-	if c, ok := h.(idleConnectionCloser); ok && c != nil {
-		return c.CloseIdleConnections
-	}
-	return nil
-}
-
-func chainCloseIdle(fns ...func()) func() {
-	active := make([]func(), 0, len(fns))
-	for _, fn := range fns {
-		if fn != nil {
-			active = append(active, fn)
-		}
-	}
-	if len(active) == 0 {
-		return nil
-	}
-	if len(active) == 1 {
-		return active[0]
-	}
-	return func() {
-		for _, fn := range active {
-			fn()
-		}
-	}
 }
 
 // serverTransport is what carries one server's requests, below the layers that

@@ -74,8 +74,8 @@ func keyLockPath(store, key string) string {
 type stateKey struct{ key, endpoint, server string }
 
 // keep has the Refreshers of one FileStore credential share a state, so that a
-// token outlives the handler and the source that received it, and remembers one
-// of them for Flush.
+// token outlives the source that received it, and remembers one of them for
+// Flush.
 func keep(store Store, r *Refresher) *Refresher {
 	if files, ok := store.(*FileStore); ok {
 		first, loaded := files.refreshers.LoadOrStore(stateKey{r.opts.Key, r.opts.Endpoint, r.opts.Server}, r)

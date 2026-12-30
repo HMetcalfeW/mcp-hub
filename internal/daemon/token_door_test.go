@@ -144,10 +144,11 @@ func (s *tokenedServer) denies(status int, why string) {
 	s.denied, s.why = status, why
 }
 
-func (s *tokenedServer) count(method string) int {
+// posts is how many POST requests the server has had.
+func (s *tokenedServer) posts() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.sent[method])
+	return len(s.sent[http.MethodPost])
 }
 
 // hold makes renewals wait until release is called, or the test ends: the server
@@ -262,12 +263,9 @@ func TestTokenRefusedWhileANewerOneWasJustSaved(t *testing.T) {
 		assert.NoError(t, d.store.Put(srv.record("second", time.Now().Add(time.Hour))))
 	})
 	srv.mu.Unlock()
-	answer, line := d.refused(t)
-	// This changes once a refused token is asked about again: the call itself then works.
-	assert.Equal(t, http.StatusUnauthorized, answer.StatusCode)
-	assert.Equal(t, false, line["sent"])
-	assert.Equal(t, StateAuthRequired, d.state(t))
-	require.NoError(t, d.call(t.Context()))
+	require.NoError(t, d.call(t.Context()), "the call is sent again with the newer token")
+	assert.Equal(t, "running", d.state(t))
+	assert.Equal(t, "Bearer second", srv.last(http.MethodPost))
 	assert.Zero(t, srv.refreshes.Load())
 }
 
@@ -326,14 +324,12 @@ func TestCallGivenUpWhileAnotherProcessHoldsTheCredential(t *testing.T) {
 
 	// Another process refreshes, and holds the credential until it has an answer.
 	release := srv.hold(t)
-	other := auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
+	other := auth.NewStoredTokens(auth.StoredTokensOptions{
 		Server: "s", Endpoint: srv.url, Store: auth.NewFileStore(d.tokens),
 	})
-	source, err := other.TokenSource(t.Context())
-	require.NoError(t, err)
 	theirs := make(chan error, 1)
 	go func() {
-		_, err := source.Token()
+		_, err := other.Token(t.Context())
 		theirs <- err
 	}()
 	<-srv.entered
@@ -344,16 +340,14 @@ func TestCallGivenUpWhileAnotherProcessHoldsTheCredential(t *testing.T) {
 			return bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("(*FileStore).lockKey("))
 		}, 10*time.Second, 5*time.Millisecond, "the call does not wait for the credential")
 	})
-	// This changes once the wait ends with its caller: today the daemon keeps the
-	// call until the other process lets go.
-	require.Never(t, func() bool { return len(d.lines.calls(t)) > 1 }, 500*time.Millisecond, 10*time.Millisecond)
-
-	release()
-	require.NoError(t, <-theirs)
+	// The wait ends with its caller, while the other process still holds on.
 	require.Eventually(t, func() bool { return len(d.lines.calls(t)) == 2 }, 10*time.Second, 5*time.Millisecond)
 	line := d.lines.calls(t)[1]
 	assert.Equal(t, "cancelled", line["outcome"])
 	assert.Equal(t, false, line["sent"])
+
+	release()
+	require.NoError(t, <-theirs)
 	require.NoError(t, d.call(t.Context()))
 	assert.EqualValues(t, 1, srv.refreshes.Load())
 }
@@ -489,10 +483,10 @@ func TestTokenTheServerRefuses(t *testing.T) {
 			assert.Zero(t, srv.asked.Load(), "a token with time left is not refreshed")
 
 			srv.takes("first")
-			posts := srv.count(http.MethodPost)
+			posts := srv.posts()
 			require.NoError(t, d.call(t.Context()))
 			if tc.kept {
-				assert.Equal(t, posts+1, srv.count(http.MethodPost), "only the call is sent")
+				assert.Equal(t, posts+1, srv.posts(), "only the call is sent")
 			}
 		})
 	}
@@ -536,7 +530,7 @@ func TestTokenThatCannotBeRefreshed(t *testing.T) {
 			require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(-time.Minute))))
 			srv.denies(tc.status, tc.body)
 
-			posts := srv.count(http.MethodPost)
+			posts := srv.posts()
 			for _, want := range []string{tc.first, tc.second} {
 				answer, line := d.refused(t)
 				assert.Equal(t, tc.answered, answer.StatusCode)
@@ -545,7 +539,7 @@ func TestTokenThatCannotBeRefreshed(t *testing.T) {
 				assert.Equal(t, tc.state, d.state(t))
 			}
 			assert.EqualValues(t, tc.asked, srv.asked.Load())
-			assert.Equal(t, posts, srv.count(http.MethodPost), "the server is sent nothing without a token")
+			assert.Equal(t, posts, srv.posts(), "the server is sent nothing without a token")
 			_, err := d.store.Get("s")
 			if tc.stored {
 				assert.NoError(t, err)
@@ -569,7 +563,7 @@ func TestTokenStoredForAnotherAddress(t *testing.T) {
 	assert.Contains(t, answer.Message, "stored token belongs to a different endpoint; run `hub login s`")
 	assert.Equal(t, false, line["sent"])
 	assert.Equal(t, StateAuthRequired, d.state(t))
-	assert.Zero(t, srv.count(http.MethodPost), "the server is sent nothing")
+	assert.Zero(t, srv.posts(), "the server is sent nothing")
 	assert.Zero(t, srv.asked.Load())
 }
 

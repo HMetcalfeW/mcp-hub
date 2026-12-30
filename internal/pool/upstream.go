@@ -266,6 +266,7 @@ func newMCPClient(
 	tracker *progressTracker,
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
+	below ...mcp.Middleware, // run before quoteErrors rewrites an address
 ) *mcp.Client {
 	clientOpts := &mcp.ClientOptions{
 		Logger: opts.logger,
@@ -285,6 +286,7 @@ func newMCPClient(
 		clientOpts.Logger = slog.New(quotingHandler{opts.logger.Handler(), address})
 	}
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
+	client.AddSendingMiddleware(below...)
 	client.AddSendingMiddleware(quoteErrors(address))
 	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {

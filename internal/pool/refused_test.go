@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,17 +18,17 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
-type askedHandler struct {
-	*countingOAuthHandler
+type askedSource struct {
+	fixedToken
 	asked atomic.Int32
 }
 
-func (h *askedHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
-	h.asked.Add(1)
-	return h.countingOAuthHandler.Authorize(ctx, req, resp)
+func (s *askedSource) Rejected(context.Context, string, auth.Rejection) error {
+	s.asked.Add(1)
+	return nil
 }
 
-// A handler may answer every Authorize with "sign in again". A plain 403 on a
+// A source may answer every Rejected with "sign in again". A plain 403 on a
 // connected server must not reach it.
 func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 	challenge := `Bearer error="insufficient_scope"`
@@ -76,9 +75,9 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 				}
 				inner.ServeHTTP(w, r)
 			}))
-			handler := &askedHandler{countingOAuthHandler: &countingOAuthHandler{token: "tok"}}
-			p := newTestPool(t, Options{OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
-				return handler
+			source := &askedSource{fixedToken: "tok"}
+			p := newTestPool(t, Options{Tokens: func(UpstreamSpec) auth.TokenSource {
+				return source
 			}})
 			u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
 				Name: "oauth-test", Transport: TransportHTTP, URL: ts.URL, Auth: cmp.Or(tc.auth, AuthOAuth),
@@ -87,8 +86,8 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 
 			_, err = u.CallTool(context.Background(), "refused", nil)
 			require.ErrorIs(t, err, tc.want)
-			// A request for more scopes is still the handler's to answer.
-			assert.Equal(t, tc.challenge != "", handler.asked.Load() > 0)
+			// A request for more scopes is still the source's to answer.
+			assert.Equal(t, tc.challenge != "", source.asked.Load() > 0)
 			if errors.Is(tc.want, auth.ErrForbidden) {
 				require.NotErrorIs(t, err, auth.ErrAuthRequired)
 				assert.LessOrEqual(t, strings.Count(err.Error(), "rejected by transport"), 1, err.Error())

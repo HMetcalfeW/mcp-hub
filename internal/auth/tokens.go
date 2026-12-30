@@ -1,8 +1,11 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,7 +43,10 @@ type TokenError struct{ cause error }
 // Error says only that there was no token, unless this package made the cause and
 // its text is safe to show.
 func (e *TokenError) Error() string {
-	if own, ok := e.cause.(*AuthRequiredError); ok { //nolint:errorlint // one that only wraps it may say anything
+	switch own := e.cause.(type) { //nolint:errorlint // one that only wraps it may say anything
+	case *AuthRequiredError:
+		return own.Error()
+	case *opaqueError:
 		return own.Error()
 	}
 	return "no access token"
@@ -205,3 +211,97 @@ func (e EnvTokens) Token(context.Context) (string, error) {
 
 // Rejected does nothing: the next Token reads the variable again.
 func (EnvTokens) Rejected(context.Context, string, Rejection) error { return nil }
+
+// StoredTokensOptions configures StoredTokens.
+type StoredTokensOptions struct {
+	Server     string // named in errors and log lines
+	Key        string // the record's name in Store; Server when empty
+	Endpoint   string // a record stored for another address is not used
+	Store      Store
+	HTTPClient *http.Client // for token requests
+	Logger     *slog.Logger // nil discards
+}
+
+// StoredTokens is the token that a sign-in left in the token store. The store is
+// read for every request, so a sign-in or sign-out elsewhere counts at once, and
+// a token that has run out is refreshed. The value holds nothing that needs
+// closing.
+type StoredTokens struct {
+	secretive
+	server, key, endpoint string
+
+	records   Store
+	refresher *Refresher
+}
+
+var _ TokenSource = (*StoredTokens)(nil)
+
+// NewStoredTokens builds StoredTokens. It reads nothing from the store.
+func NewStoredTokens(opts StoredTokensOptions) *StoredTokens {
+	server := strings.TrimSpace(opts.Server)
+	key := cmp.Or(strings.TrimSpace(opts.Key), server)
+	refresh := RefresherOptions{
+		Server:             server,
+		Endpoint:           opts.Endpoint,
+		Key:                key,
+		HTTPClient:         opts.HTTPClient,
+		Logger:             opts.Logger,
+		PersistAccessToken: true,
+	}
+	if opts.Store != nil {
+		refresh.Store = &recordCredentials{records: opts.Store, endpoint: opts.Endpoint}
+	}
+	return &StoredTokens{
+		server: server, key: key, endpoint: opts.Endpoint,
+		records:   opts.Store,
+		refresher: keep(opts.Store, NewRefresher(refresh)),
+	}
+}
+
+// Token is the stored access token, refreshed first if it has run out. A wait for
+// another caller or process ends with ctx; a token request, once made, does not.
+func (s *StoredTokens) Token(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if s.records == nil {
+		return "", s.signIn("OAuth token store is not configured")
+	}
+	// The store is read inside the credential's turn. A record read before
+	// another caller's refresh was saved holds the refresh token that refresh
+	// spent.
+	cred, err := s.refresher.token(ctx, &seed{read: s.read})
+	switch {
+	case err == nil:
+		return cred.AccessToken, nil
+	case errors.Is(err, ErrAuthRequired):
+		return "", err
+	default:
+		// Signing in does not help a token file that cannot be read, or an
+		// authorization server that cannot be reached.
+		return "", &opaqueError{msg: err.Error(), cause: errors.Join(ErrLater, err)}
+	}
+}
+
+// Rejected changes nothing: the next Token reads the store again, which has a
+// newer token if another process has just saved one. A token with time left is
+// not refreshed because it was refused.
+func (s *StoredTokens) Rejected(context.Context, string, Rejection) error { return nil }
+
+// read is the stored sign-in, if there is one for this server.
+func (s *StoredTokens) read() (Credential, error) {
+	rec, err := s.records.Get(s.key)
+	switch {
+	case errors.Is(err, ErrTokenNotFound):
+		return Credential{}, s.signIn("no stored OAuth token")
+	case err != nil:
+		return Credential{}, fmt.Errorf("load OAuth token for server %q: %w", s.server, err)
+	case s.endpoint != "" && !SameEndpoint(rec.Endpoint, s.endpoint):
+		return Credential{}, s.signIn("stored token belongs to a different endpoint")
+	}
+	return credentialFrom(*rec), nil
+}
+
+func (s *StoredTokens) signIn(reason string) error {
+	return NewAuthRequiredError(s.server, s.endpoint, loginHint(s.server), reason)
+}

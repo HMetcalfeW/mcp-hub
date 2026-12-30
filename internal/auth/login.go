@@ -407,12 +407,26 @@ func persistLoginToken(
 		return nil, fmt.Errorf("persist OAuth token: %w", err)
 	}
 
-	ts, err := newPersistingTokenSourceWithClient(opts.store, rec, opts.oauthClient, opts.logger, opts.displayServer, nil)
+	state.setSavedRecord(rec)
+	return signedIn{NewStoredTokens(StoredTokensOptions{
+		Server:     opts.displayServer,
+		Key:        opts.tokenKey,
+		Endpoint:   opts.endpoint,
+		Store:      opts.store,
+		HTTPClient: opts.oauthClient,
+		Logger:     opts.logger,
+	})}, nil
+}
+
+// signedIn hands go-sdk's sign-in handler the token that the sign-in stored.
+type signedIn struct{ tokens *StoredTokens }
+
+func (s signedIn) Token() (*oauth2.Token, error) {
+	access, err := s.tokens.Token(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	state.setSavedRecord(rec)
-	return ts, nil
+	return &oauth2.Token{AccessToken: access, TokenType: "Bearer"}, nil
 }
 
 func probeSSELogin(

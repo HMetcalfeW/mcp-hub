@@ -20,11 +20,9 @@ import (
 	"testing"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
@@ -32,13 +30,12 @@ import (
 const testToken = "s3cret-token"
 
 func tokenOptions() Options {
-	return Options{
+	opts := Options{
 		ConnectTimeout: 5 * time.Second,
 		EnvLookup:      func(string) (string, bool) { return testToken, true },
-		OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
-			return &staticOAuthHandler{token: testToken}
-		},
 	}
+	opts.Tokens = oauthTokens(opts, fixedToken(testToken))
+	return opts
 }
 
 func bearerSpec(rawURL string) UpstreamSpec {
@@ -800,7 +797,7 @@ func TestNeutralHints(t *testing.T) {
 
 	tests := []struct {
 		name, url, auth string
-		handler         mcpauth.OAuthHandler
+		handler         auth.TokenSource
 		daemon, neutral string
 	}{
 		{"no auth", ts.URL, AuthNone, nil, "config.toml", `server "srv" needs a token`},
@@ -808,7 +805,7 @@ func TestNeutralHints(t *testing.T) {
 		{"sign-in, no token source", ts.URL, AuthOAuth, &hintHandler{source: daemonStyle}, "run `hub login srv`", `sign in to server "srv"`},
 		{"sign-in, the token fails", ts.URL, AuthOAuth, &hintHandler{token: daemonStyle}, "run `hub login srv`", `sign in to server "srv"`},
 		{"sign-in, the daemon's handler", ts.URL, AuthOAuth,
-			auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{Server: "srv"}), "run `hub login srv`", `sign in to server "srv"`},
+			auth.NewStoredTokens(auth.StoredTokensOptions{Server: "srv"}), "run `hub login srv`", `sign in to server "srv"`},
 		{"sign-in over legacy SSE, the server refuses", sseOnly.URL, AuthOAuth, &hintHandler{}, "run `hub login srv`", `sign in to server "srv"`},
 		{"sign-in over legacy SSE, no token", sseOnly.URL, AuthOAuth, &hintHandler{after: true}, "run `hub login srv`", `sign in to server "srv"`},
 	}
@@ -819,7 +816,7 @@ func TestNeutralHints(t *testing.T) {
 				opts := tokenOptions()
 				opts.NeutralHints = neutral
 				if tc.handler != nil {
-					opts.OAuthHandlerFactory = func(UpstreamSpec) mcpauth.OAuthHandler { return tc.handler }
+					opts.Tokens = oauthTokens(opts, tc.handler)
 					if h, ok := tc.handler.(*hintHandler); ok {
 						h.calls.Store(0)
 					}
@@ -849,22 +846,18 @@ type hintHandler struct {
 	calls atomic.Int32
 }
 
-func (h *hintHandler) TokenSource(context.Context) (oauth2.TokenSource, error) {
+func (h *hintHandler) Token(context.Context) (string, error) {
 	switch {
 	case h.source != nil:
-		return nil, h.source
+		return "", h.source
 	case h.token != nil:
-		return failingTokenSource{h.token}, nil
+		return "", h.token
 	case h.after && h.calls.Add(1) > 1:
-		return nil, nil
+		return "", daemonStyle
 	}
-	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testToken}), nil
+	return testToken, nil
 }
 
-func (h *hintHandler) Authorize(context.Context, *http.Request, *http.Response) error {
+func (h *hintHandler) Rejected(context.Context, string, auth.Rejection) error {
 	return h.authorize
 }
-
-type failingTokenSource struct{ err error }
-
-func (s failingTokenSource) Token() (*oauth2.Token, error) { return nil, s.err }
