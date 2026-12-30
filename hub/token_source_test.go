@@ -241,7 +241,9 @@ func TestAConnectThatRunsOutOfTimeForATokenIsNotASignIn(t *testing.T) {
 	server := hubtest.NewServer(t, hubtest.ServerOptions{})
 	src := &waits{token: true, entered: make(chan struct{})}
 	h := newHub(t, hub.Options{Limits: hub.Limits{Connect: 50 * time.Millisecond}}, withTokens(server, src))
+	start := time.Now()
 	_, err := h.Tool(t.Context(), "fake__change")
+	assert.Less(t, time.Since(start), 3*time.Second, "nothing more asks for a token, which could take 5 s")
 	src.stop()
 	require.ErrorIs(t, err, hub.ErrUnavailable)
 	require.NotErrorIs(t, err, hub.ErrSignInRequired)

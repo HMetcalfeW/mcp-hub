@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
@@ -243,6 +244,10 @@ func (t *tokenTransport) renewed(ctx context.Context, old string, r Rejection) (
 func noToken(ctx context.Context, err error) error {
 	if over := ctx.Err(); over != nil {
 		return over
+	}
+	// A source that has the deadline on its own socket can be the first to see it.
+	if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) {
+		return context.DeadlineExceeded
 	}
 	return &TokenError{err}
 }
