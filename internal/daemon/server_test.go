@@ -3134,20 +3134,7 @@ func startRotatingRefreshServer(t *testing.T, initial map[string]struct{ refresh
 	return rs
 }
 
-func oauthHandlerCount(d *Daemon) int {
-	d.oauthMu.Lock()
-	defer d.oauthMu.Unlock()
-	return len(d.oauthHandlers)
-}
-
-func hasOAuthHandler(d *Daemon, storeKey, endpoint string) bool {
-	d.oauthMu.Lock()
-	defer d.oauthMu.Unlock()
-	_, ok := d.oauthHandlers[oauthHandlerKey{storeKey: storeKey, endpoint: strings.TrimSpace(endpoint)}]
-	return ok
-}
-
-func TestSharedOAuthHandlerCacheAndEviction(t *testing.T) {
+func TestOAuthSignInsAreSharedAndReadAtEveryCall(t *testing.T) {
 	t.Parallel()
 
 	runtimeDir := shortTempDir(t)
@@ -3235,27 +3222,8 @@ func TestSharedOAuthHandlerCacheAndEviction(t *testing.T) {
 	})
 
 	client := NewClient(sockPath)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	t.Run("reuses identical DaemonOAuthHandler pointer across global and repo factories", func(t *testing.T) {
-		globalSpec := pool.UpstreamSpec{Name: "oa_sess", URL: globalMCP1.server.URL, Auth: config.AuthOAuth}
-		h1, ok := d.oauthHandlerForSpec(globalSpec).(*auth.DaemonOAuthHandler)
-		require.True(t, ok)
-		h2, ok := d.oauthHandlerForSpec(globalSpec).(*auth.DaemonOAuthHandler)
-		require.True(t, ok)
-		assert.Same(t, h1, h2)
-
-		view := d.resolveEffectiveView(repoDir)
-		repoFactory := d.poolOptsForView(view).OAuthHandlerFactory
-		require.NotNil(t, repoFactory)
-		r1, ok := repoFactory(pool.UpstreamSpec{Name: "repo_oa", URL: repoMCP1.server.URL, Auth: config.AuthOAuth}).(*auth.DaemonOAuthHandler)
-		require.True(t, ok)
-		r2, ok := d.oauthHandlerForSpec(pool.UpstreamSpec{Name: repoKey, URL: repoMCP1.server.URL, Auth: config.AuthOAuth}).(*auth.DaemonOAuthHandler)
-		require.True(t, ok)
-		assert.Same(t, r1, r2)
-		assert.NotSame(t, h1, r1)
-	})
 
 	t.Run("concurrent ScopeSession global calls share one refresh mutex (exactly 1 refresh)", func(t *testing.T) {
 		// Pre-index via catalog sync first? No — let concurrent calls themselves refresh!
@@ -3305,7 +3273,6 @@ func TestSharedOAuthHandlerCacheAndEviction(t *testing.T) {
 			require.NoError(t, callErr)
 		}
 		assert.Equal(t, int32(1), tokenSrv.refreshCalls.Load(), "concurrent ScopeSession upstreams must share a single refresh")
-		assert.True(t, hasOAuthHandler(d, "oa_sess", globalMCP1.server.URL))
 	})
 
 	t.Run("concurrent ScopeSession repo calls share one refresh mutex (exactly 1 refresh)", func(t *testing.T) {
@@ -3355,143 +3322,79 @@ func TestSharedOAuthHandlerCacheAndEviction(t *testing.T) {
 			require.NoError(t, callErr)
 		}
 		assert.Equal(t, beforeCalls+1, tokenSrv.refreshCalls.Load(), "concurrent repo ScopeSession upstreams must share a single refresh")
-		assert.True(t, hasOAuthHandler(d, repoKey, repoMCP1.server.URL))
 	})
 
-	t.Run("reload evicts cached handlers on global logout, URL change, and auth change", func(t *testing.T) {
-		beforePtr := d.oauthHandlerForSpec(pool.UpstreamSpec{Name: "oa_sess", URL: globalMCP1.server.URL, Auth: config.AuthOAuth})
-		require.True(t, hasOAuthHandler(d, "oa_sess", globalMCP1.server.URL))
-
-		// Logout global server + reload -> cached handler evicted even for ScopeSession.
-		require.NoError(t, store.Delete("oa_sess"))
-		_, err := client.Reload(ctx)
-		require.NoError(t, err)
-		assert.False(t, hasOAuthHandler(d, "oa_sess", globalMCP1.server.URL))
-
-		// Re-populate cache for globalMCP1, change URL to globalMCP2 + reload -> old URL evicted.
-		afterLogoutPtr := d.oauthHandlerForSpec(pool.UpstreamSpec{Name: "oa_sess", URL: globalMCP1.server.URL, Auth: config.AuthOAuth})
-		assert.NotSame(t, beforePtr, afterLogoutPtr)
+	signedIn := func(t *testing.T, key, url, token string) {
+		t.Helper()
 		require.NoError(t, store.Put(auth.TokenRecord{
-			Server:   "oa_sess",
-			Endpoint: globalMCP2.server.URL,
-			Token:    &oauth2.Token{AccessToken: "fresh-global-tok", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+			Server: key, Endpoint: url,
+			Token: &oauth2.Token{AccessToken: token, TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
 		}))
-		cfg.Servers["oa_sess"] = config.ServerConfig{
-			Transport: config.TransportHTTP,
-			URL:       globalMCP2.server.URL,
-			Auth:      config.AuthOAuth,
-			Scope:     config.ScopeSession,
-		}
-		writeTestConfig(t, runtimeDir, cfg)
-		_, err = client.Reload(ctx)
-		require.NoError(t, err)
-		assert.False(t, hasOAuthHandler(d, "oa_sess", globalMCP1.server.URL))
+	}
 
-		// Cache globalMCP2 handler, then switch auth off oauth + reload -> evicted.
-		_ = d.oauthHandlerForSpec(pool.UpstreamSpec{Name: "oa_sess", URL: globalMCP2.server.URL, Auth: config.AuthOAuth})
-		require.True(t, hasOAuthHandler(d, "oa_sess", globalMCP2.server.URL))
-		cfg.Servers["oa_sess"] = config.ServerConfig{
-			Transport: config.TransportHTTP,
-			URL:       globalMCP2.server.URL,
-			Auth:      config.AuthNone,
-			Scope:     config.ScopeSession,
+	t.Run("a logout, a new address and a new auth count at the next call", func(t *testing.T) {
+		call := func() (*ToolCallResponse, error) { return client.CallTool(ctx, ToolCallRequest{ID: "oa_sess__ping"}) }
+		configure := func(mode string) {
+			cfg.Servers["oa_sess"] = config.ServerConfig{
+				Transport: config.TransportHTTP, URL: globalMCP2.server.URL, Auth: mode, Scope: config.ScopeSession,
+			}
+			writeTestConfig(t, runtimeDir, cfg)
+			_, err := client.Reload(ctx)
+			require.NoError(t, err)
 		}
-		writeTestConfig(t, runtimeDir, cfg)
-		_, err = client.Reload(ctx)
+
+		require.NoError(t, store.Delete("oa_sess"))
+		_, err := call()
+		require.ErrorContains(t, err, "hub login oa_sess")
+
+		// A token stored for the old address is not sent to the new one.
+		signedIn(t, "oa_sess", globalMCP1.server.URL, "fresh-global-tok")
+		configure(config.AuthOAuth)
+		_, err = call()
+		require.ErrorContains(t, err, "hub login oa_sess")
+
+		signedIn(t, "oa_sess", globalMCP2.server.URL, "fresh-global-tok")
+		resp, err := call()
 		require.NoError(t, err)
-		assert.False(t, hasOAuthHandler(d, "oa_sess", globalMCP2.server.URL))
+		assert.Contains(t, fmt.Sprint(resp.Content), "global-oauth-2")
+
+		configure(config.AuthNone)
+		_, err = call()
+		require.ErrorContains(t, err, "configure auth")
 	})
 
-	t.Run("reload evicts cached repo handlers on URL change, logout, and untrust", func(t *testing.T) {
-		require.True(t, hasOAuthHandler(d, repoKey, repoMCP1.server.URL))
-
-		// Change repo URL from repoMCP1 to repoMCP2 (re-trusted) + reload -> old URL evicted.
+	t.Run("a repo server has its own sign-in, and its changes count at the next call", func(t *testing.T) {
+		call := func() (*ToolCallResponse, error) {
+			return client.CallTool(ctx, ToolCallRequest{ID: "repo_oa__ping", Cwd: repoDir})
+		}
 		_ = writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
 			"repo_oa": {
-				Transport: config.TransportHTTP,
-				URL:       repoMCP2.server.URL,
-				Auth:      config.AuthOAuth,
-				Scope:     config.ScopeSession,
+				Transport: config.TransportHTTP, URL: repoMCP2.server.URL, Auth: config.AuthOAuth, Scope: config.ScopeSession,
 			},
 		})
 		trustRepoConfig(t, trustPath, repoCfgPath)
-		require.NoError(t, store.Put(auth.TokenRecord{
-			Server:   repoKey,
-			Endpoint: repoMCP2.server.URL,
-			Token:    &oauth2.Token{AccessToken: "fresh-repo-tok", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
-		}))
+		signedIn(t, repoKey, repoMCP2.server.URL, "fresh-repo-tok")
 		_, err := client.Reload(ctx)
 		require.NoError(t, err)
-		assert.False(t, hasOAuthHandler(d, repoKey, repoMCP1.server.URL))
-
-		// Call repo_oa on repoMCP2 so it is tracked & cached, then logout + reload -> evicted.
-		resp, err := client.CallTool(ctx, ToolCallRequest{ID: "repo_oa__ping", Cwd: repoDir})
+		resp, err := call()
 		require.NoError(t, err)
 		assert.Contains(t, fmt.Sprint(resp.Content), "repo-oauth-2")
-		require.True(t, hasOAuthHandler(d, repoKey, repoMCP2.server.URL))
 
+		// The global sign-in of the same name and address is not the repo's.
 		require.NoError(t, store.Delete(repoKey))
-		_, err = client.Reload(ctx)
-		require.NoError(t, err)
-		assert.False(t, hasOAuthHandler(d, repoKey, repoMCP2.server.URL))
+		signedIn(t, "repo_oa", repoMCP2.server.URL, "fresh-repo-tok")
+		_, err = call()
+		require.ErrorContains(t, err, "hub login repo_oa")
+		assert.NotContains(t, err.Error(), repoKeyPrefix)
 
-		// Re-cache both tracked and untracked repo handlers, then untrust repo + reload -> both evicted.
-		_ = d.oauthHandlerForSpec(pool.UpstreamSpec{Name: repoKey, URL: repoMCP2.server.URL, Auth: config.AuthOAuth})
-		untrackedRepoKey := TokenStoreKey(loadedRepo.Path, "untracked_oa")
-		_ = d.oauthHandlerForSpec(pool.UpstreamSpec{Name: untrackedRepoKey, URL: repoMCP2.server.URL, Auth: config.AuthOAuth})
-		require.True(t, hasOAuthHandler(d, repoKey, repoMCP2.server.URL))
-		require.True(t, hasOAuthHandler(d, untrackedRepoKey, repoMCP2.server.URL))
+		signedIn(t, repoKey, repoMCP2.server.URL, "fresh-repo-tok")
 		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
 		require.NoError(t, err)
 		assert.True(t, removed)
 		_, err = client.Reload(ctx)
 		require.NoError(t, err)
-		assert.False(t, hasOAuthHandler(d, repoKey, repoMCP2.server.URL))
-		assert.False(t, hasOAuthHandler(d, untrackedRepoKey, repoMCP2.server.URL))
-	})
-
-	t.Run("shutdown and abortStartup clear all cached OAuth handlers", func(t *testing.T) {
-		sdDir := shortTempDir(t)
-		sdCfgPath := writeTestConfig(t, sdDir, config.Default())
-		sd, err := New(Options{
-			RuntimeDir: sdDir,
-			ConfigPath: sdCfgPath,
-			CacheDir:   filepath.Join(sdDir, "cache"),
-			AuthDir:    filepath.Join(sdDir, "auth"),
-			Version:    "1.0.0",
-		})
-		require.NoError(t, err)
-
-		runCtx, runCancel := context.WithCancel(context.Background())
-		runErrCh := make(chan error, 1)
-		go func() { runErrCh <- sd.Run(runCtx) }()
-		<-sd.Ready()
-
-		_ = sd.oauthHandlerForSpec(pool.UpstreamSpec{Name: "srv_a", URL: "https://a.example/mcp", Auth: config.AuthOAuth})
-		_ = sd.oauthHandlerForSpec(pool.UpstreamSpec{Name: "srv_b", URL: "https://b.example/mcp", Auth: config.AuthOAuth})
-		require.Equal(t, 2, oauthHandlerCount(sd))
-
-		runCancel()
-		require.NoError(t, <-runErrCh)
-		assert.Zero(t, oauthHandlerCount(sd), "shutdownResources must clear all cached OAuth handlers")
-
-		// abortStartup path (canceled context before Run).
-		abortDir := shortTempDir(t)
-		abortDaemon, err := New(Options{
-			RuntimeDir: abortDir,
-			ConfigPath: writeTestConfig(t, abortDir, config.Default()),
-			CacheDir:   filepath.Join(abortDir, "cache"),
-			AuthDir:    filepath.Join(abortDir, "auth"),
-			Version:    "1.0.0",
-		})
-		require.NoError(t, err)
-		_ = abortDaemon.oauthHandlerForSpec(pool.UpstreamSpec{Name: "srv_abort", URL: "https://c.example/mcp", Auth: config.AuthOAuth})
-		require.Equal(t, 1, oauthHandlerCount(abortDaemon))
-
-		canceledCtx, cCancel := context.WithCancel(context.Background())
-		cCancel()
-		require.ErrorIs(t, abortDaemon.Run(canceledCtx), context.Canceled)
-		assert.Zero(t, oauthHandlerCount(abortDaemon), "abortStartup must clear all cached OAuth handlers")
+		_, err = call()
+		require.ErrorContains(t, err, "hub trust")
 	})
 }
 
@@ -4313,88 +4216,6 @@ func TestNonAuthSyncAndToolCallErrorsRedactQueryURLs(t *testing.T) {
 	assert.NotContains(t, mapped.msg, "nested_secret")
 }
 
-func TestUntrustReloadEvictsRepoOAuthHandlerAfterNonAuthAcquireFailure(t *testing.T) {
-	t.Parallel()
-
-	runtimeDir := shortTempDir(t)
-	cacheDir := filepath.Join(runtimeDir, "cache")
-	authDir := filepath.Join(runtimeDir, "auth")
-
-	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("boom"))
-	}))
-	t.Cleanup(failSrv.Close)
-
-	cfgPath := writeTestConfig(t, runtimeDir, config.Default())
-	trustPath := config.TrustedPath(filepath.Dir(cfgPath))
-
-	repoDir := createTestGitRepo(t, "repo-r8-oauth-fail")
-	repoSrvCfg := config.ServerConfig{
-		Transport: config.TransportHTTP,
-		URL:       failSrv.URL,
-		Auth:      config.AuthOAuth,
-		Scope:     config.ScopeSession,
-	}
-	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
-		"repo_fail_oa": repoSrvCfg,
-	})
-	trustRepoConfig(t, trustPath, repoCfgPath)
-	loadedRepo, err := config.LoadRepoConfig(repoCfgPath)
-	require.NoError(t, err)
-	repoKey := TokenStoreKey(loadedRepo.Path, "repo_fail_oa")
-
-	// Seed a valid OAuth token so Acquire hits HTTP 500 (non-auth failure) after caching the handler.
-	store := auth.NewFileStore(config.TokensPath(authDir))
-	require.NoError(t, store.Put(auth.TokenRecord{
-		Server:   repoKey,
-		Endpoint: failSrv.URL,
-		Token: &oauth2.Token{
-			AccessToken: "valid-token",
-			TokenType:   "Bearer",
-			Expiry:      time.Now().Add(time.Hour),
-		},
-	}))
-
-	sockPath, d := startTestDaemonWithInstance(t, Options{
-		RuntimeDir: runtimeDir,
-		ConfigPath: cfgPath,
-		CacheDir:   cacheDir,
-		AuthDir:    authDir,
-		TrustPath:  trustPath,
-		Version:    "1.0.0",
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Trigger direct Acquire (as passthrough mode does), which leaves repoSessions and repoCats empty.
-	view := d.resolveEffectiveView(repoDir)
-	_, acqErr := d.acquireUpstream(ctx, view, "sess-r8", repoDir, "repo_fail_oa", view.cfg.Servers["repo_fail_oa"])
-	require.Error(t, acqErr)
-	// Without the server's record too, only the cached handler's path names the repo.
-	d.untrackRepoServer(repoKey)
-
-	// Confirm the repo is absent from trackedRepo, repoSessions, and repoCats, yet present in oauthHandlers + collectKnownRepoPaths.
-	assert.Empty(t, d.snapshotTrackedReposByPath())
-	d.catMu.RLock()
-	_, hasRepoCat := d.repoCats[loadedRepo.Path]
-	d.catMu.RUnlock()
-	assert.False(t, hasRepoCat)
-	require.True(t, hasOAuthHandler(d, repoKey, failSrv.URL))
-	assert.Contains(t, d.collectKnownRepoPaths(d.snapshotTrackedReposByPath()), loadedRepo.Path)
-
-	// Untrust repo + POST /v1/reload must discover the repo via oauthRepoPaths and evict its cached handler.
-	removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
-	require.NoError(t, err)
-	assert.True(t, removed)
-
-	_, err = NewClient(sockPath).Reload(ctx)
-	require.NoError(t, err)
-	assert.False(t, hasOAuthHandler(d, repoKey, failSrv.URL))
-	assert.NotContains(t, d.collectKnownRepoPaths(d.snapshotTrackedReposByPath()), loadedRepo.Path)
-}
-
 func TestUntrustedServerMessage(t *testing.T) {
 	t.Parallel()
 
@@ -4556,19 +4377,20 @@ func TestRepoKeySanitizedInDaemonErrors(t *testing.T) {
 		assert.Contains(t, cleaned.Error(), `"linear"`)
 		assert.NotContains(t, cleaned.Error(), repoKeyPrefix)
 
-		// poolOptsForView fallback (nil baseFactory) uses logical display name and repo TokenKey.
+		// poolOptsForView with no Tokens of its own uses the logical name and the repo key.
 		d := &Daemon{
-			tokenStore: auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json")),
+			poolOpts: pool.Options{TokenStore: auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))},
 		}
 		view := effectiveView{
 			repoPath:    "/repo/a/.mcp-hub.toml",
 			repoServers: map[string]struct{}{"linear": {}},
 		}
-		handler := d.poolOptsForView(view).OAuthHandlerFactory(pool.UpstreamSpec{
+		tokens := d.poolOptsForView(view).Tokens(pool.UpstreamSpec{
 			Name: "linear",
 			URL:  "https://mcp.example.com/mcp",
+			Auth: config.AuthOAuth,
 		})
-		_, tsErr := handler.TokenSource(context.Background())
+		_, tsErr := tokens.Token(context.Background())
 		require.ErrorIs(t, tsErr, auth.ErrAuthRequired)
 		assert.Contains(t, tsErr.Error(), `"linear"`)
 		assert.Contains(t, tsErr.Error(), "hub login linear")

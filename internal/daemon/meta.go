@@ -542,10 +542,6 @@ func (d *Daemon) startUpstream(
 		// Known before it runs, so that a reload finds it whatever becomes of this caller.
 		d.trackRepoServer(poolKey, view.repoPath, srvName, srvCfg, spec)
 	}
-	if isRepo && srvCfg.Transport == config.TransportHTTP && srvCfg.Auth == config.AuthOAuth {
-		d.recordOAuthRepoPath(poolKey, view.repoPath)
-	}
-
 	bridge := d.bridges.get(sessionID)
 	releaseAcquireCall := func() {}
 	if bridge != nil && spec.Normalized().Scope == pool.ScopeSession {
@@ -843,7 +839,6 @@ func (d *Daemon) discardUntrustedUpstream(
 
 	if !cur.repoTrusted {
 		d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(view.repoPath))
-		d.evictOAuthHandlers(poolKey, "")
 		d.clearServerError(poolKey)
 		d.deleteRepoCatalog(view.repoPath)
 		return

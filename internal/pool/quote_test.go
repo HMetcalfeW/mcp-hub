@@ -18,6 +18,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
 const keyedAddress = "http://h/p-K3y/mcp?k=K3y"
@@ -127,14 +129,15 @@ func TestQuotingHandlerCleansWhatIsLogged(t *testing.T) {
 }
 
 func TestStreamTokenErrorKeepsTheKeyOut(t *testing.T) {
-	g := &standaloneStreamGuard{token: func(context.Context) (string, error) {
-		return "", &url.Error{Op: "Post", URL: keyedAddress, Err: io.EOF}
-	}}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://h", nil)
+	source := &changingToken{}
+	source.set("", &url.Error{Op: "Post", URL: keyedAddress, Err: io.EOF})
+	client := &http.Client{Transport: auth.NewTokenLayer(keyedAddress, source).Over(http.DefaultTransport)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, keyedAddress, nil)
 	require.NoError(t, err)
 
-	resp, _, why := g.open(t.Context(), func() {}, http.DefaultClient, req, "", time.Second) //nolint:bodyclose // there is none
+	g := &standaloneStreamGuard{}
+	resp, _, why := g.open(t.Context(), func() {}, client, req, "", time.Second) //nolint:bodyclose // there is none
 
 	require.Nil(t, resp)
-	assert.Equal(t, `Post "http://h": EOF`, why)
+	assert.Equal(t, `Get "http://h": no access token`, why)
 }

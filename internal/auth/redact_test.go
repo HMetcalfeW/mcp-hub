@@ -15,7 +15,7 @@ func TestNoTypeThatHoldsASecretPrintsIt(t *testing.T) {
 	const secret = "SECRET-value"
 	cred := Credential{RefreshToken: secret, AccessToken: secret, ClientSecret: secret}
 	record := TokenRecord{Token: &oauth2.Token{AccessToken: secret, RefreshToken: secret}, ClientSecret: secret}
-	source := &PersistingTokenSource{offered: seed{cred: cred}}
+	source := &StoredTokens{refresher: &Refresher{state: &credentialState{cred: cred}}}
 	values := []any{
 		cred, &cred,
 		record, &record,

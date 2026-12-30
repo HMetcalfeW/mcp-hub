@@ -13,13 +13,67 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
-const maxTokenAnswerBytes = 1 << 20
+const (
+	defaultRefreshTimeout = 15 * time.Second
+	maxRefreshFormBytes   = 1 << 20
+	maxTokenAnswerBytes   = 1 << 20
+)
+
+// followWithinOrigin is a CheckRedirect that stays on the scheme, host and port
+// of the first request and keeps its method, so a POST follows a 307 or 308
+// only. Any other redirect is returned as the answer, and a token request's
+// secrets go no further.
+func followWithinOrigin(next *http.Request, via []*http.Request) error {
+	if len(via) >= 10 || next.Method != via[0].Method || !sameOrigin(via[0].URL, next.URL) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+// cloneRefreshHTTPClient makes the client for token requests.
+func cloneRefreshHTTPClient(base *http.Client) *http.Client {
+	cp := cloneIsolatedHTTPClient(base, defaultRefreshTimeout, true)
+	cp.CheckRedirect = followWithinOrigin
+	return cp
+}
+
+// cloneIsolatedHTTPClient clones any *http.Transport (falling back to a clone
+// of http.DefaultTransport when nil) so CloseIdleConnections never flushes the
+// process-wide DefaultTransport or a caller-owned transport.
+func cloneIsolatedHTTPClient(base *http.Client, timeout time.Duration, forceTimeout bool) *http.Client {
+	var cp http.Client
+	if base != nil {
+		cp = *base
+	}
+
+	if isNilRoundTripper(cp.Transport) {
+		if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+			cp.Transport = def.Clone()
+		}
+	} else if t, ok := cp.Transport.(*http.Transport); ok {
+		cp.Transport = t.Clone()
+	}
+
+	if forceTimeout || cp.Timeout <= 0 {
+		cp.Timeout = timeout
+	}
+	return &cp
+}
+
+func isNilRoundTripper(rt http.RoundTripper) bool {
+	if rt == nil {
+		return true
+	}
+	t, ok := rt.(*http.Transport)
+	return ok && t == nil
+}
 
 // requestRefresh spends cred's refresh token and returns the credential that the
 // answer makes. The request is read to its answer even when ctx has ended: the
@@ -84,6 +138,10 @@ func (rt *spendOnceRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		}
 		return rt.answer()
 	}
+	// Each connection to a server has its own token source, and nothing closes
+	// the idle connections of one that is gone.
+	req = req.WithContext(req.Context())
+	req.Close = true
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
 		rt.sent, rt.err = true, err

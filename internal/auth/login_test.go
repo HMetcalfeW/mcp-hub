@@ -1220,7 +1220,7 @@ func TestLoginTokenKeySeparation(t *testing.T) {
 		endpoint      = "https://mcp.linear.app/mcp"
 	)
 
-	t.Run("persists under TokenKey while prompt, result, and errors display Server", func(t *testing.T) {
+	t.Run("persists under TokenKey while prompt and result display Server", func(t *testing.T) {
 		t.Parallel()
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		var promptBuf bytes.Buffer
@@ -1281,14 +1281,11 @@ func TestLoginTokenKeySeparation(t *testing.T) {
 		loginRes := loginResultFromRecord(resolved.server, saved)
 		assert.Equal(t, displayServer, loginRes.Server)
 
-		// TokenSource errors display Server, NOT TokenKey.
-		_, err = ts.Token()
-		require.ErrorIs(t, err, ErrAuthRequired)
-		var authErr *AuthRequiredError
-		require.ErrorAs(t, err, &authErr)
-		assert.Equal(t, displayServer, authErr.Server)
-		assert.Equal(t, "run `hub login linear`", authErr.Hint)
-		assert.NotContains(t, err.Error(), tokenKey)
+		// The source gives the stored token and does not look at its expiry:
+		// nothing is sent with it, so nothing is there to refresh or to refuse.
+		got, err := ts.Token()
+		require.NoError(t, err)
+		assert.Equal(t, "tok-access", got.AccessToken)
 	})
 
 	t.Run("Login 403 error displays Server and omits TokenKey", func(t *testing.T) {

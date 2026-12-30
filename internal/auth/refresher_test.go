@@ -327,7 +327,7 @@ func TestRefresherIgnoresAnOlderRead(t *testing.T) {
 		require.NoError(t, err)
 
 		time.Sleep(2 * time.Hour)
-		_, _, err = r.token(context.Background(), &seed{cred: older})
+		_, err = r.token(context.Background(), &seed{cred: older})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"refresh-current", "refresh-1"}, issuer.requests())
 		store.set(func() { store.saveErr = nil })
@@ -499,7 +499,7 @@ func TestRefresherKeepsAnEndedTokenToItself(t *testing.T) {
 	})
 }
 
-func TestDaemonHandlerDeletesAnEndedToken(t *testing.T) {
+func TestStoredTokensDeleteAnEndedToken(t *testing.T) {
 	t.Parallel()
 	for name, replaced := range map[string]bool{"the one that failed": false, "not a newer one": true} {
 		t.Run(name, func(t *testing.T) {
@@ -518,10 +518,8 @@ func TestDaemonHandlerDeletesAnEndedToken(t *testing.T) {
 				}
 				return tokenAnswer(400, `{"error":"invalid_grant"}`), nil
 			}}
-			handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: testKey, Store: store, HTTPClient: issuer.client()})
-			source, err := handler.TokenSource(context.Background())
-			require.NoError(t, err)
-			_, err = source.Token()
+			tokens := NewStoredTokens(StoredTokensOptions{Server: testKey, Store: store, HTTPClient: issuer.client()})
+			_, err := tokens.Token(context.Background())
 			require.ErrorIs(t, err, ErrAuthRequired)
 
 			_, err = store.Get(testKey)
@@ -651,7 +649,7 @@ func TestNoSecretInErrorsOrLogs(t *testing.T) {
 			var log bytes.Buffer
 			r := testRefresher(store, issuer, &log)
 			// The refresher knows the secrets once it has been offered them.
-			_, _, err := r.token(context.Background(), &seed{cred: start})
+			_, err := r.token(context.Background(), &seed{cred: start})
 			said := log.String()
 			if err != nil {
 				said += fmt.Sprintf("%v %+v", err, err)
@@ -761,7 +759,7 @@ func TestKeepSharesOneStateBetweenHandlersThatStartTogether(t *testing.T) {
 
 // A token that could not be saved outlives the source that received it, and the
 // end of the process tries once more to store it.
-func TestDaemonHandlerKeepsAnUnsavedToken(t *testing.T) {
+func TestStoredTokensKeepAnUnsavedToken(t *testing.T) {
 	t.Parallel()
 	issuer := &memoryIssuer{}
 	dir := t.TempDir()
@@ -776,22 +774,15 @@ func TestDaemonHandlerKeepsAnUnsavedToken(t *testing.T) {
 		blocked.block(t)
 		return inner.RoundTrip(req)
 	})
-	handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: testKey, Store: store, HTTPClient: client})
-	source, err := handler.TokenSource(context.Background())
-	require.NoError(t, err)
-	_, err = source.Token()
+	opts := StoredTokensOptions{Server: testKey, Store: store, HTTPClient: client}
+	_, err := NewStoredTokens(opts).Token(context.Background())
 	require.NoError(t, err)
 
-	second := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: testKey, Store: store, HTTPClient: client})
-	again, err := second.TokenSource(context.Background())
+	token, err := NewStoredTokens(opts).Token(context.Background())
 	require.NoError(t, err)
-	tok, err := again.Token()
-	require.NoError(t, err)
-	assert.Equal(t, "access-1", tok.AccessToken)
+	assert.Equal(t, "access-1", token)
 	assert.Len(t, issuer.requests(), 1)
 
-	handler.CloseIdleConnections()
-	second.CloseIdleConnections()
 	require.Error(t, store.Flush(context.Background()), "still unwritable")
 
 	blocked.unblock(t)
@@ -814,7 +805,7 @@ func TestRefresherTakesANewSignInDatedBeforeItsLastWrite(t *testing.T) {
 		login.Expiry, login.Saved = time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
 		store.set(func() { store.creds[testKey] = login })
 
-		c, _, err := r.token(context.Background(), &seed{cred: login})
+		c, err := r.token(context.Background(), &seed{cred: login})
 		require.NoError(t, err)
 		assert.Equal(t, "access-login", c.AccessToken)
 	})
@@ -894,9 +885,9 @@ func TestFlushWaitsForARefreshInFlight(t *testing.T) {
 	})
 }
 
-// A reload lets a handler go without waiting. The refresh it started goes on,
-// and the end of the process waits for it, for every credential at once.
-func TestFlushAtExitCoversHandlersThatAreGone(t *testing.T) {
+// The refresh of a source that nothing uses any more goes on, and the end of the
+// process waits for it, for every credential at once.
+func TestFlushAtExitCoversSourcesThatAreGone(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -910,17 +901,13 @@ func TestFlushAtExitCoversHandlersThatAreGone(t *testing.T) {
 		servers := []string{"one", "two", "three"}
 		for _, server := range servers {
 			require.NoError(t, store.Put(withCredential(TokenRecord{Server: server}, expiredCredential())))
-			handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: server, Store: store, HTTPClient: client})
-			source, err := handler.TokenSource(context.Background())
-			require.NoError(t, err)
+			tokens := NewStoredTokens(StoredTokensOptions{Server: server, Store: store, HTTPClient: client})
 			wg.Go(func() {
-				_, err := source.Token()
+				_, err := tokens.Token(context.Background())
 				assert.NoError(t, err)
 			})
 			synctest.Wait()
-			handler.CloseIdleConnections()
 		}
-		assert.Zero(t, time.Since(start), "letting a handler go waits for nothing")
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -945,12 +932,10 @@ func TestFlushAtExitGivesUpAtItsLimit(t *testing.T) {
 			<-req.Context().Done()
 			return nil, req.Context().Err()
 		})}
-		handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: testKey, Store: store, HTTPClient: client})
-		source, err := handler.TokenSource(context.Background())
-		require.NoError(t, err)
+		tokens := NewStoredTokens(StoredTokensOptions{Server: testKey, Store: store, HTTPClient: client})
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			_, err := source.Token()
+			_, err := tokens.Token(context.Background())
 			assert.ErrorIs(t, err, ErrUnavailable)
 		})
 		synctest.Wait()
@@ -1034,10 +1019,9 @@ func TestRefresherSaysWhyALockFileStopsIt(t *testing.T) {
 	require.NoError(t, store.Put(withCredential(TokenRecord{Server: testKey}, expiredCredential())))
 	require.NoError(t, os.Mkdir(keyLockPath(path, testKey), 0o700))
 	issuer := &memoryIssuer{}
-	source, err := NewPersistingTokenSource(store, withCredential(TokenRecord{Server: testKey}, expiredCredential()), issuer.client(), nil)
-	require.NoError(t, err)
+	tokens := NewStoredTokens(StoredTokensOptions{Server: testKey, Store: store, HTTPClient: issuer.client()})
 
-	_, err = source.Token()
+	_, err := tokens.Token(context.Background())
 	require.ErrorIs(t, err, ErrUnavailable)
 	assert.Contains(t, err.Error(), "another process could spend the same refresh token")
 	assert.Empty(t, issuer.requests())

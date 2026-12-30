@@ -17,7 +17,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -317,26 +316,11 @@ func executeOfflineMergedSync(
 	return report, nil
 }
 
-// repoAwarePoolOptions scopes offline OAuth lookups for repo servers by
-// TokenStoreKey(repoPath, name) while keeping global servers on their logical
-// name and preserving logical server names in user-facing auth errors.
+// repoAwarePoolOptions is base for a sync that connects the servers in repoSet as
+// servers of the repo at repoPath.
 func repoAwarePoolOptions(base pool.Options, repoPath string, repoSet map[string]struct{}) pool.Options {
-	opts := base
-	opts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
-		tokenKey := spec.Name
-		if _, isRepo := repoSet[spec.Name]; isRepo {
-			tokenKey = daemon.TokenStoreKey(repoPath, spec.Name)
-		}
-		return auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-			Server:     spec.Name,
-			TokenKey:   tokenKey,
-			Endpoint:   spec.URL,
-			Store:      opts.TokenStore,
-			HTTPClient: opts.HTTPClient,
-			Logger:     opts.Logger,
-		})
-	}
-	return opts
+	base.Tokens = daemon.PoolTokens(base, repoPath, repoSet)
+	return base
 }
 
 func writeSyncOutput(streams appIO, report *catalog.SyncReport, jsonOut bool) int {

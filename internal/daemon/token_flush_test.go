@@ -34,16 +34,16 @@ func (s *flushRecorder) Flush(ctx context.Context) error {
 	return context.DeadlineExceeded
 }
 
-// Tokens are waited for when the daemon stops, not when a reload lets a
-// server's handler go, and the next daemon can start meanwhile.
+// Tokens are waited for when the daemon stops, not at a reload, and the next
+// daemon can start meanwhile.
 func TestOnlyTheEndOfTheProcessFlushesTokens(t *testing.T) {
 	t.Parallel()
 	dir := shortTempDir(t)
 	store := &flushRecorder{Store: auth.NewFileStore(filepath.Join(dir, "tokens.json")), runtimeDir: dir}
-	_, d, stop, errCh := startTestDaemonFull(t, Options{RuntimeDir: dir, PoolOpts: pool.Options{TokenStore: store}})
+	sockPath, _, stop, errCh := startTestDaemonFull(t, Options{RuntimeDir: dir, PoolOpts: pool.Options{TokenStore: store}})
 
-	d.evictOAuthHandlers("srv", "")
-	d.evictOAuthHandlersByPrefix("repo:")
+	_, err := NewClient(sockPath).Reload(t.Context())
+	require.NoError(t, err)
 	assert.Empty(t, store.limits)
 
 	stop()

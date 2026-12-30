@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
@@ -59,6 +61,21 @@ func quoteAround(text, said string) string {
 		return netutil.QuoteText(text)
 	}
 	return netutil.QuoteText(before) + said + netutil.QuoteText(after)
+}
+
+// bareTokenErrors drops the request that http.Client names in front of a token
+// that cannot be had now: none was made. It has to see an error before
+// quoteErrors rewrites the address in that name.
+func bareTokenErrors(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		var sent *url.Error
+		var token *auth.TokenError
+		if errors.As(err, &sent) && errors.As(sent.Err, &token) && errors.Is(token, auth.ErrLater) {
+			err = netutil.Reword(err, strings.Replace(err.Error(), sent.Error(), sent.Err.Error(), 1))
+		}
+		return res, err
+	}
 }
 
 // quoteErrors cleans what a request fails with. It is the first middleware of a

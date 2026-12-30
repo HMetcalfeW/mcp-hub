@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,17 +20,17 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
-type askedHandler struct {
-	*countingOAuthHandler
+type askedSource struct {
+	fixedToken
 	asked atomic.Int32
 }
 
-func (h *askedHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
-	h.asked.Add(1)
-	return h.countingOAuthHandler.Authorize(ctx, req, resp)
+func (s *askedSource) Rejected(context.Context, string, auth.Rejection) error {
+	s.asked.Add(1)
+	return nil
 }
 
-// A handler may answer every Authorize with "sign in again". A plain 403 on a
+// A source may answer every Rejected with "sign in again". A plain 403 on a
 // connected server must not reach it.
 func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 	challenge := `Bearer error="insufficient_scope"`
@@ -76,9 +77,9 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 				}
 				inner.ServeHTTP(w, r)
 			}))
-			handler := &askedHandler{countingOAuthHandler: &countingOAuthHandler{token: "tok"}}
-			p := newTestPool(t, Options{OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
-				return handler
+			source := &askedSource{fixedToken: "tok"}
+			p := newTestPool(t, Options{Tokens: func(UpstreamSpec) auth.TokenSource {
+				return source
 			}})
 			u, err := p.Acquire(context.Background(), "s1", "", UpstreamSpec{
 				Name: "oauth-test", Transport: TransportHTTP, URL: ts.URL, Auth: cmp.Or(tc.auth, AuthOAuth),
@@ -87,8 +88,8 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 
 			_, err = u.CallTool(context.Background(), "refused", nil)
 			require.ErrorIs(t, err, tc.want)
-			// A request for more scopes is still the handler's to answer.
-			assert.Equal(t, tc.challenge != "", handler.asked.Load() > 0)
+			// A request for more scopes is still the source's to answer.
+			assert.Equal(t, tc.challenge != "", source.asked.Load() > 0)
 			if errors.Is(tc.want, auth.ErrForbidden) {
 				require.NotErrorIs(t, err, auth.ErrAuthRequired)
 				assert.LessOrEqual(t, strings.Count(err.Error(), "rejected by transport"), 1, err.Error())
@@ -96,5 +97,65 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 				require.NoError(t, err)
 			}
 		})
+	}
+}
+
+// A list refused with a plain 403 while connecting is the error that Acquire
+// gives, with a token or without a refusal of one. A refusal that the pool gets
+// past does not become the error of a later failure.
+func TestListRefusedWhileConnecting(t *testing.T) {
+	tests := []struct {
+		name      string
+		tool      bool
+		answers   map[string][]int // per method, request by request; 0 is the server's own answer
+		want      string
+		forbidden bool
+	}{
+		{name: "one list is refused", tool: true, answers: map[string][]int{"prompts/list": {403}}, want: "prompts/list", forbidden: true},
+		// An empty tool list is read a second time, and that one may fail.
+		{name: "a refusal got past", answers: map[string][]int{"tools/list": {0, 403}, "prompts/list": {500}}, want: "list prompts"},
+	}
+	for _, tc := range tests {
+		for _, mode := range []string{AuthOAuth, AuthBearer} {
+			t.Run(tc.name+" "+mode, func(t *testing.T) {
+				server := mcp.NewServer(&mcp.Implementation{Name: "x", Version: "1"}, &mcp.ServerOptions{
+					Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
+				})
+				if tc.tool {
+					server.AddTool(&mcp.Tool{Name: "t", InputSchema: map[string]any{"type": "object"}}, nil)
+				}
+				handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+					&mcp.StreamableHTTPOptions{Stateless: true})
+				var mu sync.Mutex
+				asked := map[string]int{}
+				ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					var msg struct{ Method string }
+					_ = json.Unmarshal(body, &msg)
+					mu.Lock()
+					n := asked[msg.Method]
+					asked[msg.Method]++
+					mu.Unlock()
+					if all := tc.answers[msg.Method]; len(all) > 0 {
+						if status := all[min(n, len(all)-1)]; status != 0 {
+							w.WriteHeader(status)
+							return
+						}
+					}
+					handler.ServeHTTP(w, r)
+				}))
+				opts := Options{EnvLookup: func(string) (string, bool) { return "tok", true }}
+				opts.Tokens = oauthTokens(opts, fixedToken("tok"))
+				spec := UpstreamSpec{Name: "s", Transport: TransportHTTP, URL: ts.URL, Auth: mode}
+				if mode == AuthBearer {
+					spec.AuthEnv = "TOK"
+				}
+
+				_, err := newTestPool(t, opts).Acquire(context.Background(), "s1", "", spec)
+				require.ErrorContains(t, err, tc.want)
+				assert.Equal(t, tc.forbidden, errors.Is(err, auth.ErrForbidden), err)
+			})
+		}
 	}
 }
