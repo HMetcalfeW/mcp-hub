@@ -54,6 +54,7 @@ type Upstream struct {
 	maxTools int
 	fresh    time.Duration
 	now      func() time.Time
+	since    time.Time // when it was connected and listed
 	marks    *listMarks
 	readMu   sync.Mutex
 	reading  *listRead // the read FreshTools callers are waiting for

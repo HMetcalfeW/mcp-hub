@@ -1648,7 +1648,14 @@ func TestListAgainReadsTheNextUseOnce(t *testing.T) {
 		conns := []*Upstream{acquire(t, p, a), one, two, acquire(t, p, b)}
 		aReads, bReads := a.lists.Load(), b.lists.Load()
 
-		p.ListAgain("a")
+		p.ListAgain("a", one.Lists())
+		for _, u := range conns {
+			toolNames(t, u)
+		}
+		assert.Equal(t, aReads, a.lists.Load(), "they hold what was found")
+
+		found := &Lists{tools: one.Tools()[1:]}
+		p.ListAgain("a", found)
 		for _, u := range conns {
 			toolNames(t, u)
 			toolNames(t, u)
@@ -1665,7 +1672,7 @@ func TestListAgainReadsTheNextUseOnce(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			for !stop.Load() {
-				p.ListAgain("a")
+				p.ListAgain("a", found)
 			}
 		})
 		_, err = p.Acquire(t.Context(), "three", "", other)
@@ -1677,7 +1684,7 @@ func TestListAgainReadsTheNextUseOnce(t *testing.T) {
 		keeping := newMemPool(t, Options{Fresh: -1})
 		kept := acquire(t, keeping, b)
 		bReads = b.lists.Load()
-		keeping.ListAgain("b")
+		keeping.ListAgain("b", found)
 		toolNames(t, kept)
 		assert.Equal(t, bReads, b.lists.Load())
 	})

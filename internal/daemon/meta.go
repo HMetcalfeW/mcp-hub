@@ -705,6 +705,7 @@ func (d *Daemon) relist(
 		listed bool
 		err    error
 	)
+	held := u.Lists()
 	if lists.all {
 		// Tools first: another list that fails must not keep a change of them from the open sessions.
 		if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
@@ -724,13 +725,22 @@ func (d *Daemon) relist(
 	if !listed {
 		return nil
 	}
-	if lists.all {
+	switch {
+	case lists.all && u.Scope() == pool.ScopeShared:
 		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u)
-	} else {
+	case held.SameTools(u.Lists()) && d.listedSince(view, srvName, srvCfg, u.ConnectedAt()):
+		// No news from u, which may be the process from before the program was rebuilt.
+	default:
 		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
 	}
 	d.offerListed(u)
 	return nil
+}
+
+// listedSince reports that the catalog has a server's tools, read after t.
+func (d *Daemon) listedSince(view effectiveView, srvName string, srvCfg config.ServerConfig, t time.Time) bool {
+	status, entry := catalog.ServerIndexStatus(d.catalogForView(view), srvName, srvCfg)
+	return status == catalog.StatusIndexed && !entry.ToolsStale && entry.SyncedAt.After(t)
 }
 
 type activeRepoSpec struct {

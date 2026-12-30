@@ -76,6 +76,7 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 		l.toolsRead = listMark{at: u.clock().Round(0)}
 		l.allRead = l.toolsRead
 	})
+	u.since = u.Lists().toolsRead.at
 	if count := opts.countPanic; count != nil {
 		u.countPanic = func() int { return count(u.spec.Name) }
 	}

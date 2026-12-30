@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"reflect"
 	"slices"
 	"time"
 
@@ -36,12 +37,24 @@ func (l *Lists) ResourceTemplates() []*mcp.ResourceTemplate {
 // Prompts returns a copy of the prompt definitions.
 func (l *Lists) Prompts() []*mcp.Prompt { return clonePrompts(l.prompts) }
 
+// SameTools reports that both hold the same tool definitions in the same order.
+func (l *Lists) SameTools(o *Lists) bool { return reflect.DeepEqual(l.tools, o.tools) }
+
+// same is SameTools for all four lists.
+func (l *Lists) same(o *Lists) bool {
+	return l.SameTools(o) && reflect.DeepEqual(l.resources, o.resources) &&
+		reflect.DeepEqual(l.resourceTemplates, o.resourceTemplates) && reflect.DeepEqual(l.prompts, o.prompts)
+}
+
 // Version is another for every read of the tools of one Upstream.
 func (l *Lists) Version() uint64 { return l.version }
 
 // ToolsReadAt is when the tools were read. After RereadTools went on with old
 // ones it is an earlier time that has them read again in unheardFresh.
 func (l *Lists) ToolsReadAt() time.Time { return l.toolsRead.at }
+
+// ConnectedAt is when u was connected and its lists were first read.
+func (u *Upstream) ConnectedAt() time.Time { return u.since }
 
 // Lists returns the lists as they are now.
 func (u *Upstream) Lists() *Lists {

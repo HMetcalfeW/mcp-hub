@@ -36,13 +36,15 @@ func (m *listMarks) watch(opts *mcp.ClientOptions) {
 	}
 }
 
-// ListAgain makes the next use of each connection to server read its lists
-// again, as a notice of a changed list does, for a change learned of another way.
-func (p *Pool) ListAgain(server string) {
+// ListAgain makes the next use of each connection to server that holds other
+// lists than found read them again, as a notice of a changed list does. found
+// was read on a connection of its own.
+func (p *Pool) ListAgain(server string, found *Lists) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, u := range p.collectAllLocked() {
-		if u.spec.Name == server && u.marks != nil {
+	conns := p.collectAllLocked()
+	p.mu.Unlock()
+	for _, u := range conns {
+		if u.spec.Name == server && u.marks != nil && !u.Lists().same(found) {
 			u.marks.changed.Add(1)
 		}
 	}
