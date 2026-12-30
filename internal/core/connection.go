@@ -475,7 +475,6 @@ func describe(cause string, code int) (State, string) {
 		"too_large":   "its answer is over the size limit",
 		"forbidden":   "it refuses access",
 		"protocol":    "it does not answer as an MCP server",
-		"closed":      "its connection was closed",
 	}[cause]
 	switch {
 	case cause == "http":

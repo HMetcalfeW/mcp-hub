@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -171,22 +173,31 @@ func TestCancelledDialDoesNotMarkTheServerGone(t *testing.T) {
 	assert.Equal(t, "unreachable", wire.unreached())
 }
 
-// The connection knows causes by the words of failure.CauseOf, so a misspelt one
-// would pass for a cause it does not know.
+// The connection knows causes by the words of failure.CauseOf, so a word changed
+// there alone would pass for a cause it does not know.
 func TestTheConnectionKnowsEveryCause(t *testing.T) {
 	_, unknown := describe("", 0)
-	for _, c := range []string{
-		"dns", "unreachable", "tls", "timeout", "http",
-		"protocol", "too_large", "sign_in", "forbidden", "closed",
+	dns, badCert, dial := &net.DNSError{}, &tls.CertificateVerificationError{Err: io.EOF}, &net.OpError{Op: "dial", Err: io.EOF}
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+	}{
+		"dns":         {dns, 0},
+		"tls":         {badCert, 0},
+		"unreachable": {dial, 0},
+		"timeout":     {context.DeadlineExceeded, 0},
+		"http":        {io.EOF, http.StatusBadGateway},
+		"protocol":    {io.EOF, http.StatusOK},
+		"too large":   {failure.ErrTooLarge, 0},
+		"sign-in":     {auth.ErrAuthRequired, 0},
+		"forbidden":   {auth.ErrForbidden, 0},
 	} {
-		_, reason := describe(c, http.StatusBadGateway)
-		assert.NotEqual(t, unknown, reason, c)
+		cause, _ := failure.CauseOf(tc.err, nil, tc.status)
+		_, reason := describe(cause, tc.status)
+		assert.NotEqual(t, unknown, reason, name)
 	}
-	for want, err := range map[string]error{
-		"dns":         &net.DNSError{},
-		"tls":         &tls.CertificateVerificationError{Err: io.EOF},
-		"unreachable": &net.OpError{Op: "dial", Err: io.EOF},
-	} {
-		assert.Equal(t, want, goneBy(err))
+	for _, err := range []error{dns, badCert, dial} {
+		cause, _ := failure.CauseOf(err, nil, 0)
+		assert.Equal(t, cause, goneBy(err))
 	}
 }
