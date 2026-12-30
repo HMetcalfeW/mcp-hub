@@ -552,13 +552,9 @@ func (d *Daemon) startUpstream(
 	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
 	releaseAcquireCall()
 	if isRepo {
-		// Recorded before the second look, so that a reload after that look finds the process.
-		// Again, because a reload during the start may have dropped the first record.
+		// Again, because a reload during the start may have dropped the first record, and
+		// before the second look, so that a reload after that look finds the record.
 		d.trackRepoServerIfAbsent(poolKey, view.repoPath, srvName, srvCfg, spec)
-		if spec.Normalized().Scope == config.ScopeSession {
-			// u is nil if the start failed, and then nothing is recorded.
-			d.trackRepoSessionUpstream(view.repoPath, sessionID, poolKey, srvName, u)
-		}
 	}
 	// Asked again whatever the start answered: a reload may have looked before there
 	// was anything to stop, and a shared start goes on when its caller leaves.
@@ -815,29 +811,13 @@ func (d *Daemon) discardUntrustedUpstream(
 	teardownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if spec.Normalized().Scope == config.ScopeShared {
-		// Close will not report this error again.
-		if err := d.pool.EvictSharedIfSpec(teardownCtx, poolKey, spec); err != nil {
-			d.logger.Warn("failed to evict an untrusted shared repo upstream",
-				"func", "daemon.discardUntrustedUpstream",
-				"server", srvName,
-				"error", err,
-			)
-		}
-	} else {
-		var detached []repoSessionEntry
-		if cur.repoTrusted {
-			detached = d.detachRepoSessionUpstreamsIfSpec(view.repoPath, poolKey, spec)
-		} else {
-			detached = d.detachRepoSessionUpstreams(view.repoPath, poolKey)
-		}
-		d.closeRepoSessionUpstreams(detached)
-		if u != nil {
-			// Close is sync.Once-idempotent, so closing u guarantees teardown even
-			// when discard ran before trackRepoSessionUpstream registered u.
-			_ = u.Close()
-		}
+	// Without trust, the server goes with whatever settings it was started. Else
+	// only with these, so that what a newer file has started stays.
+	match := spec.Equal
+	if !cur.repoTrusted {
+		match = withPoolKey(poolKey)
 	}
+	d.stopUpstreams(teardownCtx, view.repoPath, srvName, match)
 
 	if !cur.repoTrusted {
 		d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(view.repoPath))

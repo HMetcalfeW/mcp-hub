@@ -193,7 +193,6 @@ func (d *Daemon) runPassthroughSession(
 func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 	bridge := d.bridges.detach(sessionID)
 	d.subHub.unregisterSession(sessionID)
-	d.untrackRepoSession(sessionID)
 
 	// Use a fresh background context so session subprocess teardown always completes
 	// even when the parent session context was canceled.

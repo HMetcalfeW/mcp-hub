@@ -220,7 +220,7 @@ func (d *Daemon) evictSharedServers(evictions []sharedEviction) {
 
 func (d *Daemon) reconcileReposOnReload(newCfg *config.Config) []string {
 	trackedByRepo := d.snapshotTrackedReposByPath()
-	repoPaths := d.collectKnownRepoPaths(trackedByRepo)
+	repoPaths := d.collectKnownRepoPaths()
 	if len(repoPaths) == 0 {
 		return nil
 	}
@@ -251,25 +251,19 @@ func (d *Daemon) reconcileReposOnReload(newCfg *config.Config) []string {
 func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records []trackedRepoServer) []string {
 	var evicted []string
 	for _, rec := range records {
-		d.subHub.detachPoolKey(rec.poolKey)
 		// Before it is stopped, which can take seconds: a server that is trusted again
 		// and started meanwhile has a new record, which must stay.
 		d.untrackRepoServer(rec.poolKey)
 		if rec.spec.Scope == config.ScopeShared {
-			if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
-				d.logger.Warn("failed to evict untrusted or removed shared repo upstream",
-					"func", "daemon.evictInvalidRepo",
-					"repo_path", repoPath,
-					"server", rec.serverName,
-					"error", err,
-				)
-			}
 			evicted = append(evicted, rec.poolKey)
 		}
+	}
+	prefix := repoPoolKeyPrefix(repoPath)
+	d.subHub.detachPoolKeyPrefix(prefix)
+	d.stopUpstreams(ctx, repoPath, "", withPoolKeyPrefix(prefix))
+	for _, rec := range records {
 		d.clearServerError(rec.poolKey)
 	}
-	d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(repoPath))
-	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, ""))
 	d.deleteRepoCatalog(repoPath)
 	return evicted
 }
@@ -288,7 +282,7 @@ func (d *Daemon) reconcileTrustedRepo(
 
 	var evicted []string
 	for _, rec := range records {
-		if ev := d.reconcileTrackedRepoRecord(ctx, repo.Path, rec, activeRepo); ev != "" {
+		if ev := d.reconcileTrackedRepoRecord(ctx, rec, activeRepo); ev != "" {
 			evicted = append(evicted, ev)
 		}
 	}
@@ -299,13 +293,12 @@ func (d *Daemon) reconcileTrustedRepo(
 
 func (d *Daemon) reconcileTrackedRepoRecord(
 	ctx context.Context,
-	repoPath string,
 	rec trackedRepoServer,
 	activeRepo map[string]config.ServerConfig,
 ) string {
 	newSrv, stillActive := activeRepo[rec.serverName]
 	if !stillActive {
-		return d.evictRemovedRepoRecord(ctx, repoPath, rec)
+		return d.evictRemovedRepoRecord(ctx, rec)
 	}
 	newSpec := serverConfigToSpec(rec.poolKey, newSrv)
 	if rec.spec.Equal(newSpec) {
@@ -316,49 +309,32 @@ func (d *Daemon) reconcileTrackedRepoRecord(
 		}
 		return ""
 	}
-	return d.evictModifiedRepoRecord(ctx, repoPath, rec)
+	return d.evictModifiedRepoRecord(ctx, rec)
 }
 
-func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, rec trackedRepoServer) string {
 	d.subHub.detachPoolKey(rec.poolKey)
 	d.untrackRepoServer(rec.poolKey) // first, as in evictInvalidRepo
-	var evictedKey string
-	if rec.spec.Scope == config.ScopeShared {
-		if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
-			d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
-				"func", "daemon.evictRemovedRepoRecord",
-				"repo_path", repoPath,
-				"server", rec.serverName,
-				"error", err,
-			)
-		}
-		evictedKey = rec.poolKey
-	}
-	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, rec.poolKey))
+	d.stopUpstreams(ctx, rec.repoPath, rec.serverName, withPoolKey(rec.poolKey))
 	d.clearServerError(rec.poolKey)
-	return evictedKey
+	if rec.spec.Scope == config.ScopeShared {
+		return rec.poolKey
+	}
+	return ""
 }
 
-func (d *Daemon) evictModifiedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+func (d *Daemon) evictModifiedRepoRecord(ctx context.Context, rec trackedRepoServer) string {
 	d.subHub.detachPoolKey(rec.poolKey)
 	untracked := d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) // first, as in evictInvalidRepo
-	var evictedKey string
-	if rec.spec.Scope == config.ScopeShared {
-		if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
-			d.logger.Warn("failed to evict modified shared repo upstream",
-				"func", "daemon.evictModifiedRepoRecord",
-				"repo_path", repoPath,
-				"server", rec.serverName,
-				"error", err,
-			)
-		}
-		evictedKey = rec.poolKey
-	}
-	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repoPath, rec.poolKey, rec.spec))
+	// The noted settings alone, not what the new ones have started since.
+	d.stopUpstreams(ctx, rec.repoPath, rec.serverName, rec.spec.Equal)
 	if untracked {
 		d.clearServerError(rec.poolKey)
 	}
-	return evictedKey
+	if rec.spec.Scope == config.ScopeShared {
+		return rec.poolKey
+	}
+	return ""
 }
 
 func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
