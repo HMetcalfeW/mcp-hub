@@ -37,6 +37,12 @@ type Options struct {
 	// authentication errors, for a caller that is another program.
 	NeutralHints bool
 
+	// Tokens gives the source of the token for a server with auth_env; nil reads
+	// its variable. A server signed in with OAuth still gets its token from
+	// OAuthHandlerFactory: the two stand side by side until that path takes a
+	// source too.
+	Tokens func(spec UpstreamSpec) auth.TokenSource
+
 	// Fresh is how old a list may be before FreshTools, RereadTools and
 	// FreshLists read it again. Zero is DefaultFresh. A negative value keeps the
 	// first list and asks for no tools/list_changed notices.
@@ -72,6 +78,7 @@ type resolvedOptions struct {
 	httpClient          *http.Client
 	tokenStore          auth.Store
 	oauthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
+	tokens              func(spec UpstreamSpec) auth.TokenSource
 	events              *UpstreamEventCallbacks
 	subTracker          *resourceSubTracker
 	bridge              *SessionBridge
@@ -117,6 +124,12 @@ func resolveOptions(opts Options) resolvedOptions {
 	if envLookup == nil {
 		envLookup = os.LookupEnv
 	}
+	tokens := opts.Tokens
+	if tokens == nil {
+		tokens = func(spec UpstreamSpec) auth.TokenSource {
+			return auth.EnvTokens{Server: spec.Name, Endpoint: spec.URL, Variable: spec.AuthEnv, Lookup: envLookup}
+		}
+	}
 	var events *UpstreamEventCallbacks
 	if opts.Events != nil {
 		cp := *opts.Events
@@ -139,6 +152,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		httpClient:          opts.HTTPClient,
 		tokenStore:          opts.TokenStore,
 		oauthHandlerFactory: opts.OAuthHandlerFactory,
+		tokens:              tokens,
 		events:              events,
 		neutralHints:        opts.NeutralHints,
 		toolsOnly:           opts.ToolsOnly,
