@@ -1633,3 +1633,94 @@ func TestAListThatMayHaveChangedDoesNotStayInUse(t *testing.T) {
 		})
 	}
 }
+
+func TestListAgainReadsTheNextUseOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newMemServer(t, "a"), newMemServer(t, "b")
+		p := newMemPool(t, Options{})
+		perSession := a.spec
+		perSession.Scope = ScopeSession
+		one, err := p.Acquire(t.Context(), "one", "", perSession)
+		require.NoError(t, err)
+		two, err := p.Acquire(t.Context(), "two", "", perSession)
+		require.NoError(t, err)
+		conns := []*Upstream{acquire(t, p, a), one, two, acquire(t, p, b)}
+		aReads, bReads := a.lists.Load(), b.lists.Load()
+
+		p.ListAgain("a", one.Lists())
+		for _, u := range conns {
+			toolNames(t, u)
+		}
+		assert.Equal(t, aReads, a.lists.Load(), "they hold what was found")
+
+		found := &Lists{tools: one.Tools()[1:]}
+		p.ListAgain("a", found)
+		for _, u := range conns {
+			toolNames(t, u)
+			toolNames(t, u)
+		}
+
+		assert.Equal(t, aReads+3, a.lists.Load(), "once on each connection to it")
+		assert.Equal(t, bReads, b.lists.Load(), "another server")
+
+		// Beside a new connection, for the race detector. It is to the other
+		// server, whose change counter would otherwise order the two.
+		other := b.spec
+		other.Scope = ScopeSession
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !stop.Load() {
+				p.ListAgain("a", found)
+			}
+		})
+		_, err = p.Acquire(t.Context(), "three", "", other)
+		stop.Store(true)
+		wg.Wait()
+		require.NoError(t, err)
+
+		// A pool that keeps the first list counts no change.
+		keeping := newMemPool(t, Options{Fresh: -1})
+		kept := acquire(t, keeping, b)
+		bReads = b.lists.Load()
+		keeping.ListAgain("b", found)
+		toolNames(t, kept)
+		assert.Equal(t, bReads, b.lists.Load())
+	})
+}
+
+func TestAListASyncFoundOutdatedIsSoUntilItsToolsChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newMemServer(t, "a")
+		p := newMemPool(t, Options{})
+		connected := time.Now()
+		u := acquire(t, p, a)
+		held := u.Lists()
+		other := &Lists{tools: append(u.Tools()[1:], &mcp.Tool{Name: held.tools[0].Name})} // defined anew
+		outdated := func() bool {
+			_, is := u.Lists().OutdatedSince()
+			return is
+		}
+		assert.False(t, outdated())
+
+		time.Sleep(time.Minute)
+		p.ListAgain("a", other)
+		toolNames(t, u) // reads the same tools
+		since, is := u.Lists().OutdatedSince()
+		assert.True(t, is)
+		assert.WithinDuration(t, connected, since, time.Second)
+
+		p.ListAgain("a", held)
+		assert.False(t, outdated(), "a later sync found what it holds")
+		p.ListAgain("a", &Lists{tools: u.Tools()[1:]})
+		assert.False(t, outdated(), "a sync found fewer, as while a server starts")
+
+		p.ListAgain("a", other)
+		a.addTool("late")
+		assert.Contains(t, toolNames(t, u), "late")
+		assert.False(t, outdated())
+
+		p.ListAgain("a", other)
+		assert.False(t, outdated(), "it changes its tools, so a new one can have others")
+	})
+}

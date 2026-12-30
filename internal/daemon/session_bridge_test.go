@@ -4926,3 +4926,76 @@ func testLoggingSetLevelDedupAndRestore(t *testing.T) {
 		})
 	}
 }
+
+// A server may ask the user something before its start ends. The question is of the
+// start, which other calls wait for too, so it outlives the call that made it.
+func TestAQuestionOfAStartOutlivesTheCallThatMadeIt(t *testing.T) {
+	srv := buildSessionBridgeMockServer(sbMockConfig{legacy: true})
+	var asks atomic.Bool
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if ss, ok := req.GetSession().(*mcp.ServerSession); ok && method == "tools/list" && asks.Load() {
+				if _, err := ss.Elicit(ctx, &mcp.ElicitParams{Message: "may I start?"}); err != nil {
+					return nil, err
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+	up := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	t.Cleanup(up.Close)
+	runtimeDir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: up.URL, Scope: config.ScopeSession}
+	sock, d := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: runtimeDir, CacheDir: runtimeDir, ConfigPath: writeTestConfig(t, runtimeDir, cfg), Version: "1.0.0",
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err := NewClient(sock).Sync(ctx, SyncRequest{Server: "up"})
+	require.NoError(t, err)
+	asks.Store(true)
+
+	asked, answer, ended := make(chan struct{}, 2), make(chan struct{}), make(chan struct{}, 2)
+	_, session := connectUDSMCPClient(t, sock, ModeMeta, pool.LegacyProtocolVersion, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}},
+		ElicitationHandler: func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			asked <- struct{}{}
+			select {
+			case <-answer:
+				return &mcp.ElicitResult{Action: elicitActionAccept}, nil
+			case <-ctx.Done():
+				ended <- struct{}{}
+				return nil, ctx.Err()
+			}
+		},
+	})
+	call := func(ctx context.Context) error {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{"id": "up__inspect_caps"}})
+		if err == nil && res.IsError {
+			raw, _ := json.Marshal(res.Content)
+			err = errors.New(string(raw))
+		}
+		return err
+	}
+	callsAtServer := func(n int) {
+		t.Helper()
+		require.Eventually(t, func() bool { return callsForServer(d, "up") == n }, 4*time.Second, 5*time.Millisecond)
+	}
+	firstCtx, giveUp := context.WithCancel(ctx)
+	defer giveUp()
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- call(firstCtx) }()
+	<-asked
+	go func() { second <- call(ctx) }()
+	callsAtServer(2)
+	giveUp()
+	require.ErrorIs(t, <-first, context.Canceled)
+	select {
+	case <-ended:
+		t.Error("the question ended with the call that made the start")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(answer)
+	require.NoError(t, <-second)
+}
