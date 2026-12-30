@@ -1482,3 +1482,48 @@ func TestUpstreamClientMRTRDisabled(t *testing.T) {
 		})
 	}
 }
+
+// A server may ask the client something before its start ends. The calls that
+// wait for that start do not stand in the way of the answer.
+func TestAServerThatAsksTheClientWhileItStartsAsksOnceForAllCalls(t *testing.T) {
+	srv, _ := newBridgeMCPServer(bridgeMockConfig{legacy: true})
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if ss, ok := req.GetSession().(*mcp.ServerSession); ok && method == "tools/list" {
+				if _, err := ss.Elicit(ctx, &mcp.ElicitParams{Message: "may I start?"}); err != nil {
+					return nil, err
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	s := newTestHTTPServer(t, handler)
+
+	p := newTestPool(t, Options{})
+	asked, answer := make(chan struct{}, 2), make(chan struct{})
+	p.SetSessionBridge("s", &SessionBridge{
+		CapabilitiesForServer: func(string) *mcp.ClientCapabilities {
+			return &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}}
+		},
+		Elicit: func(context.Context, string, *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+			asked <- struct{}{}
+			<-answer
+			p.Status() // the pool is not locked while a call waits
+			return &mcp.ElicitResult{Action: "accept"}, nil
+		},
+	})
+	spec := UpstreamSpec{Name: "asks", Transport: TransportHTTP, URL: s.URL, Scope: ScopeSession}
+	ctx := context.Background()
+
+	first := acquiring(ctx, t, p, "s", spec)
+	within(t, asked, "the client to be asked")
+	second := acquiring(ctx, t, p, "s", spec)
+	close(answer)
+
+	a, b := within(t, first, "the first call"), within(t, second, "the second call")
+	require.NoError(t, a.err)
+	require.NoError(t, b.err)
+	assert.Same(t, a.u, b.u)
+	assert.Empty(t, asked)
+}

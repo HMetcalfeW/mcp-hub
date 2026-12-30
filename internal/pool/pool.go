@@ -174,9 +174,14 @@ type pendingStart struct {
 }
 
 type pendingSessionStart struct {
+	spec     UpstreamSpec
 	done     chan struct{}
 	cancel   context.CancelFunc
 	released bool
+	// The rest is for the calls of the session that wait for this start.
+	waiting  int
+	finished bool
+	err      error // why it failed; nil if the call that made it gave up
 }
 
 // Pool manages session-scoped and shared-scoped stdio MCP upstream processes.
@@ -482,6 +487,13 @@ func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec U
 	}
 	defer p.startWG.Done()
 	defer ps.cancel()
+	connected := false
+	defer func() {
+		// Only a panic gets here unconnected; the waiting calls still need an answer.
+		if !connected {
+			_ = p.finishFailedSessionStart(ctx, sessionID, ps, errPanicked)
+		}
+	}()
 
 	if stale != nil {
 		stale.retire()
@@ -490,8 +502,9 @@ func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec U
 	opts := p.opts
 	opts.bridge = bridge
 	u, err := connectUpstreamWithSession(startCtx, spec, sessionID, cwd, opts)
+	connected = true
 	if err != nil {
-		return nil, p.finishFailedSessionStart(sessionID, ps, err)
+		return nil, p.finishFailedSessionStart(ctx, sessionID, ps, err)
 	}
 	return p.installSessionUpstream(ctx, sessionID, spec, ps, u)
 }
@@ -504,6 +517,9 @@ func (p *Pool) beginSessionStartLocked(
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if err := p.awaitSessionStartLocked(ctx, sessionID, spec); err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
 	if p.closed {
 		return nil, nil, nil, nil, nil, ErrPoolClosed
 	}
@@ -522,6 +538,7 @@ func (p *Pool) beginSessionStartLocked(
 
 	startCtx, cancel := p.withPoolCancel(ctx)
 	ps = &pendingSessionStart{
+		spec:   spec,
 		done:   make(chan struct{}),
 		cancel: cancel,
 	}
@@ -533,9 +550,42 @@ func (p *Pool) beginSessionStartLocked(
 	return nil, stale, startCtx, ps, p.sessionBridges[sessionID], nil
 }
 
-func (p *Pool) finishFailedSessionStart(sessionID string, ps *pendingSessionStart, connectErr error) error {
+// awaitSessionStartLocked waits while another call of the session starts spec,
+// so that calls that arrive together start one server. It returns why that start
+// failed. It returns nil where the caller is to go on: to the connection, or to a
+// start of its own, as when the other call gave up. p.mu is not held while it waits.
+func (p *Pool) awaitSessionStartLocked(ctx context.Context, sessionID string, spec UpstreamSpec) error {
+	for ps := p.sessionStartLocked(sessionID, spec); ps != nil; ps = p.sessionStartLocked(sessionID, spec) {
+		ps.waiting++
+		p.mu.Unlock()
+		err := waitPending(ctx, ps.done)
+		p.mu.Lock()
+		ps.waiting--
+		p.removeSessionStartLocked(sessionID, ps)
+		switch {
+		case err != nil:
+			return err
+		case ps.released:
+			return ErrUpstreamClosed
+		case ps.err != nil:
+			return ps.err
+		}
+	}
+	return nil
+}
+
+// sessionStartLocked is a start of spec that a call of the session can wait for.
+func (p *Pool) sessionStartLocked(sessionID string, spec UpstreamSpec) *pendingSessionStart {
+	for ps := range p.sessionStarts[sessionID] {
+		if !ps.finished && !ps.released && ps.spec.Equal(spec) {
+			return ps
+		}
+	}
+	return nil
+}
+
+func (p *Pool) finishFailedSessionStart(ctx context.Context, sessionID string, ps *pendingSessionStart, connectErr error) error {
 	p.mu.Lock()
-	p.removeSessionStartLocked(sessionID, ps)
 	err := connectErr
 	switch {
 	case p.closed:
@@ -543,8 +593,12 @@ func (p *Pool) finishFailedSessionStart(sessionID string, ps *pendingSessionStar
 	case ps.released:
 		err = ErrUpstreamClosed
 	}
+	// A call that gave up says nothing about the server.
+	if ctx.Err() == nil {
+		ps.err = err
+	}
+	p.finishSessionStartLocked(sessionID, ps)
 	p.mu.Unlock()
-	close(ps.done)
 	return err
 }
 
@@ -556,13 +610,11 @@ func (p *Pool) installSessionUpstream(
 	u *Upstream,
 ) (*Upstream, error) {
 	var (
-		result  *Upstream
 		toClose *Upstream
 		err     error
 	)
 
 	p.mu.Lock()
-	p.removeSessionStartLocked(sessionID, ps)
 	switch {
 	case p.closed:
 		err = ErrPoolClosed
@@ -574,52 +626,58 @@ func (p *Pool) installSessionUpstream(
 		err = ctx.Err()
 		toClose = u
 	default:
-		result, toClose = p.storeSessionUpstreamLocked(sessionID, spec, u)
+		toClose = p.storeSessionUpstreamLocked(sessionID, spec, u)
 	}
 	p.mu.Unlock()
 
+	// The start lasts until this is closed: see retire.
 	if toClose != nil {
 		toClose.retire()
 	}
-	close(ps.done)
+	p.mu.Lock()
+	p.finishSessionStartLocked(sessionID, ps)
+	p.mu.Unlock()
 
 	if err != nil {
 		return nil, err
 	}
-	if result == u {
-		p.opts.logger.Info("started session upstream",
-			"func", "pool.Pool.acquireSession",
-			"session_id", sessionID,
-			"server", spec.Name,
-			"tools", u.toolCount(),
-		)
-	}
-	return result, nil
+	p.opts.logger.Info("started session upstream",
+		"func", "pool.Pool.acquireSession",
+		"session_id", sessionID,
+		"server", spec.Name,
+		"tools", u.toolCount(),
+	)
+	return u, nil
 }
 
-func (p *Pool) storeSessionUpstreamLocked(sessionID string, spec UpstreamSpec, u *Upstream) (result, toClose *Upstream) {
+// storeSessionUpstreamLocked returns the connection that u replaces, if any.
+func (p *Pool) storeSessionUpstreamLocked(sessionID string, spec UpstreamSpec, u *Upstream) (replaced *Upstream) {
 	sessMap := p.sessions[sessionID]
 	if sessMap == nil {
 		sessMap = make(map[string]*Upstream)
 		p.sessions[sessionID] = sessMap
 	}
-	if existing := sessMap[spec.Name]; existing != nil {
-		if existing.Healthy() && existing.SpecEqual(spec) {
-			return existing, u
-		}
-		toClose = existing
-	}
+	replaced = sessMap[spec.Name]
 	sessMap[spec.Name] = u
 	p.trackLocked(u)
 	u.startMonitor(func(dead *Upstream) {
 		p.onSessionExit(sessionID, dead)
 	})
-	return u, toClose
+	return replaced
 }
 
+// finishSessionStartLocked ends a start, and those that wait for it go on.
+func (p *Pool) finishSessionStartLocked(sessionID string, ps *pendingSessionStart) {
+	ps.finished = true
+	p.removeSessionStartLocked(sessionID, ps)
+	close(ps.done)
+}
+
+// removeSessionStartLocked drops a start that has finished and that no call waits
+// for. Until then ReleaseSession finds it, and marks it for those that wait.
 func (p *Pool) removeSessionStartLocked(sessionID string, ps *pendingSessionStart) {
 	starts := p.sessionStarts[sessionID]
-	if starts == nil {
+	if starts == nil || !ps.finished || ps.waiting > 0 {
 		return
 	}
 	delete(starts, ps)

@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1129,4 +1131,295 @@ func TestPoolAcquireErrorsAndClose(t *testing.T) {
 	require.ErrorIs(t, err, ErrUpstreamClosed)
 	_, err = uShared.RefreshTools(ctx)
 	require.ErrorIs(t, err, ErrUpstreamClosed)
+}
+
+// askedContext closes asked when its Done is first called. Acquire does that
+// once it has the call, to make a start or to wait for one.
+type askedContext struct {
+	context.Context
+	once  sync.Once
+	asked chan struct{}
+}
+
+func (c *askedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.asked) })
+	return c.Context.Done()
+}
+
+type acquireResult struct {
+	u   *Upstream
+	err error
+}
+
+// acquiring calls Acquire in the background, and returns once the pool has the
+// call.
+func acquiring(ctx context.Context, t *testing.T, p *Pool, sessionID string, spec UpstreamSpec) <-chan acquireResult {
+	t.Helper()
+	asked := &askedContext{Context: ctx, asked: make(chan struct{})}
+	out := make(chan acquireResult, 1)
+	go func() {
+		u, err := p.Acquire(asked, sessionID, "", spec)
+		out <- acquireResult{u, err}
+	}()
+	within(t, asked.asked, "the call to reach the pool")
+	return out
+}
+
+// startsUnderWay counts the starts the pool holds for session "s".
+func startsUnderWay(p *Pool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.sessionStarts["s"])
+}
+
+// heldServer is a server whose every start the test answers: each sends a
+// channel on starts, and true on it lets that start work.
+func heldServer(t *testing.T) (spec UpstreamSpec, starts <-chan chan<- bool) {
+	t.Helper()
+	reached := make(chan chan<- bool, 8)
+	over := make(chan struct{})
+	server := newTestHTTPMCPServer(nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	s := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"tools/list"`)) {
+			works := make(chan bool, 1)
+			reached <- works
+			select {
+			case ok := <-works:
+				if !ok {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			case <-r.Context().Done():
+				return
+			case <-over:
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() { close(over) })
+	return UpstreamSpec{Name: "held", Transport: TransportHTTP, URL: s.URL, Scope: ScopeSession}, reached
+}
+
+func TestCallsOfASessionThatArriveWhileItsServerStartsShareThatStart(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("they get its connection", func(t *testing.T) {
+		spec, starts := heldServer(t)
+		p := newTestPool(t, Options{})
+		first := acquiring(ctx, t, p, "s", spec)
+		start := within(t, starts, "the server to be asked")
+		second := acquiring(ctx, t, p, "s", spec)
+		assert.Equal(t, 1, startsUnderWay(p))
+		start <- true
+
+		a, b := within(t, first, "the first call"), within(t, second, "the second call")
+		require.NoError(t, a.err)
+		require.NoError(t, b.err)
+		assert.Same(t, a.u, b.u)
+		assert.Empty(t, starts)
+		assert.Zero(t, startsUnderWay(p))
+	})
+
+	t.Run("they get its failure, and a later call starts the server again", func(t *testing.T) {
+		spec, starts := heldServer(t)
+		p := newTestPool(t, Options{})
+		first := acquiring(ctx, t, p, "s", spec)
+		start := within(t, starts, "the server to be asked")
+		second := acquiring(ctx, t, p, "s", spec)
+		start <- false
+
+		a, b := within(t, first, "the first call"), within(t, second, "the second call")
+		require.Error(t, a.err)
+		require.ErrorIs(t, b.err, a.err)
+		assert.Empty(t, starts)
+
+		later := acquiring(ctx, t, p, "s", spec)
+		within(t, starts, "the server to be asked again") <- true
+		require.NoError(t, within(t, later, "the later call").err)
+	})
+
+	t.Run("one that gives up returns at once", func(t *testing.T) {
+		spec, starts := heldServer(t)
+		p := newTestPool(t, Options{})
+		first := acquiring(ctx, t, p, "s", spec)
+		start := within(t, starts, "the server to be asked")
+		waiting, giveUp := context.WithCancel(ctx)
+		defer giveUp()
+		second := acquiring(waiting, t, p, "s", spec)
+		giveUp()
+		require.ErrorIs(t, within(t, second, "the call that gave up").err, context.Canceled)
+
+		start <- true
+		require.NoError(t, within(t, first, "the first call").err)
+		assert.Zero(t, startsUnderWay(p))
+	})
+
+	t.Run("one of them starts the server when the call that began gives up", func(t *testing.T) {
+		spec, starts := heldServer(t)
+		p := newTestPool(t, Options{})
+		began, giveUp := context.WithCancel(ctx)
+		defer giveUp()
+		first := acquiring(began, t, p, "s", spec)
+		within(t, starts, "the server to be asked")
+		second := acquiring(ctx, t, p, "s", spec)
+		third := acquiring(ctx, t, p, "s", spec)
+		giveUp()
+		require.ErrorIs(t, within(t, first, "the call that gave up").err, context.Canceled)
+
+		within(t, starts, "the server to be asked again") <- true
+		a, b := within(t, second, "the second call"), within(t, third, "the third call")
+		require.NoError(t, a.err)
+		require.NoError(t, b.err)
+		assert.Same(t, a.u, b.u)
+		assert.Empty(t, starts)
+		assert.Zero(t, startsUnderWay(p))
+	})
+
+	t.Run("other settings and other sessions start their own", func(t *testing.T) {
+		spec, starts := heldServer(t)
+		p := newTestPool(t, Options{})
+		changed := spec
+		changed.MaxInflight = 3
+
+		first := acquiring(ctx, t, p, "s", spec)
+		one := within(t, starts, "a start")
+		second := acquiring(ctx, t, p, "s", changed)
+		two := within(t, starts, "a start under the new settings")
+		third := acquiring(ctx, t, p, "other", spec)
+		three := within(t, starts, "a start for the other session")
+		one <- true
+		two <- true
+		three <- true
+		for _, call := range []<-chan acquireResult{first, second, third} {
+			require.NoError(t, within(t, call, "a connection").err)
+		}
+	})
+
+	t.Run("a start that panics answers them", func(t *testing.T) {
+		reached, fail := make(chan struct{}), make(chan struct{})
+		var panicked atomic.Bool
+		p := newTestPool(t, Options{})
+		p.SetSessionBridge("s", &SessionBridge{CapabilitiesForServer: func(string) *mcp.ClientCapabilities {
+			if panicked.CompareAndSwap(false, true) {
+				close(reached)
+				<-fail
+				panic("a callback of the program")
+			}
+			return &mcp.ClientCapabilities{}
+		}})
+		spec := mockSpec(t, "srv", ScopeSession, "normal")
+		recovered := make(chan any, 1)
+		go func() {
+			defer func() { recovered <- recover() }()
+			_, _ = p.Acquire(ctx, "s", "", spec)
+		}()
+		within(t, reached, "the start to begin")
+		second := acquiring(ctx, t, p, "s", spec)
+		close(fail)
+
+		assert.NotNil(t, within(t, recovered, "the panic"))
+		require.ErrorIs(t, within(t, second, "the second call").err, errPanicked)
+		acquireWithin(t, p, spec)
+	})
+}
+
+func TestNoProcessIsLeftWhenTheCallsThatShareAStartEnd(t *testing.T) {
+	tests := []struct {
+		name string
+		end  func(p *Pool, giveUp context.CancelFunc) error
+		want error
+	}{
+		{
+			name: "all of them give up",
+			end:  func(_ *Pool, giveUp context.CancelFunc) error { giveUp(); return nil },
+			want: context.Canceled,
+		},
+		{
+			name: "the session is released",
+			end: func(p *Pool, _ context.CancelFunc) error {
+				return p.ReleaseSession(context.Background(), "s")
+			},
+			want: ErrUpstreamClosed,
+		},
+		{
+			name: "the pool closes",
+			end:  func(p *Pool, _ context.CancelFunc) error { return p.Close(context.Background()) },
+			want: ErrPoolClosed,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPool(t, Options{ConnectTimeout: time.Minute})
+			startsFile := filepath.Join(t.TempDir(), "starts")
+			spec := mockSpec(t, "slow", ScopeSession, "normal", "--starts-file", startsFile, "--start-delay-ms", untilEnded)
+			ctx, giveUp := context.WithCancel(context.Background())
+			defer giveUp()
+			calls := []<-chan acquireResult{acquiring(ctx, t, p, "s", spec), acquiring(ctx, t, p, "s", spec)}
+			var pids []string
+			require.Eventually(t, func() bool {
+				data, err := os.ReadFile(startsFile)
+				pids = strings.Fields(string(data))
+				return err == nil && len(pids) > 0
+			}, 5*time.Second, 5*time.Millisecond)
+
+			require.NoError(t, tc.end(p, giveUp))
+			for _, call := range calls {
+				require.ErrorIs(t, within(t, call, "a call to end").err, tc.want)
+			}
+			data, err := os.ReadFile(startsFile)
+			require.NoError(t, err)
+			require.Len(t, strings.Fields(string(data)), 1, "processes started")
+			pid, err := strconv.Atoi(pids[0])
+			require.NoError(t, err)
+			assert.True(t, testutil.ProcessGone(pid))
+			assert.Zero(t, startsUnderWay(p))
+		})
+	}
+}
+
+// A release can come between the end of a start and the return of the calls that
+// waited for it. The test makes that order with a start of its own.
+func TestASessionReleaseReachesTheCallsThatWaitForAStart(t *testing.T) {
+	underWay := func(p *Pool, spec UpstreamSpec) *pendingSessionStart {
+		ps := &pendingSessionStart{spec: spec.Normalized(), done: make(chan struct{}), cancel: func() {}}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.sessionStarts["s"] = map[*pendingSessionStart]struct{}{ps: {}}
+		return ps
+	}
+	ctx := context.Background()
+
+	t.Run("one that has ended and is still waited for", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		spec := mockSpec(t, "srv", ScopeSession, "normal")
+		ps := underWay(p, spec)
+		waiting := acquiring(ctx, t, p, "s", spec)
+
+		p.mu.Lock()
+		p.finishSessionStartLocked("s", ps)
+		p.detachSessionLocked("s")
+		p.mu.Unlock()
+
+		require.ErrorIs(t, within(t, waiting, "the waiting call").err, ErrUpstreamClosed)
+		assert.Zero(t, startsUnderWay(p))
+	})
+
+	t.Run("a call after the release does not wait for a released start", func(t *testing.T) {
+		p := newTestPool(t, Options{})
+		spec := mockSpec(t, "srv", ScopeSession, "normal")
+		ps := underWay(p, spec)
+		p.mu.Lock()
+		p.detachSessionLocked("s")
+		p.mu.Unlock()
+
+		acquireWithin(t, p, spec)
+
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.finishSessionStartLocked("s", ps)
+	})
 }
