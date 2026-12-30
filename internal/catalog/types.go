@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 const (
@@ -142,6 +143,8 @@ type ServerSyncReport struct {
 	Error                 string              `json:"error,omitempty"`
 	// Err is what Error words, unredacted, for a caller in the same process.
 	Err error `json:"-"`
+	// Lists are what was found, for a caller in the same process. Only an ok report has them.
+	Lists *pool.Lists `json:"-"`
 	// Unmatched are the only_tools and hide_tools patterns that match no tool.
 	Unmatched []string `json:"unmatched_patterns,omitempty"`
 }

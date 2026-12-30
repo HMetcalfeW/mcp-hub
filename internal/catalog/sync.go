@@ -49,7 +49,7 @@ func SyncServer(
 		return failedSyncResult(name, norm, now, errMsg)
 	}
 
-	snap, err := introspectServerSnapshot(ctx, name, norm, cwd, poolOpts, logger)
+	lists, snap, err := introspectServerSnapshot(ctx, name, norm, cwd, poolOpts, logger)
 	if err != nil {
 		entry, report := handleSyncAcquireError(logger, name, norm, now, err)
 		report.Err = err
@@ -80,6 +80,7 @@ func SyncServer(
 	}
 
 	report := ServerSyncReport{
+		Lists:                 lists,
 		Unmatched:             patterns,
 		Server:                name,
 		Status:                SyncStatusOK,
@@ -103,7 +104,7 @@ func introspectServerSnapshot(
 	cwd string,
 	poolOpts pool.Options,
 	logger *slog.Logger,
-) (ServerSnapshot, error) {
+) (*pool.Lists, ServerSnapshot, error) {
 	spec := serverToUpstreamSpec(name, norm)
 	// Keep Events nil and Fresh negative during cold sync so go-sdk never opens
 	// background subscriptions/listen streams on protocol version 2026-07-28.
@@ -129,10 +130,10 @@ func introspectServerSnapshot(
 
 	upstream, err := syncPool.Acquire(ctx, sessionID, cwd, spec)
 	if err != nil {
-		return ServerSnapshot{}, err
+		return nil, ServerSnapshot{}, err
 	}
 	lists := upstream.Lists()
-	return ServerSnapshot{
+	return lists, ServerSnapshot{
 		Capabilities:      SummarizeCapabilities(upstream.ServerCapabilities()),
 		Tools:             lists.Tools(),
 		Resources:         lists.Resources(),

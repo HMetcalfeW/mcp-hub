@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"reflect"
 	"slices"
 	"time"
 
@@ -20,6 +21,9 @@ type Lists struct {
 	toolsRead listMark // of the read that gave tools
 	allRead   listMark // of the last FreshLists that read every list
 	version   uint64   // of the read that gave tools
+
+	unchangedSince time.Time // when the connection was made; zero once its tools have changed
+	outdated       bool      // a sync has found a tool that these, which have never changed, lack
 }
 
 // Tools returns the tool definitions.
@@ -36,12 +40,32 @@ func (l *Lists) ResourceTemplates() []*mcp.ResourceTemplate {
 // Prompts returns a copy of the prompt definitions.
 func (l *Lists) Prompts() []*mcp.Prompt { return clonePrompts(l.prompts) }
 
+// sameTools reports that both hold the same tool definitions in the same order.
+func (l *Lists) sameTools(o *Lists) bool { return reflect.DeepEqual(l.tools, o.tools) }
+
+// lacksToolOf reports that o has a tool definition that l has not.
+func (l *Lists) lacksToolOf(o *Lists) bool {
+	return slices.ContainsFunc(o.tools, func(t *mcp.Tool) bool {
+		return !slices.ContainsFunc(l.tools, func(own *mcp.Tool) bool { return reflect.DeepEqual(own, t) })
+	})
+}
+
+// sameOthers is sameTools for the other three lists.
+func (l *Lists) sameOthers(o *Lists) bool {
+	return reflect.DeepEqual(l.resources, o.resources) &&
+		reflect.DeepEqual(l.resourceTemplates, o.resourceTemplates) && reflect.DeepEqual(l.prompts, o.prompts)
+}
+
 // Version is another for every read of the tools of one Upstream.
 func (l *Lists) Version() uint64 { return l.version }
 
 // ToolsReadAt is when the tools were read. After RereadTools went on with old
 // ones it is an earlier time that has them read again in unheardFresh.
 func (l *Lists) ToolsReadAt() time.Time { return l.toolsRead.at }
+
+// OutdatedSince is when the connection was made, for one whose tools a sync has
+// found to be out of date: see Pool.ListAgain. It is false for any other.
+func (l *Lists) OutdatedSince() (time.Time, bool) { return l.unchangedSince, l.outdated }
 
 // Lists returns the lists as they are now.
 func (u *Upstream) Lists() *Lists {
