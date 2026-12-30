@@ -15,7 +15,7 @@ type Limits struct {
 	Decide          time.Duration // 10s: one answer of the Policy
 	Fresh           time.Duration // 10m: how old a tool list may be when it is used
 	RetryMax        time.Duration // 5m: the longest pause after failed connects
-	Inflight        int           // 8: calls at once; more wait for a slot
+	Inflight        int           // 8: calls at once on a connection, not those left on a lost one; more wait
 	ResponseBytes   int64         // 8 MiB: one HTTP response or one stream event
 	Tools           int           // 1000: tools taken from one server
 	DefinitionBytes int           // 64 KiB: one tool definition

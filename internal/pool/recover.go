@@ -98,7 +98,8 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 }
 
 // retire closes an upstream that is being replaced. A command's process is gone
-// when this returns, as two of one server can fight over files or ports. An HTTP
+// when this returns, unless it failed by a panic: two processes of one server
+// can fight over files or ports. An HTTP
 // connection closes in the background: that takes as long as its slowest call,
 // which would hold up the connection replacing it. Pool.Close waits for it.
 func (u *Upstream) retire() {

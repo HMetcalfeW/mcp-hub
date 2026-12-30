@@ -1,16 +1,20 @@
 package pool
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +35,7 @@ type forgetfulServer struct {
 	holding    chan struct{} // receives as a call of "hold" starts
 	release    chan struct{}
 	forgotten  atomic.Value // the session ID it no longer knows
+	plain      atomic.Bool  // says so in plain text, which ends the connection
 	hangDelete atomic.Bool  // no answer to the end of that session
 }
 
@@ -54,6 +59,10 @@ func newForgetfulPool(t *testing.T, opts Options) (*Pool, *forgetfulServer, func
 		}
 		if r.Method == http.MethodDelete && s.hangDelete.Load() {
 			<-r.Context().Done()
+			return
+		}
+		if s.plain.Load() {
+			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
 		// Said in JSON-RPC, which go-sdk takes to be about this request alone:
@@ -113,13 +122,17 @@ func acquireWithin(t *testing.T, p *Pool, spec UpstreamSpec) *Upstream {
 	return got.u
 }
 
+func heldSpec(s *forgetfulServer, scope string) UpstreamSpec {
+	return UpstreamSpec{Name: "held", Transport: TransportHTTP, URL: s.URL, Scope: scope}
+}
+
 // loseSessionUnderACall leaves one call running on a connection whose session
 // the server has forgotten, and has a second call find that out.
 func loseSessionUnderACall(t *testing.T, p *Pool, s *forgetfulServer, scope string) (
 	spec UpstreamSpec, old *Upstream, held, finder <-chan answered,
 ) {
 	t.Helper()
-	spec = UpstreamSpec{Name: "held", Transport: TransportHTTP, URL: s.URL, Scope: scope}
+	spec = heldSpec(s, scope)
 	old = acquireWithin(t, p, spec)
 	held = startCallTool(old, "hold")
 	within(t, s.holding, "the call to hold")
@@ -132,8 +145,7 @@ func loseSessionUnderACall(t *testing.T, p *Pool, s *forgetfulServer, scope stri
 func TestALostHTTPSessionIsReplacedWhileACallRuns(t *testing.T) {
 	for _, scope := range []string{ScopeShared, ScopeSession} {
 		t.Run(scope, func(t *testing.T) {
-			var logs syncBuffer
-			p, s, answer := newForgetfulPool(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			p, s, answer := newForgetfulPool(t, Options{})
 			spec, old, held, finder := loseSessionUnderACall(t, p, s, scope)
 
 			fresh := acquireWithin(t, p, spec)
@@ -147,12 +159,196 @@ func TestALostHTTPSessionIsReplacedWhileACallRuns(t *testing.T) {
 			first := within(t, held, "the old call")
 			require.NoError(t, first.err)
 			assert.Equal(t, "held", first.res.Content[0].(*mcp.TextContent).Text)
-			// The old connection then ends on its own, and the loss is logged
-			// though the upstream was closed by then.
+			// The old connection then ends on its own.
 			require.Eventually(t, old.quiet, 5*time.Second, time.Millisecond)
-			assert.Equal(t, 1, strings.Count(logs.String(), "upstream exited unexpectedly"))
 		})
 	}
+}
+
+var (
+	poolLine     = regexp.MustCompile(`level=(\w+) msg="([^"]*)" func=pool\.`)
+	callsRunning = regexp.MustCompile(`calls_running=\d+`)
+)
+
+// poolLines are the pool's log lines: level, message and calls running.
+func poolLines(logs string) []string {
+	var out []string
+	for line := range strings.Lines(logs) {
+		// The stream's own line depends on whether it was up when the session went.
+		if m := poolLine.FindStringSubmatch(line); m != nil && !strings.Contains(line, StreamLostFunc) {
+			out = append(out, strings.TrimSpace(m[1]+" "+m[2]+" "+callsRunning.FindString(line)))
+		}
+	}
+	return out
+}
+
+// The loss is one line, ahead of the next connection's, with the calls still
+// running on the old one. A plain 404 also ends the connection, which the
+// monitor can see before the call that met the loss has returned.
+func TestALostHTTPSessionIsLoggedOnce(t *testing.T) {
+	finders := map[string]func(*Upstream) error{
+		"a call": func(u *Upstream) error {
+			_, err := u.CallTool(context.Background(), "ping_tool", nil)
+			return err
+		},
+		"a list read": func(u *Upstream) error {
+			_, err := u.RefreshTools(context.Background())
+			return err
+		},
+	}
+	for _, scope := range []string{ScopeShared, ScopeSession} {
+		for _, plain := range []bool{false, true} {
+			for running := range 2 {
+				for finder, find := range finders {
+					t.Run(fmt.Sprintf("%s/plain=%t/running=%d/%s", scope, plain, running, finder), func(t *testing.T) {
+						var logs syncBuffer
+						p, s, answer := newForgetfulPool(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+						s.plain.Store(plain)
+						spec := heldSpec(s, scope)
+						// A shared start is logged after its callers have the connection.
+						logged := func(n int) {
+							require.Eventually(t, func() bool { return len(poolLines(logs.String())) >= n },
+								5*time.Second, time.Millisecond)
+						}
+						old := acquireWithin(t, p, spec)
+						logged(1)
+						var held <-chan answered
+						if running == 1 {
+							held = startCallTool(old, "hold")
+							within(t, s.holding, "the call to hold")
+						}
+						s.forgotten.Store(old.session.ID())
+						found := make(chan error, 1)
+						go func() { found <- find(old) }()
+						require.ErrorIs(t, within(t, found, "the loss to be met"), ErrSessionReset)
+						acquireWithin(t, p, spec)
+						answer()
+						if running == 1 {
+							within(t, held, "the old call")
+						}
+						// The monitor has then said what it has to say.
+						require.Eventually(t, old.quiet, 5*time.Second, time.Millisecond)
+						logged(3)
+
+						started := "INFO started " + scope + " upstream"
+						lost := fmt.Sprintf("WARN HTTP session lost; the next call connects again calls_running=%d", running)
+						assert.Equal(t, []string{started, lost, started}, poolLines(logs.String()))
+					})
+				}
+			}
+		}
+	}
+}
+
+func hasFrame(name string) bool {
+	var stacks strings.Builder
+	_ = pprof.Lookup("goroutine").WriteTo(&stacks, 1)
+	return strings.Contains(stacks.String(), name)
+}
+
+func TestCallsThatFindTheSessionGoneTogetherCloseItOnce(t *testing.T) {
+	var logs syncBuffer
+	p, s, answer := newForgetfulPool(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	old := acquireWithin(t, p, heldSpec(s, ScopeShared))
+	held := startCallTool(old, "hold")
+	within(t, s.holding, "the call to hold")
+	s.forgotten.Store(old.session.ID())
+	var finders []<-chan answered
+	for range 5 {
+		finders = append(finders, startCallTool(old, "ping_tool"))
+	}
+	for _, finder := range finders {
+		require.Error(t, within(t, finder, "a call that found the session gone").err)
+	}
+	old.fail() // a second one to close it, should only one call have got through
+
+	answer()
+	require.NoError(t, within(t, held, "the old call").err)
+	require.NoError(t, p.Close(context.Background()))
+	require.Eventually(t, func() bool { return !hasFrame("(*Upstream).closeSession.") }, 5*time.Second, time.Millisecond)
+	assert.NotContains(t, logs.String(), "recovered from a panic")
+	assert.Equal(t, 1, strings.Count(logs.String(), "HTTP session lost"))
+}
+
+// The event stream can meet the loss with no call to report it.
+func TestASessionLostWithNoCallIsLogged(t *testing.T) {
+	fastStream(t)
+	var logs syncBuffer
+	p, s, _ := newForgetfulPool(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	s.plain.Store(true)
+	old := acquireWithin(t, p, heldSpec(s, ScopeShared))
+	require.Eventually(t, func() bool { return len(poolLines(logs.String())) == 1 }, 5*time.Second, time.Millisecond)
+	s.forgotten.Store(old.session.ID())
+	s.CloseClientConnections() // the stream is asked for again, and refused
+
+	within(t, old.monDone, "the connection to end")
+	assert.Equal(t, []string{"INFO started shared upstream", "WARN HTTP session lost; the next call connects again calls_running=0"},
+		poolLines(logs.String()))
+}
+
+// Settings that changed take a new connection too, without waiting for the calls
+// on the old one.
+func TestAnHTTPServerWithChangedSettingsIsReplacedWhileACallRuns(t *testing.T) {
+	for _, scope := range []string{ScopeShared, ScopeSession} {
+		t.Run(scope, func(t *testing.T) {
+			p, s, answer := newForgetfulPool(t, Options{})
+			spec := heldSpec(s, scope)
+			old := acquireWithin(t, p, spec)
+			held := startCallTool(old, "hold")
+			within(t, s.holding, "the call to hold")
+
+			spec.MaxInflight = 3
+			require.NotSame(t, old, acquireWithin(t, p, spec))
+			assert.Empty(t, held, "the old call still runs")
+			answer()
+			require.NoError(t, within(t, held, "the old call").err)
+		})
+	}
+}
+
+// Two starts for one session both connect, and one connection is not kept. It
+// never is in the pool, so Pool.Close knows of it only through its start.
+func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
+	var lists atomic.Int32
+	both, deleting, release := make(chan struct{}), make(chan struct{}, 2), make(chan struct{})
+	server := newTestHTTPMCPServer(nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	s := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		switch {
+		case r.Method == http.MethodDelete:
+			deleting <- struct{}{}
+			<-release
+		case bytes.Contains(body, []byte(`"tools/list"`)):
+			// Neither is installed before both have connected.
+			if lists.Add(1) == 2 {
+				close(both)
+			}
+			<-both
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	p := newTestPool(t, Options{})
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	spec := UpstreamSpec{Name: "two", Transport: TransportHTTP, URL: s.URL, Scope: ScopeSession}
+	got := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := p.Acquire(context.Background(), "s", "", spec)
+			got <- err
+		}()
+	}
+	require.NoError(t, within(t, got, "the connection that is kept"))
+	within(t, deleting, "the other to close")
+	select {
+	case <-got:
+		t.Fatal("Acquire returned with its connection still closing")
+	case <-time.After(200 * time.Millisecond):
+	}
+	free()
+	require.NoError(t, within(t, got, "the other Acquire"))
 }
 
 // Pool.Close knows of a connection that is closing in the background, though the
@@ -229,35 +425,39 @@ func TestAReplacedConnectionIsNotQuietBeforeItsCloseBegins(t *testing.T) {
 
 // Two processes of one command server can fight over files or ports.
 func TestACommandServerEndsBeforeItsReplacementStarts(t *testing.T) {
-	p := newTestPool(t, Options{TerminateDuration: time.Second})
-	dir := t.TempDir()
-	// The held call is never answered: it ends with its process.
-	answer, begin, starts := filepath.Join(dir, "answer"), filepath.Join(dir, "begin"), filepath.Join(dir, "starts")
-	exists := func(path string) func() bool {
-		return func() bool {
-			_, err := os.Stat(path)
-			return err == nil
-		}
+	for _, scope := range []string{ScopeShared, ScopeSession} {
+		t.Run(scope, func(t *testing.T) {
+			p := newTestPool(t, Options{TerminateDuration: time.Second})
+			dir := t.TempDir()
+			// The held call is never answered: it ends with its process.
+			answer, begin, starts := filepath.Join(dir, "answer"), filepath.Join(dir, "begin"), filepath.Join(dir, "starts")
+			exists := func(path string) func() bool {
+				return func() bool {
+					_, err := os.Stat(path)
+					return err == nil
+				}
+			}
+			old := acquireWithin(t, p, mockSpec(t, "one", scope, "slow"))
+			held := make(chan error, 1)
+			go func() {
+				_, err := old.CallTool(context.Background(), "sleep", json.RawMessage(fmt.Sprintf(`{"until":%q}`, answer)))
+				held <- err
+			}()
+			require.Eventually(t, exists(answer+".entered"), 5*time.Second, time.Millisecond)
+
+			// The replacement notes that it has started, then waits to go on.
+			spec := mockSpec(t, "one", scope, "normal", "--starts-file", starts, "--start-after", begin)
+			replaced := make(chan error, 1)
+			go func() {
+				_, err := p.Acquire(context.Background(), "s", "", spec)
+				replaced <- err
+			}()
+			require.Eventually(t, exists(starts), 10*time.Second, time.Millisecond)
+
+			assert.True(t, testutil.ProcessGone(old.pgid), "the old process still runs beside the new one")
+			require.NoError(t, os.WriteFile(begin, nil, 0o600))
+			require.NoError(t, within(t, replaced, "the replacement"))
+			require.Error(t, within(t, held, "the old call"))
+		})
 	}
-	old := acquireWithin(t, p, mockSpec(t, "one", ScopeShared, "slow"))
-	held := make(chan error, 1)
-	go func() {
-		_, err := old.CallTool(context.Background(), "sleep", json.RawMessage(fmt.Sprintf(`{"until":%q}`, answer)))
-		held <- err
-	}()
-	require.Eventually(t, exists(answer+".entered"), 5*time.Second, time.Millisecond)
-
-	// The replacement notes that it has started, then waits to go on.
-	spec := mockSpec(t, "one", ScopeShared, "normal", "--starts-file", starts, "--start-after", begin)
-	replaced := make(chan error, 1)
-	go func() {
-		_, err := p.Acquire(context.Background(), "s", "", spec)
-		replaced <- err
-	}()
-	require.Eventually(t, exists(starts), 10*time.Second, time.Millisecond)
-
-	assert.True(t, testutil.ProcessGone(old.pgid), "the old process still runs beside the new one")
-	require.NoError(t, os.WriteFile(begin, nil, 0o600))
-	require.NoError(t, within(t, replaced, "the replacement"))
-	require.Error(t, within(t, held, "the old call"))
 }

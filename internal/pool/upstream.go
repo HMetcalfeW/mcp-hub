@@ -64,6 +64,7 @@ type Upstream struct {
 	failOnce       sync.Once
 	failed         atomic.Bool
 	countPanic     func() int
+	lossLogged     sync.Once // the line about a lost session
 
 	lastErrMu sync.RWMutex
 	lastErr   string
@@ -356,14 +357,19 @@ func (u *Upstream) monitor() {
 	defer close(u.monDone)
 
 	err := cleanError(u.session.Wait(), u.spec.URL)
+	// go-sdk can end a lost session before the call that met the loss returns.
+	// Said before u reads as unhealthy, after which it may be replaced.
+	lost := u.httpObserver != nil && u.httpObserver.SessionReset()
+	if lost && !u.closed.Load() {
+		u.reportLost()
+	}
 	u.healthy.Store(false)
 	if u.subs != nil {
 		u.subs.failAll(ErrUpstreamClosed)
 	}
 	u.closeDone()
 
-	// A session given up as lost is logged even where a Close has begun since.
-	if !u.closed.Load() || u.sessionClosing.Load() {
+	if !u.closed.Load() {
 		switch {
 		case err != nil:
 			u.setLastErrorIfEmpty(err.Error())
@@ -372,12 +378,14 @@ func (u *Upstream) monitor() {
 		default:
 			u.setLastErrorIfEmpty("upstream process exited")
 		}
-		u.logger.Warn("upstream exited unexpectedly",
-			"func", "pool.Upstream.monitor",
-			"server", u.spec.Name,
-			"scope", u.spec.Scope,
-			"error", err,
-		)
+		if !lost {
+			u.logger.Warn("upstream exited unexpectedly",
+				"func", "pool.Upstream.monitor",
+				"server", u.spec.Name,
+				"scope", u.spec.Scope,
+				"error", err,
+			)
+		}
 	}
 
 	// Evict before reaping any surviving grandchildren so subsequent Acquire calls
@@ -637,6 +645,7 @@ func (u *Upstream) classifyCallError(ctx context.Context, err error) error {
 }
 
 func (u *Upstream) markSessionReset(err error) {
+	u.reportLost() // before anything that lets an Acquire replace u
 	u.healthy.Store(false)
 	u.setLastError(ErrSessionReset.Error())
 	if u.subs != nil {
@@ -644,6 +653,23 @@ func (u *Upstream) markSessionReset(err error) {
 	}
 	u.closeDone()
 	u.closeSession()
+}
+
+// reportLost logs the loss of an HTTP session, once. A later caller returns
+// only when the line is written, so that it is ahead of the next connection's.
+func (u *Upstream) reportLost() {
+	u.lossLogged.Do(func() {
+		running := u.inflight.Load()
+		if u.httpObserver != nil && u.httpObserver.lostInSlot.Load() {
+			running-- // the call that met the loss holds its slot until here
+		}
+		u.logger.Warn("HTTP session lost; the next call connects again",
+			"func", "pool.Upstream.reportLost",
+			"server", u.spec.Name,
+			"scope", u.spec.Scope,
+			"calls_running", max(running, 0),
+		)
+	})
 }
 
 // SpecEqual reports whether this upstream was created from a spec equivalent to spec.

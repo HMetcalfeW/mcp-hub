@@ -232,7 +232,17 @@ func TestALostSessionDoesNotWaitForARunningCall(t *testing.T) {
 			return true
 		},
 	})
-	h := newHub(t, hub.Options{Policy: allow}, fake(server))
+	var (
+		mu   sync.Mutex
+		lost [][]any // of the line about the loss
+	)
+	h := newHub(t, hub.Options{Policy: allow, Log: func(_ hub.Level, msg string, kv ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if msg == "HTTP session lost; the next call connects again" {
+			lost = append(lost, kv)
+		}
+	}}, fake(server))
 	free := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(free) // before the hub closes, which waits for the call
 
@@ -259,6 +269,9 @@ func TestALostSessionDoesNotWaitForARunningCall(t *testing.T) {
 		t.Fatal("the call waits for the one on the lost session")
 	}
 	assert.Empty(t, held, "which still runs")
+	mu.Lock()
+	assert.Equal(t, [][]any{{"server", "fake", "scope", "shared", "calls_running", int64(1)}}, lost)
+	mu.Unlock()
 	free()
 	got := <-held
 	require.NoError(t, got.err)
