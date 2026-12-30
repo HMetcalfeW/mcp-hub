@@ -252,6 +252,9 @@ func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records 
 	var evicted []string
 	for _, rec := range records {
 		d.subHub.detachPoolKey(rec.poolKey)
+		// Before it is stopped, which can take seconds: a server that is trusted again
+		// and started meanwhile has a new record, which must stay.
+		d.untrackRepoServer(rec.poolKey)
 		if rec.spec.Scope == config.ScopeShared {
 			if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
 				d.logger.Warn("failed to evict untrusted or removed shared repo upstream",
@@ -263,7 +266,6 @@ func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records 
 			}
 			evicted = append(evicted, rec.poolKey)
 		}
-		d.untrackRepoServer(rec.poolKey)
 		d.clearServerError(rec.poolKey)
 	}
 	d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(repoPath))
@@ -319,6 +321,7 @@ func (d *Daemon) reconcileTrackedRepoRecord(
 
 func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
 	d.subHub.detachPoolKey(rec.poolKey)
+	d.untrackRepoServer(rec.poolKey) // first, as in evictInvalidRepo
 	var evictedKey string
 	if rec.spec.Scope == config.ScopeShared {
 		if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
@@ -332,13 +335,13 @@ func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, re
 		evictedKey = rec.poolKey
 	}
 	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, rec.poolKey))
-	d.untrackRepoServer(rec.poolKey)
 	d.clearServerError(rec.poolKey)
 	return evictedKey
 }
 
 func (d *Daemon) evictModifiedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
 	d.subHub.detachPoolKey(rec.poolKey)
+	untracked := d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) // first, as in evictInvalidRepo
 	var evictedKey string
 	if rec.spec.Scope == config.ScopeShared {
 		if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
@@ -352,7 +355,7 @@ func (d *Daemon) evictModifiedRepoRecord(ctx context.Context, repoPath string, r
 		evictedKey = rec.poolKey
 	}
 	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repoPath, rec.poolKey, rec.spec))
-	if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
+	if untracked {
 		d.clearServerError(rec.poolKey)
 	}
 	return evictedKey

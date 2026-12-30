@@ -233,6 +233,28 @@ func (d *Daemon) trackRepoServer(
 		return
 	}
 	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	d.trackRepoServerLocked(poolKey, repoPath, serverName, srvCfg, spec)
+}
+
+// trackRepoServerIfAbsent leaves a record as it is: it may be of newer settings.
+func (d *Daemon) trackRepoServerIfAbsent(
+	poolKey, repoPath, serverName string,
+	srvCfg config.ServerConfig,
+	spec pool.UpstreamSpec,
+) {
+	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	if _, ok := d.trackedRepo[poolKey]; !ok && repoPath != "" {
+		d.trackRepoServerLocked(poolKey, repoPath, serverName, srvCfg, spec)
+	}
+}
+
+func (d *Daemon) trackRepoServerLocked(
+	poolKey, repoPath, serverName string,
+	srvCfg config.ServerConfig,
+	spec pool.UpstreamSpec,
+) {
 	d.trackedRepo[poolKey] = trackedRepoServer{
 		poolKey:    poolKey,
 		repoPath:   repoPath,
@@ -240,7 +262,6 @@ func (d *Daemon) trackRepoServer(
 		srvCfg:     srvCfg,
 		spec:       spec.Normalized(),
 	}
-	d.repoMu.Unlock()
 }
 
 func (d *Daemon) updateTrackedRepoServer(poolKey string, srvCfg config.ServerConfig, spec pool.UpstreamSpec) {
