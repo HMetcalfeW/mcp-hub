@@ -1,10 +1,9 @@
 package core
 
 import (
-	"context"
-	"errors"
 	"net/http"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
@@ -42,23 +41,16 @@ func (s Server) Target(name string) Target {
 	return t
 }
 
-// TokenSource supplies one server's access token. It is safe for concurrent use
-// and does not panic.
-type TokenSource interface {
-	// Token is called for every request. An error means sign-in is required,
-	// unless it is ErrLater.
-	Token(ctx context.Context) (string, error)
-	// Rejected reports that the server refused token. When it returns nil and
-	// the next Token differs, the request is sent once more.
-	Rejected(ctx context.Context, token string, r Rejection) error
-}
-
-// Rejection is what the server said when it refused a token.
-type Rejection struct {
-	Status    int      // 401, or 403 with insufficient_scope
-	Challenge []string // the WWW-Authenticate values
-}
+// The token layer carries the requests, and the core goes by its names.
+type (
+	// TokenSource is auth.TokenSource.
+	TokenSource = auth.TokenSource
+	// Rejection is auth.Rejection.
+	Rejection = auth.Rejection
+	// TokenError is auth.TokenError.
+	TokenError = auth.TokenError
+)
 
 // ErrLater is in the error of a TokenSource that cannot give a token now, where
 // signing in would not help.
-var ErrLater = errors.New("no access token can be had now")
+var ErrLater = auth.ErrLater

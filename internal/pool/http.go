@@ -398,7 +398,12 @@ func connectHTTPSession(
 		}
 	}()
 
-	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth)
+	var tokens auth.TokenSource
+	if spec.Auth == AuthBearer {
+		tokens = opts.tokens(spec)
+	}
+
+	res, observer, err := connectStreamableHTTP(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth, tokens)
 	if err == nil {
 		res.closeIdle = chainCloseIdle(res.closeIdle, closeOAuthIdle)
 		succeeded = true
@@ -413,7 +418,7 @@ func connectHTTPSession(
 		"server", spec.Name,
 		"error", err,
 	)
-	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth)
+	res, err = connectLegacySSE(connectCtx, spec, opts, tracker, events, bridgeDisp, rawOAuth, tokens)
 	if err != nil {
 		return nil, err
 	}
@@ -445,6 +450,7 @@ func connectStreamableHTTP(
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
 	rawOAuth mcpauth.OAuthHandler,
+	tokens auth.TokenSource,
 ) (*httpConnectResult, *httpStatusObserver, error) {
 	probeCtx, cancelProbe := context.WithCancel(connectCtx)
 	defer cancelProbe()
@@ -461,13 +467,7 @@ func connectStreamableHTTP(
 
 	switch spec.Auth {
 	case AuthBearer:
-		innerRT = auth.NewBearerRoundTripper(auth.BearerRoundTripperOptions{
-			Server:    spec.Name,
-			Endpoint:  spec.URL,
-			EnvVar:    spec.AuthEnv,
-			EnvLookup: opts.envLookup,
-			Base:      baseRT,
-		})
+		innerRT = bearerTransport(spec.URL, tokens, baseRT, observer)
 	case AuthOAuth:
 		if rawOAuth != nil {
 			oauthHandler = &observingOAuthHandler{inner: rawOAuth, observer: observer}
@@ -525,6 +525,7 @@ func connectLegacySSE(
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
 	rawOAuth mcpauth.OAuthHandler,
+	tokens auth.TokenSource,
 ) (*httpConnectResult, error) {
 	sseCtx, cancelSSE := context.WithCancel(connectCtx)
 	defer cancelSSE()
@@ -538,13 +539,7 @@ func connectLegacySSE(
 	innerRT := baseRT
 	switch spec.Auth {
 	case AuthBearer:
-		innerRT = auth.NewBearerRoundTripper(auth.BearerRoundTripperOptions{
-			Server:    spec.Name,
-			Endpoint:  spec.URL,
-			EnvVar:    spec.AuthEnv,
-			EnvLookup: opts.envLookup,
-			Base:      baseRT,
-		})
+		innerRT = bearerTransport(spec.URL, tokens, baseRT, sseObserver)
 	case AuthOAuth:
 		var handler mcpauth.OAuthHandler
 		if rawOAuth != nil {
@@ -590,6 +585,32 @@ func connectLegacySSE(
 		observer:  sseObserver,
 		closeIdle: baseCloseIdle,
 	}, nil
+}
+
+// bearerTransport adds the source's token for the server at endpoint, and turns a
+// refused answer into the error that says what to do. That happens here, below
+// the stream guard, whose line about a lost stream quotes the error.
+func bearerTransport(
+	endpoint string, tokens auth.TokenSource, base http.RoundTripper, observer *httpStatusObserver,
+) http.RoundTripper {
+	return refusalRoundTripper{base: auth.NewTokenLayer(endpoint, tokens).Over(base), observer: observer}
+}
+
+type refusalRoundTripper struct {
+	base     http.RoundTripper
+	observer *httpStatusObserver
+}
+
+func (rt refusalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if authErr := rt.observer.classifyAuthStatus(resp); authErr != nil {
+		netutil.DrainAndClose(resp.Body, 0)
+		return nil, authErr
+	}
+	return resp, nil
 }
 
 func buildOAuthHandler(spec UpstreamSpec, opts resolvedOptions) mcpauth.OAuthHandler {

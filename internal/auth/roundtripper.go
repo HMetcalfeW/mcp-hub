@@ -5,87 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
-
-// BearerRoundTripperOptions configures an HTTP RoundTripper that injects a
-// Bearer token resolved from an environment variable.
-type BearerRoundTripperOptions struct {
-	Server    string
-	Endpoint  string
-	EnvVar    string
-	EnvLookup func(string) (string, bool) // default os.LookupEnv
-	Base      http.RoundTripper           // default http.DefaultTransport
-}
-
-type bearerRoundTripper struct {
-	server    string
-	endpoint  string
-	envVar    string
-	envLookup func(string) (string, bool)
-	base      http.RoundTripper
-}
-
-// NewBearerRoundTripper returns an http.RoundTripper that injects Bearer auth
-// without mutating caller requests and translates 401/403 into typed auth errors.
-func NewBearerRoundTripper(opts BearerRoundTripperOptions) http.RoundTripper {
-	envLookup := opts.EnvLookup
-	if envLookup == nil {
-		envLookup = os.LookupEnv
-	}
-	base := opts.Base
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	return &bearerRoundTripper{
-		server:    opts.Server,
-		endpoint:  opts.Endpoint,
-		envVar:    strings.TrimSpace(opts.EnvVar),
-		envLookup: envLookup,
-		base:      base,
-	}
-}
-
-func (rt *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if rt.envVar == "" {
-		return nil, NewAuthRequiredError(
-			rt.server,
-			rt.endpoint,
-			"configure auth_env for bearer authentication",
-			"bearer auth_env is not configured",
-		)
-	}
-
-	token, ok := rt.envLookup(rt.envVar)
-	token = strings.TrimSpace(token)
-	if !ok || token == "" {
-		return nil, NewAuthRequiredError(
-			rt.server,
-			rt.endpoint,
-			"set environment variable "+rt.envVar,
-			"environment variable "+rt.envVar+" is not set",
-		)
-	}
-
-	cloned := req.Clone(req.Context())
-	cloned.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := rt.base.RoundTrip(cloned)
-	if err != nil {
-		return nil, err
-	}
-
-	if authErr := ClassifyAuthResponse(rt.server, rt.endpoint, "set environment variable "+rt.envVar, resp); authErr != nil {
-		netutil.DrainAndClose(resp.Body, 0)
-		return nil, authErr
-	}
-	return resp, nil
-}
 
 // OAuthRoundTripperOptions configures an HTTP RoundTripper backed by an
 // OAuthHandler (used by legacy SSEClientTransport, which lacks OAuthHandler).
@@ -195,11 +120,17 @@ type originRoundTripper struct {
 // an address the server named, goes without the Authorization header. Put it
 // below whatever adds the token.
 func NewOriginRoundTripper(server, endpoint string, base http.RoundTripper) http.RoundTripper {
-	origin, err := url.Parse(endpoint)
+	return &originRoundTripper{server: server, origin: parseEndpoint(endpoint), base: base}
+}
+
+// parseEndpoint is the address of a server. Nothing is on the origin of one that
+// cannot be read.
+func parseEndpoint(endpoint string) *url.URL {
+	u, err := url.Parse(endpoint)
 	if err != nil {
-		origin = &url.URL{} // nothing is on this origin
+		return &url.URL{}
 	}
-	return &originRoundTripper{server: server, origin: origin, base: base}
+	return u
 }
 
 func (rt *originRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {

@@ -113,12 +113,17 @@ func (s *tokenedServer) takes(token string) {
 	s.want = token
 }
 
-// hold makes renewals wait until the channel is closed.
-func (s *tokenedServer) hold() chan struct{} {
+// hold makes renewals wait until release is called, or the test ends: the server
+// does not close while one waits.
+func (s *tokenedServer) hold(t *testing.T) (release func()) {
+	t.Helper()
+	held := make(chan struct{})
+	release = sync.OnceFunc(func() { close(held) })
+	t.Cleanup(release)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.held = make(chan struct{})
-	return s.held
+	s.held = held
+	return release
 }
 
 func (s *tokenedServer) last(method string) string {
@@ -257,11 +262,11 @@ func TestCallGivenUpDuringATokenRefresh(t *testing.T) {
 	require.NoError(t, d.call(t.Context()))
 
 	require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(-time.Minute))))
-	held := srv.hold()
+	release := srv.hold(t)
 	d.givenUp(t, func() { <-srv.entered })
 	// The refresh goes on without its caller.
 	time.Sleep(200 * time.Millisecond)
-	close(held)
+	release()
 	require.Eventually(t, func() bool { return len(d.lines.calls(t)) == 2 }, 10*time.Second, 5*time.Millisecond)
 	line := d.lines.calls(t)[1]
 	assert.Equal(t, "cancelled", line["outcome"])
@@ -283,7 +288,7 @@ func TestCallGivenUpWhileAnotherProcessHoldsTheCredential(t *testing.T) {
 	require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(-time.Minute))))
 
 	// Another process refreshes, and holds the credential until it has an answer.
-	held := srv.hold()
+	release := srv.hold(t)
 	other := auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
 		Server: "s", Endpoint: srv.url, Store: auth.NewFileStore(d.tokens),
 	})
@@ -306,7 +311,7 @@ func TestCallGivenUpWhileAnotherProcessHoldsTheCredential(t *testing.T) {
 	// call until the other process lets go.
 	require.Never(t, func() bool { return len(d.lines.calls(t)) > 1 }, 500*time.Millisecond, 10*time.Millisecond)
 
-	close(held)
+	release()
 	require.NoError(t, <-theirs)
 	require.Eventually(t, func() bool { return len(d.lines.calls(t)) == 2 }, 10*time.Second, 5*time.Millisecond)
 	line := d.lines.calls(t)[1]
