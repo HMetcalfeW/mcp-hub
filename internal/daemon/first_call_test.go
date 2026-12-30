@@ -285,6 +285,30 @@ func TestWhatAFirstCallSaysOfAServerThatFails(t *testing.T) {
 	}
 }
 
+// A mistake in a server's settings shows at its first call. The log has what the
+// caller is told, and a call in the pause after it adds nothing.
+func TestTheLogSaysWhyAFirstCallFailed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		scope string
+		lines int // of two calls
+	}{{config.ScopeShared, 1}, {config.ScopeSession, 2}} {
+		t.Run(tc.scope, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now() // it stands still, so the pause does not end
+			missing := filepath.Join(shortTempDir(t), "no-such-program")
+			sock, log := neverListed(t, config.ServerConfig{Transport: config.TransportStdio, Command: missing, Scope: tc.scope},
+				Options{PoolOpts: pool.Options{Now: func() time.Time { return now }}})
+			for range 2 {
+				_, err := NewClient(sock).CallTool(t.Context(), ToolCallRequest{ID: "srv__read"})
+				require.ErrorContains(t, err, "start upstream srv: ")
+			}
+			assert.Equal(t, tc.lines, strings.Count(log.text(),
+				`"error":"failed to connect to server \"srv\": start upstream srv: `), log.text())
+		})
+	}
+}
+
 func TestAFirstCallStartsAStdioServerThatNeverAnswersOnce(t *testing.T) {
 	t.Parallel()
 	for _, scope := range []string{config.ScopeShared, config.ScopeSession} {

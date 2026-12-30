@@ -472,7 +472,17 @@ func (h *daemonHost) callFailure(ctx context.Context, t core.Target, err error) 
 			return h.sendFailure(ctx, t, failure.Err)
 		}
 		lead := fmt.Sprintf("%s %q: ", doing, t.Server)
-		return failureWords(t.Server, h.srvCfg, lead, lead, false, failure.Err), nil
+		out := failureWords(t.Server, h.srvCfg, lead, lead, false, failure.Err)
+		// The call's own line has no words of the error. A call in the pause has
+		// nothing new to say.
+		if ctx.Err() == nil && !errors.Is(failure.Err, pool.ErrBackingOff) {
+			h.d.logger.Warn("tool call could not use the server",
+				"func", "daemon.callFailure",
+				"server", t.Server,
+				"error", out.msg,
+			)
+		}
+		return out, nil
 	case errors.As(err, &worded):
 		return worded, nil
 	default:

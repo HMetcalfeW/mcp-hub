@@ -119,7 +119,7 @@ func TestListFailedRecordsThatSignInIsNeeded(t *testing.T) {
 func TestWhatAFailedRequestSays(t *testing.T) {
 	t.Parallel()
 	broke := errors.New("it broke")
-	host := &daemonHost{}
+	host := &daemonHost{d: &Daemon{logger: slog.New(slog.DiscardHandler)}}
 	target := core.Target{Server: "srv", ID: "srv__read"}
 	for stage, want := range map[core.Stage]string{
 		core.StageList: `failed to refresh tools for server "srv": it broke`,

@@ -57,7 +57,7 @@ On Windows the defaults are `%APPDATA%\mcp-hub\` for config and `%LOCALAPPDATA%\
 
 ### The daemon's log
 
-The daemon writes one `tool call` line to `hubd.log` for every tool call, also for one it refuses. So the log names every tool that was called. It holds no arguments, results, tokens, addresses or text from a server. At 10 MiB `hubd.log` starts again, and its last 10 MiB replace `hubd.log.1`.
+The daemon writes one `tool call` line to `hubd.log` for every tool call, also for one it refuses. So the log names every tool that was called. That line holds no arguments, results, tokens, addresses or text from a server. When a call through `/v1/tools/call` or meta mode could not use its server, a line `tool call could not use the server` has the error the caller got. At 10 MiB `hubd.log` starts again, and its last 10 MiB replace `hubd.log.1`.
 
 | Field | What it holds |
 |---|---|
