@@ -942,3 +942,116 @@ func TestAServerNeverListedIsWaitedFor(t *testing.T) {
 
 	assert.NotEmpty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
 }
+
+// A session that is given a connection made before a server failed learns nothing
+// new of it: the lists in the catalog stay, and stay stale.
+func TestAnOlderConnectionDoesNotPutAFailedServerRight(t *testing.T) {
+	up := startFaultyServer(t)
+	sock, d := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{"s": up.config()}))
+	open := func() {
+		t.Helper()
+		session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+		require.Len(t, listedNames(t.Context(), t, session), 2)
+	}
+	open()
+	view := d.resolveEffectiveView("")
+	d.updateServerCatalogTools(view, "s", view.cfg.Servers["s"], []*mcp.Tool{{Name: "newer"}})
+	up.status.Store(http.StatusServiceUnavailable)
+	_, err := NewClient(sock).Sync(t.Context(), SyncRequest{})
+	require.NoError(t, err)
+
+	open()
+
+	entry := d.catalogSnapshot().Servers["s"]
+	require.Len(t, entry.Tools, 1)
+	assert.Equal(t, "newer", entry.Tools[0].Name)
+	assert.True(t, entry.ToolsStale)
+}
+
+// Prompts and resources from before a failure are read again by the next listing
+// of them, also when a call has listed the tools meanwhile.
+func TestACallAfterAFailureDoesNotPassOldPromptsForNew(t *testing.T) {
+	up := startSilentServer(t)
+	sock, _ := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{
+		"s": {Transport: config.TransportHTTP, URL: up.url, Scope: config.ScopeSession},
+	}))
+	client := NewClient(sock)
+	prompts := func() int {
+		t.Helper()
+		listed, err := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta}).ListPrompts(t.Context(), nil)
+		require.NoError(t, err)
+		return len(listed.Prompts)
+	}
+	require.Equal(t, 1, prompts())
+	up.refuseList.Store(http.StatusServiceUnavailable)
+	report, err := client.Sync(t.Context(), SyncRequest{})
+	require.NoError(t, err)
+	require.Equal(t, 1, report.Failed)
+
+	addPrompt(up.mcp, "second")
+	up.refuseList.Store(0)
+	_, err = client.CallTool(t.Context(), ToolCallRequest{ID: "s__get"})
+	require.NoError(t, err)
+
+	assert.Equal(t, 2, prompts())
+}
+
+// What a server could do before it failed does not refuse a request of it.
+func TestCapabilitiesFromBeforeAFailureAreNotGoneBy(t *testing.T) {
+	d := newTestDaemonDirect(t, sameFiles(t, map[string]config.ServerConfig{"s": {Transport: config.TransportHTTP, URL: "http://127.0.0.1:1"}}))
+	view := d.resolveEffectiveView("")
+	srv := view.cfg.Servers["s"]
+	known := func() bool {
+		_, known := d.coldCatalogCapabilities(&mcpSessionHandle{mode: ModeMeta}, authorizedBridgeServer{
+			view: view, srvName: "s", srvCfg: srv, poolKey: "s",
+		})
+		return known
+	}
+	d.commitServerCatalogEntry(view, "s", catalog.BuildServerEntryFromSnapshot("s", srv, catalog.ServerSnapshot{}, time.Now(), nil), "", false)
+	require.True(t, known())
+	d.commitServerCatalogEntry(view, "s", catalog.ServerEntry{Name: "s", StaticConfigHash: catalog.StaticConfigHash(srv), LastError: "down"}, "down", false)
+	assert.False(t, known())
+}
+
+// A read that hangs under settings changed since does not hold up the read of the
+// new ones.
+func TestAHungReadOfOlderSettingsIsGivenUp(t *testing.T) {
+	bad, good := startFaultyServer(t), startFaultyServer(t)
+	bad.status.Store(http.StatusServiceUnavailable)
+	opts := sameFiles(t, map[string]config.ServerConfig{"s": bad.config()})
+	sock, d := startTestDaemonWithInstance(t, opts)
+	search := func(ctx context.Context) []catalog.ToolMatch {
+		return d.discoverTools(ctx, DiscoverRequest{Query: "read"}).Matches
+	}
+	require.Empty(t, search(t.Context()))
+	hold := make(chan struct{})
+	bad.hold.Store(&hold)
+	bad.status.Store(0)
+	age(d, listAgainAfter)
+	brief, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.Empty(t, search(brief)) // its read goes on
+
+	cfg := config.Default()
+	cfg.Servers["s"] = good.config()
+	require.NoError(t, config.Save(opts.ConfigPath, cfg))
+	_, err := NewClient(sock).Reload(t.Context())
+	require.NoError(t, err)
+
+	started := time.Now()
+	assert.NotEmpty(t, search(t.Context()))
+	assert.Less(t, time.Since(started), 4*time.Second)
+}
+
+// A clock set back leaves a failure in the future. It does not keep a server from
+// being listed again until the clock has caught up.
+func TestAClockSetBackDoesNotPutOffTheNextTry(t *testing.T) {
+	up := startFaultyServer(t)
+	up.status.Store(http.StatusServiceUnavailable)
+	d := newTestDaemonDirect(t, sameFiles(t, map[string]config.ServerConfig{"s": up.config()}))
+	require.Empty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
+	up.status.Store(0)
+	age(d, -time.Hour)
+
+	assert.NotEmpty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
+}

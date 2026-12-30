@@ -27,6 +27,7 @@ const (
 type inflightSync struct {
 	configHash string
 	started    time.Time
+	cancel     context.CancelFunc
 	done       chan struct{}
 	err        error
 }
@@ -356,7 +357,8 @@ func preserveCatalogPrimitives(base *catalog.Catalog, serverName string, entry c
 	}
 	cloned := prev.Clone()
 	entry.Capabilities = cloned.Capabilities
-	entry.CapabilitiesKnown = true
+	// Those from before a failure are listed again by the next listing of them.
+	entry.CapabilitiesKnown = !prev.ToolsStale
 	entry.Resources = cloned.Resources
 	entry.ResourceTemplates = cloned.ResourceTemplates
 	entry.Prompts = cloned.Prompts
@@ -547,7 +549,7 @@ func (d *Daemon) needsServerSync(
 		}
 	}
 	// A failure from before this daemon started has no time here.
-	return !d.failedSince(poolKey, time.Now().Add(-listAgainAfter))
+	return !d.failedLately(poolKey)
 }
 
 // listFailed reports that the last read of a server's lists failed: its entry
@@ -660,15 +662,20 @@ func (d *Daemon) syncServerSingleflightInternal(
 			return nil
 		}
 		in, running := d.syncInflight[poolKey]
+		if running && in.configHash != wantHash {
+			in.cancel() // a read of older settings, which nobody can use
+		}
 		if !running {
+			readCtx, cancel := context.WithTimeout(d.sessionCtx, lazySyncTimeout)
 			in = &inflightSync{
 				configHash: wantHash,
 				started:    time.Now(),
+				cancel:     cancel,
 				done:       make(chan struct{}),
 			}
 			d.syncInflight[poolKey] = in
 			d.syncWG.Add(1)
-			go d.runLazyServerSync(view, poolKey, serverName, srvCfg, view.cfg.Policy, cwd, in)
+			go d.runLazyServerSync(readCtx, view, poolKey, serverName, srvCfg, view.cfg.Policy, cwd, in)
 		}
 		d.syncMu.Unlock()
 
@@ -693,6 +700,7 @@ func (d *Daemon) syncServerSingleflightInternal(
 }
 
 func (d *Daemon) runLazyServerSync(
+	syncCtx context.Context,
 	view effectiveView,
 	poolKey, serverName string,
 	srvCfg config.ServerConfig,
@@ -710,8 +718,7 @@ func (d *Daemon) runLazyServerSync(
 		d.syncMu.Unlock()
 	}()
 
-	syncCtx, cancel := context.WithTimeout(d.sessionCtx, lazySyncTimeout)
-	defer cancel()
+	defer in.cancel()
 
 	var prev *catalog.ServerEntry
 	if cat := d.catalogForView(view); cat != nil {

@@ -818,7 +818,7 @@ func (d *Daemon) coldCatalogCapabilities(
 		return catalog.ServerCapabilitiesSummary{}, false
 	}
 	status, entry := catalog.ServerIndexStatus(d.catalogForView(authz.view), authz.srvName, authz.srvCfg)
-	if status != catalog.StatusIndexed || entry == nil || !entry.CapabilitiesKnown {
+	if status != catalog.StatusIndexed || entry == nil || !entry.CapabilitiesKnown || entry.ToolsStale {
 		return catalog.ServerCapabilitiesSummary{}, false
 	}
 	return entry.Capabilities, true
