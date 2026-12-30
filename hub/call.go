@@ -375,7 +375,7 @@ func (c *call) sendFailure(ctx context.Context, a core.AttemptState, err error) 
 	const signIn = "sign in to it and call again"
 	var (
 		rpc      *jsonrpc.Error
-		tokenErr *core.TokenError
+		tokenErr *auth.TokenError
 	)
 	switch {
 	case c.h.ctx.Err() != nil:
