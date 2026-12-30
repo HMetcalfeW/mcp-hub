@@ -193,6 +193,11 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
+		// A client does not cancel initialize. The notice would ask for a token
+		// once more, and closing the failed connect waits for it.
+		if netutil.MessageMethod(req) == netutil.CancelledNotice {
+			return nil, context.Canceled
+		}
 	}
 
 	resp, err := rt.base.RoundTrip(req)

@@ -2,10 +2,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,4 +73,25 @@ func TestAnAttemptIsNotLockedWhileItsErrorIsRead(t *testing.T) {
 	a.answered(nil, nil, lockProbe{mu: &a.mu, read: &ran, held: &held})
 	assert.True(t, ran, "the error was not read")
 	assert.False(t, held)
+}
+
+// justOver is a context whose deadline has passed before its timer has run, as a
+// source sees it that puts the deadline on a socket.
+type justOver struct{ context.Context }
+
+func (justOver) Deadline() (time.Time, bool) { return time.Now().Add(-time.Nanosecond), true }
+
+type noTokens struct{}
+
+func (noTokens) Token(context.Context) (string, error)             { return "", errors.New("i/o timeout") }
+func (noTokens) Rejected(context.Context, string, Rejection) error { return nil }
+
+func TestATokenThatCameTooLateIsNotASignIn(t *testing.T) {
+	wire := &tokenTransport{tokens: noTokens{}}
+	_, err := wire.token(justOver{t.Context()})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, needsSignIn(err))
+
+	_, err = wire.token(t.Context())
+	assert.True(t, needsSignIn(err))
 }

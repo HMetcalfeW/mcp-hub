@@ -46,7 +46,7 @@ func (s Server) Target(name string) Target {
 // and does not panic.
 type TokenSource interface {
 	// Token is called for every request. An error means sign-in is required,
-	// unless it is ErrLater.
+	// unless it is ErrLater or ctx has ended.
 	Token(ctx context.Context) (string, error)
 	// Rejected reports that the server refused token. When it returns nil and
 	// the next Token differs, the request is sent once more.

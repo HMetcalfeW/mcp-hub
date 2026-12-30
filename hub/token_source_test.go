@@ -88,6 +88,7 @@ func (*notNow) Unwrap() error { return hub.ErrUnavailable }
 type failsLater struct {
 	mu              sync.Mutex
 	token, rejected error
+	next            error // what Token says after a refusal
 }
 
 func (s *failsLater) Token(context.Context) (string, error) {
@@ -99,6 +100,9 @@ func (s *failsLater) Token(context.Context) (string, error) {
 func (s *failsLater) Rejected(context.Context, string, hub.Rejection) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.next != nil {
+		s.token = s.next
+	}
 	return s.rejected
 }
 
@@ -121,6 +125,9 @@ func TestATokenThatCannotBeHadNowKeepsItsErrors(t *testing.T) {
 		"Rejected, at connect": {src: &failsLater{rejected: own}, refuses: true},
 		"Token, at a call":     {src: &failsLater{}, fail: func(_ *hubtest.Server, s *failsLater) { s.token = own }},
 		"Rejected, at a call": {src: &failsLater{rejected: own}, fail: func(server *hubtest.Server, _ *failsLater) {
+			server.Fail(hubtest.FaultReject, 1)
+		}},
+		"Token, after a refusal": {src: &failsLater{next: own}, fail: func(server *hubtest.Server, _ *failsLater) {
 			server.Fail(hubtest.FaultReject, 1)
 		}},
 	} {
@@ -152,6 +159,97 @@ func TestATokenThatCannotBeHadNowKeepsItsErrors(t *testing.T) {
 			assert.NotEqual(t, hub.StateSignInRequired, h.Status()[0].State)
 		})
 	}
+}
+
+// waits is a source that has a token until told to wait, and then waits for as
+// long as its caller does.
+type waits struct {
+	mu              sync.Mutex
+	token, rejected bool // what waits
+	renewed         bool // Token waits after a refusal
+	entered         chan struct{}
+}
+
+func (s *waits) wait(ctx context.Context, yes func() bool) error {
+	s.mu.Lock()
+	now := yes()
+	s.mu.Unlock()
+	if !now {
+		return nil
+	}
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return errors.New("no token")
+}
+
+// stop has it answer again, so that the hub can close.
+func (s *waits) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.token, s.rejected, s.renewed = false, false, false
+}
+
+func (s *waits) Token(ctx context.Context) (string, error) {
+	return "t", s.wait(ctx, func() bool { return s.token })
+}
+
+func (s *waits) Rejected(ctx context.Context, _ string, _ hub.Rejection) error {
+	return s.wait(ctx, func() bool { s.token = s.token || s.renewed; return s.rejected })
+}
+
+// A sign-in would change nothing: the source was not waited for.
+func TestACallGivenUpWhileItWaitsForATokenIsNotASignIn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		wait    func(*waits)
+		refused int // the server's refusals
+	}{
+		"Token":                  {func(s *waits) { s.token = true }, 0},
+		"Rejected":               {func(s *waits) { s.rejected = true }, 1},
+		"Token, after a refusal": {func(s *waits) { s.renewed = true }, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var s spy
+			server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{s.tool("change")}})
+			src := &waits{entered: make(chan struct{}, 1)}
+			h := newHub(t, hub.Options{Policy: allow}, withTokens(server, src))
+			_, err := h.Tool(t.Context(), "fake__change")
+			require.NoError(t, err)
+
+			src.mu.Lock()
+			tc.wait(src)
+			src.mu.Unlock()
+			if tc.refused > 0 {
+				server.Fail(hubtest.FaultReject, tc.refused)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() { <-src.entered; cancel() }()
+			_, err = h.Call(ctx, hub.CallRequest{ID: "fake__change"})
+			src.stop()
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotErrorIs(t, err, hub.ErrSignInRequired)
+			assert.False(t, callError(t, err).Sent)
+			assert.Empty(t, s.calls())
+			assert.Equal(t, hub.StateReady, h.Status()[0].State)
+		})
+	}
+}
+
+func TestAConnectThatRunsOutOfTimeForATokenIsNotASignIn(t *testing.T) {
+	server := hubtest.NewServer(t, hubtest.ServerOptions{})
+	src := &waits{token: true, entered: make(chan struct{})}
+	h := newHub(t, hub.Options{Limits: hub.Limits{Connect: 50 * time.Millisecond}}, withTokens(server, src))
+	start := time.Now()
+	_, err := h.Tool(t.Context(), "fake__change")
+	assert.Less(t, time.Since(start), 3*time.Second, "nothing more asks for a token, which could take 5 s")
+	src.stop()
+	require.ErrorIs(t, err, hub.ErrUnavailable)
+	require.NotErrorIs(t, err, hub.ErrSignInRequired)
+	status := h.Status()[0]
+	assert.Equal(t, hub.StateUnavailable, status.State)
+	assert.Equal(t, hub.CauseTimeout, status.Cause)
 }
 
 // panics is a source whose Rejected panics, and unreadable one whose error panics when it is asked what it is.

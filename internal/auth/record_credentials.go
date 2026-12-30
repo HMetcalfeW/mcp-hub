@@ -78,8 +78,10 @@ type stateKey struct{ key, endpoint, server string }
 // of them for Flush.
 func keep(store Store, r *Refresher) *Refresher {
 	if files, ok := store.(*FileStore); ok {
-		first, _ := files.refreshers.LoadOrStore(stateKey{r.opts.Key, r.opts.Endpoint, r.opts.Server}, r)
-		r.state = first.(*Refresher).state
+		first, loaded := files.refreshers.LoadOrStore(stateKey{r.opts.Key, r.opts.Endpoint, r.opts.Server}, r)
+		if loaded { // else others may be reading r already
+			r.state = first.(*Refresher).state
+		}
 	}
 	return r
 }

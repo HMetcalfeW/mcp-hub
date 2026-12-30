@@ -28,7 +28,7 @@ type Server struct {
 // assertion; an implementation may add them and never has to.
 type TokenSource interface {
 	// Token is called for every request, so it answers from memory. An error
-	// means sign-in is required, unless it wraps ErrUnavailable.
+	// means sign-in is required, unless it wraps ErrUnavailable or ctx has ended.
 	Token(ctx context.Context) (string, error)
 	// Rejected reports that the server refused token. When it returns nil and
 	// the next Token differs, the hub sends the request once more.

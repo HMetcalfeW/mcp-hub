@@ -34,7 +34,7 @@
 // request is sent once more. Otherwise the call fails with ErrSignInRequired,
 // the server's State is sign_in_required at once, and the program signs the
 // person in its own way. A TokenSource whose error wraps ErrUnavailable says to
-// try later instead.
+// try later instead, and one that was not waited for says nothing.
 //
 // # Search
 //
