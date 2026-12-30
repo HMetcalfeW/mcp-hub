@@ -845,6 +845,141 @@ func TestAToolListedBeforeItsServerConnectedIsFoundLater(t *testing.T) {
 	assert.Len(t, found.Matches, 1)
 }
 
+// The notice of a server for one session is read for that session alone. The catalog
+// gets the tool at the next read by age, also when it was written since the server
+// connected.
+func TestAToolASessionServerAnnouncesIsFoundLater(t *testing.T) {
+	t.Parallel()
+	for _, written := range []string{"by a sync", "by a read"} {
+		t.Run(written, func(t *testing.T) {
+			t.Parallel()
+			up := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+			addTool(up, "get")
+			ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return up }, nil))
+			t.Cleanup(func() {
+				ts.CloseClientConnections()
+				ts.Close()
+			})
+			clock := &testClock{}
+			dir, cfg := shortTempDir(t), config.Default()
+			cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: config.ScopeSession}
+			sock, d, _, _ := startTestDaemonFull(t, Options{
+				RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), PoolOpts: pool.Options{Now: clock.now},
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			told := make(chan struct{}, 8)
+			session := dialTestMCPClientWithOpts(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough}, &mcp.ClientOptions{
+				ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { told <- struct{}{} },
+			})
+			require.Equal(t, []string{"up__get"}, listedNames(ctx, t, session))
+			if written == "by a sync" {
+				_, err := NewClient(sock).Sync(ctx, SyncRequest{})
+				require.NoError(t, err)
+			} else {
+				clock.pass(pool.DefaultFresh)
+				require.Equal(t, []string{"up__get"}, listedNames(ctx, t, session))
+			}
+			require.True(t, catalogHas(d, "get"))
+
+			addTool(up, "later")
+			select {
+			case <-told:
+			case <-ctx.Done():
+				t.Fatal("the session was not told of the tool")
+			}
+			clock.pass(pool.DefaultFresh)
+			require.Equal(t, []string{"up__get", "up__later"}, listedNames(ctx, t, session))
+
+			assert.True(t, catalogHas(d, "later"))
+		})
+	}
+}
+
+// Two sessions can have a server with other tools each. What one reads replaces
+// what the other did, until a sync says that one is behind: then a call of its own
+// tool brings that back.
+func TestAToolOfOneSessionComesBackToTheSearch(t *testing.T) {
+	t.Parallel()
+	build := func(tools ...string) *mcp.Server {
+		s := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+		for _, name := range tools {
+			addTool(s, name)
+		}
+		return s
+	}
+	var built atomic.Pointer[mcp.Server]
+	built.Store(build("get", "own"))
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return built.Load() }, nil))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	clock := &testClock{}
+	dir, cfg := shortTempDir(t), config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: config.ScopeSession}
+	sock, d, _, _ := startTestDaemonFull(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), PoolOpts: pool.Options{Now: clock.now},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	first := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+	require.False(t, callRead(ctx, t, first, "up__get").IsError)
+	built.Store(build("get"))
+	second := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+	require.False(t, callRead(ctx, t, second, "up__get").IsError)
+
+	clock.pass(pool.DefaultFresh)
+	require.False(t, callRead(ctx, t, second, "up__get").IsError)
+	require.False(t, catalogHas(d, "own"))
+	require.False(t, callRead(ctx, t, first, "up__get").IsError)
+	require.True(t, catalogHas(d, "own"))
+
+	_, err := NewClient(sock).Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+	clock.pass(pool.DefaultFresh)
+	require.False(t, callRead(ctx, t, first, "up__get").IsError)
+	require.False(t, catalogHas(d, "own"), "the search shows what the sync found")
+	require.False(t, callRead(ctx, t, first, "up__own").IsError)
+	assert.True(t, catalogHas(d, "own"))
+}
+
+// A sync of all servers ends with the slowest. What it found of another can be old by then.
+func TestAToolListedWhileASyncRunsIsFoundAfterIt(t *testing.T) {
+	t.Parallel()
+	up, slow, clock := startSilentServer(t), startSilentServer(t), &testClock{}
+	dir, cfg := shortTempDir(t), config.Default()
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: up.url}
+	cfg.Servers["slow"] = config.ServerConfig{Transport: config.TransportHTTP, URL: slow.url}
+	sock, d, _, _ := startTestDaemonFull(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), PoolOpts: pool.Options{Now: clock.now},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := NewClient(sock)
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+	hold, listed, synced := make(chan struct{}), up.otherLists.Load(), make(chan error, 1)
+	slow.holdPrompts.Store(&hold)
+	go func() {
+		_, err := client.Sync(ctx, SyncRequest{})
+		synced <- err
+	}()
+	require.Eventually(t, func() bool { // the sync has all lists of up, and waits for slow
+		return up.otherLists.Load() == listed+3 && slow.otherLists.Load() == 3
+	}, 10*time.Second, 10*time.Millisecond)
+	addTool(up.mcp, "later")
+	clock.pass(pool.DefaultFresh)
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+	require.True(t, catalogHas(d, "later"))
+	close(hold)
+	require.NoError(t, <-synced)
+
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+
+	assert.True(t, catalogHas(d, "later"))
+}
+
 // After a rejected token the catalog's tools are not trusted until they are read again.
 func TestAnUnchangedListIsTrustedAgainAfterARejectedToken(t *testing.T) {
 	t.Parallel()
@@ -853,8 +988,10 @@ func TestAnUnchangedListIsTrustedAgainAfterARejectedToken(t *testing.T) {
 	defer cancel()
 	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
 	require.Equal(t, []string{"up__get"}, listedNames(ctx, t, session))
+	addTool(up.mcp, "later")
 	_, err := NewClient(sock).Sync(ctx, SyncRequest{})
 	require.NoError(t, err)
+	up.mcp.RemoveTools("later") // so the connection has other tools than the sync found, and keeps them
 	up.refuseAll.Store(true)
 	_, _ = session.CallTool(ctx, &mcp.CallToolParams{Name: "up__get"})
 	require.True(t, d.catalogSnapshot().Servers["up"].ToolsStale)

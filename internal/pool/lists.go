@@ -21,6 +21,9 @@ type Lists struct {
 	toolsRead listMark // of the read that gave tools
 	allRead   listMark // of the last FreshLists that read every list
 	version   uint64   // of the read that gave tools
+
+	toolsSince time.Time // when tools was first read as it is
+	outdated   bool      // a sync has found other tools than these
 }
 
 // Tools returns the tool definitions.
@@ -37,12 +40,12 @@ func (l *Lists) ResourceTemplates() []*mcp.ResourceTemplate {
 // Prompts returns a copy of the prompt definitions.
 func (l *Lists) Prompts() []*mcp.Prompt { return clonePrompts(l.prompts) }
 
-// SameTools reports that both hold the same tool definitions in the same order.
-func (l *Lists) SameTools(o *Lists) bool { return reflect.DeepEqual(l.tools, o.tools) }
+// sameTools reports that both hold the same tool definitions in the same order.
+func (l *Lists) sameTools(o *Lists) bool { return reflect.DeepEqual(l.tools, o.tools) }
 
-// same is SameTools for all four lists.
+// same is sameTools for all four lists.
 func (l *Lists) same(o *Lists) bool {
-	return l.SameTools(o) && reflect.DeepEqual(l.resources, o.resources) &&
+	return l.sameTools(o) && reflect.DeepEqual(l.resources, o.resources) &&
 		reflect.DeepEqual(l.resourceTemplates, o.resourceTemplates) && reflect.DeepEqual(l.prompts, o.prompts)
 }
 
@@ -53,8 +56,9 @@ func (l *Lists) Version() uint64 { return l.version }
 // ones it is an earlier time that has them read again in unheardFresh.
 func (l *Lists) ToolsReadAt() time.Time { return l.toolsRead.at }
 
-// ConnectedAt is when u was connected and its lists were first read.
-func (u *Upstream) ConnectedAt() time.Time { return u.since }
+// OutdatedSince is when the tools were first read as they are, for a list that
+// a sync has found others than: see Pool.ListAgain. It is false for any other.
+func (l *Lists) OutdatedSince() (time.Time, bool) { return l.toolsSince, l.outdated }
 
 // Lists returns the lists as they are now.
 func (u *Upstream) Lists() *Lists {

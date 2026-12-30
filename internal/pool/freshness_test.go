@@ -1689,3 +1689,33 @@ func TestListAgainReadsTheNextUseOnce(t *testing.T) {
 		assert.Equal(t, bReads, b.lists.Load())
 	})
 }
+
+func TestAListASyncFoundOutdatedIsSoUntilItsToolsChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newMemServer(t, "a")
+		p := newMemPool(t, Options{})
+		connected := time.Now()
+		u := acquire(t, p, a)
+		held, other := u.Lists(), &Lists{tools: u.Tools()[1:]}
+		outdated := func() bool {
+			_, is := u.Lists().OutdatedSince()
+			return is
+		}
+		assert.False(t, outdated())
+
+		time.Sleep(time.Minute)
+		p.ListAgain("a", other)
+		toolNames(t, u) // reads the same tools
+		since, is := u.Lists().OutdatedSince()
+		assert.True(t, is)
+		assert.WithinDuration(t, connected, since, time.Second)
+
+		p.ListAgain("a", held)
+		assert.False(t, outdated(), "a later sync found what it holds")
+
+		p.ListAgain("a", other)
+		a.addTool("late")
+		assert.Contains(t, toolNames(t, u), "late")
+		assert.False(t, outdated())
+	})
+}

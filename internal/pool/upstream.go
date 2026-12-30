@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -54,7 +55,6 @@ type Upstream struct {
 	maxTools int
 	fresh    time.Duration
 	now      func() time.Time
-	since    time.Time // when it was connected and listed
 	marks    *listMarks
 	readMu   sync.Mutex
 	reading  *listRead // the read FreshTools callers are waiting for
@@ -554,6 +554,9 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	// A read that began earlier and finished later has the older list.
 	u.publish(func(l *Lists) {
 		if seq > l.version {
+			if !reflect.DeepEqual(l.tools, tools) {
+				l.toolsSince, l.outdated = started.at, false
+			}
 			l.tools, l.toolsRead, l.version = tools, started, seq
 		}
 	})

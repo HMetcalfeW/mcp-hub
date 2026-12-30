@@ -705,7 +705,6 @@ func (d *Daemon) relist(
 		listed bool
 		err    error
 	)
-	held := u.Lists()
 	if lists.all {
 		// Tools first: another list that fails must not keep a change of them from the open sessions.
 		if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
@@ -725,11 +724,12 @@ func (d *Daemon) relist(
 	if !listed {
 		return nil
 	}
+	since, outdated := u.Lists().OutdatedSince()
 	switch {
 	case lists.all && u.Scope() == pool.ScopeShared:
 		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u)
-	case held.SameTools(u.Lists()) && d.listedSince(view, srvName, srvCfg, u.ConnectedAt()):
-		// No news from u, which may be the process from before the program was rebuilt.
+	case outdated && d.listedSince(view, srvName, srvCfg, since):
+		// u may be the process from before the program was rebuilt: what a sync found stays.
 	default:
 		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
 	}
