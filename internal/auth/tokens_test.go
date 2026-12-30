@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -125,7 +126,7 @@ func (s *refusals) Rejected(context.Context, string, Rejection) error {
 // stays off the other server is the layer's doing.
 func TestTokenLayerAddsNothingToAnotherOrigin(t *testing.T) {
 	t.Parallel()
-	seen := make(chan string, 1)
+	seen := make(chan string, 2)
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -210,7 +211,9 @@ func TestTokenLayerSendsOnceMore(t *testing.T) {
 			resp, err := NewTokenLayer(tokenEndpoint, source).Over(testutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				sent = append(sent, r.Header.Get("Authorization"))
 				body, err := io.ReadAll(r.Body)
-				assert.NoError(t, err)
+				if err != nil {
+					return nil, err
+				}
 				assert.Equal(t, "{}", string(body))
 				if len(sent) > 1 {
 					assert.True(t, first.Closed(), "the first answer is closed before the second send")
@@ -234,6 +237,57 @@ func TestTokenLayerSendsOnceMore(t *testing.T) {
 			if len(tc.sent) == 1 {
 				assert.Equal(t, tc.status, resp.StatusCode, "the server's answer stands")
 			}
+		})
+	}
+}
+
+// always has another token after each refusal, or err.
+type always struct {
+	asked, told int
+	err         error // of Rejected
+}
+
+func (s *always) Token(context.Context) (string, error) {
+	s.asked++
+	return strconv.Itoa(s.told), nil
+}
+
+func (s *always) Rejected(context.Context, string, Rejection) error {
+	s.told++
+	return s.err
+}
+
+// The server's answer stands when it refuses the second token too, and when the
+// source says to sign in: nothing is sent without a token.
+func TestTokenLayerSendsNoMoreThanOnceMore(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err  error
+		sent []string
+	}{
+		"refused again":    {sent: []string{"Bearer 0", "Bearer 1"}},
+		"sign-in required": {err: errors.New("signed out"), sent: []string{"Bearer 0"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tokenEndpoint, nil)
+			require.NoError(t, err)
+			var sent []string
+			source := &always{err: tc.err}
+			resp, err := NewTokenLayer(tokenEndpoint, source).Over(testutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				sent = append(sent, r.Header.Get("Authorization"))
+				status := http.StatusUnauthorized
+				if len(sent) > 2 {
+					status = http.StatusOK // so that a layer that goes on ends
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody}, nil
+			})).RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, tc.sent, sent)
+			assert.Equal(t, len(tc.sent), source.asked, "one token for each send")
+			assert.Equal(t, 1, source.told)
 		})
 	}
 }

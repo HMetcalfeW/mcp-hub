@@ -109,7 +109,7 @@ func TestATokenThatCameTooLateIsNotASignIn(t *testing.T) {
 }
 
 // The guard below the token layer: what an address elsewhere refuses is not a
-// sign-in, and a redirect there is not followed.
+// sign-in.
 func TestARefusalFromElsewhereIsNotASignIn(t *testing.T) {
 	wire := newTransport(Server{Spec: pool.UpstreamSpec{Name: "a", URL: "https://a.example/mcp"}, Tokens: auth.EnvTokens{Server: "a", Variable: "TOK", Lookup: func(string) (string, bool) { return "tok", true }}},
 		testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
