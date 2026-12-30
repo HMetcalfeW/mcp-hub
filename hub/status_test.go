@@ -294,6 +294,27 @@ func TestListedServerThatGoesAway(t *testing.T) {
 	}
 }
 
+func TestAServerThatStopsAfterItRefusedASignInIsUnavailable(t *testing.T) {
+	server := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{named("change", "")}})
+	wire := &failing{next: server.Transport()}
+	h := newHub(t, hub.Options{Policy: allow}, hub.Server{Name: "fake", URL: server.URL(), Transport: wire})
+	_, err := call(t, h, "fake__change", "")
+	require.NoError(t, err)
+	server.Fail(hubtest.FaultReject, 1)
+	_, err = call(t, h, "fake__change", "")
+	require.ErrorIs(t, err, hub.ErrSignInRequired)
+
+	var stopped error = &net.OpError{Op: "dial", Err: io.ErrClosedPipe}
+	wire.err.Store(&stopped)
+	_, err = call(t, h, "fake__change", "")
+
+	require.ErrorIs(t, err, hub.ErrUnavailable)
+	status := h.Status()[0]
+	assert.Equal(t, hub.StateUnavailable, status.State)
+	assert.Equal(t, hub.CauseUnreachable, status.Cause)
+	assert.Zero(t, status.HTTPStatus)
+}
+
 func TestToolsThatCannotBeUsedAreCounted(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "twice", Version: "1"}, nil)
 	server.AddTool(&mcp.Tool{Name: "a", InputSchema: map[string]any{"type": "object"}}, nil)
