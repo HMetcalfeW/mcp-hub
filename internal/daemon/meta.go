@@ -545,7 +545,9 @@ func (d *Daemon) startUpstream(
 	bridge := d.bridges.get(sessionID)
 	releaseAcquireCall := func() {}
 	if bridge != nil && spec.Normalized().Scope == pool.ScopeSession {
-		releaseAcquireCall = bridge.enterServerCall(ctx, poolKey)
+		// Others may wait for the start that this call makes, so what the server
+		// asks meanwhile does not end with the call. The pool ends it.
+		releaseAcquireCall = bridge.enterServerCall(context.WithoutCancel(ctx), poolKey)
 	}
 	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
 	releaseAcquireCall()

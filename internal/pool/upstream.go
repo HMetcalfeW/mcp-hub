@@ -304,7 +304,20 @@ func newMCPClient(
 		bridgeDisp.dynamicRoots = false
 		bridgeDisp.roots = nil
 	}
+	client.AddReceivingMiddleware(endWith(opts.asking)) // the last one is the outermost
 	return client
+}
+
+// endWith ends the handling of what a server sends when over ends.
+func endWith(over context.Context) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(over, cancel)()
+			return next(ctx, method, req)
+		}
+	}
 }
 
 func listTools(ctx context.Context, session *mcp.ClientSession, timeout time.Duration, limit int) ([]*mcp.Tool, error) {
