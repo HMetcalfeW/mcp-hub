@@ -1458,63 +1458,8 @@ func TestMetaModeHTTPAuthRequiredSessionResetAndRepoTrust(t *testing.T) {
 	assert.NotContains(t, diskCat.Servers, "repo_ok")
 }
 
-func TestResolveCatalogToolHelpersAndRedactedEntryAuthError(t *testing.T) {
+func TestResolveCatalogToolHelpers(t *testing.T) {
 	t.Parallel()
-
-	t.Run("authRequiredMessageFromEntry redacts raw URL query and userinfo", func(t *testing.T) {
-		t.Parallel()
-
-		rawURL := "https://alice:secretpw@api.example/mcp?token=entry_secret#frag"
-		srvCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
-			URL:       rawURL,
-			Auth:      config.AuthOAuth,
-		}
-		entry := &catalog.ServerEntry{
-			Name:         "oa",
-			AuthRequired: true,
-			LastError:    "upstream rejected " + rawURL + "; run `hub login oa`",
-		}
-
-		msg := authRequiredMessageFromEntry("oa", srvCfg, entry)
-		assert.Contains(t, msg, "https://api.example/mcp")
-		assert.Contains(t, msg, "hub login oa")
-		assert.NotContains(t, msg, "secretpw")
-		assert.NotContains(t, msg, "entry_secret")
-
-		fallbackMsg := authRequiredMessageFromEntry("oa", srvCfg, &catalog.ServerEntry{
-			Name:         "oa",
-			AuthRequired: true,
-			LastError:    "401 from " + rawURL,
-		})
-		assert.Contains(t, fallbackMsg, "https://api.example/mcp")
-		assert.Contains(t, fallbackMsg, "hub login oa")
-		assert.NotContains(t, fallbackMsg, "secretpw")
-		assert.NotContains(t, fallbackMsg, "entry_secret")
-
-		// Already-formatted pool error with a different hint string must not be double-wrapped.
-		bearerCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
-			URL:       "https://api.example/mcp",
-			Auth:      config.AuthBearer,
-		}
-		preformatted := authRequiredMessageFromEntry("gh", bearerCfg, &catalog.ServerEntry{
-			Name:         "gh",
-			AuthRequired: true,
-			LastError:    `authentication required for server "gh": upstream server returned HTTP 401 Unauthorized; configure auth_env for bearer authentication`,
-		})
-		assert.Equal(t, 1, strings.Count(preformatted, "authentication required"))
-		assert.NotContains(t, preformatted, "hub login")
-
-		// Formatted auth-required error without a hint appends the hint without double-wrapping.
-		noHint := authRequiredMessageFromEntry("oa", srvCfg, &catalog.ServerEntry{
-			Name:         "oa",
-			AuthRequired: true,
-			LastError:    `authentication required for server "oa": upstream returned 401`,
-		})
-		assert.Equal(t, 1, strings.Count(noHint, "authentication required"))
-		assert.Contains(t, noHint, "hub login oa")
-	})
 
 	t.Run("lookupServerForTool enforces profile and trust boundaries", func(t *testing.T) {
 		t.Parallel()

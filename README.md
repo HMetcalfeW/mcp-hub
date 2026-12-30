@@ -239,7 +239,7 @@ Both `passthrough` and `meta` modes bridge the full MCP protocol surface nativel
 - **Resource subscriptions (`2025-11-25` & `2026-07-28`):** Bridges legacy `resources/subscribe` / `resources/unsubscribe`, `notifications/resources/updated`, and SEP-2575 `subscriptions/listen` + `notifications/subscriptions/acknowledged` through a ref-counted daemon subscription hub. Shared upstream subscriptions coalesce across subscribers, fan out rewritten hub URIs only to authorized sessions, automatically unsubscribe upstream on client disconnect (`hub stdio` EOF or Streamable HTTP `DELETE /mcp`), and immediately drop subscriptions on config reload or `hub untrust`. Upstream `notifications/resources/list_changed` and `notifications/prompts/list_changed` are also relayed across both protocol versions without emitting `notifications/tools/list_changed` in `meta` mode.
 - **Prompts (`<server>__<prompt>`):** `prompts/list` aggregates namespaced `<server>__<prompt>` definitions with cursor pagination, and `prompts/get` forwards arguments to the owning upstream while rewriting any embedded or linked resource URIs in the returned messages.
 - **Completions (`completion/complete`):** Routes `ref/prompt` (`<server>__<prompt>`) and `ref/resource` (`mcp-hub://server/<server>/<rawURITemplate>`) completion requests to the target upstream, returning an empty `values` list when the server does not advertise `completions`.
-- **Cold catalog & zero idle processes (`meta` mode):** In `meta` mode, `resources/list`, `resources/templates/list`, and `prompts/list` serve cached metadata from `catalog.json` (lazily cold-syncing unindexed or legacy entries once and immediately shutting down the temporary connection), leaving zero idle upstream processes until a live read, prompt get, completion, or subscription runs.
+- **Cold catalog & zero idle processes (`meta` mode):** In `meta` mode, `resources/list`, `resources/templates/list`, and `prompts/list` serve cached metadata from `catalog.json` (lazily cold-syncing once each server whose entry lacks it, because it is unindexed or legacy or only a tool call has listed it, and immediately shutting down the temporary connection), leaving zero idle upstream processes until a live read, prompt get, completion, or subscription runs.
 
 ### Bidirectional & Operational Primitives (Roots, Sampling, Elicitation & Logging)
 
@@ -314,6 +314,8 @@ Meta-mode keeps client tool lists constant and LLM prompt prefixes cache-stable 
 | `call_read` | Executes `read`-tier upstream tools by `id`, **or** inspects cached oversized outputs by `result_id` using `select` (`gojq` expression) and/or byte `offset` + `max_bytes` without re-calling upstream. |
 | `call_write` | Executes `write`-tier (non-destructive state-mutating) upstream tools by `id`. |
 | `call_destructive` | Executes `destructive`-tier upstream tools by `id`, subject to `[policy]` and interactive confirmation. |
+
+A call to a server that was never listed, here or through `/v1/tools/call`, starts it or connects to it once: the tool list is read on the connection the call is sent on, and the catalog gets the tools.
 
 ### Safety, Coercion & Output Guardrails
 

@@ -343,29 +343,10 @@ func serverChanged(server string) *core.Refusal {
 		"the configuration of server %q changed or is no longer trusted, so the call was not sent", server)}
 }
 
-// Cached reads the catalog, syncing a server that was never indexed.
-func (h *daemonHost) Cached(ctx context.Context, t core.Target) (*mcp.Tool, error) {
-	d := h.d
-	status, entry := catalog.ServerIndexStatus(d.catalogForView(h.view), t.Server, h.srvCfg)
-	justSynced := false
-	var syncErr error
-	if status == catalog.StatusUnindexed {
-		syncErr = d.syncServerSingleflight(ctx, h.view, t.Server, h.cwd)
-		justSynced = true
-		status, entry = catalog.ServerIndexStatus(d.catalogForView(h.view), t.Server, h.srvCfg)
-	}
-
-	if justSynced && status == catalog.StatusAuthRequired {
-		// The line is to have the status the server answered with.
-		if h.rec != nil && syncErr != nil {
-			h.rec.failed(ctx, syncErr, true)
-		}
-		return nil, &toolCallError{
-			status: http.StatusUnauthorized,
-			msg:    authRequiredMessageFromEntry(t.Server, h.srvCfg, entry),
-		}
-	}
-
+// Cached reads the catalog. What is not there the core lists on the connection
+// the call is sent on.
+func (h *daemonHost) Cached(_ context.Context, t core.Target) (*mcp.Tool, error) {
+	status, entry := catalog.ServerIndexStatus(h.d.catalogForView(h.view), t.Server, h.srvCfg)
 	if status == catalog.StatusIndexed && entry != nil && !entry.ToolsStale {
 		if te, found := findCatalogTool(entry.Tools, t.Name); found {
 			return te.Tool, nil
@@ -392,7 +373,12 @@ func (h *daemonHost) Recheck(t core.Target, u *pool.Upstream) error {
 }
 
 func (h *daemonHost) Listed(t core.Target, _ *pool.Upstream, tools []*mcp.Tool) *mcp.Tool {
-	entry := h.d.updateServerCatalogTools(h.view, t.Server, h.srvCfg, tools)
+	d := h.d
+	status, _ := catalog.ServerIndexStatus(d.catalogForView(h.view), t.Server, h.srvCfg)
+	entry := d.updateServerCatalogTools(h.view, t.Server, h.srvCfg, tools)
+	if status == catalog.StatusUnindexed {
+		d.warnUnmatchedOf(d.catalogForView(h.view), t.Server, h.srvCfg)
+	}
 	te, _ := findCatalogTool(entry.Tools, t.Name)
 	return te.Tool
 }
@@ -539,28 +525,6 @@ func knownServerNamesForProfile(view effectiveView, profile string) []string {
 	}
 	slices.Sort(known)
 	return known
-}
-
-func authRequiredMessageFromEntry(serverName string, srvCfg config.ServerConfig, entry *catalog.ServerEntry) string {
-	reason := ""
-	if entry != nil {
-		reason = strings.TrimSpace(entry.LastError)
-	}
-	redactedURL := config.RedactURL(srvCfg.URL)
-	reason = redactServerErrorText(reason, srvCfg.URL)
-	hint := actionableAuthHint(serverName, srvCfg)
-	if reason != "" {
-		if strings.Contains(reason, hint) {
-			return reason
-		}
-		if strings.Contains(reason, auth.ErrAuthRequired.Error()) {
-			if strings.Contains(reason, "; ") {
-				return reason
-			}
-			return reason + "; " + hint
-		}
-	}
-	return auth.NewAuthRequiredError(serverName, redactedURL, hint, reason).Error()
 }
 
 // failureWords is what a caller of any way in is told of err, a request to a
