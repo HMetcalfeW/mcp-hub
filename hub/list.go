@@ -50,32 +50,31 @@ func (h *Hub) List(ctx context.Context, q ListRequest) (ListResult, error) {
 	}
 	out := ListResult{Servers: make([]ServerTools, len(servers))}
 	for i, s := range servers {
-		out.Servers[i] = s.tools()
-		out.Servers[i].Status = s.link.status()
+		out.Servers[i] = h.tools(s)
+		out.Servers[i].Status = s.status()
 	}
 	return out, nil
 }
 
 // tools returns the listing of one server, copying the definitions only when the
-// generation moved. The copies are made outside link.mu.
-func (s *server) tools() ServerTools {
-	l := s.link
-	l.mu.Lock()
-	entries, listed := l.tools.entries, l.read != nil
-	gen, held, heldGen := l.tools.gen, s.listing, s.listingGen
-	l.mu.Unlock()
+// generation moved. The copies are made outside the locks.
+func (h *Hub) tools(s *server) ServerTools {
+	entries, gen, listed := s.link.list()
 	if !listed {
 		return ServerTools{}
 	}
+	h.mu.Lock()
+	held, heldGen := s.listing, s.listingGen
+	h.mu.Unlock()
 	if heldGen != gen {
 		held = make([]Tool, 0, len(entries))
 		for _, e := range entries {
-			held = append(held, s.tool(e.def, e.tier, e.source, e.hash))
+			held = append(held, s.toolOf(e))
 		}
 		slices.SortFunc(held, func(a, b Tool) int { return cmp.Compare(a.ID, b.ID) })
-		l.mu.Lock()
+		h.mu.Lock()
 		s.listing, s.listingGen = held, gen
-		l.mu.Unlock()
+		h.mu.Unlock()
 	}
 	return ServerTools{Tools: slices.Clone(held), Generation: gen}
 }

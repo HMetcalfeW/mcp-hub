@@ -68,5 +68,5 @@ func TestCancelledDialDoesNotMarkTheServerGone(t *testing.T) {
 	wire.record(nil, err)
 	assert.Empty(t, wire.unreached())
 	wire.record(nil, &net.OpError{Op: "dial", Err: io.ErrClosedPipe})
-	assert.Equal(t, CauseUnreachable, wire.unreached())
+	assert.Equal(t, string(CauseUnreachable), wire.unreached())
 }

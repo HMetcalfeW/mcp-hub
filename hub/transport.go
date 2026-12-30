@@ -7,19 +7,19 @@ import (
 	"sync"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
-// transport carries one server's requests. The token is added above a guard
+// newTransport carries one server's requests. The token is added above a guard
 // that keeps it on the server's origin, redirects included.
-func (h *Hub) transport(s Server, base http.RoundTripper) *tokenTransport {
-	return &tokenTransport{h: h, tokens: s.Tokens, next: auth.NewOriginRoundTripper(s.Name, s.URL, base)}
+func newTransport(s core.Server, base http.RoundTripper) *tokenTransport {
+	return &tokenTransport{tokens: s.Tokens, next: auth.NewOriginRoundTripper(s.Spec.Name, s.Spec.URL, base)}
 }
 
 type tokenTransport struct {
-	h      *Hub
-	tokens TokenSource // nil adds nothing
+	tokens core.TokenSource // nil adds nothing
 	next   http.RoundTripper
 
 	// What became of the last POST, for Status to say of a connection at rest that
@@ -27,13 +27,13 @@ type tokenTransport struct {
 	// taken from its own requests. The notice that a request was cancelled does not
 	// count.
 	mu       sync.Mutex
-	gone     Cause // why it did not get to the server; see goneBy
+	gone     string // why it did not get to the server; see goneBy
 	status   int
 	unsigned bool // the last answer asked for a sign-in
 }
 
 // unreached is goneBy of the last POST.
-func (t *tokenTransport) unreached() Cause {
+func (t *tokenTransport) unreached() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.gone
@@ -41,12 +41,12 @@ func (t *tokenTransport) unreached() Cause {
 
 // goneBy is why a POST that failed with err did not get to the server, and empty
 // when err is nil or does not say the server is gone.
-func goneBy(err error) Cause {
+func goneBy(err error) string {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return ""
 	}
-	switch cause, _ := causeOf(nil, err, 0); cause {
-	case CauseDNS, CauseUnreachable, CauseTLS:
+	switch cause, _ := failure.CauseOf(nil, err, 0); cause {
+	case "dns", "unreachable", "tls":
 		return cause
 	}
 	return ""
@@ -62,7 +62,7 @@ func (t *tokenTransport) record(resp *http.Response, err error) {
 	// Before the lock: errors.Is and As run the methods of the program's errors,
 	// which may ask the hub for its status.
 	var noToken *tokenError
-	signIn := errors.As(err, &noToken) && !errors.Is(err, ErrUnavailable)
+	signIn := errors.As(err, &noToken) && !errors.Is(err, core.ErrLater)
 	gone := goneBy(err)
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -88,6 +88,13 @@ type attempt struct {
 
 type attemptKey struct{}
 
+// withAttempt returns a context whose tools/call request is recorded in the
+// attempt.
+func withAttempt(ctx context.Context) (context.Context, *attempt) {
+	a := &attempt{}
+	return context.WithValue(ctx, attemptKey{}, a), a
+}
+
 func (a *attempt) sending() {
 	if a != nil {
 		a.mu.Lock()
@@ -112,6 +119,14 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 	case unsent:
 		a.posted = false
 	}
+}
+
+// result is a copy of what was recorded, to be read without the lock: reading
+// wire runs the methods of the program's errors.
+func (a *attempt) result() (posted bool, status int, scope, session bool, wire error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.posted, a.status, a.scope, a.session, a.err
 }
 
 func (a *attempt) sessionLost() bool {
@@ -154,9 +169,9 @@ func (t *tokenTransport) authorized(req *http.Request, a *attempt) (*http.Respon
 	}
 
 	// The server did not run a request whose token it refused.
-	r := Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
-	if err := t.call(func() error { return t.tokens.Rejected(req.Context(), token, r) }); err != nil {
-		if errors.Is(err, ErrUnavailable) {
+	r := core.Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
+	if err := t.tokens.Rejected(req.Context(), token, r); err != nil {
+		if errors.Is(err, core.ErrLater) {
 			netutil.DrainAndClose(resp.Body, 0)
 			return nil, &tokenError{err}
 		}
@@ -199,32 +214,15 @@ func (t *tokenTransport) send(req *http.Request, a *attempt, token string) (*htt
 	return resp, err
 }
 
-func (t *tokenTransport) token(ctx context.Context) (token string, err error) {
+func (t *tokenTransport) token(ctx context.Context) (string, error) {
 	if t.tokens == nil {
 		return "", nil
 	}
-	if err := t.call(func() (err error) {
-		token, err = t.tokens.Token(ctx)
-		return err
-	}); err != nil {
+	token, err := t.tokens.Token(ctx)
+	if err != nil {
 		return "", &tokenError{err}
 	}
 	return token, nil
-}
-
-// call runs a method of the program's TokenSource, turning a panic into an
-// error.
-func (t *tokenTransport) call(fn func() error) (err error) {
-	if t.h.background.add("token source") {
-		defer t.h.background.done("token source")
-	}
-	defer func() {
-		if recover() != nil {
-			t.h.log(LevelError, "recovered from a panic", "task", "token source")
-			err = errors.New("the token source panicked")
-		}
-	}()
-	return fn()
 }
 
 // tokenError is a token that could not be had. Its text leaves out the source's
@@ -235,7 +233,7 @@ func (e *tokenError) Error() string { return "no access token" }
 
 // Unwrap says whether signing in or waiting will help.
 func (e *tokenError) Unwrap() []error {
-	if errors.Is(e.cause, ErrUnavailable) {
+	if errors.Is(e.cause, core.ErrLater) {
 		return []error{e.cause}
 	}
 	return []error{auth.ErrAuthRequired, e.cause}

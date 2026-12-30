@@ -143,6 +143,24 @@ func TestStatusNamesTheServerAndTheFirstListIsLogged(t *testing.T) {
 	assert.Equal(t, []string{"server listed", "tools left out: the server lists more than Limits.Tools"}, lines)
 }
 
+func TestAServerThatIsDownIsLoggedAsAWarning(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		levels = map[string]hub.Level{}
+	)
+	h := newHub(t, hub.Options{Log: func(level hub.Level, msg string, _ ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		levels[msg] = level
+	}}, hub.Server{Name: "a", URL: "https://example.invalid/mcp", Transport: refuses{io.ErrUnexpectedEOF}})
+	_, err := h.Tool(t.Context(), "a__get")
+	require.Error(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, levels, "server not usable")
+	assert.Equal(t, hub.LevelWarn, levels["server not usable"])
+}
+
 type contextKey struct{}
 
 func TestObserverGetsTheCallersValues(t *testing.T) {
