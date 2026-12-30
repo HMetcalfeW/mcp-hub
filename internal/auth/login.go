@@ -407,12 +407,9 @@ func persistLoginToken(
 		return nil, fmt.Errorf("persist OAuth token: %w", err)
 	}
 
-	ts, err := newPersistingTokenSourceWithClient(opts.store, rec, opts.oauthClient, opts.logger, opts.displayServer, nil)
-	if err != nil {
-		return nil, err
-	}
 	state.setSavedRecord(rec)
-	return ts, nil
+	// The sign-in ends here: nothing is sent with this token.
+	return oauth2.StaticTokenSource(tok), nil
 }
 
 func probeSSELogin(

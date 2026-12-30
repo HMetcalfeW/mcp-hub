@@ -114,11 +114,8 @@ type standaloneStreamGuard struct {
 	base     http.RoundTripper
 	observer *httpStatusObserver
 	logger   *slog.Logger
-	// token gives the Authorization header of a new attempt, where go-sdk and
-	// not the transport adds it. Nil otherwise.
-	token func(context.Context) (string, error)
-	gone  atomic.Bool // the server no longer knows the session
-	count func(server string) (earlier int)
+	gone     atomic.Bool // the server no longer knows the session
+	count    func(server string) (earlier int)
 }
 
 func (g *standaloneStreamGuard) panicked() (earlier int) {
@@ -311,16 +308,6 @@ func (g *standaloneStreamGuard) open(
 	req := original.Clone(ctx)
 	if lastID != "" {
 		req.Header.Set("Last-Event-ID", lastID)
-	}
-	if g.token != nil {
-		req.Header.Del("Authorization")
-		token, err := g.token(ctx)
-		if err != nil {
-			return nil, 0, netutil.QuoteText(err.Error())
-		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
 	}
 	unanswered := time.AfterFunc(headerWait, cancel)
 	defer unanswered.Stop()

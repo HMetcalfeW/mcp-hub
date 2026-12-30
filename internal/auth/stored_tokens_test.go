@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,12 +20,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
-	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -54,35 +53,61 @@ func (s *failingPutStore) Put(TokenRecord) error {
 	return s.putErr
 }
 
-func TestNewPersistingTokenSourceValidation(t *testing.T) {
-	t.Parallel()
-
-	t.Run("rejects invalid inputs", func(t *testing.T) {
-		t.Parallel()
-		_, err := NewPersistingTokenSource(nil, TokenRecord{Token: &oauth2.Token{AccessToken: "a"}}, nil, nil)
-		require.ErrorIs(t, err, ErrInvalidStore)
-
-		_, err = NewPersistingTokenSource(nil, TokenRecord{Server: "srv"}, nil, nil)
-		require.ErrorIs(t, err, ErrInvalidStore)
-	})
-
-	t.Run("clones caller HTTP client without mutating timeout", func(t *testing.T) {
-		t.Parallel()
-		callerClient := &http.Client{Timeout: 0}
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
-			Server: "srv",
-			Token:  &oauth2.Token{AccessToken: "valid", Expiry: time.Now().UTC().Add(time.Hour)},
-		}, callerClient, nil)
-		require.NoError(t, err)
-		assert.Zero(t, callerClient.Timeout)
-		assert.Equal(t, defaultRefreshTimeout, ts.httpClient.Timeout)
-	})
+// storedTokens puts rec in a store of its own and returns the source over it.
+func storedTokens(t *testing.T, rec TokenRecord, client *http.Client) (*StoredTokens, *FileStore) {
+	t.Helper()
+	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+	require.NoError(t, store.Put(rec))
+	return NewStoredTokens(StoredTokensOptions{
+		Server: rec.Server, Endpoint: rec.Endpoint, Store: store, HTTPClient: client,
+	}), store
 }
 
-func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
+// watched says when the call it is given to starts to wait.
+type watched struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func watch(ctx context.Context) *watched {
+	return &watched{Context: ctx, waiting: make(chan struct{})}
+}
+
+func (w *watched) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.waiting) })
+	return w.Context.Done()
+}
+
+// within fails the test instead of hanging it when ch stays empty.
+func within[T any](t *testing.T, ch <-chan T) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatal("still waiting")
+	}
+	return v
+}
+
+type tokenOrError struct {
+	token string
+	err   error
+}
+
+func askFor(ctx context.Context, tokens *StoredTokens) <-chan tokenOrError {
+	got := make(chan tokenOrError, 1)
+	go func() {
+		token, err := tokens.Token(ctx)
+		got <- tokenOrError{token, err}
+	}()
+	return got
+}
+
+func TestStoredTokensRefreshAndErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("returns valid cached token clone without refresh", func(t *testing.T) {
+	t.Run("gives the stored token that has time left without a refresh", func(t *testing.T) {
 		t.Parallel()
 		var refreshHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -91,24 +116,17 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, _ := storedTokens(t, TokenRecord{
 			Server:   "github",
 			Endpoint: "https://mcp.example.com/mcp",
 			Token:    &oauth2.Token{AccessToken: "fresh-token", TokenType: "Bearer", Expiry: time.Now().UTC().Add(time.Hour)},
 			TokenURL: srv.URL,
-		}, srv.Client(), nil)
-		require.NoError(t, err)
+		}, srv.Client())
 
-		tok, err := ts.Token()
+		token, err := tokens.Token(t.Context())
 		require.NoError(t, err)
-		assert.Equal(t, "fresh-token", tok.AccessToken)
+		assert.Equal(t, "fresh-token", token)
 		assert.Zero(t, refreshHits.Load())
-
-		// Mutating returned token must not alter cached token.
-		tok.AccessToken = "tampered"
-		tok2, err := ts.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "fresh-token", tok2.AccessToken)
 	})
 
 	t.Run("rotates refresh token and persists atomically under concurrency", func(t *testing.T) {
@@ -148,26 +166,16 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			AuthStyle: oauth2.AuthStyleInParams,
 		}
 		require.NoError(t, store.Put(rec))
-		storedRec, err := store.Get("linear")
-		require.NoError(t, err)
-
-		ts, err := NewPersistingTokenSource(store, *storedRec, srv.Client(), nil)
-		require.NoError(t, err)
 
 		const callers = 10
 		var wg sync.WaitGroup
 		tokens := make([]string, callers)
 		errs := make([]error, callers)
 		for i := range callers {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				tok, tokErr := ts.Token()
-				errs[idx] = tokErr
-				if tok != nil {
-					tokens[idx] = tok.AccessToken
-				}
-			}(i)
+			source := NewStoredTokens(StoredTokensOptions{ // a connection of its own
+				Server: "linear", Endpoint: rec.Endpoint, Store: store, HTTPClient: srv.Client(),
+			})
+			wg.Go(func() { tokens[i], errs[i] = source.Token(t.Context()) })
 		}
 		wg.Wait()
 
@@ -175,7 +183,7 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			require.NoError(t, errs[i])
 			assert.Equal(t, "rotated-access", tokens[i])
 		}
-		assert.Equal(t, int32(1), refreshHits.Load(), "concurrent callers must share one refresh mutex")
+		assert.Equal(t, int32(1), refreshHits.Load(), "concurrent connections must share one refresh")
 
 		persisted, err := store.Get("linear")
 		require.NoError(t, err)
@@ -210,16 +218,11 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			AuthStyle: oauth2.AuthStyleInParams,
 		}
 		require.NoError(t, store.Put(rec))
-		storedRec, err := store.Get("notion")
-		require.NoError(t, err)
+		source := NewStoredTokens(StoredTokensOptions{Server: "notion", Store: store, HTTPClient: srv.Client()})
 
-		ts, err := NewPersistingTokenSource(store, *storedRec, srv.Client(), nil)
+		token, err := source.Token(t.Context())
 		require.NoError(t, err)
-
-		tok, err := ts.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "new-access-no-rot", tok.AccessToken)
-		assert.Equal(t, "sticky-refresh", tok.RefreshToken)
+		assert.Equal(t, "new-access-no-rot", token)
 
 		persisted, err := store.Get("notion")
 		require.NoError(t, err)
@@ -258,12 +261,14 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			AuthStyle: oauth2.AuthStyleInParams,
 		}
 		require.NoError(t, files.Put(rec))
-		ts, err := NewPersistingTokenSource(&failingPutStore{Store: files, putErr: errors.New("disk full")}, rec, srv.Client(), logger)
-		require.NoError(t, err)
+		source := NewStoredTokens(StoredTokensOptions{
+			Server: "github", Endpoint: rec.Endpoint, HTTPClient: srv.Client(), Logger: logger,
+			Store: &failingPutStore{Store: files, putErr: errors.New("disk full")},
+		})
 
-		tok, err := ts.Token()
+		token, err := source.Token(t.Context())
 		require.NoError(t, err)
-		assert.Equal(t, secretAccess, tok.AccessToken)
+		assert.Equal(t, secretAccess, token)
 		assert.Contains(t, logBuf.String(), "disk full")
 		assert.NotContains(t, logBuf.String(), secretAccess)
 		assert.NotContains(t, logBuf.String(), secretRefresh)
@@ -297,10 +302,9 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				ts, err := NewPersistingTokenSource(nil, tc.rec, nil, nil)
-				require.NoError(t, err)
+				tokens, _ := storedTokens(t, tc.rec, nil)
 
-				_, err = ts.Token()
+				_, err := tokens.Token(t.Context())
 				require.ErrorIs(t, err, ErrAuthRequired)
 				assert.Contains(t, err.Error(), "hub login "+tc.rec.Server)
 			})
@@ -319,7 +323,7 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, store := storedTokens(t, TokenRecord{
 			Server:   "revoked-srv",
 			Endpoint: "https://revoked.example.com/mcp",
 			Token: &oauth2.Token{
@@ -330,12 +334,13 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			ClientID:  "cid",
 			TokenURL:  srv.URL,
 			AuthStyle: oauth2.AuthStyleInParams,
-		}, srv.Client(), nil)
-		require.NoError(t, err)
+		}, srv.Client())
 
-		_, err = ts.Token()
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assert.Contains(t, err.Error(), "invalid_grant")
+		_, err2 := store.Get("revoked-srv")
+		require.ErrorIs(t, err2, ErrTokenNotFound, "the ended sign-in is deleted")
 
 		var retrieveErr *oauth2.RetrieveError
 		assert.NotErrorAs(t, err, &retrieveErr, "must NOT wrap *oauth2.RetrieveError so go-sdk setMCPHeaders aborts immediately")
@@ -349,7 +354,7 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, _ := storedTokens(t, TokenRecord{
 			Server:   "plain-err",
 			Endpoint: "https://plain.example.com/mcp",
 			Token: &oauth2.Token{
@@ -360,10 +365,9 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			ClientID:  "cid",
 			TokenURL:  srv.URL,
 			AuthStyle: oauth2.AuthStyleInParams,
-		}, srv.Client(), nil)
-		require.NoError(t, err)
+		}, srv.Client())
 
-		_, err = ts.Token()
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assert.Contains(t, err.Error(), "HTTP 401")
 	})
@@ -377,7 +381,7 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			}),
 		}
 
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, _ := storedTokens(t, TokenRecord{
 			Server:   "flaky",
 			Endpoint: "https://flaky.example.com/mcp",
 			Token: &oauth2.Token{
@@ -388,51 +392,48 @@ func TestPersistingTokenSourceRefreshAndErrors(t *testing.T) {
 			ClientID:  "cid",
 			TokenURL:  "https://flaky.example.com/token",
 			AuthStyle: oauth2.AuthStyleInParams,
-		}, client, nil)
-		require.NoError(t, err)
+		}, client)
 
-		_, err = ts.Token()
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, netErr)
+		require.ErrorIs(t, err, ErrLater)
 		assert.NotErrorIs(t, err, ErrAuthRequired)
 	})
 }
 
-func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
+func TestStoredTokensReadTheStore(t *testing.T) {
 	t.Parallel()
 
 	t.Run("nil store returns AuthRequiredError", func(t *testing.T) {
 		t.Parallel()
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
-			Server:   "github",
-			Endpoint: "https://mcp.example.com/mcp",
-		})
-		_, err := h.TokenSource(context.Background())
+		tokens := NewStoredTokens(StoredTokensOptions{Server: "github", Endpoint: "https://mcp.example.com/mcp"})
+		_, err := tokens.Token(t.Context())
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrAuthRequired)
 	})
 
-	t.Run("canceled context fails immediately", func(t *testing.T) {
+	t.Run("a call that is over gets its own error", func(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server: "github",
 			Store:  NewFileStore(filepath.Join(t.TempDir(), "tokens.json")),
 		})
-		_, err := h.TokenSource(ctx)
+		_, err := tokens.Token(ctx)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("missing token and endpoint mismatch return AuthRequiredError", func(t *testing.T) {
 		t.Parallel()
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:   "github",
 			Endpoint: "https://mcp.example.com/mcp",
 			Store:    store,
 		})
 
-		_, err := h.TokenSource(context.Background())
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assert.Contains(t, err.Error(), "hub login github")
 
@@ -441,7 +442,7 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 			Endpoint: "https://other.example.com/mcp",
 			Token:    &oauth2.Token{AccessToken: "tok", Expiry: time.Now().UTC().Add(time.Hour)},
 		}))
-		_, err = h.TokenSource(context.Background())
+		_, err = tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assert.Contains(t, err.Error(), "different endpoint")
 	})
@@ -451,71 +452,45 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "tokens.json")
 		require.NoError(t, os.WriteFile(path, []byte("corrupt"), 0o600))
 
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:   "github",
 			Endpoint: "https://mcp.example.com/mcp",
 			Store:    NewFileStore(path),
 		})
-		_, err := h.TokenSource(context.Background())
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrInvalidStore)
+		require.ErrorIs(t, err, ErrLater)
 		assert.NotErrorIs(t, err, ErrAuthRequired)
 	})
 
-	t.Run("caches TokenSource and detects external hub login updates", func(t *testing.T) {
+	t.Run("a sign-in or sign-out elsewhere counts at the next request", func(t *testing.T) {
 		t.Parallel()
-		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		t1 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
-		require.NoError(t, store.Put(TokenRecord{
-			Server:    "github",
-			Endpoint:  "https://MCP.EXAMPLE.COM:443/mcp/",
-			Token:     &oauth2.Token{AccessToken: "tok-v1", Expiry: time.Now().UTC().Add(time.Hour)},
-			UpdatedAt: t1,
-		}))
-
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens, store := storedTokens(t, TokenRecord{
 			Server:   "github",
-			Endpoint: "https://mcp.example.com/mcp",
-			Store:    store,
-		})
+			Endpoint: "https://MCP.EXAMPLE.COM:443/mcp/",
+			Token:    &oauth2.Token{AccessToken: "tok-v1", Expiry: time.Now().UTC().Add(time.Hour)},
+		}, nil)
 
-		ts1, err := h.TokenSource(context.Background())
+		token, err := tokens.Token(t.Context())
 		require.NoError(t, err)
-		ts2, err := h.TokenSource(context.Background())
-		require.NoError(t, err)
-		assert.Same(t, ts1, ts2, "unchanged UpdatedAt must reuse cached PersistingTokenSource")
-
-		tok, err := ts1.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "tok-v1", tok.AccessToken)
+		assert.Equal(t, "tok-v1", token)
 
 		// External `hub login` writes a newer record.
 		require.NoError(t, store.Put(TokenRecord{
-			Server:    "github",
-			Endpoint:  "https://mcp.example.com/mcp",
-			Token:     &oauth2.Token{AccessToken: "tok-v2", Expiry: time.Now().UTC().Add(time.Hour)},
-			UpdatedAt: t1.Add(time.Second),
+			Server:   "github",
+			Endpoint: "https://mcp.example.com/mcp",
+			Token:    &oauth2.Token{AccessToken: "tok-v2", Expiry: time.Now().UTC().Add(time.Hour)},
 		}))
-
-		ts3, err := h.TokenSource(context.Background())
+		token, err = tokens.Token(t.Context())
 		require.NoError(t, err)
-		assert.NotSame(t, ts1, ts3, "external token update must refresh cached TokenSource")
+		assert.Equal(t, "tok-v2", token)
 
-		pts1, ok := ts1.(*PersistingTokenSource)
-		require.True(t, ok)
-		pts3, ok := ts3.(*PersistingTokenSource)
-		require.True(t, ok)
-		assert.Same(t, pts1.httpClient, pts3.httpClient, "cache misses must reuse the handler's single refresh HTTP client")
-
-		tok3, err := ts3.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "tok-v2", tok3.AccessToken)
-
-		h.CloseIdleConnections()
-		var nilHandler *DaemonOAuthHandler
-		nilHandler.CloseIdleConnections()
+		require.NoError(t, store.Delete("github"))
+		_, err = tokens.Token(t.Context())
+		require.ErrorIs(t, err, ErrAuthRequired)
 	})
 
-	t.Run("in-process refresh updates cachedUpdatedAt and stays cached without leaking transports", func(t *testing.T) {
+	t.Run("a refreshed token is not refreshed again", func(t *testing.T) {
 		t.Parallel()
 		var refreshHits atomic.Int32
 		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -530,8 +505,7 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 		}))
 		t.Cleanup(tokenSrv.Close)
 
-		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-		require.NoError(t, store.Put(TokenRecord{
+		tokens, _ := storedTokens(t, TokenRecord{
 			Server:   "linear",
 			Endpoint: "https://mcp.linear.app/mcp",
 			Token: &oauth2.Token{
@@ -542,28 +516,21 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 			ClientID:  "cid",
 			TokenURL:  tokenSrv.URL,
 			AuthStyle: oauth2.AuthStyleInParams,
-		}))
+		}, tokenSrv.Client())
 
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
-			Server:     "linear",
-			Endpoint:   "https://mcp.linear.app/mcp",
-			Store:      store,
-			HTTPClient: tokenSrv.Client(),
-		})
-		t.Cleanup(h.CloseIdleConnections)
-
-		ts1, err := h.TokenSource(context.Background())
-		require.NoError(t, err)
-
-		tok, err := ts1.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "refreshed-access", tok.AccessToken)
+		for range 2 {
+			token, err := tokens.Token(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, "refreshed-access", token)
+		}
 		assert.Equal(t, int32(1), refreshHits.Load())
+	})
 
-		// Subsequent TokenSource call must hit the cache instead of reconstructing a new source.
-		ts2, err := h.TokenSource(context.Background())
-		require.NoError(t, err)
-		assert.Same(t, ts1, ts2, "in-process refresh must advance cachedUpdatedAt so subsequent calls hit cache")
+	t.Run("an empty access token with nothing to refresh it asks for a sign-in", func(t *testing.T) {
+		t.Parallel()
+		tokens, _ := storedTokens(t, TokenRecord{Server: "srv", Token: &oauth2.Token{}}, nil)
+		_, err := tokens.Token(t.Context())
+		require.ErrorIs(t, err, ErrAuthRequired)
 	})
 
 	t.Run("in-flight refresh never resurrects deleted token after logout", func(t *testing.T) {
@@ -597,32 +564,24 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 			AuthStyle: oauth2.AuthStyleInParams,
 		}))
 
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:     "linear",
 			Endpoint:   "https://mcp.linear.app/mcp",
 			Store:      store,
 			HTTPClient: tokenSrv.Client(),
 		})
-		t.Cleanup(h.CloseIdleConnections)
 
-		ts, err := h.TokenSource(context.Background())
-		require.NoError(t, err)
-
-		done := make(chan error, 1)
-		go func() {
-			_, tokErr := ts.Token()
-			done <- tokErr
-		}()
+		done := askFor(t.Context(), tokens)
 
 		<-refreshStarted
 		require.NoError(t, store.Delete("linear"))
 		close(releaseRefresh)
-		require.NoError(t, <-done)
+		require.NoError(t, (<-done).err)
 
-		_, err = store.Get("linear")
+		_, err := store.Get("linear")
 		require.ErrorIs(t, err, ErrTokenNotFound, "in-flight refresh must NOT resurrect a logged-out token")
 
-		_, err = h.TokenSource(context.Background())
+		_, err = tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 	})
 
@@ -659,22 +618,14 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 			UpdatedAt: t1,
 		}))
 
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:     "linear",
 			Endpoint:   "https://mcp.linear.app/mcp",
 			Store:      store,
 			HTTPClient: tokenSrv.Client(),
 		})
-		t.Cleanup(h.CloseIdleConnections)
 
-		ts1, err := h.TokenSource(context.Background())
-		require.NoError(t, err)
-
-		done := make(chan error, 1)
-		go func() {
-			_, tokErr := ts1.Token()
-			done <- tokErr
-		}()
+		done := askFor(t.Context(), tokens)
 
 		<-refreshStarted
 		require.NoError(t, store.Put(TokenRecord{
@@ -691,18 +642,15 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 			UpdatedAt: t1.Add(time.Minute),
 		}))
 		close(releaseRefresh)
-		require.NoError(t, <-done)
+		require.NoError(t, (<-done).err)
 
 		persisted, err := store.Get("linear")
 		require.NoError(t, err)
 		assert.Equal(t, "fresh-login-access", persisted.Token.AccessToken, "in-flight refresh must NOT clobber fresher login")
 
-		ts2, err := h.TokenSource(context.Background())
+		token, err := tokens.Token(t.Context())
 		require.NoError(t, err)
-		assert.NotSame(t, ts1, ts2)
-		tok2, err := ts2.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "fresh-login-access", tok2.AccessToken)
+		assert.Equal(t, "fresh-login-access", token)
 	})
 
 	t.Run("ConditionalStore PutIfMatch error logs warning without secrets", func(t *testing.T) {
@@ -750,124 +698,288 @@ func TestDaemonOAuthHandlerTokenSource(t *testing.T) {
 			AuthStyle: oauth2.AuthStyleInParams,
 		}
 		require.NoError(t, store.Put(rec))
-		storedRec, err := store.Get("linear")
-		require.NoError(t, err)
 
 		var logBuf lockedBuffer // a later try to save may log while it is read
 		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-		ts, err := NewPersistingTokenSource(store, *storedRec, tokenSrv.Client(), logger)
-		require.NoError(t, err)
+		source := NewStoredTokens(StoredTokensOptions{
+			Server: "linear", Endpoint: rec.Endpoint, Store: store, HTTPClient: tokenSrv.Client(), Logger: logger,
+		})
 
-		tok, err := ts.Token()
+		token, err := source.Token(t.Context())
 		require.NoError(t, err)
-		assert.Equal(t, secretAccess, tok.AccessToken)
+		assert.Equal(t, secretAccess, token)
 		assert.NotContains(t, logBuf.String(), secretAccess)
 		assert.Contains(t, logBuf.String(), "failed to persist refreshed OAuth token")
 	})
 }
 
-func TestDaemonOAuthHandlerAuthorize(t *testing.T) {
+// A record read before the turn is one that another holder of the turn, or a
+// sign-in or sign-out meanwhile, has made old.
+func TestStoredTokensReadTheStoreInTheCredentialsTurn(t *testing.T) {
 	t.Parallel()
-
-	tests := []struct {
-		name           string
-		statusCode     int
-		wwwAuthHeaders []string
-		wantSentinel   error
-		wantSubstr     string
+	signedIn := func(token string) TokenRecord {
+		return TokenRecord{Server: "s", Token: &oauth2.Token{AccessToken: token, Expiry: time.Now().UTC().Add(time.Hour)}}
+	}
+	for name, tc := range map[string]struct {
+		elsewhere func(*testing.T, *FileStore)
+		want      string // "" asks for a sign-in
 	}{
-		{
-			name:         "401 unauthorized maps to AuthRequiredError",
-			statusCode:   http.StatusUnauthorized,
-			wantSentinel: ErrAuthRequired,
-			wantSubstr:   "hub login github",
-		},
-		{
-			name:           "403 insufficient_scope maps to AuthRequiredError",
-			statusCode:     http.StatusForbidden,
-			wwwAuthHeaders: []string{`Bearer error="insufficient_scope", scope="repo:write"`},
-			wantSentinel:   ErrAuthRequired,
-			wantSubstr:     "insufficient_scope",
-		},
-		{
-			name:           "403 multi-challenge with Bearer insufficient_scope maps to AuthRequiredError",
-			statusCode:     http.StatusForbidden,
-			wwwAuthHeaders: []string{`Basic realm="x", Bearer error="insufficient_scope"`},
-			wantSentinel:   ErrAuthRequired,
-			wantSubstr:     "hub login github",
-		},
-		{
-			name:         "plain 403 maps to ErrForbidden",
-			statusCode:   http.StatusForbidden,
-			wantSentinel: ErrForbidden,
-			wantSubstr:   "403 Forbidden",
-		},
-		{
-			name:           "403 non-insufficient_scope bearer error maps to ErrForbidden",
-			statusCode:     http.StatusForbidden,
-			wwwAuthHeaders: []string{`Bearer error="invalid_token"`},
-			wantSentinel:   ErrForbidden,
-			wantSubstr:     "403 Forbidden",
-		},
-		{
-			name:           "403 malformed WWW-Authenticate maps to ErrForbidden",
-			statusCode:     http.StatusForbidden,
-			wwwAuthHeaders: []string{`"unterminated`},
-			wantSentinel:   ErrForbidden,
-			wantSubstr:     "403 Forbidden",
-		},
-		{
-			name:         "unexpected status maps to AuthRequiredError",
-			statusCode:   http.StatusProxyAuthRequired,
-			wantSentinel: ErrAuthRequired,
-			wantSubstr:   "HTTP 407",
-		},
-	}
-
-	h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
-		Server:   "github",
-		Endpoint: "https://mcp.example.com/mcp",
-	})
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+		"signed in again": {func(t *testing.T, s *FileStore) {
+			t.Helper()
+			require.NoError(t, s.Put(signedIn("second")))
+		}, "second"},
+		"signed out": {func(t *testing.T, s *FileStore) {
+			t.Helper()
+			require.NoError(t, s.Delete("s"))
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			body := testutil.NewTrackingReadCloser("upstream error payload")
-			header := make(http.Header)
-			for _, v := range tc.wwwAuthHeaders {
-				header.Add("WWW-Authenticate", v)
-			}
-			resp := &http.Response{
-				StatusCode: tc.statusCode,
-				Header:     header,
-				Body:       body,
-			}
+			tokens, store := storedTokens(t, signedIn("first"), nil)
+			turn := tokens.refresher.state.turn
+			turn <- struct{}{} // another caller has it
+			ctx := watch(t.Context())
+			got := askFor(ctx, tokens)
+			within(t, ctx.waiting)
 
-			err := h.Authorize(context.Background(), nil, resp)
-			require.ErrorIs(t, err, tc.wantSentinel)
-			assert.Contains(t, err.Error(), tc.wantSubstr)
-			assert.True(t, body.Closed(), "Authorize MUST close resp.Body")
-			assert.Equal(t, int64(len("upstream error payload")), body.BytesRead(), "Authorize MUST drain resp.Body")
+			tc.elsewhere(t, store)
+			<-turn
+
+			answer := within(t, got)
+			assert.Equal(t, tc.want, answer.token)
+			assert.Equal(t, tc.want == "", errors.Is(answer.err, ErrAuthRequired))
 		})
 	}
+}
 
-	t.Run("nil response and nil body and bounded 64KiB drain", func(t *testing.T) {
-		t.Parallel()
-		err := h.Authorize(context.Background(), nil, nil)
-		require.ErrorIs(t, err, ErrAuthRequired)
+// The record read again under the credential's lock file is checked too: another
+// process may have signed in to another address while this one waited for it.
+// Not parallel: it looks for the waiting call among all goroutines.
+func TestStoredTokensCheckTheAddressOfTheSecondRead(t *testing.T) {
+	record := func(endpoint, token string, in time.Duration) TokenRecord {
+		return TokenRecord{
+			Server: "s", Endpoint: endpoint, ClientID: "c", TokenURL: "http://127.0.0.1:1/token",
+			Token: &oauth2.Token{AccessToken: token, RefreshToken: "r", Expiry: time.Now().UTC().Add(in)},
+		}
+	}
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	other := NewFileStore(path)
+	require.NoError(t, other.Put(record(tokenEndpoint, "old", -time.Minute)))
+	unlock, err := other.lockKey(t.Context(), "s")
+	require.NoError(t, err)
+	defer unlock()
 
-		err = h.Authorize(context.Background(), nil, &http.Response{StatusCode: http.StatusUnauthorized, Body: nil})
-		require.ErrorIs(t, err, ErrAuthRequired)
+	got := askFor(t.Context(), NewStoredTokens(StoredTokensOptions{
+		Server: "s", Endpoint: tokenEndpoint, Store: NewFileStore(path),
+	}))
+	stacks := make([]byte, 1<<20)
+	require.Eventually(t, func() bool {
+		return bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("(*FileStore).lockKey("))
+	}, 10*time.Second, 5*time.Millisecond, "the call does not wait for the credential")
+	require.NoError(t, other.Put(record("https://other.example.com/mcp", "other", time.Hour)))
+	unlock()
 
-		oversized := testutil.NewTrackingReadCloser(string(bytes.Repeat([]byte("x"), 128<<10)))
-		err = h.Authorize(context.Background(), nil, &http.Response{
-			StatusCode: http.StatusUnauthorized,
-			Body:       oversized,
-		})
-		require.ErrorIs(t, err, ErrAuthRequired)
-		assert.True(t, oversized.Closed())
-		assert.Equal(t, netutil.DefaultMaxDrainBytes, oversized.BytesRead(), "drain must be bounded to 64 KiB")
+	answer := within(t, got)
+	require.ErrorIs(t, answer.err, ErrAuthRequired)
+	assert.Empty(t, answer.token)
+}
+
+// Connections whose addresses differ only in how they are written share one
+// credential's state, so the second gets a token that could not be saved.
+func TestStoredTokensShareAnUnsavedTokenAcrossSpellingsOfAnAddress(t *testing.T) {
+	t.Parallel()
+	u := newUnsavedToken(t)
+	u.store(t, tokenEndpoint, expiredCredential())
+	for _, endpoint := range []string{tokenEndpoint, tokenEndpoint + "/"} {
+		assert.Equal(t, "access-1", u.token(t, endpoint), endpoint)
+	}
+	assert.Len(t, u.issuer.requests(), 1)
+
+	u.blocked.unblock(t)
+	require.NoError(t, u.files.Flush(t.Context()))
+}
+
+// A token refreshed for a server's new address and not saved yet is saved at
+// the end, although the same server had a connection to the old address.
+func TestFlushSavesTheTokenOfANewAddress(t *testing.T) {
+	t.Parallel()
+	const moved = "https://elsewhere.example/mcp"
+	u := newUnsavedToken(t)
+	fresh := expiredCredential()
+	fresh.Expiry = time.Now().Add(time.Hour)
+	u.store(t, tokenEndpoint, fresh)
+	u.token(t, tokenEndpoint)
+	u.store(t, moved, expiredCredential())
+	require.Equal(t, "access-1", u.token(t, moved))
+
+	u.blocked.unblock(t)
+	require.NoError(t, u.files.Flush(t.Context()))
+	saved, err := u.files.Get(testKey)
+	require.NoError(t, err)
+	assert.Equal(t, "refresh-1", saved.Token.RefreshToken)
+}
+
+// unsavedToken is a token file that cannot be written from the first refresh on.
+type unsavedToken struct {
+	files   *FileStore
+	issuer  *memoryIssuer
+	client  *http.Client
+	blocked *blockedWrites
+}
+
+func newUnsavedToken(t *testing.T) *unsavedToken {
+	t.Helper()
+	dir, issuer := t.TempDir(), &memoryIssuer{}
+	u := &unsavedToken{NewFileStore(filepath.Join(dir, "tokens.json")), issuer, issuer.client(), &blockedWrites{dir: dir}}
+	inner := u.client.Transport
+	u.client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u.blocked.block(t)
+		return inner.RoundTrip(req)
 	})
+	return u
+}
+
+func (u *unsavedToken) store(t *testing.T, endpoint string, c Credential) {
+	t.Helper()
+	require.NoError(t, u.files.Put(withCredential(TokenRecord{Server: testKey, Endpoint: endpoint}, c)))
+}
+
+func (u *unsavedToken) token(t *testing.T, endpoint string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	token, err := NewStoredTokens(StoredTokensOptions{
+		Server: testKey, Endpoint: endpoint, Store: u.files, HTTPClient: u.client,
+	}).Token(ctx)
+	require.NoError(t, err, endpoint)
+	return token
+}
+
+func TestStoredTokensStopWaitingWhenTheCallEnds(t *testing.T) {
+	t.Parallel()
+	var asked atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(tokenSrv.Close)
+	tokens, _ := storedTokens(t, TokenRecord{
+		Server: "s", ClientID: "c", TokenURL: tokenSrv.URL,
+		Token: &oauth2.Token{AccessToken: "old", RefreshToken: "r", Expiry: time.Now().UTC().Add(-time.Minute)},
+	}, tokenSrv.Client())
+
+	turn := tokens.refresher.state.turn
+	turn <- struct{}{} // another caller has it
+	defer func() { <-turn }()
+	cancelled, cancel := context.WithCancel(t.Context())
+	ctx := watch(cancelled)
+	got := askFor(ctx, tokens)
+	within(t, ctx.waiting)
+	cancel()
+
+	require.ErrorIs(t, within(t, got).err, context.Canceled)
+	assert.Zero(t, asked.Load())
+}
+
+// Two connections in each of two processes share one credential. Each process
+// has a FileStore of its own, so only the credential's lock file is between them.
+func TestConnectionsAndProcessesSpendARefreshTokenOnce(t *testing.T) {
+	t.Parallel()
+	var (
+		mu    sync.Mutex
+		spent = map[string]bool{}
+	)
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		refresh := r.PostFormValue("refresh_token")
+		w.Header().Set("Content-Type", "application/json")
+		if !assert.False(t, spent[refresh], "refresh token %q sent twice", refresh) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		spent[refresh] = true
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-" + strconv.Itoa(len(spent)),
+			"refresh_token": "refresh-" + strconv.Itoa(len(spent)),
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+		})
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	require.NoError(t, NewFileStore(path).Put(TokenRecord{
+		Server: "s", ClientID: "c", TokenURL: tokenSrv.URL, AuthStyle: oauth2.AuthStyleInParams,
+		Token: &oauth2.Token{AccessToken: "access-0", RefreshToken: "refresh-0", Expiry: time.Now().UTC().Add(-time.Minute)},
+	}))
+	var connections []*StoredTokens
+	for range 2 {
+		process := NewFileStore(path)
+		for range 2 {
+			connections = append(connections, NewStoredTokens(StoredTokensOptions{
+				Server: "s", Store: process, HTTPClient: tokenSrv.Client(),
+			}))
+		}
+	}
+
+	for round := 1; round <= 5; round++ {
+		if round > 1 { // the token runs out
+			rec, err := NewFileStore(path).Get("s")
+			require.NoError(t, err)
+			rec.Token.Expiry, rec.UpdatedAt = time.Now().UTC().Add(-time.Minute), time.Now().UTC()
+			require.NoError(t, NewFileStore(path).Put(*rec))
+		}
+		answers := make([]tokenOrError, len(connections))
+		var wg sync.WaitGroup
+		for i, tokens := range connections {
+			wg.Go(func() { answers[i].token, answers[i].err = tokens.Token(t.Context()) })
+		}
+		wg.Wait()
+		for _, answer := range answers {
+			require.NoError(t, answer.err)
+			assert.Equal(t, "access-"+strconv.Itoa(round), answer.token)
+		}
+	}
+}
+
+func TestStoredTokensGoToTheirServer(t *testing.T) {
+	t.Parallel()
+	tokens, _ := storedTokens(t, TokenRecord{
+		Server: "s", Endpoint: tokenEndpoint,
+		Token: &oauth2.Token{AccessToken: "stored", Expiry: time.Now().UTC().Add(time.Hour)},
+	}, nil)
+	sent, err := authorization(t, tokens)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer stored", sent)
+}
+
+func TestARefusedRefreshSendsTheServerNothing(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	t.Cleanup(server.Close)
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+	}))
+	t.Cleanup(tokenSrv.Close)
+	tokens, _ := storedTokens(t, TokenRecord{
+		Server: "remote", Endpoint: server.URL, ClientID: "cid", TokenURL: tokenSrv.URL,
+		AuthStyle: oauth2.AuthStyleInParams,
+		Token:     &oauth2.Token{AccessToken: "expired", RefreshToken: "revoked", Expiry: time.Now().UTC().Add(-time.Minute)},
+	}, tokenSrv.Client())
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader("{}"))
+	require.NoError(t, err)
+	resp, err := NewTokenLayer(server.URL, tokens).Over(server.Client().Transport).RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorIs(t, err, ErrAuthRequired)
+	assert.Zero(t, hits.Load())
 }
 
 func TestIsInsufficientScope(t *testing.T) {
@@ -990,61 +1102,7 @@ func TestClassifyAuthResponse(t *testing.T) {
 	}
 }
 
-func TestStreamableClientTransportInvalidGrantDoesNotSendUnauthenticatedPOST(t *testing.T) {
-	t.Parallel()
-
-	var mcpHits atomic.Int32
-	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		mcpHits.Add(1)
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	t.Cleanup(mcpSrv.Close)
-
-	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
-	}))
-	t.Cleanup(tokenSrv.Close)
-
-	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-	require.NoError(t, store.Put(TokenRecord{
-		Server:   "remote",
-		Endpoint: mcpSrv.URL,
-		Token: &oauth2.Token{
-			AccessToken:  "expired",
-			RefreshToken: "revoked",
-			Expiry:       time.Now().UTC().Add(-time.Minute),
-		},
-		ClientID:  "cid",
-		TokenURL:  tokenSrv.URL,
-		AuthStyle: oauth2.AuthStyleInParams,
-	}))
-
-	handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
-		Server:     "remote",
-		Endpoint:   mcpSrv.URL,
-		Store:      store,
-		HTTPClient: tokenSrv.Client(),
-	})
-
-	transport := &mcp.StreamableClientTransport{
-		Endpoint:             mcpSrv.URL,
-		HTTPClient:           mcpSrv.Client(),
-		OAuthHandler:         handler,
-		DisableStandaloneSSE: true,
-		MaxRetries:           -1,
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	t.Cleanup(cancel)
-
-	_, err := client.Connect(ctx, transport, nil)
-	require.ErrorIs(t, err, ErrAuthRequired)
-	assert.Zero(t, mcpHits.Load(), "go-sdk setMCPHeaders must abort without sending an unauthenticated POST")
-}
-
-func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
+func TestStoredTokensKeepTheKeyToThemselves(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1061,7 +1119,7 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 		assert.NotContains(t, err.Error(), tokenKey)
 	}
 
-	t.Run("defaults blank TokenKey to Server", func(t *testing.T) {
+	t.Run("a blank Key is the Server", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
 			name     string
@@ -1079,24 +1137,21 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 					Token:    &oauth2.Token{AccessToken: "gh-tok", Expiry: time.Now().UTC().Add(time.Hour)},
 				}))
 
-				h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+				tokens := NewStoredTokens(StoredTokensOptions{
 					Server:   "github",
-					TokenKey: tc.tokenKey,
+					Key:      tc.tokenKey,
 					Endpoint: "https://mcp.github.com/mcp",
 					Store:    store,
 				})
-				t.Cleanup(h.CloseIdleConnections)
 
-				ts, err := h.TokenSource(context.Background())
+				token, err := tokens.Token(t.Context())
 				require.NoError(t, err)
-				tok, err := ts.Token()
-				require.NoError(t, err)
-				assert.Equal(t, "gh-tok", tok.AccessToken)
+				assert.Equal(t, "gh-tok", token)
 			})
 		}
 	})
 
-	t.Run("looks up and refreshes under TokenKey while displaying Server", func(t *testing.T) {
+	t.Run("looks up and refreshes under Key while displaying Server", func(t *testing.T) {
 		t.Parallel()
 		store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
 		var refreshHits atomic.Int32
@@ -1113,17 +1168,16 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 			}),
 		}
 
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:     displayServer,
-			TokenKey:   tokenKey,
+			Key:        tokenKey,
 			Endpoint:   endpoint,
 			Store:      store,
 			HTTPClient: refreshClient,
 		})
-		t.Cleanup(h.CloseIdleConnections)
 
 		// Missing token reports displayServer and never leaks tokenKey.
-		_, err := h.TokenSource(context.Background())
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assertDisplaysServerOnly(t, err)
 		var authErr *AuthRequiredError
@@ -1137,7 +1191,7 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 			Endpoint: endpoint,
 			Token:    &oauth2.Token{AccessToken: "wrong-key-tok", Expiry: time.Now().UTC().Add(time.Hour)},
 		}))
-		_, err = h.TokenSource(context.Background())
+		_, err = tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assertDisplaysServerOnly(t, err)
 
@@ -1147,7 +1201,7 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 			Endpoint: "https://other.linear.app/mcp",
 			Token:    &oauth2.Token{AccessToken: "other-ep", Expiry: time.Now().UTC().Add(time.Hour)},
 		}))
-		_, err = h.TokenSource(context.Background())
+		_, err = tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assertDisplaysServerOnly(t, err)
 
@@ -1166,11 +1220,9 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 			AuthStyle: oauth2.AuthStyleInParams,
 		}))
 
-		ts1, err := h.TokenSource(context.Background())
+		token, err := tokens.Token(t.Context())
 		require.NoError(t, err)
-		tok, err := ts1.Token()
-		require.NoError(t, err)
-		assert.Equal(t, "refreshed-tok", tok.AccessToken)
+		assert.Equal(t, "refreshed-tok", token)
 		assert.Equal(t, int32(1), refreshHits.Load())
 
 		// Persisted under tokenKey; displayServer entry remains untouched.
@@ -1182,14 +1234,9 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 		other, err := store.Get(displayServer)
 		require.NoError(t, err)
 		assert.Equal(t, "wrong-key-tok", other.Token.AccessToken)
-
-		// Subsequent TokenSource reuses cached PersistingTokenSource.
-		ts2, err := h.TokenSource(context.Background())
-		require.NoError(t, err)
-		assert.Same(t, ts1, ts2)
 	})
 
-	t.Run("refresh errors and missing metadata display Server without leaking TokenKey", func(t *testing.T) {
+	t.Run("refresh errors and missing metadata display Server without leaking Key", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
 			name         string
@@ -1263,18 +1310,15 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 				if tc.transport != nil {
 					client = &http.Client{Transport: tc.transport}
 				}
-				h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+				tokens := NewStoredTokens(StoredTokensOptions{
 					Server:     displayServer,
-					TokenKey:   tokenKey,
+					Key:        tokenKey,
 					Endpoint:   endpoint,
 					Store:      store,
 					HTTPClient: client,
 				})
-				t.Cleanup(h.CloseIdleConnections)
 
-				ts, err := h.TokenSource(context.Background())
-				require.NoError(t, err)
-				_, err = ts.Token()
+				_, err := tokens.Token(t.Context())
 				assertDisplaysServerOnly(t, err)
 				if tc.wantNotAuth {
 					assert.NotErrorIs(t, err, ErrAuthRequired)
@@ -1291,77 +1335,21 @@ func TestDaemonOAuthHandlerTokenKeySeparation(t *testing.T) {
 		}
 	})
 
-	t.Run("Authorize and corrupt store errors display Server without leaking TokenKey", func(t *testing.T) {
+	t.Run("a corrupt store displays Server without leaking Key", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(t.TempDir(), "tokens.json")
 		require.NoError(t, os.WriteFile(path, []byte("{corrupt"), 0o600))
 
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:   displayServer,
-			TokenKey: tokenKey,
+			Key:      tokenKey,
 			Endpoint: endpoint,
 			Store:    NewFileStore(path),
 		})
-		t.Cleanup(h.CloseIdleConnections)
 
-		_, err := h.TokenSource(context.Background())
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrInvalidStore)
 		assertDisplaysServerOnly(t, err)
-
-		authCases := []struct {
-			name         string
-			resp         *http.Response
-			wantSentinel error
-			wantAuthErr  bool
-		}{
-			{
-				name:         "nil response",
-				resp:         nil,
-				wantSentinel: ErrAuthRequired,
-				wantAuthErr:  true,
-			},
-			{
-				name:         "401 unauthorized",
-				resp:         &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header)},
-				wantSentinel: ErrAuthRequired,
-				wantAuthErr:  true,
-			},
-			{
-				name: "403 insufficient_scope",
-				resp: &http.Response{
-					StatusCode: http.StatusForbidden,
-					Header:     http.Header{"Www-Authenticate": {`Bearer error="insufficient_scope"`}},
-				},
-				wantSentinel: ErrAuthRequired,
-				wantAuthErr:  true,
-			},
-			{
-				name:         "plain 403 forbidden",
-				resp:         &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header)},
-				wantSentinel: ErrForbidden,
-			},
-			{
-				name:         "unexpected 407",
-				resp:         &http.Response{StatusCode: http.StatusProxyAuthRequired, Header: make(http.Header)},
-				wantSentinel: ErrAuthRequired,
-				wantAuthErr:  true,
-			},
-		}
-
-		for _, tc := range authCases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				err := h.Authorize(context.Background(), nil, tc.resp)
-				require.ErrorIs(t, err, tc.wantSentinel)
-				assertDisplaysServerOnly(t, err)
-				if tc.wantAuthErr {
-					var authErr *AuthRequiredError
-					require.ErrorAs(t, err, &authErr)
-					assert.Equal(t, displayServer, authErr.Server)
-					assert.Equal(t, "run `hub login linear`", authErr.Hint)
-				}
-			})
-		}
 	})
 }
 
@@ -1381,7 +1369,7 @@ func (e *errReadCloser) Close() error {
 	return nil
 }
 
-func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
+func TestStoredTokensRefreshResourceInjection(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1487,16 +1475,14 @@ func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
 					AuthStyle:    tc.authStyle,
 				}
 				require.NoError(t, store.Put(rec))
+				tokens := NewStoredTokens(StoredTokensOptions{Server: "linear", Endpoint: resource, Store: store, HTTPClient: client})
+
+				token, err := tokens.Token(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, "rotated-access", token)
 				stored, err := store.Get("linear")
 				require.NoError(t, err)
-
-				ts, err := NewPersistingTokenSource(store, *stored, client, nil)
-				require.NoError(t, err)
-
-				tok, err := ts.Token()
-				require.NoError(t, err)
-				assert.Equal(t, "rotated-access", tok.AccessToken)
-				assert.Equal(t, "rotated-refresh", tok.RefreshToken)
+				assert.Equal(t, "rotated-refresh", stored.Token.RefreshToken)
 
 				mu.Lock()
 				defer mu.Unlock()
@@ -1575,7 +1561,7 @@ func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
 			}),
 		}
 
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, store := storedTokens(t, TokenRecord{
 			Server:   "auto-srv",
 			Endpoint: resource,
 			Resource: resource,
@@ -1588,13 +1574,14 @@ func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
 			ClientSecret: "csec-auto",
 			TokenURL:     tokenURL,
 			AuthStyle:    oauth2.AuthStyleAutoDetect,
-		}, client, nil)
-		require.NoError(t, err)
+		}, client)
 
-		tok, err := ts.Token()
+		token, err := tokens.Token(t.Context())
 		require.NoError(t, err)
-		assert.Equal(t, "autodetect-access", tok.AccessToken)
-		assert.Equal(t, "autodetect-refresh", tok.RefreshToken)
+		assert.Equal(t, "autodetect-access", token)
+		stored, err := store.Get("auto-srv")
+		require.NoError(t, err)
+		assert.Equal(t, "autodetect-refresh", stored.Token.RefreshToken)
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -1620,7 +1607,7 @@ func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
 			}),
 		}
 
-		ts, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, _ := storedTokens(t, TokenRecord{
 			Server:   "target-srv",
 			Endpoint: resource,
 			Resource: "https://wrong.example.com/mcp",
@@ -1632,10 +1619,9 @@ func TestPersistingTokenSourceRefreshResourceInjection(t *testing.T) {
 			ClientID:  "cid",
 			TokenURL:  tokenURL,
 			AuthStyle: oauth2.AuthStyleInParams,
-		}, client, nil)
-		require.NoError(t, err)
+		}, client)
 
-		_, err = ts.Token()
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		assert.Contains(t, err.Error(), "invalid_target")
 		var retrieveErr *oauth2.RetrieveError
@@ -1840,7 +1826,7 @@ func TestRefreshResourceRoundTripper(t *testing.T) {
 	})
 }
 
-func TestDaemonOAuthHandlerRefreshResourceWithMockOAuthServer(t *testing.T) {
+func TestStoredTokensRefreshResourceWithMockOAuthServer(t *testing.T) {
 	t.Parallel()
 
 	t.Run("full Login then expired token refresh sends RFC 8707 resource and rotates tokens", func(t *testing.T) {
@@ -1868,30 +1854,25 @@ func TestDaemonOAuthHandlerRefreshResourceWithMockOAuthServer(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, mock.Endpoint(), rec.Resource)
 
-		// Force expiry to exercise DaemonOAuthHandler's refresh flow.
+		// Force expiry to exercise the refresh.
 		rec.Token.Expiry = time.Now().UTC().Add(-time.Minute)
 		rec.UpdatedAt = rec.UpdatedAt.Add(time.Second)
 		require.NoError(t, store.Put(*rec))
 
-		handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+		tokens := NewStoredTokens(StoredTokensOptions{
 			Server:     "github",
 			Endpoint:   mock.Endpoint(),
 			Store:      store,
 			HTTPClient: mock.Server.Client(),
 		})
-		t.Cleanup(handler.CloseIdleConnections)
 
-		ts, err := handler.TokenSource(ctx)
-		require.NoError(t, err)
-
-		refreshed, err := ts.Token()
+		refreshed, err := tokens.Token(ctx)
 		require.NoError(t, err)
 
 		wantAccess, wantRefresh := mock.Tokens()
 		assert.Equal(t, int32(1), mock.RefreshCalls.Load())
 		assert.Equal(t, mock.Endpoint(), mock.LastRefreshParams().Get("resource"))
-		assert.Equal(t, wantAccess, refreshed.AccessToken)
-		assert.Equal(t, wantRefresh, refreshed.RefreshToken)
+		assert.Equal(t, wantAccess, refreshed)
 
 		persisted, err := store.Get("github")
 		require.NoError(t, err)
@@ -1938,18 +1919,14 @@ func TestDaemonOAuthHandlerRefreshResourceWithMockOAuthServer(t *testing.T) {
 				rec.UpdatedAt = rec.UpdatedAt.Add(time.Second)
 				require.NoError(t, store.Put(*rec))
 
-				handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
+				tokens := NewStoredTokens(StoredTokensOptions{
 					Server:     "github",
 					Endpoint:   mock.Endpoint(),
 					Store:      store,
 					HTTPClient: mock.Server.Client(),
 				})
-				t.Cleanup(handler.CloseIdleConnections)
 
-				ts, err := handler.TokenSource(ctx)
-				require.NoError(t, err)
-
-				_, err = ts.Token()
+				_, err = tokens.Token(ctx)
 				require.ErrorIs(t, err, ErrAuthRequired)
 				assert.Contains(t, err.Error(), "invalid_target")
 				var retrieveErr *oauth2.RetrieveError
@@ -2009,18 +1986,21 @@ func TestCloneRefreshHTTPClientIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("DaemonOAuthHandler with nil HTTPClient never shares http.DefaultTransport", func(t *testing.T) {
+	t.Run("StoredTokens with nil HTTPClient never shares http.DefaultTransport", func(t *testing.T) {
 		t.Parallel()
-		h := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{
-			Server:   "github",
-			Endpoint: "https://mcp.example.com/mcp",
-		})
-		require.NotNil(t, h.refreshClient)
-		tr, ok := h.refreshClient.Transport.(*http.Transport)
+		tokens := NewStoredTokens(StoredTokensOptions{Server: "github", Endpoint: "https://mcp.example.com/mcp"})
+		tr, ok := tokens.refresher.client.Transport.(*http.Transport)
 		require.True(t, ok)
 		require.NotNil(t, tr)
-		assert.NotSame(t, http.DefaultTransport, h.refreshClient.Transport)
-		h.CloseIdleConnections()
+		assert.NotSame(t, http.DefaultTransport, tokens.refresher.client.Transport)
+	})
+
+	t.Run("the caller's client is left as it is", func(t *testing.T) {
+		t.Parallel()
+		caller := &http.Client{}
+		tokens := NewStoredTokens(StoredTokensOptions{Server: "srv", HTTPClient: caller})
+		assert.Zero(t, caller.Timeout)
+		assert.Equal(t, defaultRefreshTimeout, tokens.refresher.client.Timeout)
 	})
 }
 

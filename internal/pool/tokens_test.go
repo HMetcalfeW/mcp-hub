@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +95,24 @@ func TestARefusedEventStreamNamesTheVariable(t *testing.T) {
 	assert.NotContains(t, logs.String(), "reason=Unauthorized")
 }
 
+// fixedToken is a source with one token, which no refusal changes.
+type fixedToken string
+
+func (s fixedToken) Token(context.Context) (string, error) { return string(s), nil }
+
+func (fixedToken) Rejected(context.Context, string, auth.Rejection) error { return nil }
+
+// oauthTokens gives source to servers with auth "oauth" and leaves the others to
+// the pool.
+func oauthTokens(opts Options, source auth.TokenSource) func(UpstreamSpec) auth.TokenSource {
+	return func(spec UpstreamSpec) auth.TokenSource {
+		if spec.Auth == AuthOAuth {
+			return source
+		}
+		return opts.DefaultTokens(spec)
+	}
+}
+
 // What a server answers a token with that it does not take.
 func TestBearerTransportRefusals(t *testing.T) {
 	spec := bearerSpec("https://api.example.com/mcp")
@@ -103,7 +122,7 @@ func TestBearerTransportRefusals(t *testing.T) {
 		source := auth.EnvTokens{Server: spec.Name, Variable: "TOK", Lookup: func(string) (string, bool) { return "tok", true }}
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, spec.URL, nil)
 		require.NoError(t, err)
-		got, err := bearerTransport(spec.URL, source, base, newHTTPStatusObserver(spec, nil)).RoundTrip(req)
+		got, err := tokenTransport(spec.URL, source, base, newHTTPStatusObserver(spec, nil)).RoundTrip(req)
 		if got != nil && got.Body != nil {
 			_ = got.Body.Close()
 		}
@@ -146,4 +165,30 @@ func TestBearerTransportRefusals(t *testing.T) {
 		reset := errors.New("connection reset")
 		require.ErrorIs(t, answered(t, nil, reset), reset)
 	})
+}
+
+func TestErrorsNameAServerByItsLabel(t *testing.T) {
+	refused := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	for name, tc := range map[string]struct {
+		spec UpstreamSpec
+		want string
+	}{
+		"no token": {
+			UpstreamSpec{Transport: TransportHTTP, URL: refused.URL, Auth: AuthBearer, AuthEnv: "TOK"},
+			`server "s": environment variable TOK is not set`,
+		},
+		"HTTP server":        {UpstreamSpec{Transport: TransportHTTP, URL: refused.URL}, "connect HTTP upstream s"},
+		"no such command":    {UpstreamSpec{Command: "/nonexistent/server"}, "start upstream s"},
+		"command that stops": {UpstreamSpec{Command: os.Args[0], Args: []string{"-test.run=^$"}}, "connect upstream s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.spec.Name, tc.spec.Label, tc.spec.Scope = "key", "s", ScopeShared
+			_, err := newTestPool(t, Options{EnvLookup: func(string) (string, bool) { return "", false }}).
+				Acquire(t.Context(), "", "", tc.spec)
+			require.ErrorContains(t, err, tc.want)
+			assert.NotContains(t, err.Error(), "key")
+		})
+	}
 }

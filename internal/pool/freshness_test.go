@@ -16,7 +16,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1274,7 +1273,7 @@ func TestAPanicFailsOnlyItsServer(t *testing.T) {
 				opts := Options{
 					Logger: slog.New(slog.NewTextHandler(logs, nil)),
 					// A panic while the connection is being set up.
-					OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler {
+					Tokens: func(UpstreamSpec) auth.TokenSource {
 						panic("secret-from-the-server")
 					},
 				}
