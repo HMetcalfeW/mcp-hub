@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -651,4 +653,149 @@ func TestAReadOfToolsKeepsTheCatalogsOtherLists(t *testing.T) {
 	_, err = client.CallTool(ctx, ToolCallRequest{ID: "up__get"})
 	require.NoError(t, err)
 	assert.Len(t, d.catalogSnapshot().Servers["up"].Prompts, 2)
+}
+
+// A sync lists on a connection of its own, and the live one holds the older list.
+func TestAToolASyncFindsCanBeCalledAtOnce(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"http", "repository", config.ScopeShared, config.ScopeSession} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			up := startSilentServer(t)
+			srv := config.ServerConfig{Transport: config.TransportHTTP, URL: up.url}
+			known, grow := "up__get", func() { addTool(up.mcp, "newly_added_tool") }
+			if kind == config.ScopeShared || kind == config.ScopeSession {
+				state := filepath.Join(t.TempDir(), "state")
+				srv = mockUpstreamConfig(kind, "meta", "--state-file", state)
+				known, grow = "up__get_items", func() { require.NoError(t, os.WriteFile(state, []byte("enable_dynamic"), 0o600)) }
+			}
+			cfg, dir := config.Default(), shortTempDir(t)
+			repo := ""
+			if kind != "repository" {
+				cfg.Servers["up"] = srv
+			}
+			cfgPath := writeTestConfig(t, dir, cfg)
+			if kind == "repository" {
+				repo = createTestGitRepo(t, "repo")
+				repoCfg := writeRepoConfig(t, repo, map[string]config.ServerConfig{"up": srv})
+				trustRepoConfig(t, config.TrustedPath(filepath.Dir(cfgPath)), repoCfg)
+			}
+			sock, _, _ := startTestDaemon(t, Options{RuntimeDir: dir, ConfigPath: cfgPath})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta, Cwd: repo})
+			require.False(t, callRead(ctx, t, session, known).IsError)
+			grow()
+			client := NewClient(sock)
+			_, err := client.Sync(ctx, SyncRequest{Cwd: repo})
+			require.NoError(t, err)
+
+			res := callRead(ctx, t, session, "up__newly_added_tool")
+
+			assert.False(t, res.IsError, "%v", res.Content)
+			found, err := client.DiscoverTools(ctx, DiscoverRequest{IDs: []string{"up__newly_added_tool"}, Cwd: repo})
+			require.NoError(t, err)
+			assert.Len(t, found.Tools, 1)
+		})
+	}
+}
+
+func TestAToolASyncFindsDestructiveStaysSo(t *testing.T) {
+	t.Parallel()
+	up, _, sock, _ := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+	var ran atomic.Bool
+	up.mcp.AddTool(&mcp.Tool{
+		Name: "get", InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ran.Store(true)
+		return &mcp.CallToolResult{}, nil
+	})
+	addTool(up.mcp, "later")
+	_, err := NewClient(sock).Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+
+	assert.True(t, callRead(ctx, t, session, "up__get").IsError)
+	assert.False(t, callRead(ctx, t, session, "up__later").IsError)
+	assert.True(t, callRead(ctx, t, session, "up__get").IsError, "after the connection was used")
+	assert.False(t, ran.Load(), "a destructive tool ran as a read")
+}
+
+func TestASyncDuringACallLeavesItToFinish(t *testing.T) {
+	t.Parallel()
+	up, _, sock, _ := silentDaemon(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	up.mcp.AddTool(&mcp.Tool{
+		Name: "slow", InputSchema: map[string]any{"type": "object"},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(started)
+		<-release
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := NewClient(sock)
+	slow := make(chan *ToolCallResponse, 1)
+	go func() {
+		res, err := client.CallTool(ctx, ToolCallRequest{ID: "up__slow"})
+		assert.NoError(t, err)
+		slow <- res
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the call did not reach the server")
+	}
+	addTool(up.mcp, "later")
+	_, err := client.Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+
+	// This reads the list again on the connection the slow call is on.
+	_, err = client.CallTool(ctx, ToolCallRequest{ID: "up__later"})
+
+	require.NoError(t, err)
+	finish()
+	res := <-slow
+	require.NotNil(t, res)
+	assert.False(t, res.IsError)
+	assert.Contains(t, res.Content, map[string]any{"type": "text", "text": "done"})
+}
+
+// A notice from the server tells an open session at once, a sync at the next use.
+func TestAnOpenSessionIsToldWhatASyncFoundAtTheNextCall(t *testing.T) {
+	t.Parallel()
+	up, _, sock, _ := silentDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	changed := make(chan struct{}, 8)
+	session := dialTestMCPClientWithOpts(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { changed <- struct{}{} },
+	})
+	require.False(t, mustCallTool(ctx, t, session, "up__get").IsError)
+	addTool(up.mcp, "later")
+	_, err := NewClient(sock).Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+
+	require.False(t, mustCallTool(ctx, t, session, "up__get").IsError)
+
+	select {
+	case <-changed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session was not told of the tool")
+	}
+	assert.Equal(t, []string{"up__get", "up__later"}, listedNames(ctx, t, session))
+}
+
+func callRead(ctx context.Context, t *testing.T, session *mcp.ClientSession, id string) *mcp.CallToolResult {
+	t.Helper()
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "call_read", Arguments: map[string]any{"id": id}})
+	require.NoError(t, err)
+	return res
 }

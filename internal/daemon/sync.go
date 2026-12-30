@@ -262,7 +262,8 @@ func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.S
 		switch srvRep.Status {
 		case catalog.SyncStatusOK:
 			d.clearServerError(poolKey)
-			d.pool.RetryNow(poolKey) // it answers: do not wait out an earlier failure
+			d.pool.RetryNow(poolKey)  // it answers: do not wait out an earlier failure
+			d.pool.ListAgain(poolKey) // the sync listed on a connection of its own
 		case catalog.SyncStatusAuthRequired:
 			d.setServerError(poolKey, srvRep.Error, true)
 		default:

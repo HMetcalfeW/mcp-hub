@@ -36,6 +36,18 @@ func (m *listMarks) watch(opts *mcp.ClientOptions) {
 	}
 }
 
+// ListAgain makes the next use of each connection to server read its lists
+// again, as a notice of a changed list does, for a change learned of another way.
+func (p *Pool) ListAgain(server string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, u := range p.collectAllLocked() {
+		if u.spec.Name == server && u.marks != nil {
+			u.marks.changed.Add(1)
+		}
+	}
+}
+
 const (
 	// maxReads bounds how often FreshTools reads again for a server that reports
 	// a change during every read.

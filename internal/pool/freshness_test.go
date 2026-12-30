@@ -1634,3 +1634,51 @@ func TestAListThatMayHaveChangedDoesNotStayInUse(t *testing.T) {
 		})
 	}
 }
+
+func TestListAgainReadsTheNextUseOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newMemServer(t, "a"), newMemServer(t, "b")
+		p := newMemPool(t, Options{})
+		perSession := a.spec
+		perSession.Scope = ScopeSession
+		one, err := p.Acquire(t.Context(), "one", "", perSession)
+		require.NoError(t, err)
+		two, err := p.Acquire(t.Context(), "two", "", perSession)
+		require.NoError(t, err)
+		conns := []*Upstream{acquire(t, p, a), one, two, acquire(t, p, b)}
+		aReads, bReads := a.lists.Load(), b.lists.Load()
+
+		p.ListAgain("a")
+		for _, u := range conns {
+			toolNames(t, u)
+			toolNames(t, u)
+		}
+
+		assert.Equal(t, aReads+3, a.lists.Load(), "once on each connection to it")
+		assert.Equal(t, bReads, b.lists.Load(), "another server")
+
+		// Beside a new connection, for the race detector. It is to the other
+		// server, whose change counter would otherwise order the two.
+		other := b.spec
+		other.Scope = ScopeSession
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !stop.Load() {
+				p.ListAgain("a")
+			}
+		})
+		_, err = p.Acquire(t.Context(), "three", "", other)
+		stop.Store(true)
+		wg.Wait()
+		require.NoError(t, err)
+
+		// A pool that keeps the first list counts no change.
+		keeping := newMemPool(t, Options{Fresh: -1})
+		kept := acquire(t, keeping, b)
+		bReads = b.lists.Load()
+		keeping.ListAgain("b")
+		toolNames(t, kept)
+		assert.Equal(t, bReads, b.lists.Load())
+	})
+}
