@@ -1258,19 +1258,19 @@ func TestCallsOfASessionThatArriveWhileItsServerStartsShareThatStart(t *testing.
 		assert.Zero(t, startsUnderWay(p))
 	})
 
-	t.Run("one of them starts the server when the call that began gives up", func(t *testing.T) {
+	t.Run("it goes on for them when the call that made it gives up", func(t *testing.T) {
 		spec, starts := heldServer(t)
 		p := newTestPool(t, Options{})
 		began, giveUp := context.WithCancel(ctx)
 		defer giveUp()
 		first := acquiring(began, t, p, "s", spec)
-		within(t, starts, "the server to be asked")
+		start := within(t, starts, "the server to be asked")
 		second := acquiring(ctx, t, p, "s", spec)
 		third := acquiring(ctx, t, p, "s", spec)
 		giveUp()
 		require.ErrorIs(t, within(t, first, "the call that gave up").err, context.Canceled)
 
-		within(t, starts, "the server to be asked again") <- true
+		start <- true
 		a, b := within(t, second, "the second call"), within(t, third, "the third call")
 		require.NoError(t, a.err)
 		require.NoError(t, b.err)
@@ -1312,16 +1312,12 @@ func TestCallsOfASessionThatArriveWhileItsServerStartsShareThatStart(t *testing.
 			return &mcp.ClientCapabilities{}
 		}})
 		spec := mockSpec(t, "srv", ScopeSession, "normal")
-		recovered := make(chan any, 1)
-		go func() {
-			defer func() { recovered <- recover() }()
-			_, _ = p.Acquire(ctx, "s", "", spec)
-		}()
+		first := acquiring(ctx, t, p, "s", spec)
 		within(t, reached, "the start to begin")
 		second := acquiring(ctx, t, p, "s", spec)
 		close(fail)
 
-		assert.NotNil(t, within(t, recovered, "the panic"))
+		require.ErrorIs(t, within(t, first, "the first call").err, errPanicked)
 		require.ErrorIs(t, within(t, second, "the second call").err, errPanicked)
 		acquireWithin(t, p, spec)
 	})
@@ -1381,45 +1377,60 @@ func TestNoProcessIsLeftWhenTheCallsThatShareAStartEnd(t *testing.T) {
 	}
 }
 
-// A release can come between the end of a start and the return of the calls that
-// waited for it. The test makes that order with a start of its own.
-func TestASessionReleaseReachesTheCallsThatWaitForAStart(t *testing.T) {
-	underWay := func(p *Pool, spec UpstreamSpec) *pendingSessionStart {
-		ps := &pendingSessionStart{spec: spec.Normalized(), done: make(chan struct{}), cancel: func() {}}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.sessionStarts["s"] = map[*pendingSessionStart]struct{}{ps: {}}
-		return ps
+// A start lasts until what it closes is closed. A call that comes then has nothing
+// to wait for if the start was released, or has its connection already.
+func TestACallDoesNotWaitForAStartThatHasNothingForIt(t *testing.T) {
+	for name, end := range map[string]func(p *Pool, ps *pendingSessionStart){
+		"released":  func(p *Pool, _ *pendingSessionStart) { p.detachSessionLocked("s") },
+		"connected": func(_ *Pool, ps *pendingSessionStart) { ps.u = &Upstream{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPool(t, Options{})
+			spec := mockSpec(t, "srv", ScopeSession, "normal")
+			ps := &pendingSessionStart{spec: spec.Normalized(), done: make(chan struct{}), cancel: func() {}, waiting: 1}
+			p.mu.Lock()
+			p.sessionStarts["s"] = map[*pendingSessionStart]struct{}{ps: {}}
+			end(p, ps)
+			p.mu.Unlock()
+
+			acquireWithin(t, p, spec)
+		})
 	}
-	ctx := context.Background()
+}
 
-	t.Run("one that has ended and is still waited for", func(t *testing.T) {
-		p := newTestPool(t, Options{})
-		spec := mockSpec(t, "srv", ScopeSession, "normal")
-		ps := underWay(p, spec)
-		waiting := acquiring(ctx, t, p, "s", spec)
+// A call that comes as the last of the others gives up starts the server itself,
+// unless the session has ended since: then nothing may run for it.
+func TestACallThatComesAsAStartIsGivenUp(t *testing.T) {
+	for name, released := range map[string]bool{"the session is open": false, "the session has ended": true} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPool(t, Options{})
+			spec := mockSpec(t, "srv", ScopeSession, "normal")
+			ps := &pendingSessionStart{spec: spec.Normalized(), done: make(chan struct{}), cancel: func() {}, givenUp: true}
+			p.mu.Lock()
+			p.sessionStarts["s"] = map[*pendingSessionStart]struct{}{ps: {}}
+			p.mu.Unlock()
+			came := acquiring(context.Background(), t, p, "s", spec)
+			require.Eventually(t, func() bool {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return ps.waiting == 1
+			}, 5*time.Second, time.Millisecond)
+			if released {
+				p.mu.Lock()
+				p.detachSessionLocked("s")
+				p.mu.Unlock()
+			}
 
-		p.mu.Lock()
-		p.finishSessionStartLocked("s", ps)
-		p.detachSessionLocked("s")
-		p.mu.Unlock()
+			p.finishSessionStart("s", ps, nil, context.Canceled)
 
-		require.ErrorIs(t, within(t, waiting, "the waiting call").err, ErrUpstreamClosed)
-		assert.Zero(t, startsUnderWay(p))
-	})
-
-	t.Run("a call after the release does not wait for a released start", func(t *testing.T) {
-		p := newTestPool(t, Options{})
-		spec := mockSpec(t, "srv", ScopeSession, "normal")
-		ps := underWay(p, spec)
-		p.mu.Lock()
-		p.detachSessionLocked("s")
-		p.mu.Unlock()
-
-		acquireWithin(t, p, spec)
-
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.finishSessionStartLocked("s", ps)
-	})
+			got := within(t, came, "the call")
+			if released {
+				require.ErrorIs(t, got.err, ErrUpstreamClosed)
+				assert.Zero(t, startsUnderWay(p))
+				return
+			}
+			require.NoError(t, got.err)
+			assert.True(t, got.u.Healthy())
+		})
+	}
 }

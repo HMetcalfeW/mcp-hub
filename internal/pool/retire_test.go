@@ -365,7 +365,17 @@ func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
 	ctx, giveUp := context.WithCancel(context.Background())
 	defer giveUp()
 	// Now is read as a connection is set up: the caller gives up then.
-	p := newTestPool(t, Options{Now: func() time.Time { giveUp(); return time.Now() }})
+	var p *Pool
+	var once sync.Once
+	p = newTestPool(t, Options{Now: func() time.Time {
+		once.Do(func() {
+			giveUp()
+			for !givenUp(p) {
+				time.Sleep(time.Millisecond)
+			}
+		})
+		return time.Now()
+	}})
 	free := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(free)
 	spec := UpstreamSpec{Name: "two", Transport: TransportHTTP, URL: s.URL, Scope: ScopeSession}
@@ -383,6 +393,18 @@ func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
 	require.ErrorIs(t, within(t, first, "the first Acquire").err, context.Canceled)
 	require.NoError(t, within(t, second, "the second Acquire").err)
 	assert.Equal(t, int32(2), lists.Load())
+}
+
+// givenUp reports that a start of session "s" has no call left that waits for it.
+func givenUp(p *Pool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for ps := range p.sessionStarts["s"] {
+		if ps.givenUp {
+			return true
+		}
+	}
+	return false
 }
 
 func startClose(p *Pool, limit time.Duration) <-chan error {
