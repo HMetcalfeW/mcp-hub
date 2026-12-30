@@ -23,7 +23,7 @@ type Lists struct {
 	version   uint64   // of the read that gave tools
 
 	unchangedSince time.Time // when the connection was made; zero once its tools have changed
-	outdated       bool      // a sync has found other tools than these, which have never changed
+	outdated       bool      // a sync has found a tool that these, which have never changed, lack
 }
 
 // Tools returns the tool definitions.
@@ -42,6 +42,13 @@ func (l *Lists) Prompts() []*mcp.Prompt { return clonePrompts(l.prompts) }
 
 // sameTools reports that both hold the same tool definitions in the same order.
 func (l *Lists) sameTools(o *Lists) bool { return reflect.DeepEqual(l.tools, o.tools) }
+
+// lacksToolOf reports that o has a tool definition that l has not.
+func (l *Lists) lacksToolOf(o *Lists) bool {
+	return slices.ContainsFunc(o.tools, func(t *mcp.Tool) bool {
+		return !slices.ContainsFunc(l.tools, func(own *mcp.Tool) bool { return reflect.DeepEqual(own, t) })
+	})
+}
 
 // sameOthers is sameTools for the other three lists.
 func (l *Lists) sameOthers(o *Lists) bool {

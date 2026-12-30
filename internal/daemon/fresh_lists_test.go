@@ -847,6 +847,27 @@ func TestAToolAddedAfterTheStartComesBackAfterASync(t *testing.T) {
 	}
 }
 
+// A sync can find fewer tools than a server has: while that is still starting, or where
+// it offers some only to a client that can do more than a sync.
+func TestAToolASyncMissesComesBackToTheSearch(t *testing.T) {
+	t.Parallel()
+	up, _, sock, d := silentDaemon(t)
+	addTool(up.mcp, "later")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+	up.mcp.RemoveTools("later")
+	_, err := NewClient(sock).Sync(ctx, SyncRequest{})
+	require.NoError(t, err)
+	require.False(t, catalogHas(d, "later"))
+	addTool(up.mcp, "later")
+
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+
+	assert.True(t, catalogHas(d, "later"))
+}
+
 // A server can be too busy to list. That stops a call only where the sync found
 // that the live connection's list is not the server's.
 func TestACallAfterASyncNeedsTheListOnlyIfItChanged(t *testing.T) {
@@ -991,7 +1012,7 @@ func TestAToolOfOneSessionComesBackToTheSearch(t *testing.T) {
 	defer cancel()
 	first := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
 	require.False(t, callRead(ctx, t, first, "up__get").IsError)
-	built.Store(build("get"))
+	built.Store(build("get", "other"))
 	second := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
 	require.False(t, callRead(ctx, t, second, "up__get").IsError)
 
@@ -1024,6 +1045,7 @@ func TestAToolListedWhileASyncRunsIsFoundAfterIt(t *testing.T) {
 func toolListedWhileASyncRuns(t *testing.T, connectedBefore bool) {
 	t.Helper()
 	up, slow, clock := startSilentServer(t), startSilentServer(t), &testClock{}
+	addTool(up.mcp, "gone")
 	dir, cfg := shortTempDir(t), config.Default()
 	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: up.url}
 	cfg.Servers["slow"] = config.ServerConfig{Transport: config.TransportHTTP, URL: slow.url}
@@ -1047,6 +1069,7 @@ func toolListedWhileASyncRuns(t *testing.T, connectedBefore bool) {
 		return up.otherLists.Load() == listed+3 && slow.otherLists.Load() == 3
 	}, 10*time.Second, 10*time.Millisecond)
 	addTool(up.mcp, "later")
+	up.mcp.RemoveTools("gone")
 	require.False(t, callRead(ctx, t, session, "up__get").IsError)
 	clock.pass(pool.DefaultFresh)
 	require.False(t, callRead(ctx, t, session, "up__get").IsError)
@@ -1057,6 +1080,7 @@ func toolListedWhileASyncRuns(t *testing.T, connectedBefore bool) {
 	require.False(t, callRead(ctx, t, session, "up__get").IsError)
 
 	assert.True(t, catalogHas(d, "later"))
+	assert.False(t, catalogHas(d, "gone"))
 }
 
 // After a rejected token the catalog's tools are not trusted until they are read again.

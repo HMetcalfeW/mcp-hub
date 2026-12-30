@@ -1696,7 +1696,8 @@ func TestAListASyncFoundOutdatedIsSoUntilItsToolsChange(t *testing.T) {
 		p := newMemPool(t, Options{})
 		connected := time.Now()
 		u := acquire(t, p, a)
-		held, other := u.Lists(), &Lists{tools: u.Tools()[1:]}
+		held := u.Lists()
+		other := &Lists{tools: append(u.Tools()[1:], &mcp.Tool{Name: held.tools[0].Name})} // defined anew
 		outdated := func() bool {
 			_, is := u.Lists().OutdatedSince()
 			return is
@@ -1712,13 +1713,15 @@ func TestAListASyncFoundOutdatedIsSoUntilItsToolsChange(t *testing.T) {
 
 		p.ListAgain("a", held)
 		assert.False(t, outdated(), "a later sync found what it holds")
+		p.ListAgain("a", &Lists{tools: u.Tools()[1:]})
+		assert.False(t, outdated(), "a sync found fewer, as while a server starts")
 
 		p.ListAgain("a", other)
 		a.addTool("late")
 		assert.Contains(t, toolNames(t, u), "late")
 		assert.False(t, outdated())
 
-		p.ListAgain("a", held)
-		assert.False(t, outdated(), "it began with these too, and added a tool")
+		p.ListAgain("a", other)
+		assert.False(t, outdated(), "it changes its tools, so a new one can have others")
 	})
 }
