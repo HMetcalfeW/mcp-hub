@@ -342,11 +342,12 @@ func TestAReplacedConnectionIsNotReportedLost(t *testing.T) {
 	}
 }
 
-// Two starts for one session both connect, and one connection is not kept. It
-// never is in the pool, so Pool.Close knows of it only through its start.
+// A connection made for a caller that has since given up is not kept. It never is
+// in the pool, so Pool.Close knows of it only through its start, which lasts
+// until the connection is closed: no other starts beside it.
 func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
 	var lists atomic.Int32
-	both, deleting, release := make(chan struct{}), make(chan struct{}, 2), make(chan struct{})
+	deleting, release := make(chan struct{}, 2), make(chan struct{})
 	server := newTestHTTPMCPServer(nil)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	s := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -357,34 +358,53 @@ func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
 			deleting <- struct{}{}
 			<-release
 		case bytes.Contains(body, []byte(`"tools/list"`)):
-			// Neither is installed before both have connected.
-			if lists.Add(1) == 2 {
-				close(both)
-			}
-			<-both
+			lists.Add(1)
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	p := newTestPool(t, Options{})
+	ctx, giveUp := context.WithCancel(context.Background())
+	defer giveUp()
+	// Now is read as a connection is set up: the caller gives up then.
+	var p *Pool
+	var once sync.Once
+	p = newTestPool(t, Options{Now: func() time.Time {
+		once.Do(func() {
+			giveUp()
+			for !givenUp(p) {
+				time.Sleep(time.Millisecond)
+			}
+		})
+		return time.Now()
+	}})
 	free := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(free)
 	spec := UpstreamSpec{Name: "two", Transport: TransportHTTP, URL: s.URL, Scope: ScopeSession}
-	got := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := p.Acquire(context.Background(), "s", "", spec)
-			got <- err
-		}()
-	}
-	require.NoError(t, within(t, got, "the connection that is kept"))
-	within(t, deleting, "the other to close")
+	first := acquiring(ctx, t, p, "s", spec)
+	within(t, deleting, "the connection to close")
+	second := acquiring(context.Background(), t, p, "s", spec)
 	select {
-	case err := <-got:
-		t.Fatalf("Acquire returned %v with its connection still closing", err)
+	case got := <-first:
+		t.Fatalf("Acquire returned %v with its connection still closing", got.err)
+	case got := <-second:
+		t.Fatalf("a second connection was made (%v) with the first still closing", got.err)
 	case <-time.After(200 * time.Millisecond):
 	}
 	free()
-	require.NoError(t, within(t, got, "the other Acquire"))
+	require.ErrorIs(t, within(t, first, "the first Acquire").err, context.Canceled)
+	require.NoError(t, within(t, second, "the second Acquire").err)
+	assert.Equal(t, int32(2), lists.Load())
+}
+
+// givenUp reports that a start of session "s" has no call left that waits for it.
+func givenUp(p *Pool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for ps := range p.sessionStarts["s"] {
+		if ps.givenUp {
+			return true
+		}
+	}
+	return false
 }
 
 func startClose(p *Pool, limit time.Duration) <-chan error {

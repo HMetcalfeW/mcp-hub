@@ -390,7 +390,7 @@ func TestAWaitingCallIsSentOnlyAsItWasAllowed(t *testing.T) {
 				if door != "http" {
 					caller = w.session(door, "caller")
 				}
-				require.NoError(t, w.d.syncServerSingleflight(w.ctx, w.d.resolveEffectiveView(""), "up", ""))
+				require.NoError(t, w.d.syncServerSingleflightInternal(w.ctx, w.d.resolveEffectiveView(""), "up", "", false))
 				held := w.hold(ModePassthrough, holder)
 				go func() { w.answer <- w.call(door, caller, tool) }()
 				awaitQueued(t, w.answer)
@@ -545,7 +545,7 @@ func TestAContinuedCallThatWaitedIsSentOnlyAsItWasAllowed(t *testing.T) {
 func TestACallOverAListThatCannotBeReadNamesTheServer(t *testing.T) {
 	w := newWaiting(t)
 	caller := w.session(ModePassthrough, "caller")
-	require.NoError(t, w.d.syncServerSingleflight(w.ctx, w.d.resolveEffectiveView(""), "up", ""))
+	require.NoError(t, w.d.syncServerSingleflightInternal(w.ctx, w.d.resolveEffectiveView(""), "up", "", false))
 	require.Contains(t, w.call(ModePassthrough, caller, "get"), "pong")
 	for len(w.server.listAsked) > 0 {
 		<-w.server.listAsked

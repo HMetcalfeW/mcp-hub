@@ -1325,7 +1325,7 @@ func TestLazySyncSingleflightReSyncsAfterConfigReload(t *testing.T) {
 		v2Ch <- discoverResult{resp: resp, err: discErr}
 	}()
 
-	// Give the v2 request a brief moment to enter syncServerSingleflight and wait on v1.
+	// Give the v2 request a brief moment to enter syncServerSingleflightInternal and wait on v1.
 	time.Sleep(60 * time.Millisecond)
 	require.NoError(t, os.WriteFile(releaseFile, []byte("go\n"), 0o600))
 
@@ -3894,7 +3894,7 @@ func TestHTTPServerBaseContextAndSyncShutdownGuard(t *testing.T) {
 		assert.ErrorIs(t, baseCtx.Err(), context.Canceled)
 	})
 
-	t.Run("syncServerSingleflight after shutdown returns canceled without WaitGroup panic", func(t *testing.T) {
+	t.Run("syncServerSingleflightInternal after shutdown returns canceled without WaitGroup panic", func(t *testing.T) {
 		t.Parallel()
 
 		runtimeDir := shortTempDir(t)
@@ -3919,7 +3919,7 @@ func TestHTTPServerBaseContextAndSyncShutdownGuard(t *testing.T) {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				errs[idx] = d.syncServerSingleflight(context.Background(), view, "srv", "")
+				errs[idx] = d.syncServerSingleflightInternal(context.Background(), view, "srv", "", false)
 			}(i)
 		}
 		wg.Wait()
@@ -3947,7 +3947,7 @@ func TestHTTPServerBaseContextAndSyncShutdownGuard(t *testing.T) {
 		})
 
 		d.markSyncShuttingDown()
-		err := d.syncServerSingleflight(context.Background(), globalOnlyView(d.configSnapshot()), "srv", "")
+		err := d.syncServerSingleflightInternal(context.Background(), globalOnlyView(d.configSnapshot()), "srv", "", false)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }

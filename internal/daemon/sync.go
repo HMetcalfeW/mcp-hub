@@ -263,6 +263,7 @@ func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.S
 		case catalog.SyncStatusOK:
 			d.clearServerError(poolKey)
 			d.pool.RetryNow(poolKey) // it answers: do not wait out an earlier failure
+			d.pool.ListAgain(poolKey, srvRep.Lists)
 		case catalog.SyncStatusAuthRequired:
 			d.setServerError(poolKey, srvRep.Error, true)
 		default:
@@ -678,14 +679,6 @@ func (d *Daemon) ensureServersIndexedInternal(
 	return d.catalogForView(view)
 }
 
-func (d *Daemon) syncServerSingleflight(
-	ctx context.Context,
-	view effectiveView,
-	serverName, cwd string,
-) error {
-	return d.syncServerSingleflightInternal(ctx, view, serverName, cwd, false)
-}
-
 func (d *Daemon) syncServerSingleflightInternal(
 	ctx context.Context,
 	view effectiveView,
@@ -799,5 +792,8 @@ func (d *Daemon) runLazyServerSync(
 		entry.LastError = clean
 	}
 	d.commitServerCatalogEntry(view, serverName, entry, report.Error, isAuthErr)
+	if report.Status == catalog.SyncStatusOK {
+		d.pool.ListAgain(poolKey, report.Lists)
+	}
 	in.err = report.Err
 }

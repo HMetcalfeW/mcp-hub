@@ -61,10 +61,11 @@ func TestASessionThatStartsInThePauseGetsTheServer(t *testing.T) {
 	assert.False(t, res.IsError)
 }
 
-// The call lists the server's tools first. A server that just listed them is not down.
-func TestACallThatJustListedTheToolsDoesNotWait(t *testing.T) {
+// A call lists on the connection it is sent on, so a server that was never
+// listed waits out the pause as a listed one does.
+func TestAFirstCallInThePauseIsRefused(t *testing.T) {
 	_, err := NewClient(pausedDaemon(t)).CallTool(t.Context(), ToolCallRequest{ID: "srv__read"})
-	require.NoError(t, err)
+	require.ErrorContains(t, err, `failed to connect to server "srv": server is down, not tried again for`)
 }
 
 func TestAResourceOverTheLimitSaysSo(t *testing.T) {

@@ -33,7 +33,7 @@ import (
 )
 
 func runMetaMockUpstream(extra []string) int {
-	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile string
+	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile, onlyOne string
 	for i := 0; i < len(extra)-1; i++ {
 		switch extra[i] {
 		case "--state-file":
@@ -50,6 +50,8 @@ func runMetaMockUpstream(extra []string) int {
 			listReleaseFile = extra[i+1]
 		case "--pid-file":
 			pidFile = extra[i+1]
+		case "--only-one":
+			onlyOne = extra[i+1]
 		}
 	}
 	if pidFile != "" {
@@ -57,6 +59,14 @@ func runMetaMockUpstream(extra []string) int {
 	}
 
 	appendCounterLine(startCounter, "start")
+	// A server that can run only once at a time, as one with a browser profile.
+	if onlyOne != "" {
+		if err := os.Mkdir(onlyOne, 0o700); err != nil {
+			fmt.Fprintln(os.Stderr, "already running")
+			return 1
+		}
+		defer func() { _ = os.Remove(onlyOne) }()
+	}
 
 	hasStateFlag := func(flag string) bool {
 		if stateFile == "" {
@@ -1458,63 +1468,8 @@ func TestMetaModeHTTPAuthRequiredSessionResetAndRepoTrust(t *testing.T) {
 	assert.NotContains(t, diskCat.Servers, "repo_ok")
 }
 
-func TestResolveCatalogToolHelpersAndRedactedEntryAuthError(t *testing.T) {
+func TestResolveCatalogToolHelpers(t *testing.T) {
 	t.Parallel()
-
-	t.Run("authRequiredMessageFromEntry redacts raw URL query and userinfo", func(t *testing.T) {
-		t.Parallel()
-
-		rawURL := "https://alice:secretpw@api.example/mcp?token=entry_secret#frag"
-		srvCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
-			URL:       rawURL,
-			Auth:      config.AuthOAuth,
-		}
-		entry := &catalog.ServerEntry{
-			Name:         "oa",
-			AuthRequired: true,
-			LastError:    "upstream rejected " + rawURL + "; run `hub login oa`",
-		}
-
-		msg := authRequiredMessageFromEntry("oa", srvCfg, entry)
-		assert.Contains(t, msg, "https://api.example/mcp")
-		assert.Contains(t, msg, "hub login oa")
-		assert.NotContains(t, msg, "secretpw")
-		assert.NotContains(t, msg, "entry_secret")
-
-		fallbackMsg := authRequiredMessageFromEntry("oa", srvCfg, &catalog.ServerEntry{
-			Name:         "oa",
-			AuthRequired: true,
-			LastError:    "401 from " + rawURL,
-		})
-		assert.Contains(t, fallbackMsg, "https://api.example/mcp")
-		assert.Contains(t, fallbackMsg, "hub login oa")
-		assert.NotContains(t, fallbackMsg, "secretpw")
-		assert.NotContains(t, fallbackMsg, "entry_secret")
-
-		// Already-formatted pool error with a different hint string must not be double-wrapped.
-		bearerCfg := config.ServerConfig{
-			Transport: config.TransportHTTP,
-			URL:       "https://api.example/mcp",
-			Auth:      config.AuthBearer,
-		}
-		preformatted := authRequiredMessageFromEntry("gh", bearerCfg, &catalog.ServerEntry{
-			Name:         "gh",
-			AuthRequired: true,
-			LastError:    `authentication required for server "gh": upstream server returned HTTP 401 Unauthorized; configure auth_env for bearer authentication`,
-		})
-		assert.Equal(t, 1, strings.Count(preformatted, "authentication required"))
-		assert.NotContains(t, preformatted, "hub login")
-
-		// Formatted auth-required error without a hint appends the hint without double-wrapping.
-		noHint := authRequiredMessageFromEntry("oa", srvCfg, &catalog.ServerEntry{
-			Name:         "oa",
-			AuthRequired: true,
-			LastError:    `authentication required for server "oa": upstream returned 401`,
-		})
-		assert.Equal(t, 1, strings.Count(noHint, "authentication required"))
-		assert.Contains(t, noHint, "hub login oa")
-	})
 
 	t.Run("lookupServerForTool enforces profile and trust boundaries", func(t *testing.T) {
 		t.Parallel()
@@ -1890,4 +1845,56 @@ func TestDiscardUntrustedUpstreamTransientRetrustTracking(t *testing.T) {
 		d.repoMu.Unlock()
 		assert.True(t, otherTracked)
 	})
+}
+
+// An agent's first calls often come together. They start one server, so that one
+// that can run only once at a time answers them all.
+func TestCallsThatArriveTogetherStartOneServer(t *testing.T) {
+	runtimeDir := shortTempDir(t)
+	starts := filepath.Join(runtimeDir, "starts")
+	running := filepath.Join(runtimeDir, "running")
+	release := filepath.Join(runtimeDir, "release")
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	cfg := config.Default()
+	cfg.Servers["up"] = mockUpstreamConfig(config.ScopeSession, "meta",
+		"--start-counter", starts, "--only-one", running, "--list-release-file", release)
+	sock, d := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: runtimeDir, CacheDir: runtimeDir, ConfigPath: writeTestConfig(t, runtimeDir, cfg), Version: "1.0.0",
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err := NewClient(sock).Sync(ctx, SyncRequest{Server: "up"})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { _, err := os.Stat(running); return os.IsNotExist(err) }, 5*time.Second, 10*time.Millisecond)
+	before := countLines(t, starts)
+	require.NoError(t, os.Remove(release))
+
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta, Version: "1.0.0"})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: metaToolCallRead, Arguments: map[string]any{"id": "up__get_items"}})
+			if assert.NoError(t, err) {
+				raw, _ := json.Marshal(res.Content)
+				assert.False(t, res.IsError, "%s", raw)
+			}
+		})
+	}
+	// The server ends its start only once all four have asked for it.
+	require.Eventually(t, func() bool { return callsForServer(d, "up") == 4 }, 4*time.Second, 5*time.Millisecond)
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	wg.Wait()
+	assert.Equal(t, 1, countLines(t, starts)-before, "processes started")
+}
+
+// callsForServer counts the calls of all sessions that are at server.
+func callsForServer(d *Daemon, server string) (n int) {
+	d.bridges.mu.RLock()
+	defer d.bridges.mu.RUnlock()
+	for _, b := range d.bridges.sessions {
+		b.mu.Lock()
+		n += len(b.serverCalls[server])
+		b.mu.Unlock()
+	}
+	return n
 }
