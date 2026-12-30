@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -749,6 +750,69 @@ func TestStoredTokensReadTheStoreInTheCredentialsTurn(t *testing.T) {
 			assert.Equal(t, tc.want == "", errors.Is(answer.err, ErrAuthRequired))
 		})
 	}
+}
+
+// The record read again under the credential's lock file is checked too: another
+// process may have signed in to another address while this one waited for it.
+// Not parallel: it looks for the waiting call among all goroutines.
+func TestStoredTokensCheckTheAddressOfTheSecondRead(t *testing.T) {
+	record := func(endpoint, token string, in time.Duration) TokenRecord {
+		return TokenRecord{
+			Server: "s", Endpoint: endpoint, ClientID: "c", TokenURL: "http://127.0.0.1:1/token",
+			Token: &oauth2.Token{AccessToken: token, RefreshToken: "r", Expiry: time.Now().UTC().Add(in)},
+		}
+	}
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	other := NewFileStore(path)
+	require.NoError(t, other.Put(record(tokenEndpoint, "old", -time.Minute)))
+	unlock, err := other.lockKey(t.Context(), "s")
+	require.NoError(t, err)
+	defer unlock()
+
+	got := askFor(t.Context(), NewStoredTokens(StoredTokensOptions{
+		Server: "s", Endpoint: tokenEndpoint, Store: NewFileStore(path),
+	}))
+	stacks := make([]byte, 1<<20)
+	require.Eventually(t, func() bool {
+		return bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("(*FileStore).lockKey("))
+	}, 10*time.Second, 5*time.Millisecond, "the call does not wait for the credential")
+	require.NoError(t, other.Put(record("https://other.example.com/mcp", "other", time.Hour)))
+	unlock()
+
+	answer := within(t, got)
+	require.ErrorIs(t, answer.err, ErrAuthRequired)
+	assert.Empty(t, answer.token)
+}
+
+// Connections whose addresses differ only in how they are written share one
+// credential's state, so the second gets a token that could not be saved.
+func TestStoredTokensShareAnUnsavedTokenAcrossSpellingsOfAnAddress(t *testing.T) {
+	t.Parallel()
+	issuer := &memoryIssuer{}
+	dir := t.TempDir()
+	store := NewFileStore(filepath.Join(dir, "tokens.json"))
+	require.NoError(t, store.Put(withCredential(TokenRecord{Server: testKey, Endpoint: tokenEndpoint}, expiredCredential())))
+	blocked := &blockedWrites{dir: dir}
+	client := issuer.client()
+	inner := client.Transport
+	client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		blocked.block(t)
+		return inner.RoundTrip(req)
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, endpoint := range []string{tokenEndpoint, tokenEndpoint + "/"} {
+		token, err := NewStoredTokens(StoredTokensOptions{
+			Server: testKey, Endpoint: endpoint, Store: store, HTTPClient: client,
+		}).Token(ctx)
+		require.NoError(t, err, endpoint)
+		assert.Equal(t, "access-1", token, endpoint)
+	}
+	assert.Len(t, issuer.requests(), 1)
+
+	blocked.unblock(t)
+	require.NoError(t, store.Flush(ctx))
 }
 
 func TestStoredTokensStopWaitingWhenTheCallEnds(t *testing.T) {

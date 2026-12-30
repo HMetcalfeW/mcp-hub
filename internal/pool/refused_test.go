@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -95,5 +97,65 @@ func TestConnectedPlainForbiddenIsNotAboutTheToken(t *testing.T) {
 				require.NoError(t, err)
 			}
 		})
+	}
+}
+
+// A list refused with a plain 403 while connecting is the error that Acquire
+// gives, with a token or without a refusal of one. A refusal that the pool gets
+// past does not become the error of a later failure.
+func TestListRefusedWhileConnecting(t *testing.T) {
+	tests := []struct {
+		name      string
+		tool      bool
+		answers   map[string][]int // per method, request by request; 0 is the server's own answer
+		want      string
+		forbidden bool
+	}{
+		{name: "one list is refused", tool: true, answers: map[string][]int{"prompts/list": {403}}, want: "prompts/list", forbidden: true},
+		// An empty tool list is read a second time, and that one may fail.
+		{name: "a refusal got past", answers: map[string][]int{"tools/list": {0, 403}, "prompts/list": {500}}, want: "list prompts"},
+	}
+	for _, tc := range tests {
+		for _, mode := range []string{AuthOAuth, AuthBearer} {
+			t.Run(tc.name+" "+mode, func(t *testing.T) {
+				server := mcp.NewServer(&mcp.Implementation{Name: "x", Version: "1"}, &mcp.ServerOptions{
+					Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
+				})
+				if tc.tool {
+					server.AddTool(&mcp.Tool{Name: "t", InputSchema: map[string]any{"type": "object"}}, nil)
+				}
+				handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+					&mcp.StreamableHTTPOptions{Stateless: true})
+				var mu sync.Mutex
+				asked := map[string]int{}
+				ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					var msg struct{ Method string }
+					_ = json.Unmarshal(body, &msg)
+					mu.Lock()
+					n := asked[msg.Method]
+					asked[msg.Method]++
+					mu.Unlock()
+					if all := tc.answers[msg.Method]; len(all) > 0 {
+						if status := all[min(n, len(all)-1)]; status != 0 {
+							w.WriteHeader(status)
+							return
+						}
+					}
+					handler.ServeHTTP(w, r)
+				}))
+				opts := Options{EnvLookup: func(string) (string, bool) { return "tok", true }}
+				opts.Tokens = oauthTokens(opts, fixedToken("tok"))
+				spec := UpstreamSpec{Name: "s", Transport: TransportHTTP, URL: ts.URL, Auth: mode}
+				if mode == AuthBearer {
+					spec.AuthEnv = "TOK"
+				}
+
+				_, err := newTestPool(t, opts).Acquire(context.Background(), "s1", "", spec)
+				require.ErrorContains(t, err, tc.want)
+				assert.Equal(t, tc.forbidden, errors.Is(err, auth.ErrForbidden), err)
+			})
+		}
 	}
 }

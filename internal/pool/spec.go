@@ -85,6 +85,9 @@ type UpstreamSpec struct {
 	// ResponseBytes limits one HTTP response, or one event of an event stream
 	// (http only). <= 0 is DefaultResponseBytes.
 	ResponseBytes int64
+	// Label is how error texts name the server, where Name is a key that a user
+	// does not know (http only). Empty is Name.
+	Label string
 }
 
 // Normalized returns a copy of s with default transport, scope, auth (for HTTP),

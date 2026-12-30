@@ -25,6 +25,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
+	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
 // What a call does with its server's token, seen at the HTTP API.
@@ -601,4 +602,94 @@ func TestTextOfATokenThatCannotBeHad(t *testing.T) {
 		want := failed + `refresh token for server "s": no answer from the token endpoint: dial tcp `
 		assert.True(t, strings.HasPrefix(answer.Message, want), answer.Message)
 	})
+}
+
+// A refreshed token that cannot be saved is still used, and the log says so.
+// Token requests go through the client that the daemon was given.
+func TestRefreshedTokenThatCannotBeSaved(t *testing.T) {
+	t.Parallel()
+	srv := startTokenedServer(t, "first")
+	var asked atomic.Int32
+	d := startTokenDoor(t, oauthServer(srv.url), pool.Options{HTTPClient: &http.Client{
+		Transport: testutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/token" {
+				asked.Add(1)
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+	}})
+	require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(time.Hour))))
+	require.NoError(t, d.call(t.Context()))
+	require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(-time.Minute))))
+
+	// The renewal is held until the token file can no longer be written: a folder
+	// takes the place of its lock file.
+	release := srv.hold(t)
+	done := make(chan error, 1)
+	go func() { done <- d.call(t.Context()) }()
+	<-srv.entered
+	lock := d.tokens + ".lock"
+	require.NoError(t, os.RemoveAll(lock))
+	require.NoError(t, os.Mkdir(lock, 0o700))
+	t.Cleanup(func() { _ = os.Remove(lock) }) // for the save at the daemon's end
+	release()
+	require.NoError(t, <-done)
+
+	assert.Equal(t, "Bearer renewed-1", srv.last(http.MethodPost))
+	assert.EqualValues(t, 1, asked.Load())
+	assert.Contains(t, d.lines.text(), `"msg":"failed to persist refreshed OAuth token"`)
+}
+
+// A log line about a repository's server suggests the command with the name in
+// the repository's file, not the one the daemon keeps the connection under.
+func TestLogNamesARepoServerAsItsFileDoes(t *testing.T) {
+	t.Parallel()
+	server := mcp.NewServer(&mcp.Implementation{Name: "tokened", Version: "1"}, nil)
+	addPong(server, "ping", &mcp.ToolAnnotations{ReadOnlyHint: true})
+	sse := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	var refuse atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && refuse.Load():
+			w.WriteHeader(http.StatusUnauthorized)
+		case r.Method == http.MethodPost && r.URL.Query().Get("sessionid") == "":
+			w.WriteHeader(http.StatusMethodNotAllowed) // only the older SSE transport
+		default:
+			sse.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+
+	dir := shortTempDir(t)
+	repo := createTestGitRepo(t, "r")
+	repoConfig := writeRepoConfig(t, repo, map[string]config.ServerConfig{"s": oauthServer(ts.URL)})
+	trust := filepath.Join(dir, "trust.json")
+	trustRepoConfig(t, trust, repoConfig)
+	loaded, err := config.LoadRepoConfig(repoConfig)
+	require.NoError(t, err)
+	authDir := filepath.Join(dir, "auth")
+	require.NoError(t, auth.NewFileStore(config.TokensPath(authDir)).Put(auth.TokenRecord{
+		Server: TokenStoreKey(loaded.Path, "s"), Endpoint: ts.URL,
+		Token: &oauth2.Token{AccessToken: "t", TokenType: "Bearer"},
+	}))
+	lines := &callLines{}
+	sock, _, _ := startTestDaemon(t, Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, config.Default()), AuthDir: authDir,
+		TrustPath: trust, Logger: slog.New(slog.NewJSONHandler(lines, nil)),
+	})
+	call := func() error {
+		_, err := NewClient(sock).CallTool(t.Context(), ToolCallRequest{ID: "s__ping", Cwd: repo})
+		return err
+	}
+	require.NoError(t, call())
+	refuse.Store(true)
+	require.Error(t, call())
+
+	const exited = `"msg":"upstream exited unexpectedly"`
+	require.Eventually(t, func() bool { return strings.Contains(lines.text(), exited) }, 10*time.Second, 5*time.Millisecond)
+	assert.Contains(t, lines.text(), "run `hub login s`")
+	assert.NotContains(t, lines.text(), "hub login repo:")
 }

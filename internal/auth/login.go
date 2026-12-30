@@ -408,25 +408,8 @@ func persistLoginToken(
 	}
 
 	state.setSavedRecord(rec)
-	return signedIn{NewStoredTokens(StoredTokensOptions{
-		Server:     opts.displayServer,
-		Key:        opts.tokenKey,
-		Endpoint:   opts.endpoint,
-		Store:      opts.store,
-		HTTPClient: opts.oauthClient,
-		Logger:     opts.logger,
-	})}, nil
-}
-
-// signedIn hands go-sdk's sign-in handler the token that the sign-in stored.
-type signedIn struct{ tokens *StoredTokens }
-
-func (s signedIn) Token() (*oauth2.Token, error) {
-	access, err := s.tokens.Token(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	return &oauth2.Token{AccessToken: access, TokenType: "Bearer"}, nil
+	// The sign-in ends here: nothing is sent with this token.
+	return oauth2.StaticTokenSource(tok), nil
 }
 
 func probeSSELogin(

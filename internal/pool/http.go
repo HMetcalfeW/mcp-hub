@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ const (
 
 type httpStatusObserver struct {
 	server   string
+	label    string // the name in error texts
 	endpoint string
 	authMode string
 	authEnv  string
@@ -55,6 +57,7 @@ type httpStatusObserver struct {
 func newHTTPStatusObserver(spec UpstreamSpec, cancelProbe context.CancelFunc) *httpStatusObserver {
 	return &httpStatusObserver{
 		server:      spec.Name,
+		label:       cmp.Or(spec.Label, spec.Name),
 		endpoint:    spec.URL,
 		authMode:    spec.Auth,
 		authEnv:     spec.AuthEnv,
@@ -72,6 +75,10 @@ func (o *httpStatusObserver) isConnecting() bool {
 
 func (o *httpStatusObserver) recordAuthError(err error) {
 	if err == nil {
+		return
+	}
+	// Once connected, a plain 403 refuses the one request. Its error says which.
+	if !o.isConnecting() && errors.Is(err, auth.ErrForbidden) {
 		return
 	}
 	o.mu.Lock()
@@ -119,16 +126,16 @@ func (o *httpStatusObserver) SessionReset() bool {
 }
 
 func (o *httpStatusObserver) classifyAuthStatus(resp *http.Response) error {
-	return auth.ClassifyAuthResponse(o.server, o.endpoint, o.authHint(), resp)
+	return auth.ClassifyAuthResponse(o.label, o.endpoint, o.authHint(), resp)
 }
 
 func (o *httpStatusObserver) authHint() string {
 	if o.neutralHints {
 		switch o.authMode {
 		case AuthOAuth:
-			return "sign in to server " + strconv.Quote(o.server)
+			return "sign in to server " + strconv.Quote(o.label)
 		case AuthNone, "":
-			return "server " + strconv.Quote(o.server) + " needs a token"
+			return "server " + strconv.Quote(o.label) + " needs a token"
 		}
 	}
 	switch o.authMode {
@@ -138,9 +145,9 @@ func (o *httpStatusObserver) authHint() string {
 		}
 		return "configure auth_env for bearer authentication"
 	case AuthOAuth:
-		return "run `hub login " + o.server + "`"
+		return "run `hub login " + o.label + "`"
 	default:
-		return fmt.Sprintf("configure auth = \"bearer\" or \"oauth\" for server %q in config.toml", o.server)
+		return fmt.Sprintf("configure auth = \"bearer\" or \"oauth\" for server %q in config.toml", o.label)
 	}
 }
 
