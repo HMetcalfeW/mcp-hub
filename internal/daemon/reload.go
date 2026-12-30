@@ -386,9 +386,7 @@ func (d *Daemon) reconcileGlobalOAuthOnReload(
 			}
 		}
 	}
-	if len(clearGlobalAuth) > 0 {
-		d.clearCatalogAuthRequired(clearGlobalAuth)
-	}
+	d.forgetSignInNeeded("", clearGlobalAuth)
 	return evicted
 }
 
@@ -424,7 +422,7 @@ func (d *Daemon) reconcileRepoOAuthOnReload(
 		}
 	}
 	for repoPath, names := range clearRepoAuthByRP {
-		d.clearRepoCatalogAuthRequired(repoPath, names)
+		d.forgetSignInNeeded(repoPath, names)
 	}
 	return evicted
 }
@@ -475,61 +473,10 @@ func (d *Daemon) checkOAuthToken(tokenKey, endpoint string) (oauthTokenState, er
 	return oauthTokenPresent, nil
 }
 
-func (d *Daemon) clearCatalogAuthRequired(serverNames []string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	cur := d.catalogSnapshot()
-	if cur == nil {
-		return
-	}
-	changed := false
-	for _, name := range serverNames {
-		if entry, ok := cur.Servers[name]; ok && entry.AuthRequired {
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		return
-	}
-
-	next := cur.Clone()
-	for _, name := range serverNames {
-		if entry, ok := next.Servers[name]; ok && entry.AuthRequired {
-			delete(next.Servers, name)
-		}
-	}
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
-		d.logger.Warn("failed to persist catalog after clearing auth_required entries",
-			"func", "daemon.clearCatalogAuthRequired",
-			"error", err,
-		)
-	}
-	d.catMu.Lock()
-	d.cat = next
-	d.catMu.Unlock()
-}
-
-func (d *Daemon) clearRepoCatalogAuthRequired(repoPath string, serverNames []string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	cur := d.repoCats[repoPath]
-	if cur == nil {
-		return
-	}
-	next := cur.Clone()
-	changed := false
-	for _, name := range serverNames {
-		if entry, ok := next.Servers[name]; ok && entry.AuthRequired {
-			delete(next.Servers, name)
-			changed = true
-		}
-	}
-	if changed {
-		d.repoCats[repoPath] = next
-	}
+// forgetSignInNeeded drops those entries of names that ask for a sign-in, so
+// that these servers are listed again.
+func (d *Daemon) forgetSignInNeeded(repoPath string, names []string) {
+	d.dropFromCatalog(repoPath, func(name string, entry catalog.ServerEntry) bool {
+		return entry.AuthRequired && slices.Contains(names, name)
+	})
 }

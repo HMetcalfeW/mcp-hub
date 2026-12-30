@@ -206,6 +206,24 @@ func (d *Daemon) changeCatalogLocked(repoPath string, change func(next *catalog.
 	return err
 }
 
+// dropFromCatalog removes the entries that gone picks from the catalog of
+// repoPath, or from the global one where that is empty.
+func (d *Daemon) dropFromCatalog(repoPath string, gone func(string, catalog.ServerEntry) bool) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+	err := d.changeCatalogLocked(repoPath, func(next *catalog.Catalog) bool {
+		held := len(next.Servers)
+		maps.DeleteFunc(next.Servers, gone)
+		return len(next.Servers) < held
+	})
+	if err != nil {
+		d.logger.Warn("failed to persist catalog after removing entries",
+			"func", "daemon.dropFromCatalog",
+			"error", err,
+		)
+	}
+}
+
 // takeEntry puts entry in next, keeping lists as catalog.KeepLists says, unless
 // the server's settings, or the trust in its repository, have changed since it
 // was read. A repository's server is noted, so that a reload looks at it.
