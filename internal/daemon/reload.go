@@ -91,13 +91,17 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 }
 
 // warnUnmatched says which patterns match no tool of a server already indexed.
-// A sync says it of the others.
+// A sync, or a call that lists the server first, says it of the others.
 func (d *Daemon) warnUnmatched(cfg *config.Config) {
 	cat := d.catalogSnapshot()
 	for _, name := range cfg.SortedServerNames() {
-		if patterns := catalog.UnmatchedPatterns(cat, name, cfg.Servers[name]); len(patterns) > 0 {
-			d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnUnmatched", "server", name, "patterns", patterns)
-		}
+		d.warnUnmatchedOf(cat, name, cfg.Servers[name])
+	}
+}
+
+func (d *Daemon) warnUnmatchedOf(cat *catalog.Catalog, name string, srv config.ServerConfig) {
+	if patterns := catalog.UnmatchedPatterns(cat, name, srv); len(patterns) > 0 {
+		d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnUnmatched", "server", name, "patterns", patterns)
 	}
 }
 
