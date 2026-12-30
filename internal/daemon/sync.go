@@ -120,14 +120,14 @@ func (d *Daemon) applySyncResult(
 		for _, srvRep := range report.Servers {
 			name := srvRep.Server
 			entry, ok := syncedCat.Servers[name]
-			isRepo := view.repoPath != "" && view.isRepoServer(name)
-			if ok && isRepo == repo && d.takeEntry(view, next, name, entry) {
+			if ok && view.isRepoServer(name) == repo && d.takeEntry(view, next, name, entry) {
 				taken = append(taken, srvRep)
 			}
 		}
 		return len(taken) > before
 	}
 
+	old := d.catalogSnapshot()
 	err := d.changeCatalogLocked("", func(next *catalog.Catalog) bool {
 		if all {
 			maps.DeleteFunc(next.Servers, func(name string, _ catalog.ServerEntry) bool {
@@ -137,14 +137,21 @@ func (d *Daemon) applySyncResult(
 		}
 		return take(next, false) || all
 	})
+	if err != nil {
+		// Lists that were not saved are not used either: the next sync has to show again what changed.
+		d.catMu.Lock()
+		d.cat = old
+		d.catMu.Unlock()
+		return err
+	}
 	if view.repoPath != "" {
 		// A repository's catalog has no file, so this cannot fail.
 		_ = d.changeCatalogLocked(view.repoPath, func(next *catalog.Catalog) bool {
 			held := len(next.Servers)
-			if all && held > 0 {
-				repo, trusted := d.loadTrustedRepo(view.repoPath)
+			if all {
+				repo, _ := d.loadTrustedRepo(view.repoPath) // nil without trust: every entry goes
 				maps.DeleteFunc(next.Servers, func(name string, _ catalog.ServerEntry) bool {
-					return !trusted || !isActiveTrustedRepoServer(latest, repo, name)
+					return !isActiveTrustedRepoServer(latest, repo, name)
 				})
 			}
 			pruned := len(next.Servers) < held
@@ -152,7 +159,7 @@ func (d *Daemon) applySyncResult(
 		})
 	}
 	d.applySyncReportErrors(view, taken)
-	return err
+	return nil
 }
 
 func isActiveTrustedRepoServer(
@@ -386,9 +393,7 @@ func (d *Daemon) commitServerCatalogEntryWithOptions(
 		if preservePrimitives {
 			entry = preserveCatalogPrimitives(next, serverName, entry)
 		}
-		if taken = d.takeEntry(view, next, serverName, entry); taken {
-			entry = next.Servers[serverName]
-		}
+		taken = d.takeEntry(view, next, serverName, entry)
 		return taken
 	})
 	if err != nil {

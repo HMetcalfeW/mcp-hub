@@ -20,8 +20,8 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 )
 
-// A failed save is not lost: it is logged, or answered to the caller of a sync.
-// The daemon goes on with what it has read.
+// A failed save is not lost: it is logged, and the daemon goes on with what it has
+// read. A sync answers it to its caller.
 func TestACatalogThatCannotBeSaved(t *testing.T) {
 	t.Parallel()
 
@@ -44,6 +44,7 @@ func TestACatalogThatCannotBeSaved(t *testing.T) {
 
 	d.recordAuthRequired(view, "a", srv, "sign in")
 	assert.True(t, d.catalogSnapshot().Servers["a"].AuthRequired)
+	assert.True(t, d.signInNeeded("a"))
 	assert.Contains(t, logged.String(), "failed to persist updated catalog.json")
 
 	require.NoError(t, d.tokenStore.Put(auth.TokenRecord{
@@ -300,4 +301,72 @@ func TestOnlyTheOutdatedEntriesOfARepositoryAreRemoved(t *testing.T) {
 	assert.Equal(t, []string{"also", "same"}, names())
 	d.deleteRepoCatalogServerIfHash(repo, "same", hash)
 	assert.Equal(t, []string{"also"}, names())
+}
+
+// bothSynced is a daemon with the global server "a" and a repository's "r", seen
+// from inside the repository, and what a sync of both has read.
+func bothSynced(t *testing.T) (*Daemon, effectiveView, *catalog.Catalog, *catalog.SyncReport) {
+	t.Helper()
+	srv := mockUpstreamConfig(config.ScopeShared, "rich")
+	opts, cwd := sameFiles(t, map[string]config.ServerConfig{"a": srv}), createTestGitRepo(t, "both-synced")
+	trustRepoConfig(t, opts.TrustPath, writeRepoConfig(t, cwd, map[string]config.ServerConfig{"r": srv}))
+	d := newTestDaemonDirect(t, opts)
+	view := d.resolveEffectiveView(cwd)
+	synced, report := catalog.NewCatalog(), &catalog.SyncReport{}
+	for _, name := range []string{"a", "r"} {
+		synced.Servers[name] = syncedEntry(name, view.cfg.Servers[name], time.Now().UTC(), "tool")
+		report.Servers = append(report.Servers, catalog.ServerSyncReport{Server: name, Status: catalog.SyncStatusOK})
+	}
+	return d, view, synced, report
+}
+
+// A sync that cannot be saved is answered with the error, and nothing it read is
+// used, for the global servers and for the repository's: the lists in use are what
+// the next sync compares with, so it shows a changed tool again.
+func TestASyncThatCannotBeSavedChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	d, view, synced, report := bothSynced(t)
+	require.NoError(t, d.applySyncResult(t.Context(), view, "", synced, report))
+	require.NoError(t, os.Remove(config.CatalogPath(d.cacheDir)))
+	require.NoError(t, os.MkdirAll(config.CatalogPath(d.cacheDir), 0o700))
+	for name := range synced.Servers {
+		d.setServerError(poolServerKey(view, name), "down", false)
+		synced.Servers[name] = syncedEntry(name, view.cfg.Servers[name], time.Now().UTC(), "tool", "new_tool")
+	}
+
+	require.Error(t, d.applySyncResult(t.Context(), view, "", synced, report))
+
+	for name := range synced.Servers {
+		assert.Len(t, d.catalogForView(view).Servers[name].Tools, 1, name)
+		assert.True(t, d.failedLately(poolServerKey(view, name)), name)
+	}
+}
+
+// A sync can drop one server of a repository and store another. A reload stops
+// the noted servers that the repository no longer has, so a global one is not noted.
+func TestASyncInARepositoryStoresAndNotesItsServers(t *testing.T) {
+	t.Parallel()
+
+	d, view, synced, report := bothSynced(t)
+	held := catalog.NewCatalog()
+	held.Servers["gone"] = catalog.ServerEntry{Name: "gone"}
+	d.catMu.Lock()
+	d.repoCats[view.repoPath] = held
+	d.catMu.Unlock()
+
+	require.NoError(t, d.applySyncResult(t.Context(), view, "", synced, report))
+
+	d.catMu.RLock()
+	stored := slices.Collect(maps.Keys(d.repoCats[view.repoPath].Servers))
+	d.catMu.RUnlock()
+	assert.Equal(t, []string{"r"}, stored)
+	noted := d.snapshotTrackedRepoServers()
+	require.Len(t, noted, 1)
+	assert.Equal(t, "r", noted[0].serverName)
+
+	// Its failures are its own, not those of a global server of the same name.
+	d.commitServerCatalogEntry(view, "r", synced.Servers["r"], "down", false)
+	assert.True(t, d.failedLately(poolServerKey(view, "r")))
+	assert.False(t, d.failedLately("r"))
 }
