@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 )
 
 // An entry is what classifying a definition made, so a definition that gets
@@ -19,7 +20,7 @@ func TestAListIsClassifiedOnce(t *testing.T) {
 	s := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{tool("get"), tool("add")}})
 	set := Server{Name: "fake", URL: s.URL(), Transport: s.Transport()}
 	h := internalHub(t, Options{}, set)
-	made := map[*mcp.Tool]*entry{}
+	made := map[*mcp.Tool]*core.Entry{}
 	use := func() {
 		t.Helper()
 		for range 3 {
@@ -34,10 +35,10 @@ func TestAListIsClassifiedOnce(t *testing.T) {
 			entries, listed := h.inScope(nil)[0].list()
 			require.True(t, listed)
 			for name, e := range entries {
-				if first := made[e.def]; first != nil {
+				if first := made[e.Def]; first != nil {
 					assert.Same(t, first, e, "%s was classified again", name)
 				}
-				made[e.def] = e
+				made[e.Def] = e
 			}
 		}
 	}

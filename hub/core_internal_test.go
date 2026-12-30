@@ -1,30 +1,33 @@
 package hub
 
 import (
-	"crypto/tls"
-	"io"
-	"net"
+	"context"
+	"maps"
 	"net/http"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/hubtest"
 	"github.com/HMetcalfeW/mcp-hub/internal/core"
 )
 
 // A setting that does not reach the core, or changes nothing there, is silently
 // without effect.
 func TestEverySettingReachesTheCore(t *testing.T) {
-	convert := func(s Server) core.Server { return (&Hub{}).coreServer(s, resolveLimits(s.Limits, Limits{})) }
-	base := Server{Name: "s", URL: "https://a.example/mcp"}
+	fake := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{{Definition: &mcp.Tool{Name: "get"}}}})
+	h := internalHub(t, Options{})
+	convert := func(s Server) core.Server { return h.coreServer(s, resolveLimits(s.Limits, Limits{})) }
+	base := Server{Name: "s", URL: fake.URL(), Transport: fake.Transport()}
 	was := convert(base)
+	changes := map[string]core.Server{}
 	check := func(name string, changed Server) {
-		now := convert(changed)
-		assert.NotEqual(t, was, now, name)
-		assert.False(t, (&link{made: was}).same(now) && sameForTools(was, now), "%s: same connection and tools", name)
+		changes[name] = convert(changed)
+		assert.NotEqual(t, was, changes[name], name)
 	}
 	fields := reflect.TypeFor[Server]()
 	for i := range fields.NumField() {
@@ -63,6 +66,24 @@ func TestEverySettingReachesTheCore(t *testing.T) {
 			check("Limits."+name, next)
 		}
 	}
+	// A change takes a new connection, or has the tools of the same one
+	// classified again, which makes new entries of them. Connected only here:
+	// the comparisons above read into the transport, which a connection writes to.
+	for name, now := range changes {
+		l := h.pooledLink(was, resolveLimits(base.Limits, Limits{}))
+		t.Cleanup(func() { assert.NoError(t, l.Close(context.Background())) })
+		if !l.Same(now) {
+			continue
+		}
+		l.Use(was)
+		_, err := l.Connect(t.Context())
+		require.NoError(t, err)
+		before, _, _ := l.List()
+		require.NotEmpty(t, before)
+		l.Use(now)
+		after, _, _ := l.List()
+		assert.False(t, maps.Equal(before, after), "%s: same connection and tools", name)
+	}
 }
 
 func TestNoFieldOfAStatusIsLost(t *testing.T) {
@@ -81,25 +102,5 @@ func TestNoFieldOfAStatusIsLost(t *testing.T) {
 	}
 	for i := range out.NumField() {
 		assert.False(t, out.Field(i).IsZero(), out.Type().Field(i).Name)
-	}
-}
-
-// The connection knows causes by the words of failure.CauseOf, so a misspelt one
-// would pass for a cause it does not know.
-func TestTheConnectionKnowsEveryCause(t *testing.T) {
-	_, unknown := describe("", 0)
-	for _, c := range []Cause{
-		CauseDNS, CauseUnreachable, CauseTLS, CauseTimeout, CauseHTTP,
-		CauseProtocol, CauseTooLarge, CauseSignIn, CauseForbidden, CauseClosed,
-	} {
-		_, reason := describe(string(c), http.StatusBadGateway)
-		assert.NotEqual(t, unknown, reason, c)
-	}
-	for want, err := range map[Cause]error{
-		CauseDNS:         &net.DNSError{},
-		CauseTLS:         &tls.CertificateVerificationError{Err: io.EOF},
-		CauseUnreachable: &net.OpError{Op: "dial", Err: io.EOF},
-	} {
-		assert.Equal(t, string(want), goneBy(err))
 	}
 }

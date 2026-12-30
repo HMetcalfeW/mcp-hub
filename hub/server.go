@@ -86,4 +86,4 @@ func (h *Hub) Status() []ServerStatus {
 	return out
 }
 
-func (s *server) status() ServerStatus { return serverStatus(s.link.status()) }
+func (s *server) status() ServerStatus { return serverStatus(s.link.Status()) }

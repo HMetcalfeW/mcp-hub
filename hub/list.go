@@ -59,7 +59,7 @@ func (h *Hub) List(ctx context.Context, q ListRequest) (ListResult, error) {
 // tools returns the listing of one server, copying the definitions only when the
 // generation moved. The copies are made outside the locks.
 func (h *Hub) tools(s *server) ServerTools {
-	entries, gen, listed := s.link.list()
+	entries, gen, listed := s.link.List()
 	if !listed {
 		return ServerTools{}
 	}

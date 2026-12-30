@@ -1,14 +1,9 @@
 package hub
 
 import (
-	"context"
-	"io"
 	"log/slog"
-	"net"
-	"strings"
 	"testing"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -44,29 +39,4 @@ func TestNoLostStreamWhileClosing(t *testing.T) {
 	lost()
 	h.logger.Warn("another line", "func", "pool.x")
 	assert.Equal(t, 2, lines)
-}
-
-func TestWhatCannotBeDecidedOnIsSifted(t *testing.T) {
-	good := &mcp.Tool{Name: "a"}
-	usable, tooBig, unusable := sift([]*mcp.Tool{
-		good, nil, {}, {Name: "a"},
-		{Name: "b", InputSchema: make(chan int)},
-		{Name: "c", Description: strings.Repeat("x", 200)},
-	}, 100)
-	assert.Equal(t, []*mcp.Tool{good}, usable)
-	assert.Equal(t, []string{"c"}, tooBig)
-	assert.Equal(t, 4, unusable)
-}
-
-// A dial that the caller gave up says nothing of the server.
-func TestCancelledDialDoesNotMarkTheServerGone(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:1")
-	require.Error(t, err)
-	wire := &tokenTransport{}
-	wire.record(nil, err)
-	assert.Empty(t, wire.unreached())
-	wire.record(nil, &net.OpError{Op: "dial", Err: io.ErrClosedPipe})
-	assert.Equal(t, string(CauseUnreachable), wire.unreached())
 }

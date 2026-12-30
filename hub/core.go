@@ -43,25 +43,25 @@ func (h *Hub) coreServer(s Server, limits Limits) core.Server {
 }
 
 // pooledLink is a link to s over a pool of its own, for its own limits.
-func (h *Hub) pooledLink(s core.Server, limits Limits) *link {
+func (h *Hub) pooledLink(s core.Server, limits Limits) *core.Conn {
 	name := s.Spec.Name
-	l := newLink(s, linkOptions{
-		ctx:     h.ctx,
-		spawn:   h.spawn,
-		log:     func(level slog.Level, msg string, kv ...any) { h.log(Level(level), msg, kv...) },
-		changed: func() { h.changed(name) },
-		overLimit: func(tools int) {
+	l := core.NewConn(s, core.ConnOptions{
+		Ctx:     h.ctx,
+		Spawn:   h.spawn,
+		Log:     func(level slog.Level, msg string, kv ...any) { h.log(Level(level), msg, kv...) },
+		Changed: func() { h.changed(name) },
+		OverLimit: func(tools int) {
 			h.log(LevelWarn, "tools left out: the server lists more than Limits.Tools", "server", name, "tools", tools)
 		},
-		gens: &h.gens,
+		Gens: &h.gens,
 	})
 	// A program that asked to hear of changes hears of an announced one without
 	// having to ask for the list.
 	var events *pool.UpstreamEventCallbacks
 	if h.opts.Changed != nil {
-		events = &pool.UpstreamEventCallbacks{OnToolListChanged: func(string, string) { l.relist() }}
+		events = &pool.UpstreamEventCallbacks{OnToolListChanged: func(string, string) { l.Relist() }}
 	}
-	l.pool = pool.New(pool.Options{
+	l.Pool = pool.New(pool.Options{
 		ClientInfo:       &mcp.Implementation{Name: h.opts.Name, Version: h.opts.Version},
 		Logger:           h.logger,
 		Events:           events,
