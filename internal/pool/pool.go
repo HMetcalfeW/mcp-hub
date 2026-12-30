@@ -89,6 +89,7 @@ type resolvedOptions struct {
 	noInputRounds     bool
 	abort             context.Context // ends to cut requests and processes
 	closing           context.Context // ends when the pool begins to close
+	asking            context.Context // ends what a server has asked the client
 }
 
 // DefaultTokens is the source of spec's token where Options.Tokens gives none:
@@ -101,7 +102,6 @@ func (o Options) DefaultTokens(spec UpstreamSpec) auth.TokenSource {
 		})
 	}
 	return auth.EnvTokens{Server: spec.label(), Endpoint: spec.URL, Variable: spec.AuthEnv, Lookup: o.EnvLookup}
-	asking            context.Context // ends what a server has asked the client
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -168,8 +168,8 @@ func resolveOptions(opts Options) resolvedOptions {
 		closeGrace:        cmp.Or(opts.CloseGrace, DefaultCloseGrace),
 		abort:             context.Background(),
 		closing:           context.Background(),
+		asking:            context.Background(),
 		now:               now,
-	asking            context.Context // ends what a server has asked the client
 	}
 }
 
