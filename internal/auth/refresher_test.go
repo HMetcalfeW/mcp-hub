@@ -737,6 +737,28 @@ func TestRecordCredentials(t *testing.T) {
 	require.ErrorIs(t, err, ErrTokenNotFound)
 }
 
+// Two handlers of one credential can start at once, while a Flush runs.
+func TestKeepSharesOneStateBetweenHandlersThatStartTogether(t *testing.T) {
+	t.Parallel()
+	store := NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+	for i := range 200 {
+		opts := RefresherOptions{Key: strconv.Itoa(i), Store: newMemoryStore(expiredCredential())}
+		var (
+			wg   sync.WaitGroup
+			kept [2]*Refresher
+		)
+		for n := range kept {
+			wg.Go(func() {
+				kept[n] = keep(store, NewRefresher(opts))
+				_ = kept[n].SavePending()
+			})
+		}
+		wg.Go(func() { _ = store.Flush(t.Context()) })
+		wg.Wait()
+		require.Same(t, kept[0].state, kept[1].state)
+	}
+}
+
 // A token that could not be saved outlives the source that received it, and the
 // end of the process tries once more to store it.
 func TestDaemonHandlerKeepsAnUnsavedToken(t *testing.T) {

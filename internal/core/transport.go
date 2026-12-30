@@ -60,8 +60,7 @@ func (t *tokenTransport) signedOut() (bool, int) {
 func (t *tokenTransport) record(resp *http.Response, err error) {
 	// Before the lock: errors.Is and As run the methods of the program's errors,
 	// which may ask for the status.
-	var noToken *TokenError
-	signIn := errors.As(err, &noToken) && !errors.Is(err, ErrLater)
+	signIn := needsSignIn(err)
 	gone := goneBy(err)
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -179,14 +178,11 @@ func (t *tokenTransport) authorized(req *http.Request, a *Attempt) (*http.Respon
 
 	// The server did not run a request whose token it refused.
 	r := Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
-	if err := t.tokens.Rejected(req.Context(), token, r); err != nil {
-		if errors.Is(err, ErrLater) {
-			netutil.DrainAndClose(resp.Body, 0)
-			return nil, &TokenError{err}
-		}
-		return resp, nil
+	next, err := t.renewed(req.Context(), token, r)
+	if err != nil && !needsSignIn(err) {
+		netutil.DrainAndClose(resp.Body, 0)
+		return nil, err
 	}
-	next, err := t.token(req.Context())
 	if err != nil || next == token || (req.Body != nil && req.GetBody == nil) {
 		return resp, nil
 	}
@@ -229,9 +225,32 @@ func (t *tokenTransport) token(ctx context.Context) (string, error) {
 	}
 	token, err := t.tokens.Token(ctx)
 	if err != nil {
-		return "", &TokenError{err}
+		return "", noToken(ctx, err)
 	}
 	return token, nil
+}
+
+// renewed is the token to try after the server refused one.
+func (t *tokenTransport) renewed(ctx context.Context, old string, r Rejection) (string, error) {
+	if err := t.tokens.Rejected(ctx, old, r); err != nil {
+		return "", noToken(ctx, err)
+	}
+	return t.token(ctx)
+}
+
+// noToken is a TokenError for err, or why ctx ended: a source that was not
+// waited for has not said that it has no token.
+func noToken(ctx context.Context, err error) error {
+	if over := ctx.Err(); over != nil {
+		return over
+	}
+	return &TokenError{err}
+}
+
+// needsSignIn says that err is a token that only a sign-in brings.
+func needsSignIn(err error) bool {
+	var e *TokenError
+	return errors.As(err, &e) && !errors.Is(err, ErrLater)
 }
 
 // TokenError is a token that could not be had. Its text leaves out the source's
