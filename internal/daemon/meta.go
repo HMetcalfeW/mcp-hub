@@ -535,8 +535,12 @@ func (d *Daemon) startUpstream(
 	spec := serverConfigToSpec(poolKey, srvCfg)
 	isRepo := view.isRepoServer(srvName)
 
-	if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
-		return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
+	if err := d.stillUsable(view, srvName, srvCfg); err != nil {
+		return nil, nil, err
+	}
+	if isRepo {
+		// Known before it runs, so that a reload finds it whatever becomes of this caller.
+		d.trackRepoServer(poolKey, view.repoPath, srvName, srvCfg, spec)
 	}
 	if isRepo && srvCfg.Transport == config.TransportHTTP && srvCfg.Auth == config.AuthOAuth {
 		d.recordOAuthRepoPath(poolKey, view.repoPath)
@@ -549,13 +553,26 @@ func (d *Daemon) startUpstream(
 	}
 	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
 	releaseAcquireCall()
+	if isRepo && spec.Normalized().Scope == config.ScopeSession {
+		// Recorded before the second look, so that a reload after that look finds the process.
+		// u is nil if the start failed, and then nothing is recorded.
+		d.trackRepoSessionUpstream(view.repoPath, sessionID, poolKey, srvName, u)
+	}
+	// Asked again whatever the start answered: a reload may have looked before there
+	// was anything to stop, and a shared start goes on when its caller leaves.
+	if gone := d.stillUsable(view, srvName, srvCfg); gone != nil {
+		if isRepo {
+			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
+		} else if spec.Normalized().Scope == config.ScopeShared {
+			// A session's own ends with its session: evicting by name here would take
+			// away what other sessions have subscribed to since the change.
+			d.evictSharedServers([]sharedEviction{{name: srvName, oldSpec: spec}})
+		}
+		return nil, nil, gone
+	}
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolKey, srvName)
 		if ctx.Err() == nil {
-			if isRepo && !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
-				d.clearServerError(poolKey)
-				return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
-			}
 			if errors.Is(err, auth.ErrAuthRequired) {
 				d.recordAuthRequired(view, srvName, srvCfg, formatAuthRequiredMessage(srvName, srvCfg, err))
 			} else if !errors.Is(err, pool.ErrBackingOff) { // keep the failure, not the pause
@@ -563,23 +580,6 @@ func (d *Daemon) startUpstream(
 			}
 		}
 		return nil, nil, err
-	}
-
-	if isRepo {
-		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
-			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-			return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
-		}
-		d.trackRepoServer(poolKey, view.repoPath, srvName, srvCfg, spec)
-		if spec.Normalized().Scope == config.ScopeSession {
-			d.trackRepoSessionUpstream(view.repoPath, sessionID, poolKey, srvName, u)
-		}
-		// Re-verify after tracking so a concurrent `hub untrust` + reload that raced
-		// ahead of tracking cannot leave an untrusted upstream registered or live.
-		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
-			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-			return nil, nil, fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
-		}
 	}
 
 	// An upstream that was already connected says nothing about a rejected token.
@@ -594,6 +594,23 @@ func (d *Daemon) startUpstream(
 		repoPath = view.repoPath
 	}
 	return u, d.subHub.recordLiveUpstream(poolKey, ownerSessionID, srvName, repoPath, srvCfg, u), nil
+}
+
+// stillUsable refuses a server that may no longer be used as srvCfg: a
+// repository's once its file is not trusted or has it otherwise, a global one once
+// the loaded config.toml does not have it or connects it otherwise.
+func (d *Daemon) stillUsable(view effectiveView, srvName string, srvCfg config.ServerConfig) error {
+	if view.isRepoServer(srvName) {
+		if !d.isRepoServerCurrent(view.repoPath, view.repoHash, srvName, srvCfg) {
+			return fmt.Errorf("%w: %s", errRepoUntrusted, UntrustedServerMessage(srvName, config.TrustStatusUntrusted))
+		}
+		return nil
+	}
+	cur, ok := d.configSnapshot().Servers[srvName]
+	if !ok || !serverConfigToSpec(srvName, cur).Equal(serverConfigToSpec(srvName, srvCfg)) {
+		return serverChanged(srvName)
+	}
+	return nil
 }
 
 // relistWait is how long showing lists waits for servers to be read again.
@@ -766,8 +783,8 @@ func (d *Daemon) discardUntrustedUpstream(
 		// Server srvName is still actively trusted under the same upstream spec
 		// (for example after a transient untrust->re-trust or unrelated edit).
 		if spec.Normalized().Scope == config.ScopeShared {
-			// Register tracking even if discard ran before trackRepoServer so a
-			// subsequent `hub untrust` + reload still evicts the live shared upstream.
+			// Register tracking, which a reload may have dropped, so a subsequent
+			// `hub untrust` + reload still evicts the live shared upstream.
 			d.trackRepoServer(poolKey, view.repoPath, srvName, cur.srvCfg, cur.spec)
 			// Re-verify after tracking so a concurrent `hub untrust` + reload that raced
 			// ahead of tracking cannot leave an untrusted shared upstream live.
