@@ -2,14 +2,17 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/testutil"
 )
 
@@ -71,4 +74,35 @@ func TestAnAttemptIsNotLockedWhileItsErrorIsRead(t *testing.T) {
 	a.answered(nil, nil, lockProbe{mu: &a.mu, read: &ran, held: &held})
 	assert.True(t, ran, "the error was not read")
 	assert.False(t, held)
+}
+
+// justOver is a context whose deadline has passed before its timer has run, as a
+// source sees it that puts the deadline on a socket.
+type justOver struct{ context.Context }
+
+func (justOver) Deadline() (time.Time, bool) { return time.Now().Add(-time.Nanosecond), true }
+
+type noTokens struct{}
+
+func (noTokens) Token(context.Context) (string, error)             { return "", errors.New("i/o timeout") }
+func (noTokens) Rejected(context.Context, string, Rejection) error { return nil }
+
+func TestATokenThatCameTooLateIsNotASignIn(t *testing.T) {
+	const url = "http://server.invalid/mcp"
+	wire := &tokenTransport{tokens: auth.NewTokenLayer(url, noTokens{})}
+	get := func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		require.NoError(t, err)
+		resp, err := wire.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	err := get(justOver{t.Context()})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, auth.NeedsSignIn(err))
+
+	err = get(t.Context())
+	assert.True(t, auth.NeedsSignIn(err))
 }

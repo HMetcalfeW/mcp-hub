@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
@@ -15,7 +16,7 @@ import (
 // and does not panic.
 type TokenSource interface {
 	// Token is called for every request. An error means sign-in is required,
-	// unless it is ErrLater.
+	// unless it is ErrLater or ctx has ended.
 	Token(ctx context.Context) (string, error)
 	// Rejected reports that the server refused token. When it returns nil and
 	// the next Token differs, the request is sent once more.
@@ -162,6 +163,10 @@ func (t tokenRoundTripper) renewed(ctx context.Context, old string, r Rejection)
 func noToken(ctx context.Context, err error) error {
 	if over := ctx.Err(); over != nil {
 		return over
+	}
+	// A source that has the deadline on its own socket can be the first to see it.
+	if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) {
+		return context.DeadlineExceeded
 	}
 	return &TokenError{err}
 }
