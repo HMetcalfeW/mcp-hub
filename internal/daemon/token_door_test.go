@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,7 @@ import (
 type tokenedServer struct {
 	url       string
 	refreshes atomic.Int32
+	asked     atomic.Int32  // requests to the token endpoint
 	drop      chan struct{} // ends the open event stream
 	entered   chan struct{} // a renewal has arrived
 
@@ -41,6 +43,10 @@ type tokenedServer struct {
 	held      chan struct{}       // a renewal waits for it, where set
 	onRefused func()              // runs before a refusal is sent
 	sent      map[string][]string // the Authorization headers, by method
+	status    int                 // of a refusal
+	challenge string              // of a refusal, where set
+	denied    int                 // the status a renewal is answered with, where set
+	why       string              // its body
 }
 
 func startTokenedServer(t *testing.T, want string) *tokenedServer {
@@ -49,7 +55,7 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 	addPong(server, "ping", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	s := &tokenedServer{
-		want: want, sent: map[string][]string{},
+		want: want, sent: map[string][]string{}, status: http.StatusUnauthorized,
 		drop: make(chan struct{}), entered: make(chan struct{}, 8),
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -61,13 +67,17 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 		s.mu.Lock()
 		s.sent[r.Method] = append(s.sent[r.Method], got)
 		taken, onRefused := got == "Bearer "+s.want, s.onRefused
+		status, challenge := s.status, s.challenge
 		s.mu.Unlock()
 		switch {
 		case !taken:
 			if onRefused != nil {
 				onRefused()
 			}
-			w.WriteHeader(http.StatusUnauthorized)
+			if challenge != "" {
+				w.Header().Set("WWW-Authenticate", challenge)
+			}
+			w.WriteHeader(status)
 		case r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "retry: 10\n\n")
@@ -90,9 +100,10 @@ func startTokenedServer(t *testing.T, want string) *tokenedServer {
 
 // renew takes the server's new token with it.
 func (s *tokenedServer) renew(w http.ResponseWriter, r *http.Request) {
+	s.asked.Add(1)
 	s.entered <- struct{}{}
 	s.mu.Lock()
-	held := s.held
+	held, denied, why := s.held, s.denied, s.why
 	s.mu.Unlock()
 	if held != nil {
 		select {
@@ -100,6 +111,12 @@ func (s *tokenedServer) renew(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
+	}
+	if denied != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(denied)
+		_, _ = io.WriteString(w, why)
+		return
 	}
 	token := fmt.Sprintf("renewed-%d", s.refreshes.Add(1))
 	s.takes(token)
@@ -111,6 +128,26 @@ func (s *tokenedServer) takes(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.want = token
+}
+
+// refuses sets what a token it does not take is answered with.
+func (s *tokenedServer) refuses(status int, challenge string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status, s.challenge = status, challenge
+}
+
+// denies sets what a renewal is answered with in place of a token; 0 ends it.
+func (s *tokenedServer) denies(status int, why string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.denied, s.why = status, why
+}
+
+func (s *tokenedServer) count(method string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sent[method])
 }
 
 // hold makes renewals wait until release is called, or the test ends: the server
@@ -405,4 +442,169 @@ func TestEventStreamAndSessionEndCarryTheRefreshedToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return srv.last(http.MethodDelete) == "Bearer renewed-1" }, 10*time.Second, 5*time.Millisecond)
 	assert.EqualValues(t, 1, srv.refreshes.Load())
+}
+
+func TestTokenTheServerRefuses(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		status    int // what the server answers
+		challenge string
+		answered  int // what the call is answered with
+		outcome   string
+		message   string
+		state     string
+		kept      bool // the connection
+	}{
+		"401": {
+			status: http.StatusUnauthorized, answered: http.StatusUnauthorized, outcome: "sign_in_required",
+			message: "upstream server returned HTTP 401 Unauthorized; run `hub login s`", state: StateAuthRequired,
+		},
+		"403 for more scopes": {
+			status: http.StatusForbidden, challenge: `Bearer error="insufficient_scope"`,
+			answered: http.StatusUnauthorized, outcome: "sign_in_required",
+			message: "upstream server requires additional OAuth scopes (insufficient_scope); run `hub login s`",
+			state:   StateAuthRequired,
+		},
+		"403": {
+			status: http.StatusForbidden, answered: http.StatusForbidden, outcome: "failed",
+			message: `access forbidden: server "s" returned HTTP 403 Forbidden`, state: "running", kept: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := startTokenedServer(t, "first")
+			d := startTokenDoor(t, oauthServer(srv.url), pool.Options{})
+			require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(time.Hour))))
+			require.NoError(t, d.call(t.Context()))
+
+			srv.refuses(tc.status, tc.challenge)
+			srv.takes("another")
+			answer, line := d.refused(t)
+			assert.Equal(t, tc.answered, answer.StatusCode)
+			assert.Contains(t, answer.Message, tc.message)
+			assert.Equal(t, tc.outcome, line["outcome"])
+			assert.EqualValues(t, tc.status, line["http_status"])
+			assert.Equal(t, false, line["sent"])
+			assert.Equal(t, tc.state, d.state(t))
+			assert.Zero(t, srv.asked.Load(), "a token with time left is not refreshed")
+
+			srv.takes("first")
+			posts := srv.count(http.MethodPost)
+			require.NoError(t, d.call(t.Context()))
+			if tc.kept {
+				assert.Equal(t, posts+1, srv.count(http.MethodPost), "only the call is sent")
+			}
+		})
+	}
+}
+
+func TestTokenThatCannotBeRefreshed(t *testing.T) {
+	t.Parallel()
+	const (
+		badGrant  = "token refresh failed (invalid_grant); run `hub login s`"
+		badClient = "token refresh failed (invalid_client); run `hub login s`"
+		busy      = `refresh token for server "s": token endpoint answered HTTP 503`
+	)
+	for name, tc := range map[string]struct {
+		status        int // of the token endpoint's answer
+		body          string
+		answered      int // of the call
+		first, second string
+		state         string
+		asked         int // token requests of the two calls
+		stored        bool
+	}{
+		"503": {
+			status: http.StatusServiceUnavailable, answered: http.StatusBadGateway,
+			first: busy, second: busy, state: "running", asked: 2, stored: true,
+		},
+		"invalid_grant": {
+			status: http.StatusBadRequest, body: `{"error":"invalid_grant"}`, answered: http.StatusUnauthorized,
+			first: badGrant, second: "no stored OAuth token; run `hub login s`", state: StateAuthRequired, asked: 1,
+		},
+		"invalid_client": {
+			status: http.StatusUnauthorized, body: `{"error":"invalid_client"}`, answered: http.StatusUnauthorized,
+			first: badClient, second: badClient, state: StateAuthRequired, asked: 2, stored: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := startTokenedServer(t, "first")
+			d := startTokenDoor(t, oauthServer(srv.url), pool.Options{})
+			require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(time.Hour))))
+			require.NoError(t, d.call(t.Context()))
+			require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(-time.Minute))))
+			srv.denies(tc.status, tc.body)
+
+			posts := srv.count(http.MethodPost)
+			for _, want := range []string{tc.first, tc.second} {
+				answer, line := d.refused(t)
+				assert.Equal(t, tc.answered, answer.StatusCode)
+				assert.Contains(t, answer.Message, want)
+				assert.Equal(t, false, line["sent"])
+				assert.Equal(t, tc.state, d.state(t))
+			}
+			assert.EqualValues(t, tc.asked, srv.asked.Load())
+			assert.Equal(t, posts, srv.count(http.MethodPost), "the server is sent nothing without a token")
+			_, err := d.store.Get("s")
+			if tc.stored {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, auth.ErrTokenNotFound)
+			}
+		})
+	}
+}
+
+func TestTokenStoredForAnotherAddress(t *testing.T) {
+	t.Parallel()
+	srv := startTokenedServer(t, "first")
+	d := startTokenDoor(t, oauthServer(srv.url), pool.Options{})
+	record := srv.record("first", time.Now().Add(time.Hour))
+	record.Endpoint = "http://127.0.0.1:1/mcp"
+	require.NoError(t, d.store.Put(record))
+
+	answer, line := d.refused(t)
+	assert.Equal(t, http.StatusUnauthorized, answer.StatusCode)
+	assert.Contains(t, answer.Message, "stored token belongs to a different endpoint; run `hub login s`")
+	assert.Equal(t, false, line["sent"])
+	assert.Equal(t, StateAuthRequired, d.state(t))
+	assert.Zero(t, srv.count(http.MethodPost), "the server is sent nothing")
+	assert.Zero(t, srv.asked.Load())
+}
+
+// The texts of a token that cannot be had, to the letter.
+func TestTextOfATokenThatCannotBeHad(t *testing.T) {
+	t.Parallel()
+	const failed = `upstream tool call "s__ping" failed: calling "tools/call": sending "tools/call": rejected by transport: `
+	signedIn := func(t *testing.T) (*tokenedServer, *tokenDoor) {
+		t.Helper()
+		srv := startTokenedServer(t, "first")
+		d := startTokenDoor(t, oauthServer(srv.url), pool.Options{})
+		require.NoError(t, d.store.Put(srv.record("first", time.Now().Add(time.Hour))))
+		require.NoError(t, d.call(t.Context()))
+		return srv, d
+	}
+	t.Run("the token file cannot be read", func(t *testing.T) {
+		t.Parallel()
+		_, d := signedIn(t)
+		require.NoError(t, os.WriteFile(d.tokens, []byte("{not json"), 0o600))
+		answer, _ := d.refused(t)
+		assert.Equal(t, http.StatusBadGateway, answer.StatusCode)
+		assert.Equal(t, failed+fmt.Sprintf(`load OAuth token for server "s": invalid token store: decode token store %q: `+
+			`invalid character 'n' looking for beginning of object key string`, d.tokens), answer.Message)
+	})
+	t.Run("nothing answers at the token endpoint", func(t *testing.T) {
+		t.Parallel()
+		srv, d := signedIn(t)
+		gone := httptest.NewServer(http.NotFoundHandler())
+		gone.Close()
+		record := srv.record("first", time.Now().Add(-time.Minute))
+		record.TokenURL = gone.URL + "/token"
+		require.NoError(t, d.store.Put(record))
+		answer, _ := d.refused(t)
+		assert.Equal(t, http.StatusBadGateway, answer.StatusCode)
+		want := failed + `refresh token for server "s": no answer from the token endpoint: dial tcp `
+		assert.True(t, strings.HasPrefix(answer.Message, want), answer.Message)
+	})
 }
