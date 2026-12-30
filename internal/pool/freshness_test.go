@@ -1717,5 +1717,8 @@ func TestAListASyncFoundOutdatedIsSoUntilItsToolsChange(t *testing.T) {
 		a.addTool("late")
 		assert.Contains(t, toolNames(t, u), "late")
 		assert.False(t, outdated())
+
+		p.ListAgain("a", held)
+		assert.False(t, outdated(), "it began with these too, and added a tool")
 	})
 }

@@ -750,6 +750,16 @@ func TestAToolASyncFindsDestructiveStaysSo(t *testing.T) {
 // and a new one the new tools, here by HTTP.
 func TestAnOlderProcessLeavesWhatASyncFoundInTheSearch(t *testing.T) {
 	t.Parallel()
+	for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+		t.Run(scope, func(t *testing.T) {
+			t.Parallel()
+			olderProcessLeavesTheSearch(t, scope)
+		})
+	}
+}
+
+func olderProcessLeavesTheSearch(t *testing.T, scope string) {
+	t.Helper()
 	build := func(tools ...string) *mcp.Server {
 		s := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
 		for _, name := range tools {
@@ -766,7 +776,7 @@ func TestAnOlderProcessLeavesWhatASyncFoundInTheSearch(t *testing.T) {
 	})
 	clock := &testClock{}
 	dir, cfg := shortTempDir(t), config.Default()
-	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: config.ScopeSession}
+	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: scope}
 	sock, _, _ := startTestDaemon(t, Options{
 		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), PoolOpts: pool.Options{Now: clock.now},
 	})
@@ -788,8 +798,53 @@ func TestAnOlderProcessLeavesWhatASyncFoundInTheSearch(t *testing.T) {
 	found, err := client.DiscoverTools(ctx, DiscoverRequest{Query: "later"})
 	require.NoError(t, err)
 	assert.Len(t, found.Matches, 1)
+	if scope == config.ScopeShared {
+		return // a new session has the older process too
+	}
 	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
 	assert.False(t, callRead(ctx, t, session, "up__later").IsError)
+}
+
+// A server can add tools once it runs. The one a sync starts for itself has not yet
+// done so, which does not make the live one older.
+func TestAToolAddedAfterTheStartComesBackAfterASync(t *testing.T) {
+	t.Parallel()
+	for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+		t.Run(scope, func(t *testing.T) {
+			t.Parallel()
+			var newest atomic.Pointer[mcp.Server] // of the connection made last
+			ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+				s := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+				addTool(s, "get")
+				newest.Store(s)
+				return s
+			}, nil))
+			t.Cleanup(func() {
+				ts.CloseClientConnections()
+				ts.Close()
+			})
+			dir, cfg := shortTempDir(t), config.Default()
+			cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: ts.URL, Scope: scope}
+			sock, d, _, _ := startTestDaemonFull(t, Options{RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg)})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			client := NewClient(sock)
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+			require.False(t, callRead(ctx, t, session, "up__get").IsError)
+			addTool(newest.Load(), "later")
+			require.Eventually(t, func() bool {
+				live := d.pool.Status()
+				return len(live) == 1 && live[0].ToolCount == 2
+			}, 10*time.Second, 10*time.Millisecond)
+			_, err := client.Sync(ctx, SyncRequest{})
+			require.NoError(t, err)
+			require.False(t, catalogHas(d, "later"))
+
+			require.False(t, callRead(ctx, t, session, "up__get").IsError)
+
+			assert.True(t, catalogHas(d, "later"))
+		})
+	}
 }
 
 // A server can be too busy to list. That stops a call only where the sync found
@@ -811,6 +866,17 @@ func TestACallAfterASyncNeedsTheListOnlyIfItChanged(t *testing.T) {
 
 	syncThenRefuse()
 	assert.False(t, callRead(ctx, t, session, "up__get").IsError, "nothing changed")
+	others := up.otherLists.Load()
+	_, err := session.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, others, up.otherLists.Load(), "nothing changed")
+
+	addPrompt(up.mcp, "second")
+	syncThenRefuse()
+	assert.False(t, callRead(ctx, t, session, "up__get").IsError, "a call does not need the prompts")
+	listed, err := session.ListPrompts(ctx, nil)
+	require.NoError(t, err)
+	assert.Len(t, listed.Prompts, 2)
 
 	addTool(up.mcp, "later")
 	syncThenRefuse()
@@ -818,7 +884,7 @@ func TestACallAfterASyncNeedsTheListOnlyIfItChanged(t *testing.T) {
 
 	up.refuseList.Store(0)
 	require.False(t, callRead(ctx, t, session, "up__get").IsError)
-	_, err := session.ListPrompts(ctx, nil) // reads the other lists again too
+	_, err = session.ListPrompts(ctx, nil) // reads the other lists again too
 	require.NoError(t, err)
 	syncThenRefuse()
 	assert.False(t, callRead(ctx, t, session, "up__get").IsError, "read again since")
@@ -947,6 +1013,16 @@ func TestAToolOfOneSessionComesBackToTheSearch(t *testing.T) {
 // A sync of all servers ends with the slowest. What it found of another can be old by then.
 func TestAToolListedWhileASyncRunsIsFoundAfterIt(t *testing.T) {
 	t.Parallel()
+	for _, connected := range []string{"before it", "while it runs"} {
+		t.Run("connected "+connected, func(t *testing.T) {
+			t.Parallel()
+			toolListedWhileASyncRuns(t, connected == "before it")
+		})
+	}
+}
+
+func toolListedWhileASyncRuns(t *testing.T, connectedBefore bool) {
+	t.Helper()
 	up, slow, clock := startSilentServer(t), startSilentServer(t), &testClock{}
 	dir, cfg := shortTempDir(t), config.Default()
 	cfg.Servers["up"] = config.ServerConfig{Transport: config.TransportHTTP, URL: up.url}
@@ -958,7 +1034,9 @@ func TestAToolListedWhileASyncRunsIsFoundAfterIt(t *testing.T) {
 	defer cancel()
 	client := NewClient(sock)
 	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
-	require.False(t, callRead(ctx, t, session, "up__get").IsError)
+	if connectedBefore {
+		require.False(t, callRead(ctx, t, session, "up__get").IsError)
+	}
 	hold, listed, synced := make(chan struct{}), up.otherLists.Load(), make(chan error, 1)
 	slow.holdPrompts.Store(&hold)
 	go func() {
@@ -969,6 +1047,7 @@ func TestAToolListedWhileASyncRunsIsFoundAfterIt(t *testing.T) {
 		return up.otherLists.Load() == listed+3 && slow.otherLists.Load() == 3
 	}, 10*time.Second, 10*time.Millisecond)
 	addTool(up.mcp, "later")
+	require.False(t, callRead(ctx, t, session, "up__get").IsError)
 	clock.pass(pool.DefaultFresh)
 	require.False(t, callRead(ctx, t, session, "up__get").IsError)
 	require.True(t, catalogHas(d, "later"))

@@ -74,7 +74,7 @@ func (u *Upstream) adopt(opts resolvedOptions) {
 	u.maxTools = opts.maxTools
 	u.publish(func(l *Lists) {
 		l.toolsRead = listMark{at: u.clock().Round(0)}
-		l.allRead, l.toolsSince = l.toolsRead, l.toolsRead.at
+		l.allRead, l.unchangedSince = l.toolsRead, l.toolsRead.at
 	})
 	if count := opts.countPanic; count != nil {
 		u.countPanic = func() int { return count(u.spec.Name) }

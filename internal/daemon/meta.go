@@ -726,10 +726,10 @@ func (d *Daemon) relist(
 	}
 	since, outdated := u.Lists().OutdatedSince()
 	switch {
-	case lists.all && u.Scope() == pool.ScopeShared:
-		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u)
 	case outdated && d.listedSince(view, srvName, srvCfg, since):
 		// u may be the process from before the program was rebuilt: what a sync found stays.
+	case lists.all:
+		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u)
 	default:
 		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
 	}

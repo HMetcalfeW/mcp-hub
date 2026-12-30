@@ -555,7 +555,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	u.publish(func(l *Lists) {
 		if seq > l.version {
 			if !reflect.DeepEqual(l.tools, tools) {
-				l.toolsSince, l.outdated = started.at, false
+				l.unchangedSince, l.outdated = time.Time{}, false
 			}
 			l.tools, l.toolsRead, l.version = tools, started, seq
 		}

@@ -37,9 +37,11 @@ func (m *listMarks) watch(opts *mcp.ClientOptions) {
 }
 
 // ListAgain makes the next use of each connection to server that holds other
-// lists than found read them again, as a notice of a changed list does. found
-// was read on a connection of its own. Tools that are other than found, and stay
-// so when they are read again, are those of a process that a rebuild left behind.
+// tools than found read them again, as a notice of changed tools does, and the
+// next listing of prompts and resources those that are other than found. found
+// was read on a connection of its own. Tools that are other than found, and have
+// been the same since the connection was made, are those of a process that a rebuild
+// left behind. A server that adds tools once it runs has others than a new one too.
 func (p *Pool) ListAgain(server string, found *Lists) {
 	p.mu.Lock()
 	conns := p.collectAllLocked()
@@ -48,8 +50,13 @@ func (p *Pool) ListAgain(server string, found *Lists) {
 		if u.spec.Name != server || u.marks == nil {
 			continue
 		}
-		u.publish(func(l *Lists) { l.outdated = !l.sameTools(found) })
-		if !u.Lists().same(found) {
+		u.publish(func(l *Lists) {
+			l.outdated = !l.unchangedSince.IsZero() && !l.sameTools(found)
+			if !l.sameOthers(found) {
+				l.allRead.at = time.Time{} // a call does not need these
+			}
+		})
+		if !u.Lists().sameTools(found) {
 			u.marks.changed.Add(1)
 		}
 	}
