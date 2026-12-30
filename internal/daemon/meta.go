@@ -746,13 +746,23 @@ func (d *Daemon) relist(
 	if !listed {
 		return nil
 	}
-	if lists.all {
+	since, outdated := u.Lists().OutdatedSince()
+	switch {
+	case outdated && d.listedSince(view, srvName, srvCfg, since):
+		// u may be the process from before the program was rebuilt: what a sync found stays.
+	case lists.all:
 		d.updateServerCatalogSnapshot(view, srvName, srvCfg, u)
-	} else {
+	default:
 		d.updateServerCatalogTools(view, srvName, srvCfg, u.Tools())
 	}
 	d.offerListed(u)
 	return nil
+}
+
+// listedSince reports that the catalog has a server's tools, read after t.
+func (d *Daemon) listedSince(view effectiveView, srvName string, srvCfg config.ServerConfig, t time.Time) bool {
+	status, entry := catalog.ServerIndexStatus(d.catalogForView(view), srvName, srvCfg)
+	return status == catalog.StatusIndexed && !entry.ToolsStale && entry.SyncedAt.After(t)
 }
 
 type activeRepoSpec struct {
