@@ -360,7 +360,7 @@ func (u *Upstream) monitor() {
 	// go-sdk can end a lost session before the call that met the loss returns.
 	// Said before u reads as unhealthy, after which it may be replaced.
 	lost := u.httpObserver != nil && u.httpObserver.SessionReset()
-	if lost && !u.closed.Load() {
+	if lost {
 		u.reportLost()
 	}
 	u.healthy.Store(false)
@@ -657,13 +657,17 @@ func (u *Upstream) markSessionReset(err error) {
 
 // reportLost logs the loss of an HTTP session, once. A later caller returns
 // only when the line is written, so that it is ahead of the next connection's.
+// A connection that was closed or replaced before is no loss to anyone.
 func (u *Upstream) reportLost() {
+	if u.closed.Load() {
+		return
+	}
 	u.lossLogged.Do(func() {
 		u.logger.Warn("HTTP session lost; the next call connects again",
 			"func", "pool.Upstream.reportLost",
 			"server", u.spec.Name,
 			"scope", u.spec.Scope,
-			"calls_in_flight", u.Inflight(), // with the one that met the loss
+			"calls_in_flight", u.Inflight(), // with a call that met the loss
 		)
 	})
 }

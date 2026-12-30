@@ -37,6 +37,7 @@ type forgetfulServer struct {
 	forgotten  atomic.Value // the session ID it no longer knows
 	plain      atomic.Bool  // says so in plain text, which ends the connection
 	hangDelete atomic.Bool  // no answer to the end of that session
+	loseHeld   atomic.Bool  // a held call learns that its session is gone, not its answer
 }
 
 // newForgetfulPool returns a pool, a server for it and what releases the held
@@ -53,7 +54,12 @@ func newForgetfulPool(t *testing.T, opts Options) (*Pool, *forgetfulServer, func
 		})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	s.Server = newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sid := r.Header.Get(mcpSessionIDHeader); sid == "" || sid != s.forgotten.Load() {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if s.loseHeld.Load() && bytes.Contains(body, []byte(`"hold"`)) {
+			s.holding <- struct{}{}
+			<-s.release
+		} else if sid := r.Header.Get(mcpSessionIDHeader); sid == "" || sid != s.forgotten.Load() {
 			handler.ServeHTTP(w, r)
 			return
 		}
@@ -68,7 +74,7 @@ func newForgetfulPool(t *testing.T, opts Options) (*Pool, *forgetfulServer, func
 		// Said in JSON-RPC, which go-sdk takes to be about this request alone:
 		// the connection and the other calls on it go on.
 		var request struct{ ID json.RawMessage }
-		_ = json.NewDecoder(r.Body).Decode(&request)
+		_ = json.Unmarshal(body, &request)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"session not found"}}`,
@@ -307,6 +313,31 @@ func TestAnHTTPServerWithChangedSettingsIsReplacedWhileACallRuns(t *testing.T) {
 			assert.Empty(t, held, "the old call still runs")
 			answer()
 			require.NoError(t, within(t, held, "the old call").err)
+		})
+	}
+}
+
+// A call on a connection that was replaced can find its session gone. The new
+// connection is up by then, and a line about a loss would read as its loss.
+func TestAReplacedConnectionIsNotReportedLost(t *testing.T) {
+	for _, plain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("plain=%t", plain), func(t *testing.T) {
+			var logs syncBuffer
+			p, s, answer := newForgetfulPool(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			s.plain.Store(plain)
+			s.loseHeld.Store(true)
+			spec := heldSpec(s, ScopeShared)
+			old := acquireWithin(t, p, spec)
+			held := startCallTool(old, "hold")
+			within(t, s.holding, "the call to hold")
+
+			spec.MaxInflight = 3
+			acquireWithin(t, p, spec)
+			answer()
+			require.ErrorIs(t, within(t, held, "the old call").err, ErrSessionReset)
+			require.Eventually(t, old.quiet, 5*time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return len(poolLines(logs.String())) >= 2 }, 5*time.Second, time.Millisecond)
+			assert.Equal(t, []string{"INFO started shared upstream", "INFO started shared upstream"}, poolLines(logs.String()))
 		})
 	}
 }
