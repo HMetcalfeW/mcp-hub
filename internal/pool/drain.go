@@ -61,6 +61,13 @@ func (g *workGate) drain() {
 	}
 }
 
+// busy reports that a call is running.
+func (g *workGate) busy() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active > 0
+}
+
 // explain tells a caller that Close, not the caller, cancelled its request.
 func (g *workGate) explain(err error) error {
 	if g.abort.Err() == nil {
@@ -112,9 +119,11 @@ func (u *Upstream) tasks() []task {
 	return out
 }
 
-// quiet reports that no Close is running and no goroutine of u is left.
+// quiet reports that no Close is running, and no call and no goroutine of u is
+// left. A call can outlast its connection: go-sdk gives a connection up for a 404
+// that is no JSON-RPC answer, while the call still waits for the server.
 func (u *Upstream) quiet() bool {
-	if u.closed.Load() && !u.closeEnded.Load() {
+	if u.closed.Load() && !u.closeEnded.Load() || u.gate.busy() {
 		return false
 	}
 	for _, t := range u.tasks() {

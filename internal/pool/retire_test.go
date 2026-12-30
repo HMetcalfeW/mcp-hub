@@ -351,18 +351,19 @@ func TestAConnectionThatWasNotKeptIsClosedBeforeAcquireReturns(t *testing.T) {
 	require.NoError(t, within(t, got, "the other Acquire"))
 }
 
+func startClose(p *Pool, limit time.Duration) <-chan error {
+	out := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		out <- p.Close(ctx)
+	}()
+	return out
+}
+
 // Pool.Close knows of a connection that is closing in the background, though the
 // pool's maps hold another one by then.
 func TestCloseWaitsForAReplacedConnection(t *testing.T) {
-	startClose := func(p *Pool, limit time.Duration) <-chan error {
-		out := make(chan error, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), limit)
-			defer cancel()
-			out <- p.Close(ctx)
-		}()
-		return out
-	}
 	replaced := func(t *testing.T) (*Pool, *forgetfulServer, func(), *Upstream, <-chan answered) {
 		t.Helper()
 		p, s, answer := newForgetfulPool(t, Options{})
@@ -405,6 +406,49 @@ func TestCloseWaitsForAReplacedConnection(t *testing.T) {
 		require.Eventually(t, old.quiet, 5*time.Second, time.Millisecond)
 		requireNoLeak(t)
 	})
+}
+
+// A plain 404 ends the connection with the other call on it still waiting for
+// the server. Close waits for that call too.
+func TestCloseWaitsForACallOnABrokenConnection(t *testing.T) {
+	broken := func(t *testing.T, scope string) (*Pool, func(), <-chan answered) {
+		t.Helper()
+		p, s, answer := newForgetfulPool(t, Options{})
+		s.plain.Store(true)
+		spec, old, held, finder := loseSessionUnderACall(t, p, s, scope)
+		require.ErrorIs(t, within(t, finder, "the call that found the session gone").err, ErrSessionReset)
+		// The connection ends on its own and leaves the pool without being closed.
+		within(t, old.monDone, "the connection to end")
+		within(t, old.sessionClosed, "the session to close")
+		// A start drops what has ended from the connections Close waits for.
+		acquireWithin(t, p, spec)
+		return p, answer, held
+	}
+
+	for _, scope := range []string{ScopeShared, ScopeSession} {
+		t.Run(scope+"/its call finishes within the limit", func(t *testing.T) {
+			p, answer, held := broken(t, scope)
+			closed := startClose(p, time.Minute)
+			select {
+			case err := <-closed:
+				t.Fatalf("Close returned %v while a call ran", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			answer()
+			require.ErrorIs(t, within(t, held, "the old call").err, ErrSessionReset)
+			require.NoError(t, within(t, closed, "Close"))
+			requireNoLeak(t)
+		})
+
+		t.Run(scope+"/its call is cancelled past the limit", func(t *testing.T) {
+			p, _, held := broken(t, scope)
+
+			require.NoError(t, within(t, startClose(p, 100*time.Millisecond), "Close"))
+			require.ErrorIs(t, within(t, held, "the old call").err, ErrPoolClosed)
+			requireNoLeak(t)
+		})
+	}
 }
 
 // Another connection starting at that moment would drop a quiet one, and Close
