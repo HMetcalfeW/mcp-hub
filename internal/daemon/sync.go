@@ -102,6 +102,7 @@ func (d *Daemon) applySyncResult(
 	syncedCat *catalog.Catalog,
 	report *catalog.SyncReport,
 ) error {
+	// Held for both catalogs and for what is recorded of the servers.
 	d.catUpdateMu.Lock()
 	defer d.catUpdateMu.Unlock()
 
@@ -109,41 +110,48 @@ func (d *Daemon) applySyncResult(
 		return err
 	}
 
-	latestGlobal := d.configSnapshot()
-	mergedGlobal := d.cloneGlobalCatalogForSync(latestGlobal, serverFilter)
-	mergedRepo, repoPruned := d.cloneRepoCatalogForSync(view, latestGlobal, serverFilter)
-	globalCommitted, repoCommitted := d.mergeSyncedCatalogEntries(
-		view, latestGlobal, mergedGlobal, mergedRepo, syncedCat, report,
-	)
-
-	if serverFilter == "" || len(globalCommitted) > 0 {
-		if err := d.commitGlobalSyncCatalog(mergedGlobal); err != nil {
-			return err
+	latest := d.configSnapshot()
+	all := serverFilter == "" // a sync of every server also drops those that are gone
+	var taken []catalog.ServerSyncReport
+	// take puts in next what was read for the global servers, or for the repository's.
+	take := func(next *catalog.Catalog, repo bool) bool {
+		before := len(taken)
+		for _, srvRep := range report.Servers {
+			name := srvRep.Server
+			entry, ok := syncedCat.Servers[name]
+			isRepo := view.repoPath != "" && view.isRepoServer(name)
+			if ok && isRepo == repo && d.takeEntry(view, next, name, entry) {
+				taken = append(taken, srvRep)
+			}
 		}
-	}
-	if view.repoPath != "" && (len(repoCommitted) > 0 || repoPruned) {
-		d.commitRepoSyncCatalog(view, mergedRepo, repoCommitted)
+		return len(taken) > before
 	}
 
-	d.applySyncReportErrors(view, globalCommitted)
-	d.applySyncReportErrors(view, repoCommitted)
-	return nil
-}
-
-func (d *Daemon) cloneGlobalCatalogForSync(latestGlobal *config.Config, serverFilter string) *catalog.Catalog {
-	mergedGlobal := d.catalogSnapshot().Clone()
-	if mergedGlobal == nil {
-		mergedGlobal = catalog.NewCatalog()
-	}
-	if serverFilter != "" {
-		return mergedGlobal
-	}
-	for name := range mergedGlobal.Servers {
-		if _, ok := latestGlobal.Servers[name]; !ok {
-			delete(mergedGlobal.Servers, name)
+	err := d.changeCatalogLocked("", func(next *catalog.Catalog) bool {
+		if all {
+			maps.DeleteFunc(next.Servers, func(name string, _ catalog.ServerEntry) bool {
+				_, ok := latest.Servers[name]
+				return !ok
+			})
 		}
+		return take(next, false) || all
+	})
+	if view.repoPath != "" {
+		// A repository's catalog has no file, so this cannot fail.
+		_ = d.changeCatalogLocked(view.repoPath, func(next *catalog.Catalog) bool {
+			held := len(next.Servers)
+			if all && held > 0 {
+				repo, trusted := d.loadTrustedRepo(view.repoPath)
+				maps.DeleteFunc(next.Servers, func(name string, _ catalog.ServerEntry) bool {
+					return !trusted || !isActiveTrustedRepoServer(latest, repo, name)
+				})
+			}
+			pruned := len(next.Servers) < held
+			return take(next, true) || pruned
+		})
 	}
-	return mergedGlobal
+	d.applySyncReportErrors(view, taken)
+	return err
 }
 
 func isActiveTrustedRepoServer(
@@ -161,100 +169,61 @@ func isActiveTrustedRepoServer(
 	return ok
 }
 
-func (d *Daemon) cloneRepoCatalogForSync(
-	view effectiveView,
-	latestGlobal *config.Config,
-	serverFilter string,
-) (*catalog.Catalog, bool) {
-	if view.repoPath == "" {
-		return nil, false
-	}
+// changeCatalogLocked swaps in a changed copy of the catalog of repoPath, or of
+// the global one where that is empty, which is saved to its file first. change
+// returns false to leave the catalog as it is. The copy is swapped in even where
+// the save fails: the error is for the caller to report. catUpdateMu is held.
+func (d *Daemon) changeCatalogLocked(repoPath string, change func(next *catalog.Catalog) bool) error {
 	d.catMu.RLock()
-	existingRepo := d.repoCats[view.repoPath]
+	held := d.cat
+	if repoPath != "" {
+		held = d.repoCats[repoPath]
+	}
 	d.catMu.RUnlock()
-	if existingRepo == nil {
-		return catalog.NewCatalog(), false
-	}
-	mergedRepo := existingRepo.Clone()
-	if serverFilter != "" {
-		return mergedRepo, false
-	}
-	if latestGlobal == nil {
-		latestGlobal = d.configSnapshot()
-	}
-	trustedRepo, repoTrusted := d.loadTrustedRepo(view.repoPath)
-	pruned := false
-	for name := range mergedRepo.Servers {
-		if !repoTrusted || !isActiveTrustedRepoServer(latestGlobal, trustedRepo, name) {
-			delete(mergedRepo.Servers, name)
-			pruned = true
-		}
-	}
-	return mergedRepo, pruned
-}
 
-func (d *Daemon) mergeSyncedCatalogEntries(
-	view effectiveView,
-	latestGlobal *config.Config,
-	mergedGlobal, mergedRepo, syncedCat *catalog.Catalog,
-	report *catalog.SyncReport,
-) (globalCommitted, repoCommitted []catalog.ServerSyncReport) {
-	for _, srvRep := range report.Servers {
-		entry, ok := syncedCat.Servers[srvRep.Server]
-		if !ok {
-			continue
-		}
-		if view.isRepoServer(srvRep.Server) && view.repoPath != "" {
-			if !d.isRepoServerHashCurrent(view.repoPath, srvRep.Server, entry.StaticConfigHash) {
-				continue
-			}
-			mergedRepo.Servers[srvRep.Server] = catalog.KeepLists(mergedRepo.Servers[srvRep.Server], entry)
-			repoCommitted = append(repoCommitted, srvRep)
-			continue
-		}
-		latestSrv, exists := latestGlobal.Servers[srvRep.Server]
-		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
-			d.logger.Debug("skipping stale sync entry after concurrent config reload",
-				"func", "daemon.mergeSyncedCatalogEntries",
-				"server", srvRep.Server,
-			)
-			continue
-		}
-		mergedGlobal.Servers[srvRep.Server] = catalog.KeepLists(mergedGlobal.Servers[srvRep.Server], entry)
-		globalCommitted = append(globalCommitted, srvRep)
+	next := held.Clone()
+	if next == nil {
+		next = catalog.NewCatalog()
 	}
-	return globalCommitted, repoCommitted
-}
+	if !change(next) {
+		return nil
+	}
 
-func (d *Daemon) commitGlobalSyncCatalog(mergedGlobal *catalog.Catalog) error {
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
-		return err
+	var err error
+	if repoPath == "" {
+		err = catalog.Save(config.CatalogPath(d.cacheDir), next)
 	}
 	d.catMu.Lock()
-	d.cat = mergedGlobal
-	d.catMu.Unlock()
-	return nil
+	defer d.catMu.Unlock()
+	switch {
+	case repoPath == "":
+		d.cat = next
+	case len(next.Servers) == 0:
+		delete(d.repoCats, repoPath)
+	default:
+		d.repoCats[repoPath] = next
+	}
+	return err
 }
 
-func (d *Daemon) commitRepoSyncCatalog(
-	view effectiveView,
-	mergedRepo *catalog.Catalog,
-	repoCommitted []catalog.ServerSyncReport,
-) {
-	d.catMu.Lock()
-	if len(mergedRepo.Servers) == 0 {
-		delete(d.repoCats, view.repoPath)
-	} else {
-		d.repoCats[view.repoPath] = mergedRepo
+// takeEntry puts entry in next, keeping lists as catalog.KeepLists says, unless
+// the server's settings, or the trust in its repository, have changed since it
+// was read. A repository's server is noted, so that a reload looks at it.
+func (d *Daemon) takeEntry(view effectiveView, next *catalog.Catalog, name string, entry catalog.ServerEntry) bool {
+	if !d.isServerConfigCurrent(view, name, entry.StaticConfigHash) {
+		d.logger.Debug("skipping a stale catalog entry after a config or trust change",
+			"func", "daemon.takeEntry",
+			"repo_path", view.repoPath,
+			"server", name,
+		)
+		return false
 	}
-	d.catMu.Unlock()
-
-	for _, srvRep := range repoCommitted {
-		if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
-			poolKey := poolServerKey(view, srvRep.Server)
-			d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-		}
+	next.Servers[name] = catalog.KeepLists(next.Servers[name], entry)
+	if srvCfg, ok := view.cfg.Servers[name]; ok && view.isRepoServer(name) {
+		poolKey := poolServerKey(view, name)
+		d.trackRepoServer(poolKey, view.repoPath, name, srvCfg, serverConfigToSpec(poolKey, srvCfg))
 	}
+	return true
 }
 
 func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.ServerSyncReport) {
@@ -384,82 +353,34 @@ func (d *Daemon) commitServerCatalogEntryWithOptions(
 	isAuthErr bool,
 	preservePrimitives bool,
 ) catalog.ServerEntry {
-	poolKey := poolServerKey(view, serverName)
+	repoPath := ""
+	if view.isRepoServer(serverName) {
+		repoPath = view.repoPath
+	}
 
 	d.catUpdateMu.Lock()
 	defer d.catUpdateMu.Unlock()
 
-	if view.isRepoServer(serverName) && view.repoPath != "" {
-		return d.commitRepoServerCatalogEntryLocked(view, poolKey, serverName, entry, syncErr, isAuthErr, preservePrimitives)
-	}
-
-	latestSrv, exists := d.configSnapshot().Servers[serverName]
-	if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
-		d.logger.Debug("skipping stale catalog commit after concurrent config reload",
-			"func", "daemon.commitServerCatalogEntry",
-			"server", serverName,
-		)
-		return entry
-	}
-
-	next := d.catalogSnapshot().Clone()
-	if next == nil {
-		next = catalog.NewCatalog()
-	}
-	if preservePrimitives {
-		entry = preserveCatalogPrimitives(next, serverName, entry)
-	}
-	entry = catalog.KeepLists(next.Servers[serverName], entry)
-	next.Servers[serverName] = entry
-
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
+	taken := false
+	err := d.changeCatalogLocked(repoPath, func(next *catalog.Catalog) bool {
+		if preservePrimitives {
+			entry = preserveCatalogPrimitives(next, serverName, entry)
+		}
+		if taken = d.takeEntry(view, next, serverName, entry); taken {
+			entry = next.Servers[serverName]
+		}
+		return taken
+	})
+	if err != nil {
 		d.logger.Warn("failed to persist updated catalog.json",
 			"func", "daemon.commitServerCatalogEntry",
 			"server", serverName,
 			"error", err,
 		)
 	}
-	d.catMu.Lock()
-	d.cat = next
-	d.catMu.Unlock()
-
-	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
-	return entry.Clone()
-}
-
-func (d *Daemon) commitRepoServerCatalogEntryLocked(
-	view effectiveView,
-	poolKey, serverName string,
-	entry catalog.ServerEntry,
-	syncErr string,
-	isAuthErr bool,
-	preservePrimitives bool,
-) catalog.ServerEntry {
-	if !d.isRepoServerHashCurrent(view.repoPath, serverName, entry.StaticConfigHash) {
-		d.logger.Debug("skipping stale repo catalog commit after repo config or trust change",
-			"func", "daemon.commitServerCatalogEntry",
-			"repo_path", view.repoPath,
-			"server", serverName,
-		)
-		return entry
+	if taken {
+		d.updateServerErrorState(poolServerKey(view, serverName), syncErr, isAuthErr)
 	}
-	d.catMu.Lock()
-	nextRepo := d.repoCats[view.repoPath].Clone()
-	if nextRepo == nil {
-		nextRepo = catalog.NewCatalog()
-	}
-	if preservePrimitives {
-		entry = preserveCatalogPrimitives(nextRepo, serverName, entry)
-	}
-	entry = catalog.KeepLists(nextRepo.Servers[serverName], entry)
-	nextRepo.Servers[serverName] = entry
-	d.repoCats[view.repoPath] = nextRepo
-	d.catMu.Unlock()
-
-	if srvCfg, ok := view.cfg.Servers[serverName]; ok {
-		d.trackRepoServer(poolKey, view.repoPath, serverName, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-	}
-	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
 	return entry.Clone()
 }
 
