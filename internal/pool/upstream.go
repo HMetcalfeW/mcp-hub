@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -555,6 +556,9 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	// A read that began earlier and finished later has the older list.
 	u.publish(func(l *Lists) {
 		if seq > l.version {
+			if !reflect.DeepEqual(l.tools, tools) {
+				l.unchangedSince, l.outdated = time.Time{}, false
+			}
 			l.tools, l.toolsRead, l.version = tools, started, seq
 		}
 	})
