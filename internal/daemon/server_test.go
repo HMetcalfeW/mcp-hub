@@ -2314,6 +2314,143 @@ func TestUntrustStopsAServerWhoseFirstCallGaveUp(t *testing.T) {
 	assert.Empty(t, d.pool.Status())
 }
 
+// A caller is still waiting for the server when the repository is untrusted.
+func TestUntrustStopsAServerThatStillStarts(t *testing.T) {
+	t.Parallel()
+	runtimeDir := shortTempDir(t)
+	pidFile := filepath.Join(runtimeDir, "pid")
+	trustPath := config.TrustedPath(runtimeDir)
+	repoDir := createTestGitRepo(t, "still-starts")
+	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"up": mockUpstreamConfig(config.ScopeShared, "rich", "--pid-file", pidFile, "--start-delay-ms", "10000"),
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	sock, d := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: runtimeDir, CacheDir: runtimeDir, TrustPath: trustPath,
+		ConfigPath: writeTestConfig(t, runtimeDir, config.Default()),
+		PoolOpts:   pool.Options{TerminateDuration: 200 * time.Millisecond},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	view := d.resolveEffectiveView(repoDir)
+	answer := make(chan error, 1)
+	go func() {
+		_, _, err := d.startUpstream(ctx, view, "session", repoDir, "up", view.cfg.Servers["up"])
+		answer <- err
+	}()
+	pid := waitForPID(t, pidFile)
+
+	untrustAndReload(ctx, t, sock, trustPath, repoCfgPath)
+
+	waitForProcessGone(t, pid)
+	require.ErrorIs(t, <-answer, errRepoUntrusted)
+}
+
+// A repository's server is taken away, and is back and started again before the old
+// process has ended. The daemon must know the new one, or no untrust stops it.
+func TestUntrustStopsAServerThatStartedAsTheOldOneStopped(t *testing.T) {
+	t.Parallel()
+	for _, taken := range []string{"untrusted", "out_of_the_file", "changed", "refused_to_a_caller"} {
+		t.Run(taken, func(t *testing.T) {
+			t.Parallel()
+			runtimeDir := shortTempDir(t)
+			trustPath := config.TrustedPath(runtimeDir)
+			repoDir := createTestGitRepo(t, "back-again")
+			up := mockUpstreamConfig(config.ScopeShared, "rich", "--close-delay-ms", "1000")
+			write := func(name string, srv config.ServerConfig) (repoCfgPath string) {
+				repoCfgPath = writeRepoConfig(t, repoDir, map[string]config.ServerConfig{name: srv})
+				trustRepoConfig(t, trustPath, repoCfgPath)
+				return repoCfgPath
+			}
+			repoCfgPath := write("up", up)
+			sock, d := startTestDaemonWithInstance(t, Options{
+				RuntimeDir: runtimeDir, CacheDir: runtimeDir, TrustPath: trustPath,
+				ConfigPath: writeTestConfig(t, runtimeDir, config.Default()),
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			start := func() (effectiveView, *pool.Upstream) {
+				view := d.resolveEffectiveView(repoDir)
+				u, _, err := d.startUpstream(ctx, view, "session", repoDir, "up", view.cfg.Servers["up"])
+				require.NoError(t, err)
+				return view, u
+			}
+			view, u := start()
+
+			switch taken {
+			case "out_of_the_file":
+				write("other", up)
+			case "changed":
+				other := up
+				other.MaxInflight = 3
+				write("up", other)
+			default:
+				_, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+				require.NoError(t, err)
+			}
+			stopped := make(chan error, 1)
+			go func() {
+				if taken == "refused_to_a_caller" {
+					key, srvCfg := poolServerKey(view, "up"), view.cfg.Servers["up"]
+					d.discardUntrustedUpstream(view, "up", srvCfg, key, serverConfigToSpec(key, srvCfg), u)
+					stopped <- nil
+					return
+				}
+				_, err := NewClient(sock).Reload(ctx)
+				stopped <- err
+			}()
+			require.Eventually(t, func() bool { return len(d.pool.Status()) == 0 }, 5*time.Second, time.Millisecond)
+			write("up", up)
+			start()
+			require.NoError(t, <-stopped)
+			require.Len(t, d.pool.Status(), 1)
+
+			untrustAndReload(ctx, t, sock, trustPath, repoCfgPath)
+
+			assert.Empty(t, d.pool.Status(), "the server of an untrusted repository runs")
+		})
+	}
+}
+
+// A repository is untrusted and trusted again while a session's server starts. A later
+// reload must still know the server, to stop it once it is taken out of the file.
+func TestAServerTrustedAgainAsItStartsStaysKnown(t *testing.T) {
+	t.Parallel()
+	runtimeDir := shortTempDir(t)
+	started, release := filepath.Join(runtimeDir, "started"), filepath.Join(runtimeDir, "release")
+	trustPath := config.TrustedPath(runtimeDir)
+	repoDir := createTestGitRepo(t, "stays-known")
+	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
+		"up": mockUpstreamConfig(config.ScopeSession, "meta", "--list-started-file", started, "--list-release-file", release),
+	})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	sock, d := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: runtimeDir, CacheDir: runtimeDir, TrustPath: trustPath,
+		ConfigPath: writeTestConfig(t, runtimeDir, config.Default()),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	view := d.resolveEffectiveView(repoDir)
+	answer := make(chan error, 1)
+	go func() {
+		_, _, err := d.startUpstream(ctx, view, "session", repoDir, "up", view.cfg.Servers["up"])
+		answer <- err
+	}()
+	waitForFile(t, started)
+	untrustAndReload(ctx, t, sock, trustPath, repoCfgPath)
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	require.NoError(t, os.WriteFile(release, []byte("go\n"), 0o600))
+	require.NoError(t, <-answer)
+	require.Len(t, d.pool.Status(), 1)
+
+	writeRepoConfig(t, repoDir, map[string]config.ServerConfig{"other": mockUpstreamConfig(config.ScopeSession, "rich")})
+	trustRepoConfig(t, trustPath, repoCfgPath)
+	_, err := NewClient(sock).Reload(ctx)
+	require.NoError(t, err)
+
+	assert.Empty(t, d.pool.Status(), "a server that is no longer in the file runs")
+}
+
 func TestAServerRemovedDuringItsFirstCallIsNotLeftRunning(t *testing.T) {
 	t.Parallel()
 	runtimeDir := shortTempDir(t)
@@ -2502,10 +2639,18 @@ func TestAReloadDuringAStartLeavesOtherSessionsAlone(t *testing.T) {
 		return out
 	}
 	held := call("up__hold")
-	<-holding
+	select {
+	case <-holding:
+	case got := <-held:
+		t.Fatalf("the call did not reach the server: %+v, %v", got.res, got.err)
+	}
 	gate.Store(true)
 	other := call("up__get")
-	<-starting
+	select {
+	case <-starting:
+	case got := <-other:
+		t.Fatalf("the call did not start the server: %+v, %v", got.res, got.err)
+	}
 	changed := cfg.Servers["up"]
 	changed.MaxInflight = 3
 	cfg.Servers["up"] = changed
@@ -2515,11 +2660,18 @@ func TestAReloadDuringAStartLeavesOtherSessionsAlone(t *testing.T) {
 	// A session that came after the change subscribes while the old start goes on.
 	const uri = "mcp-hub://server/up/test://r"
 	updates := make(chan string, 1)
-	later := dialTestMCPClientWithOpts(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough, Version: "1.0.0"},
+	client := mcp.NewClient(&mcp.Implementation{Name: "later", Version: "1"},
 		&mcp.ClientOptions{ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
 			updates <- req.Params.URI
 		}})
+	acked := attachSubscriptionsAckSignal(client)
+	conn, err := DialMCP(ctx, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough, Version: "1.0.0"})
+	require.NoError(t, err)
+	later, err := client.Connect(ctx, &mcp.IOTransport{Reader: io.NopCloser(conn), Writer: conn}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = later.Close() })
 	require.NoError(t, later.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}))
+	waitForSubscriptionAck(t, acked) // Subscribe itself does not wait for the server.
 	close(start)
 
 	var got answer
@@ -2542,6 +2694,72 @@ func TestAReloadDuringAStartLeavesOtherSessionsAlone(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the refused call took away another session's subscription")
 	}
+}
+
+// A start with older settings can end after one with newer settings. A reload compares the
+// record with the process that runs, so it must be the newer one.
+func TestAStartThatEndsLateLeavesTheNewerRecord(t *testing.T) {
+	t.Parallel()
+	d := &Daemon{trackedRepo: map[string]trackedRepoServer{}}
+	older, newer := mockUpstreamConfig(config.ScopeShared, "rich"), mockUpstreamConfig(config.ScopeShared, "meta")
+	record := func(srv config.ServerConfig) {
+		d.trackRepoServer("key", "/repo", "up", srv, serverConfigToSpec("key", srv))
+	}
+	late := func() { d.trackRepoServerIfAbsent("key", "/repo", "up", older, serverConfigToSpec("key", older)) }
+
+	record(newer)
+	late()
+	assert.Equal(t, newer, d.trackedRepo["key"].srvCfg)
+
+	d.untrackRepoServer("key")
+	late()
+	assert.Equal(t, older, d.trackedRepo["key"].srvCfg)
+}
+
+// A session keeps the servers it starts with. One whose settings change meanwhile is
+// among them, and the first call connects it with the new settings.
+func TestAPassthroughSessionKeepsAServerChangedAsItStarted(t *testing.T) {
+	t.Parallel()
+	runtimeDir := shortTempDir(t)
+	started, release := filepath.Join(runtimeDir, "started"), filepath.Join(runtimeDir, "release")
+	cfg := config.Default()
+	up := mockUpstreamConfig(config.ScopeSession, "meta", "--list-started-file", started, "--list-release-file", release)
+	cfg.Servers["up"] = up
+	sock, _ := startTestDaemonWithInstance(t, Options{
+		RuntimeDir: runtimeDir, CacheDir: runtimeDir, Version: "1.0.0", ConfigPath: writeTestConfig(t, runtimeDir, cfg),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	changed := make(chan error, 1)
+	go func() {
+		for !fileExists(started) && ctx.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+		up.MaxInflight = 3
+		next := config.Default()
+		next.Servers["up"] = up
+		err := config.Save(filepath.Join(runtimeDir, "config.toml"), next)
+		if err == nil {
+			_, err = NewClient(sock).Reload(ctx)
+		}
+		appendCounterLine(release, "go")
+		changed <- err
+	}()
+	session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough, Version: "1.0.0"})
+	require.NoError(t, <-changed)
+
+	tools, err := session.ListTools(ctx, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, tools.Tools, "the session has no tools of the server")
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "up__get_items"})
+	require.NoError(t, err)
+	assert.False(t, res.IsError, "%v", res.Content)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func TestDiscardUntrustedUpstreamPreservesNewerAndClosesOtherSessions(t *testing.T) {

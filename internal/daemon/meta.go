@@ -553,22 +553,29 @@ func (d *Daemon) startUpstream(
 	}
 	u, err := d.pool.Acquire(ctx, sessionID, cwd, spec)
 	releaseAcquireCall()
-	if isRepo && spec.Normalized().Scope == config.ScopeSession {
+	if isRepo {
 		// Recorded before the second look, so that a reload after that look finds the process.
-		// u is nil if the start failed, and then nothing is recorded.
-		d.trackRepoSessionUpstream(view.repoPath, sessionID, poolKey, srvName, u)
+		// Again, because a reload during the start may have dropped the first record.
+		d.trackRepoServerIfAbsent(poolKey, view.repoPath, srvName, srvCfg, spec)
+		if spec.Normalized().Scope == config.ScopeSession {
+			// u is nil if the start failed, and then nothing is recorded.
+			d.trackRepoSessionUpstream(view.repoPath, sessionID, poolKey, srvName, u)
+		}
 	}
 	// Asked again whatever the start answered: a reload may have looked before there
 	// was anything to stop, and a shared start goes on when its caller leaves.
-	if gone := d.stillUsable(view, srvName, srvCfg); gone != nil {
-		if isRepo {
-			d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
-		} else if spec.Normalized().Scope == config.ScopeShared {
-			// A session's own ends with its session: evicting by name here would take
-			// away what other sessions have subscribed to since the change.
-			d.evictSharedServers([]sharedEviction{{name: srvName, oldSpec: spec}})
+	// A session's own global server is left alone: it ends with its session, and a tool
+	// call is asked again before it is sent. Refusing it here would leave a passthrough
+	// session without the server for its whole life.
+	if isRepo || spec.Normalized().Scope == config.ScopeShared {
+		if gone := d.stillUsable(view, srvName, srvCfg); gone != nil {
+			if isRepo {
+				d.discardUntrustedUpstream(view, srvName, srvCfg, poolKey, spec, u)
+			} else {
+				d.evictSharedServers([]sharedEviction{{name: srvName, oldSpec: spec}})
+			}
+			return nil, nil, gone
 		}
-		return nil, nil, gone
 	}
 	if err != nil {
 		err = sanitizeRepoKeyError(err, poolKey, srvName)
@@ -804,6 +811,8 @@ func (d *Daemon) discardUntrustedUpstream(
 	}
 
 	d.subHub.detachPoolKey(poolKey)
+	// Before it is stopped: see evictInvalidRepo.
+	untracked := d.untrackRepoServerIfSpec(poolKey, spec)
 
 	teardownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
@@ -832,7 +841,6 @@ func (d *Daemon) discardUntrustedUpstream(
 		}
 	}
 
-	untracked := d.untrackRepoServerIfSpec(poolKey, spec)
 	if !cur.repoTrusted {
 		d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(view.repoPath))
 		d.evictOAuthHandlers(poolKey, "")
