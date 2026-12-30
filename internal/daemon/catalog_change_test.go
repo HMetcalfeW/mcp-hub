@@ -93,7 +93,7 @@ func TestAResultOfOlderSettingsRecordsNothing(t *testing.T) {
 	require.NoError(t, d.applySyncResult(context.Background(), view, "a", synced, report))
 
 	assert.NotContains(t, d.catalogSnapshot().Servers, "a")
-	assert.False(t, d.failedSince("a", time.Time{}), "an error of the older settings is recorded")
+	assert.False(t, d.failedLately("a"), "an error of the older settings is recorded")
 }
 
 // A sync whose caller has left by the time it may write changes nothing.
