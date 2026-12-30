@@ -166,25 +166,26 @@ func TestALostHTTPSessionIsReplacedWhileACallRuns(t *testing.T) {
 }
 
 var (
-	poolLine     = regexp.MustCompile(`level=(\w+) msg="([^"]*)" func=pool\.`)
-	callsRunning = regexp.MustCompile(`calls_running=\d+`)
+	poolLine      = regexp.MustCompile(`level=(\w+) msg="([^"]*)" func=pool\.`)
+	callsInFlight = regexp.MustCompile(`calls_in_flight=\d+`)
 )
 
-// poolLines are the pool's log lines: level, message and calls running.
+// poolLines are the pool's log lines: level, message and calls in flight.
 func poolLines(logs string) []string {
 	var out []string
 	for line := range strings.Lines(logs) {
 		// The stream's own line depends on whether it was up when the session went.
 		if m := poolLine.FindStringSubmatch(line); m != nil && !strings.Contains(line, StreamLostFunc) {
-			out = append(out, strings.TrimSpace(m[1]+" "+m[2]+" "+callsRunning.FindString(line)))
+			out = append(out, strings.TrimSpace(m[1]+" "+m[2]+" "+callsInFlight.FindString(line)))
 		}
 	}
 	return out
 }
 
-// The loss is one line, ahead of the next connection's, with the calls still
-// running on the old one. A plain 404 also ends the connection, which the
-// monitor can see before the call that met the loss has returned.
+// The loss is one line, ahead of the next connection's, with the calls in flight
+// on the old one: a call that met the loss counts, a list read does not. A plain
+// 404 also ends the connection, which the monitor can see before the call that met
+// the loss has returned.
 func TestALostHTTPSessionIsLoggedOnce(t *testing.T) {
 	finders := map[string]func(*Upstream) error{
 		"a call": func(u *Upstream) error {
@@ -231,7 +232,11 @@ func TestALostHTTPSessionIsLoggedOnce(t *testing.T) {
 						logged(3)
 
 						started := "INFO started " + scope + " upstream"
-						lost := fmt.Sprintf("WARN HTTP session lost; the next call connects again calls_running=%d", running)
+						inFlight := running
+						if finder == "a call" {
+							inFlight++
+						}
+						lost := fmt.Sprintf("WARN HTTP session lost; the next call connects again calls_in_flight=%d", inFlight)
 						assert.Equal(t, []string{started, lost, started}, poolLines(logs.String()))
 					})
 				}
@@ -282,7 +287,7 @@ func TestASessionLostWithNoCallIsLogged(t *testing.T) {
 	s.CloseClientConnections() // the stream is asked for again, and refused
 
 	within(t, old.monDone, "the connection to end")
-	assert.Equal(t, []string{"INFO started shared upstream", "WARN HTTP session lost; the next call connects again calls_running=0"},
+	assert.Equal(t, []string{"INFO started shared upstream", "WARN HTTP session lost; the next call connects again calls_in_flight=0"},
 		poolLines(logs.String()))
 }
 

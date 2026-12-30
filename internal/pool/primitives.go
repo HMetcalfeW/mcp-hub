@@ -522,24 +522,22 @@ func listPrompts(
 	return prompts, nil
 }
 
-// The context it returns marks the requests made with it as made while holding
-// the slot.
-func (u *Upstream) acquireSlot(ctx context.Context) (context.Context, func(), error) {
+func (u *Upstream) acquireSlot(ctx context.Context) (func(), error) {
 	if !u.Healthy() {
-		return ctx, nil, ErrUpstreamClosed
+		return nil, ErrUpstreamClosed
 	}
 	if err := ctx.Err(); err != nil {
-		return ctx, nil, err
+		return nil, err
 	}
 
 	select {
 	case u.sem <- struct{}{}:
 	case <-ctx.Done():
-		return ctx, nil, ctx.Err()
+		return nil, ctx.Err()
 	case <-u.done:
-		return ctx, nil, ErrUpstreamClosed
+		return nil, ErrUpstreamClosed
 	case <-u.gate.stop:
-		return ctx, nil, ErrPoolClosed
+		return nil, ErrPoolClosed
 	}
 
 	u.inflight.Add(1)
@@ -549,9 +547,9 @@ func (u *Upstream) acquireSlot(ctx context.Context) (context.Context, func(), er
 	}
 	if !u.Healthy() {
 		release()
-		return ctx, nil, ErrUpstreamClosed
+		return nil, ErrUpstreamClosed
 	}
-	return context.WithValue(ctx, slotKey{}, true), release, nil
+	return release, nil
 }
 
 // ServerCapabilities returns a defensive copy of the capabilities advertised by the upstream.
@@ -629,7 +627,7 @@ func (u *Upstream) ReadResourceWithOptions(
 	uri string,
 	opts CallOptions,
 ) (*mcp.ReadResourceResult, error) {
-	ctx, release, err := u.acquireSlot(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -674,7 +672,7 @@ func (u *Upstream) GetPromptWithOptions(
 	args map[string]string,
 	opts CallOptions,
 ) (*mcp.GetPromptResult, error) {
-	ctx, release, err := u.acquireSlot(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -702,7 +700,7 @@ func (u *Upstream) GetPromptWithOptions(
 
 // Complete requests argument autocompletion suggestions with bounded concurrency.
 func (u *Upstream) Complete(ctx context.Context, params *mcp.CompleteParams) (*mcp.CompleteResult, error) {
-	ctx, release, err := u.acquireSlot(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return nil, err
 	}

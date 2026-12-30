@@ -19,9 +19,6 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
-// slotKey marks the context of a request made while holding a slot.
-type slotKey struct{}
-
 const (
 	mcpSessionIDHeader   = "Mcp-Session-Id"
 	streamableMaxRetries = 2
@@ -38,10 +35,7 @@ type httpStatusObserver struct {
 
 	connected    atomic.Bool
 	sessionReset atomic.Bool
-	// lostInSlot is set when a request made while holding a slot was answered
-	// with 404.
-	lostInSlot atomic.Bool
-	tooLarge   atomic.Bool
+	tooLarge     atomic.Bool
 
 	// streamLost is set while the standalone stream is not being received, and
 	// streamOver once it passed the response limit and stays closed.
@@ -236,9 +230,6 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	if resp.StatusCode == http.StatusNotFound &&
 		(req.Method == http.MethodPost ||
 			(req.Method != http.MethodDelete && req.Header.Get(mcpSessionIDHeader) != "")) {
-		if req.Context().Value(slotKey{}) != nil {
-			rt.observer.lostInSlot.Store(true)
-		}
 		rt.observer.markSessionReset()
 	}
 	return resp, nil

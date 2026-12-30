@@ -1149,7 +1149,7 @@ func TestPrimitivesUnitHelpers(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, _, err := u.acquireSlot(context.Background())
+			_, err := u.acquireSlot(context.Background())
 			errCh <- err
 		}()
 		time.Sleep(15 * time.Millisecond)

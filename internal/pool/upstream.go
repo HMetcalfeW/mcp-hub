@@ -659,15 +659,11 @@ func (u *Upstream) markSessionReset(err error) {
 // only when the line is written, so that it is ahead of the next connection's.
 func (u *Upstream) reportLost() {
 	u.lossLogged.Do(func() {
-		running := u.inflight.Load()
-		if u.httpObserver != nil && u.httpObserver.lostInSlot.Load() {
-			running-- // the call that met the loss holds its slot until here
-		}
 		u.logger.Warn("HTTP session lost; the next call connects again",
 			"func", "pool.Upstream.reportLost",
 			"server", u.spec.Name,
 			"scope", u.spec.Scope,
-			"calls_running", max(running, 0),
+			"calls_in_flight", u.Inflight(), // with the one that met the loss
 		)
 	})
 }

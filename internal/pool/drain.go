@@ -77,7 +77,7 @@ func (g *workGate) explain(err error) error {
 }
 
 func (u *Upstream) startCall(ctx context.Context) (context.Context, func(), error) {
-	ctx, release, err := u.acquireSlot(ctx)
+	release, err := u.acquireSlot(ctx)
 	if err != nil {
 		return ctx, nil, err
 	}

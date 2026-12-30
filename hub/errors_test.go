@@ -270,7 +270,7 @@ func TestALostSessionDoesNotWaitForARunningCall(t *testing.T) {
 	}
 	assert.Empty(t, held, "which still runs")
 	mu.Lock()
-	assert.Equal(t, [][]any{{"server", "fake", "scope", "shared", "calls_running", int64(1)}}, lost)
+	assert.Equal(t, [][]any{{"server", "fake", "scope", "shared", "calls_in_flight", int64(2)}}, lost, "the held call and the one that met the loss")
 	mu.Unlock()
 	free()
 	got := <-held
