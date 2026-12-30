@@ -678,14 +678,6 @@ func (d *Daemon) ensureServersIndexedInternal(
 	return d.catalogForView(view)
 }
 
-func (d *Daemon) syncServerSingleflight(
-	ctx context.Context,
-	view effectiveView,
-	serverName, cwd string,
-) error {
-	return d.syncServerSingleflightInternal(ctx, view, serverName, cwd, false)
-}
-
 func (d *Daemon) syncServerSingleflightInternal(
 	ctx context.Context,
 	view effectiveView,
