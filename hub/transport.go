@@ -61,7 +61,7 @@ func (t *tokenTransport) signedOut() (bool, int) {
 func (t *tokenTransport) record(resp *http.Response, err error) {
 	// Before the lock: errors.Is and As run the methods of the program's errors,
 	// which may ask the hub for its status.
-	var noToken *tokenError
+	var noToken *TokenError
 	signIn := errors.As(err, &noToken) && !errors.Is(err, core.ErrLater)
 	gone := goneBy(err)
 	t.mu.Lock()
@@ -75,9 +75,9 @@ func (t *tokenTransport) record(resp *http.Response, err error) {
 	}
 }
 
-// attempt is what happened to one tool call's request: to its tools/call
+// Attempt is what happened to one tool call's request: to its tools/call
 // message alone, each time it was posted.
-type attempt struct {
+type Attempt struct {
 	mu      sync.Mutex
 	posted  bool  // the request may have reached the server
 	err     error // of the round trip
@@ -88,14 +88,14 @@ type attempt struct {
 
 type attemptKey struct{}
 
-// withAttempt returns a context whose tools/call request is recorded in the
+// WithAttempt returns a context whose tools/call request is recorded in the
 // attempt.
-func withAttempt(ctx context.Context) (context.Context, *attempt) {
-	a := &attempt{}
+func WithAttempt(ctx context.Context) (context.Context, *Attempt) {
+	a := &Attempt{}
 	return context.WithValue(ctx, attemptKey{}, a), a
 }
 
-func (a *attempt) sending() {
+func (a *Attempt) sending() {
 	if a != nil {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -103,7 +103,7 @@ func (a *attempt) sending() {
 	}
 }
 
-func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
+func (a *Attempt) answered(req *http.Request, resp *http.Response, err error) {
 	if a == nil {
 		return
 	}
@@ -121,15 +121,25 @@ func (a *attempt) answered(req *http.Request, resp *http.Response, err error) {
 	}
 }
 
-// result is a copy of what was recorded, to be read without the lock: reading
-// wire runs the methods of the program's errors.
-func (a *attempt) result() (posted bool, status int, scope, session bool, wire error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.posted, a.status, a.scope, a.session, a.err
+// AttemptState is what an Attempt recorded, at one moment.
+type AttemptState struct {
+	Posted  bool  // the request may have reached the server
+	Status  int   // of the answer to it
+	Scope   bool  // the status is a 403 for insufficient_scope
+	Session bool  // the request named a session
+	Wire    error // of the round trip
 }
 
-func (a *attempt) sessionLost() bool {
+// State is a copy of what was recorded, to be read without the lock: reading
+// Wire runs the methods of the program's errors.
+func (a *Attempt) State() AttemptState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return AttemptState{Posted: a.posted, Status: a.status, Scope: a.scope, Session: a.session, Wire: a.err}
+}
+
+// SessionLost says that the server no longer had the session the request named.
+func (a *Attempt) SessionLost() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.status == http.StatusNotFound && a.session
@@ -142,9 +152,9 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// The context of a call also carries what is not the call: the notice that it
 	// was cancelled, and a new read of the list.
 	method := netutil.MessageMethod(req)
-	var a *attempt
+	var a *Attempt
 	if method == "tools/call" {
-		a, _ = req.Context().Value(attemptKey{}).(*attempt)
+		a, _ = req.Context().Value(attemptKey{}).(*Attempt)
 	}
 	resp, err := t.authorized(req, a)
 	if method != netutil.CancelledNotice {
@@ -155,7 +165,7 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // authorized sends req with a token, and once more with a new one if the server
 // refuses the first. What req meets is recorded in a, which may be nil.
-func (t *tokenTransport) authorized(req *http.Request, a *attempt) (*http.Response, error) {
+func (t *tokenTransport) authorized(req *http.Request, a *Attempt) (*http.Response, error) {
 	token, err := t.token(req.Context())
 	if err != nil {
 		if req.Body != nil {
@@ -173,7 +183,7 @@ func (t *tokenTransport) authorized(req *http.Request, a *attempt) (*http.Respon
 	if err := t.tokens.Rejected(req.Context(), token, r); err != nil {
 		if errors.Is(err, core.ErrLater) {
 			netutil.DrainAndClose(resp.Body, 0)
-			return nil, &tokenError{err}
+			return nil, &TokenError{err}
 		}
 		return resp, nil
 	}
@@ -196,7 +206,7 @@ func refused(resp *http.Response) bool {
 		(resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header))
 }
 
-func (t *tokenTransport) send(req *http.Request, a *attempt, token string) (*http.Response, error) {
+func (t *tokenTransport) send(req *http.Request, a *Attempt, token string) (*http.Response, error) {
 	if token != "" {
 		req = req.Clone(req.Context())
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -220,19 +230,20 @@ func (t *tokenTransport) token(ctx context.Context) (string, error) {
 	}
 	token, err := t.tokens.Token(ctx)
 	if err != nil {
-		return "", &tokenError{err}
+		return "", &TokenError{err}
 	}
 	return token, nil
 }
 
-// tokenError is a token that could not be had. Its text leaves out the source's
+// TokenError is a token that could not be had. Its text leaves out the source's
 // own, which may quote what it should not.
-type tokenError struct{ cause error }
+type TokenError struct{ cause error }
 
-func (e *tokenError) Error() string { return "no access token" }
+// Error says only that there was no token.
+func (e *TokenError) Error() string { return "no access token" }
 
 // Unwrap says whether signing in or waiting will help.
-func (e *tokenError) Unwrap() []error {
+func (e *TokenError) Unwrap() []error {
 	if errors.Is(e.cause, core.ErrLater) {
 		return []error{e.cause}
 	}

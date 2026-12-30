@@ -24,24 +24,24 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
-// linkOptions is what the owner of a link gives it.
-type linkOptions struct {
-	ctx   context.Context                   // of loads
-	spawn func(kind string, fn func()) bool // on a goroutine; false once the owner has stopped
-	log   func(slog.Level, string, ...any)
-	// changed says that the definitions or their tiers are others. It does not wait.
-	changed   func()
-	overLimit func(tools int) // says that tools are left out for Server.Tools
-	gens      *atomic.Uint64  // the generations given out to all of the owner's links
+// ConnOptions is what the owner of a Conn gives it.
+type ConnOptions struct {
+	Ctx   context.Context                   // of loads
+	Spawn func(kind string, fn func()) bool // on a goroutine; false once the owner has stopped
+	Log   func(slog.Level, string, ...any)
+	// Changed says that the definitions or their tiers are others. It does not wait.
+	Changed   func()
+	OverLimit func(tools int) // says that tools are left out for Server.Tools
+	Gens      *atomic.Uint64  // the generations given out to all of the owner's connections
 }
 
-// link is the connection to one server and the last tool list read on it. It
+// Conn is the connection to one server and the last tool list read on it. It
 // outlives settings that differ only in what a list is classified by.
-type link struct {
-	linkOptions
-	name      string
+type Conn struct {
+	ConnOptions
+	Name      string
 	made      core.Server // what the connection was made from
-	pool      *pool.Pool  // of this server alone; the owner sets it before any use
+	Pool      *pool.Pool  // of this server alone; the owner sets it before any use
 	spec      pool.UpstreamSpec
 	wire      *tokenTransport
 	closeIdle func()
@@ -50,7 +50,7 @@ type link struct {
 	used    bool
 	set     core.Server // as now set; its filter and classification
 	retired bool        // replaced before its first use, so never to connect
-	loading *load
+	loading *Load
 	up      *pool.Upstream
 	read    *pool.Lists // the list last taken from up; nil before any
 	tools   toolSet     // what set makes of it
@@ -61,46 +61,46 @@ type link struct {
 }
 
 // toolSet is one list and what one Server's settings make of it. It is replaced
-// and never changed, so its slices and map are read without link.mu.
+// and never changed, so its slices and map are read without Conn.mu.
 type toolSet struct {
 	usable  []*mcp.Tool // those read within the size limit, each name once
 	tooBig  []string    // names of the definitions over it
 	unnamed int         // tools without a name of their own, or unreadable
 
-	entries      map[string]*entry // of those not hidden, up to Server.Tools
+	entries      map[string]*Entry // of those not hidden, up to Server.Tools
 	hidden, over int               // of usable, those hidden and those past the limit
 	gen          uint64            // 0 before a list was read
 }
 
-// entry is a listed tool with what one server's settings make of it.
-type entry struct {
-	def    *mcp.Tool
-	tier   guard.Tier
-	source catalog.TierSource
-	hash   string
-	doc    catalog.Doc
+// Entry is a listed tool with what one server's settings make of it.
+type Entry struct {
+	Def    *mcp.Tool
+	Tier   guard.Tier
+	Source catalog.TierSource
+	Hash   string
+	Doc    catalog.Doc
 }
 
-func newEntry(set core.Server, def *mcp.Tool) *entry {
+func newEntry(set core.Server, def *mcp.Tool) *Entry {
 	c, err := core.Classify(set.Target(def.Name), def)
 	if err != nil {
 		return nil
 	}
-	return &entry{
-		def: def, tier: c.Tier, source: c.Source, hash: c.Hash,
-		doc: catalog.NewDoc(set.Spec.Name, set.Tags, def),
+	return &Entry{
+		Def: def, Tier: c.Tier, Source: c.Source, Hash: c.Hash,
+		Doc: catalog.NewDoc(set.Spec.Name, set.Tags, def),
 	}
 }
 
-// load is one connect and tools/list, shared by all who need it.
-type load struct {
-	done chan struct{}
-	up   *pool.Upstream
-	err  error
+// Load is one connect and tools/list, shared by all who need it.
+type Load struct {
+	Done chan struct{}  // closed once Up and Err are set
+	Up   *pool.Upstream // nil where no connection was made
+	Err  error
 }
 
-// newLink is a link to s, which connects at its first load.
-func newLink(s core.Server, o linkOptions) *link {
+// NewConn is a connection to s, which connects at its first load.
+func NewConn(s core.Server, o ConnOptions) *Conn {
 	base, closeIdle := s.Transport, func() {}
 	if base == nil {
 		base = http.DefaultTransport
@@ -112,12 +112,12 @@ func newLink(s core.Server, o linkOptions) *link {
 	wire := newTransport(s, base)
 	spec := s.Spec
 	spec.RoundTripper = wire
-	return &link{linkOptions: o, name: s.Spec.Name, made: s, spec: spec, wire: wire, closeIdle: closeIdle}
+	return &Conn{ConnOptions: o, Name: s.Spec.Name, made: s, spec: spec, wire: wire, closeIdle: closeIdle}
 }
 
-// same reports that l is a connection for s: s differs at most in what a list is
+// Same reports that l is a connection for s: s differs at most in what a list is
 // classified by.
-func (l *link) same(s core.Server) bool {
+func (l *Conn) Same(s core.Server) bool {
 	return l.made.Spec.Equal(s.Spec) && l.made.Tools == s.Tools && l.made.DefinitionBytes == s.DefinitionBytes &&
 		sameValue(l.made.Tokens, s.Tokens) && sameValue(l.made.Transport, s.Transport)
 }
@@ -130,9 +130,9 @@ func sameValue(a, b any) bool {
 	return reflect.ValueOf(a).Comparable() && a == b
 }
 
-// use takes the settings of the Server now set, and reports a new generation.
+// Use takes the settings of the Server now set, and reports a new generation.
 // A list is classified again only for other settings than it was classified by.
-func (l *link) use(s core.Server) bool {
+func (l *Conn) Use(s core.Server) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	same := sameForTools(l.set, s)
@@ -151,8 +151,8 @@ func sameForTools(a, b core.Server) bool {
 // classify makes l.tools of the list in next, and reports a new generation: the
 // definitions of the tools not hidden, or their tiers, are others than before.
 // Server.Tools bounds those not hidden. The caller holds mu.
-func (l *link) classify(next toolSet) bool {
-	next.entries, next.hidden, next.over = map[string]*entry{}, 0, 0
+func (l *Conn) classify(next toolSet) bool {
+	next.entries, next.hidden, next.over = map[string]*Entry{}, 0, 0
 	visible := 0
 	for _, t := range next.usable {
 		switch {
@@ -168,85 +168,87 @@ func (l *link) classify(next toolSet) bool {
 		}
 	}
 	next.gen = l.tools.gen
-	moved := next.gen == 0 || !maps.EqualFunc(l.tools.entries, next.entries, func(a, b *entry) bool {
-		return a.hash == b.hash && a.tier == b.tier && a.source == b.source
+	moved := next.gen == 0 || !maps.EqualFunc(l.tools.entries, next.entries, func(a, b *Entry) bool {
+		return a.Hash == b.Hash && a.Tier == b.Tier && a.Source == b.Source
 	})
 	if moved {
-		next.gen = l.gens.Add(1)
+		next.gen = l.Gens.Add(1)
 	}
 	l.tools = next
 	return moved
 }
 
-// hidden names the setting that hides the tool, or returns "".
-func (l *link) hidden(name string) string {
+// Hidden names the setting that hides the tool, or returns "".
+func (l *Conn) Hidden(name string) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.set.Filter.Hidden(name)
 }
 
-// list returns the tools that are not hidden, their generation, and false before
+// List returns the tools that are not hidden, their generation, and false before
 // a list was ever read. The map is not to be changed.
-func (l *link) list() (map[string]*entry, uint64, bool) {
+func (l *Conn) List() (map[string]*Entry, uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.tools.entries, l.tools.gen, l.read != nil
 }
 
-// retireUnused is true when nothing has used l, and keeps it so.
-func (l *link) retireUnused() bool {
+// RetireUnused is true when nothing has used l, and keeps it so.
+func (l *Conn) RetireUnused() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.retired = !l.used
 	return l.retired
 }
 
-func (l *link) close(ctx context.Context) error {
-	err := l.pool.Close(ctx)
+// Close closes Pool, which lets calls in flight finish until ctx ends, and the
+// idle connections of a transport made here.
+func (l *Conn) Close(ctx context.Context) error {
+	err := l.Pool.Close(ctx)
 	l.closeIdle()
 	return err
 }
 
-// relist reads the list a server announced, once. The pool passes notices on
+// Relist reads the list a server announced, once. The pool passes notices on
 // no faster than a list may be read, so a server cannot have it read more often.
-func (l *link) relist() {
-	l.spawn("relist", func() {
+func (l *Conn) Relist() {
+	l.Spawn("relist", func() {
 		l.mu.Lock()
 		up := l.up
 		l.mu.Unlock()
 		if up == nil || !up.Healthy() {
-			l.load() // a first read that is running, or a new connection
+			l.Load() // a first read that is running, or a new connection
 			return
 		}
 		// A read that fails leaves the list known to be old, and the next use
 		// reads it.
-		_ = l.refresh(l.ctx, up)
+		_ = l.Refresh(l.Ctx, up)
 	})
 }
 
-// load connects if needed and reads the tool list again if it is old. It does
+// Load connects if needed and reads the tool list again if it is old. It does
 // not wait; concurrent callers get the same load.
-func (l *link) load() *load {
+func (l *Conn) Load() *Load {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.loading != nil {
 		return l.loading
 	}
-	ld := &load{done: make(chan struct{})}
+	ld := &Load{Done: make(chan struct{})}
 	if l.retired {
-		ld.err = pool.ErrPoolClosed
-		close(ld.done)
+		ld.Err = pool.ErrPoolClosed
+		close(ld.Done)
 		return ld
 	}
 	l.loading, l.used = ld, true
-	if !l.spawn("connect", func() { l.runLoad(ld) }) {
-		l.loading, ld.err = nil, pool.ErrPoolClosed
-		close(ld.done)
+	if !l.Spawn("connect", func() { l.runLoad(ld) }) {
+		l.loading, ld.Err = nil, pool.ErrPoolClosed
+		close(ld.Done)
 	}
 	return ld
 }
 
-func (l *link) runLoad(ld *load) {
+func (l *Conn) runLoad(ld *Load) {
 	finished := false
 	defer func() {
 		// Only a panic gets here unfinished; the waiters still need an answer.
@@ -259,10 +261,10 @@ func (l *link) runLoad(ld *load) {
 		err error
 	)
 	for range 2 {
-		if up, err = l.pool.Acquire(l.ctx, "", "", l.spec); err != nil {
+		if up, err = l.Pool.Acquire(l.Ctx, "", "", l.spec); err != nil {
 			break
 		}
-		if err = l.freshen(l.ctx, up); err == nil {
+		if err = l.Freshen(l.Ctx, up); err == nil {
 			break
 		}
 		if up.Healthy() {
@@ -274,7 +276,7 @@ func (l *link) runLoad(ld *load) {
 	l.finishLoad(ld, up, err)
 }
 
-func (l *link) finishLoad(ld *load, up *pool.Upstream, err error) {
+func (l *Conn) finishLoad(ld *Load, up *pool.Upstream, err error) {
 	// Before the lock: this reads err, which runs the methods of the program's
 	// errors.
 	var (
@@ -287,61 +289,61 @@ func (l *link) finishLoad(ld *load, up *pool.Upstream, err error) {
 	l.mu.Lock()
 	changed := (l.cause == "") != (err == nil)
 	l.loading, l.cause, l.code = nil, cause, code
-	ld.up, ld.err = up, err
+	ld.Up, ld.Err = up, err
 	l.mu.Unlock()
-	close(ld.done)
+	close(ld.Done)
 
 	switch {
-	case !changed || l.ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed): // closed by the hub or by SetServers
+	case !changed || l.Ctx.Err() != nil || errors.Is(err, pool.ErrPoolClosed): // closed by the hub or by SetServers
 	case err != nil:
 		_, reason := describe(cause, code)
-		l.log(slog.LevelWarn, "server not usable", "server", l.name, "reason", reason)
+		l.Log(slog.LevelWarn, "server not usable", "server", l.Name, "reason", reason)
 	default:
-		l.log(slog.LevelInfo, "server usable again", "server", l.name)
+		l.Log(slog.LevelInfo, "server usable again", "server", l.Name)
 	}
 }
 
-// connect waits for a load and returns its connection.
-func (l *link) connect(ctx context.Context) (*pool.Upstream, error) {
-	ld := l.load()
+// Connect waits for a load and returns its connection.
+func (l *Conn) Connect(ctx context.Context) (*pool.Upstream, error) {
+	ld := l.Load()
 	select {
-	case <-ld.done:
-		return ld.up, ld.err
+	case <-ld.Done:
+		return ld.Up, ld.Err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-// refresh reads the list again whatever its age.
-func (l *link) refresh(ctx context.Context, up *pool.Upstream) error {
+// Refresh reads the list again whatever its age.
+func (l *Conn) Refresh(ctx context.Context, up *pool.Upstream) error {
 	var err error
 	goroutine.Do(ctx, func(ctx context.Context) {
 		if _, err = up.RefreshTools(ctx); err == nil {
-			l.take(up)
+			l.Take(up)
 		}
 	})
 	return err
 }
 
-// freshen reads the list again if it may be old, and keeps it. A server that
+// Freshen reads the list again if it may be old, and keeps it. A server that
 // reports a change during every read is taken at what was read last.
-func (l *link) freshen(ctx context.Context, up *pool.Upstream) error {
+func (l *Conn) Freshen(ctx context.Context, up *pool.Upstream) error {
 	if _, err := up.FreshTools(ctx); err != nil && !errors.Is(err, pool.ErrListChanged) {
 		return err
 	}
-	l.take(up)
+	l.Take(up)
 	return nil
 }
 
-// take keeps the newest list of up, unless it is the one already held.
-func (l *link) take(up *pool.Upstream) {
+// Take keeps the newest list of up, unless it is the one already held.
+func (l *Conn) Take(up *pool.Upstream) {
 	if l.keep(up) {
-		l.changed()
+		l.Changed()
 	}
 }
 
-// keep is take, and reports a new generation.
-func (l *link) keep(up *pool.Upstream) bool {
+// keep is Take, and reports a new generation.
+func (l *Conn) keep(up *pool.Upstream) bool {
 	l.mu.Lock()
 	// Asked for under the lock, so that an older list never replaces a newer one.
 	read := up.Lists()
@@ -360,10 +362,10 @@ func (l *link) keep(up *pool.Upstream) bool {
 
 	// Not under the lock: the program's logger may ask for the status.
 	if first {
-		l.log(slog.LevelInfo, "server listed", "server", l.name, "tools", count, "protocol_version", up.ProtocolVersion())
+		l.Log(slog.LevelInfo, "server listed", "server", l.Name, "tools", count, "protocol_version", up.ProtocolVersion())
 	}
 	if warn {
-		l.overLimit(over)
+		l.OverLimit(over)
 	}
 	return moved
 }
@@ -393,11 +395,12 @@ func sift(tools []*mcp.Tool, limit int) (usable []*mcp.Tool, tooBig []string, un
 	return usable, tooBig, unusable
 }
 
-func (l *link) status() core.Status {
+// Status is the server now, without touching the network.
+func (l *Conn) Status() core.Status {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	set := l.tools
-	s := core.Status{Name: l.name, State: core.StateIdle, Tools: len(set.entries), Hidden: set.hidden, OverLimit: set.over, Unusable: set.unnamed}
+	s := core.Status{Name: l.Name, State: core.StateIdle, Tools: len(set.entries), Hidden: set.hidden, OverLimit: set.over, Unusable: set.unnamed}
 	if l.read != nil {
 		s.Listed = l.read.ToolsReadAt()
 		names := slices.Clone(set.tooBig)
@@ -417,7 +420,7 @@ func (l *link) status() core.Status {
 	case l.cause != "":
 		s.Cause, s.HTTPStatus = l.cause, l.code
 		s.State, s.Reason = describe(l.cause, l.code)
-		s.NextTry = l.pool.NextTry(l.name)
+		s.NextTry = l.Pool.NextTry(l.Name)
 	case signedOut:
 		s.Cause, s.HTTPStatus = "sign_in", code
 		s.State, s.Reason = describe(s.Cause, code)
@@ -442,6 +445,14 @@ func clip(s string) string {
 		return s
 	}
 	return strings.ToValidUTF8(s[:most], "")
+}
+
+// WhyUnready is why a server could not be connected to or listed: the cause, the
+// status it answered with, and what the cause means in words.
+func WhyUnready(err error) (cause string, code int, reason string) {
+	cause, code = causeOfUnready(err)
+	_, reason = describe(cause, code)
+	return cause, code, reason
 }
 
 // causeOfUnready is why a server could not be connected to or listed, and the

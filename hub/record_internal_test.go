@@ -19,7 +19,7 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	wire := &tokenTransport{next: testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody}, nil
 	})}
-	a := &attempt{}
+	a := &Attempt{}
 	post := func(message string, answer int) {
 		t.Helper()
 		status = answer
@@ -35,7 +35,7 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 
 	post(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`, http.StatusNotFound)
 	assert.Equal(t, http.StatusOK, a.status)
-	assert.False(t, a.sessionLost())
+	assert.False(t, a.SessionLost())
 	_, last := wire.signedOut()
 	assert.Equal(t, http.StatusOK, last)
 
@@ -44,19 +44,6 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	assert.Equal(t, http.StatusOK, a.status)
 	_, last = wire.signedOut()
 	assert.Equal(t, http.StatusUnauthorized, last)
-}
-
-// A server that refused a call did not run it, also where the caller gave up
-// before the hub came to read the answer.
-func TestARefusedCallWasNotSent(t *testing.T) {
-	c := &call{h: &Hub{ctx: t.Context()}, server: &server{cfg: Server{Name: "s"}}}
-	gaveUp, cancel := context.WithCancel(t.Context())
-	cancel()
-	for status, want := range map[int]bool{http.StatusForbidden: false, http.StatusBadGateway: true} {
-		sent, err := c.sendFailure(gaveUp, &attempt{posted: true, status: status}, context.Canceled)
-		assert.Equal(t, want, sent, status)
-		require.ErrorIs(t, err, context.Canceled)
-	}
 }
 
 // lockProbe is an error that notes whether mu was held while it was read.
@@ -79,17 +66,9 @@ func (p lockProbe) As(any) bool {
 
 // A Transport's error runs the program's methods while it is read.
 func TestAnAttemptIsNotLockedWhileItsErrorIsRead(t *testing.T) {
-	c := &call{h: &Hub{ctx: t.Context()}, server: &server{cfg: Server{Name: "s"}}}
-	for name, read := range map[string]func(a *attempt, err error){
-		"answered":    func(a *attempt, err error) { a.answered(nil, nil, err) },
-		"sendFailure": func(a *attempt, err error) { _, _ = c.sendFailure(t.Context(), a, err) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			var ran, held bool
-			a := &attempt{posted: true}
-			read(a, lockProbe{mu: &a.mu, read: &ran, held: &held})
-			assert.True(t, ran, "the error was not read")
-			assert.False(t, held)
-		})
-	}
+	var ran, held bool
+	a := &Attempt{posted: true}
+	a.answered(nil, nil, lockProbe{mu: &a.mu, read: &ran, held: &held})
+	assert.True(t, ran, "the error was not read")
+	assert.False(t, held)
 }

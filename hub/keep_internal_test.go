@@ -1,7 +1,15 @@
 package hub
 
 import (
+	"context"
+	"crypto/tls"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -9,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
+	"github.com/HMetcalfeW/mcp-hub/internal/core"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -19,7 +28,7 @@ func TestLinkKeep(t *testing.T) {
 
 	tests := []struct {
 		name          string
-		prepare       func(t *testing.T, s *hubtest.Server, l *link, up *pool.Upstream)
+		prepare       func(t *testing.T, s *hubtest.Server, l *Conn, up *pool.Upstream)
 		wantMoved     bool
 		wantTools     []string
 		wantFirstLogs int
@@ -27,14 +36,14 @@ func TestLinkKeep(t *testing.T) {
 	}{
 		{
 			name:          "first keep with nil upstream and nil read",
-			prepare:       func(*testing.T, *hubtest.Server, *link, *pool.Upstream) {},
+			prepare:       func(*testing.T, *hubtest.Server, *Conn, *pool.Upstream) {},
 			wantMoved:     true,
 			wantTools:     []string{"get"},
 			wantFirstLogs: 1,
 		},
 		{
 			name: "same upstream with nil read",
-			prepare: func(_ *testing.T, _ *hubtest.Server, l *link, up *pool.Upstream) {
+			prepare: func(_ *testing.T, _ *hubtest.Server, l *Conn, up *pool.Upstream) {
 				l.mu.Lock()
 				l.up = up
 				l.read = nil
@@ -46,7 +55,7 @@ func TestLinkKeep(t *testing.T) {
 		},
 		{
 			name: "same upstream and same list version skips reclassify",
-			prepare: func(t *testing.T, _ *hubtest.Server, l *link, up *pool.Upstream) {
+			prepare: func(t *testing.T, _ *hubtest.Server, l *Conn, up *pool.Upstream) {
 				t.Helper()
 				require.True(t, l.keep(up))
 			},
@@ -57,7 +66,7 @@ func TestLinkKeep(t *testing.T) {
 		},
 		{
 			name: "same upstream with newer list version updates tools",
-			prepare: func(t *testing.T, s *hubtest.Server, l *link, up *pool.Upstream) {
+			prepare: func(t *testing.T, s *hubtest.Server, l *Conn, up *pool.Upstream) {
 				t.Helper()
 				require.True(t, l.keep(up))
 				s.SetTools(tool("get"), tool("add"))
@@ -76,8 +85,8 @@ func TestLinkKeep(t *testing.T) {
 				logMu     sync.Mutex
 				firstLogs int
 			)
-			logFn := func(level Level, msg string, _ ...any) {
-				if level == LevelInfo && msg == "server listed" {
+			logFn := func(level slog.Level, msg string, _ ...any) {
+				if level == slog.LevelInfo && msg == "server listed" {
 					logMu.Lock()
 					firstLogs++
 					logMu.Unlock()
@@ -85,10 +94,16 @@ func TestLinkKeep(t *testing.T) {
 			}
 
 			s := hubtest.NewServer(t, hubtest.ServerOptions{Tools: []hubtest.Tool{tool("get")}})
-			h := internalHub(t, Options{Log: logFn}, Server{Name: "fake", URL: s.URL(), Transport: s.Transport()})
-			l := h.server("fake").link
+			set := core.Server{
+				Spec:      pool.UpstreamSpec{Name: "fake", Transport: pool.TransportHTTP, URL: s.URL()},
+				Transport: s.Transport(), Tools: 100, DefinitionBytes: 1 << 20,
+			}
+			l := NewConn(set, ConnOptions{Log: logFn, Gens: new(atomic.Uint64)})
+			l.Pool = pool.New(pool.Options{ClientInfo: &mcp.Implementation{Name: "test", Version: "1"}, ToolsOnly: true})
+			t.Cleanup(func() { assert.NoError(t, l.Close(context.Background())) })
+			l.Use(set)
 
-			up, err := l.pool.Acquire(t.Context(), "", "", l.spec)
+			up, err := l.Pool.Acquire(t.Context(), "", "", l.spec)
 			require.NoError(t, err)
 
 			tc.prepare(t, s, l, up)
@@ -129,5 +144,50 @@ func TestLinkKeep(t *testing.T) {
 			logMu.Unlock()
 			assert.Equal(t, tc.wantFirstLogs, gotFirstLogs)
 		})
+	}
+}
+
+func TestWhatCannotBeDecidedOnIsSifted(t *testing.T) {
+	good := &mcp.Tool{Name: "a"}
+	usable, tooBig, unusable := sift([]*mcp.Tool{
+		good, nil, {}, {Name: "a"},
+		{Name: "b", InputSchema: make(chan int)},
+		{Name: "c", Description: strings.Repeat("x", 200)},
+	}, 100)
+	assert.Equal(t, []*mcp.Tool{good}, usable)
+	assert.Equal(t, []string{"c"}, tooBig)
+	assert.Equal(t, 4, unusable)
+}
+
+// A dial that the caller gave up says nothing of the server.
+func TestCancelledDialDoesNotMarkTheServerGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:1")
+	require.Error(t, err)
+	wire := &tokenTransport{}
+	wire.record(nil, err)
+	assert.Empty(t, wire.unreached())
+	wire.record(nil, &net.OpError{Op: "dial", Err: io.ErrClosedPipe})
+	assert.Equal(t, "unreachable", wire.unreached())
+}
+
+// The connection knows causes by the words of failure.CauseOf, so a misspelt one
+// would pass for a cause it does not know.
+func TestTheConnectionKnowsEveryCause(t *testing.T) {
+	_, unknown := describe("", 0)
+	for _, c := range []string{
+		"dns", "unreachable", "tls", "timeout", "http",
+		"protocol", "too_large", "sign_in", "forbidden", "closed",
+	} {
+		_, reason := describe(c, http.StatusBadGateway)
+		assert.NotEqual(t, unknown, reason, c)
+	}
+	for want, err := range map[string]error{
+		"dns":         &net.DNSError{},
+		"tls":         &tls.CertificateVerificationError{Err: io.EOF},
+		"unreachable": &net.OpError{Op: "dial", Err: io.EOF},
+	} {
+		assert.Equal(t, want, goneBy(err))
 	}
 }

@@ -46,17 +46,17 @@ func TestReplacedServerIsNotConnected(t *testing.T) {
 	old := h.server("fake")
 	require.NoError(t, h.SetServers(nil))
 
-	ld := old.link.load()
-	<-ld.done
-	require.Error(t, ld.err)
+	ld := old.link.Load()
+	<-ld.Done
+	require.Error(t, ld.Err)
 	assert.Empty(t, s.Requests())
 
-	err := h.unusable(t.Context(), old, ld.err)
+	err := h.unusable(t.Context(), old, ld.Err)
 	require.ErrorIs(t, err, ErrUnknownTool, "the server was removed")
 	require.NotErrorIs(t, err, ErrClosed, "the hub is open")
 
 	require.NoError(t, h.SetServers([]Server{{Name: "fake", URL: s.URL(), Transport: s.Transport()}}))
-	require.ErrorIs(t, h.unusable(t.Context(), old, ld.err), ErrUnavailable, "it is there with new settings")
+	require.ErrorIs(t, h.unusable(t.Context(), old, ld.Err), ErrUnavailable, "it is there with new settings")
 }
 
 // What a closed connection answers depends on the moment, and the reason must
@@ -112,15 +112,28 @@ func TestACallHoldingARemovedServerIsNotSent(t *testing.T) {
 	set := Server{Name: "fake", URL: s.URL(), Transport: s.Transport()}
 	h := internalHub(t, Options{}, set)
 	c := &call{h: h, server: h.server("fake"), record: CallRecord{Tool: "change"}}
-	ld := c.server.link.load()
-	<-ld.done
-	require.NoError(t, ld.err)
+	ld := c.server.link.Load()
+	<-ld.Done
+	require.NoError(t, ld.Err)
 
 	require.NoError(t, h.SetServers(nil))
-	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, core.Allowed{}), ErrUnknownTool)
+	require.ErrorIs(t, c.unchanged(t.Context(), ld.Up, core.Allowed{}), ErrUnknownTool)
 	set.Limits.Call = time.Hour
 	require.NoError(t, h.SetServers([]Server{set}))
-	require.ErrorIs(t, c.unchanged(t.Context(), ld.up, core.Allowed{}), ErrUnavailable)
+	require.ErrorIs(t, c.unchanged(t.Context(), ld.Up, core.Allowed{}), ErrUnavailable)
+}
+
+// A server that refused a call did not run it, also where the caller gave up
+// before the hub came to read the answer.
+func TestARefusedCallWasNotSent(t *testing.T) {
+	c := &call{h: &Hub{ctx: t.Context()}, server: &server{cfg: Server{Name: "s"}}}
+	gaveUp, cancel := context.WithCancel(t.Context())
+	cancel()
+	for status, want := range map[int]bool{http.StatusForbidden: false, http.StatusBadGateway: true} {
+		sent, err := c.sendFailure(gaveUp, AttemptState{Posted: true, Status: status}, context.Canceled)
+		assert.Equal(t, want, sent, status)
+		require.ErrorIs(t, err, context.Canceled)
+	}
 }
 
 func TestWhichSettingsKeepTheConnection(t *testing.T) {

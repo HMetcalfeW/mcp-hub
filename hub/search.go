@@ -62,7 +62,7 @@ type server struct {
 	cfg      Server
 	settings core.Server // cfg as the core takes it
 	limits   Limits      // resolved
-	link     *link
+	link     *Conn
 
 	// Guarded by Hub.mu.
 	listing    []Tool // List's copies, made at listingGen
@@ -71,13 +71,13 @@ type server struct {
 
 // list returns the server's tools that are not hidden, and false before a list
 // was ever read. The map is not to be changed.
-func (s *server) list() (map[string]*entry, bool) {
-	entries, _, listed := s.link.list()
+func (s *server) list() (map[string]*Entry, bool) {
+	entries, _, listed := s.link.List()
 	return entries, listed
 }
 
-func (s *server) toolOf(e *entry) Tool {
-	return s.tool(e.def, Tier(e.tier), TierSource(e.source), e.hash)
+func (s *server) toolOf(e *Entry) Tool {
+	return s.tool(e.Def, Tier(e.Tier), TierSource(e.Source), e.Hash)
 }
 
 func (s *server) tool(def *mcp.Tool, tier Tier, source TierSource, hash string) Tool {
@@ -128,7 +128,7 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 			continue
 		}
 		for name, e := range entries {
-			docs = append(docs, e.doc)
+			docs = append(docs, e.Doc)
 			found[catalog.CanonicalToolID(s.cfg.Name, name)] = func() Tool { return s.toolOf(e) }
 		}
 	}
@@ -153,15 +153,15 @@ func (h *Hub) await(ctx context.Context, op string, servers []*server, wait time
 	if wait == 0 {
 		wait = defaultWait
 	}
-	loads := make([]*load, len(servers))
+	loads := make([]*Load, len(servers))
 	for i, s := range servers {
-		loads[i] = s.link.load()
+		loads[i] = s.link.Load()
 	}
 	timer := time.NewTimer(max(wait, 0))
 	defer timer.Stop()
 	for _, ld := range loads {
 		select {
-		case <-ld.done:
+		case <-ld.Done:
 		case <-timer.C:
 			return nil
 		case <-ctx.Done():
@@ -209,40 +209,40 @@ func hiddenTool(server, name, by string) error {
 
 // find returns a tool from a list that is current, reading the list once more
 // for a name it does not hold, on a new connection if the old one was lost.
-func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, error) {
-	if by := s.link.hidden(name); by != "" {
+func (h *Hub) find(ctx context.Context, s *server, name string) (*Entry, *Load, error) {
+	if by := s.link.Hidden(name); by != "" {
 		return nil, nil, hiddenTool(s.cfg.Name, name, by)
 	}
 	var (
-		ld   *load
+		ld   *Load
 		lost *pool.Upstream
 	)
 	for {
-		ld = s.link.load()
+		ld = s.link.Load()
 		select {
-		case <-ld.done:
+		case <-ld.Done:
 		case <-ctx.Done():
 			return nil, nil, h.unusable(ctx, s, ctx.Err())
 		}
-		if ld.err != nil {
-			return nil, ld, h.unusable(ctx, s, ld.err)
+		if ld.Err != nil {
+			return nil, ld, h.unusable(ctx, s, ld.Err)
 		}
-		if lost != nil && ld.up == lost {
+		if lost != nil && ld.Up == lost {
 			continue // that load began before the connection was lost; the next one connects
 		}
 		entries, _ := s.list()
 		if e := entries[name]; e != nil {
 			return e, ld, nil
 		}
-		err := s.link.refresh(ctx, ld.up)
+		err := s.link.Refresh(ctx, ld.Up)
 		if err == nil {
 			break
 		}
-		if lost != nil || ld.up.Healthy() {
+		if lost != nil || ld.Up.Healthy() {
 			return nil, ld, h.unusable(ctx, s, err)
 		}
 		// The connection was lost. Listing again, on a new one, is safe.
-		lost = ld.up
+		lost = ld.Up
 	}
 	entries, _ := s.list()
 	if e := entries[name]; e != nil {

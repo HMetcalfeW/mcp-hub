@@ -121,14 +121,14 @@ func (h *Hub) SetServers(servers []Server) error {
 		s.OnlyTools, s.HideTools = slices.Clone(s.OnlyTools), slices.Clone(s.HideTools)
 		limits := resolveLimits(s.Limits, h.opts.Limits)
 		settings := h.coreServer(s, limits)
-		var l *link
+		var l *Conn
 		// The limits too: not all of them are in what a link is made from.
-		if old := h.servers[s.Name]; old != nil && old.limits == limits && old.link.same(settings) {
+		if old := h.servers[s.Name]; old != nil && old.limits == limits && old.link.Same(settings) {
 			l = old.link
 		} else {
 			l = h.pooledLink(settings, limits)
 		}
-		if l.use(settings) {
+		if l.Use(settings) {
 			h.changed(s.Name) // on a goroutine, so h.mu is not held for it
 		}
 		next[s.Name] = &server{cfg: s, settings: settings, limits: limits, link: l}
@@ -171,8 +171,8 @@ func (s Server) filter() servercfg.ToolFilter {
 }
 
 // retire closes a connection that is no longer used, once its calls have ended.
-func (h *Hub) retire(l *link) {
-	if l.retireUnused() {
+func (h *Hub) retire(l *Conn) {
+	if l.RetireUnused() {
 		return
 	}
 	h.spawn("disconnect", func() { h.disconnect(h.retired, l) })
@@ -180,16 +180,16 @@ func (h *Hub) retire(l *link) {
 
 // disconnect closes a connection, and keeps the name of one that Close could not
 // close in time.
-func (h *Hub) disconnect(ctx context.Context, l *link) {
-	err := l.close(ctx)
+func (h *Hub) disconnect(ctx context.Context, l *Conn) {
+	err := l.Close(ctx)
 	if err == nil {
 		return
 	}
 	if errors.Is(err, pool.ErrNotClosed) {
-		h.keepUnclosed(l.name)
+		h.keepUnclosed(l.Name)
 	}
 	// Last: the program's logger may not return.
-	h.log(LevelWarn, "a server did not close cleanly", "server", l.name)
+	h.log(LevelWarn, "a server did not close cleanly", "server", l.Name)
 }
 
 // keepUnclosed adds to what Close reports. A replaced connection that failed to
