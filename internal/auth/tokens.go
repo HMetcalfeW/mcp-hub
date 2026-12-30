@@ -214,10 +214,10 @@ func (EnvTokens) Rejected(context.Context, string, Rejection) error { return nil
 
 // StoredTokensOptions configures StoredTokens.
 type StoredTokensOptions struct {
-	Server     string // named in errors and log lines
-	Key        string // the record's name in Store; Server when empty
-	Endpoint   string // a record stored for another address is not used
-	Store      Store
+	Server     string       // named in errors and log lines
+	Key        string       // the record's name in Store; Server when empty
+	Endpoint   string       // a record stored for another address is not used
+	Store      Store        // connections share a refresh only when it is a *FileStore
 	HTTPClient *http.Client // for token requests
 	Logger     *slog.Logger // nil discards
 }

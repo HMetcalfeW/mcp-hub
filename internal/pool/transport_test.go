@@ -797,17 +797,16 @@ func TestNeutralHints(t *testing.T) {
 
 	tests := []struct {
 		name, url, auth string
-		handler         auth.TokenSource
+		source          auth.TokenSource
 		daemon, neutral string
 	}{
 		{"no auth", ts.URL, AuthNone, nil, "config.toml", `server "srv" needs a token`},
-		{"sign-in, the server refuses", ts.URL, AuthOAuth, &hintHandler{authorize: daemonStyle}, "run `hub login srv`", `sign in to server "srv"`},
-		{"sign-in, no token source", ts.URL, AuthOAuth, &hintHandler{source: daemonStyle}, "run `hub login srv`", `sign in to server "srv"`},
-		{"sign-in, the token fails", ts.URL, AuthOAuth, &hintHandler{token: daemonStyle}, "run `hub login srv`", `sign in to server "srv"`},
-		{"sign-in, the daemon's handler", ts.URL, AuthOAuth,
+		{"sign-in, the server refuses", ts.URL, AuthOAuth, &hintSource{rejected: errSignIn}, "run `hub login srv`", `sign in to server "srv"`},
+		{"sign-in, the token fails", ts.URL, AuthOAuth, &hintSource{token: errSignIn}, "run `hub login srv`", `sign in to server "srv"`},
+		{"sign-in, none stored", ts.URL, AuthOAuth,
 			auth.NewStoredTokens(auth.StoredTokensOptions{Server: "srv"}), "run `hub login srv`", `sign in to server "srv"`},
-		{"sign-in over legacy SSE, the server refuses", sseOnly.URL, AuthOAuth, &hintHandler{}, "run `hub login srv`", `sign in to server "srv"`},
-		{"sign-in over legacy SSE, no token", sseOnly.URL, AuthOAuth, &hintHandler{after: true}, "run `hub login srv`", `sign in to server "srv"`},
+		{"sign-in over legacy SSE, the server refuses", sseOnly.URL, AuthOAuth, &hintSource{}, "run `hub login srv`", `sign in to server "srv"`},
+		{"sign-in over legacy SSE, no token", sseOnly.URL, AuthOAuth, &hintSource{after: true}, "run `hub login srv`", `sign in to server "srv"`},
 	}
 	for _, tc := range tests {
 		for _, neutral := range []bool{false, true} {
@@ -815,9 +814,9 @@ func TestNeutralHints(t *testing.T) {
 				spec := UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: tc.url, Auth: tc.auth}
 				opts := tokenOptions()
 				opts.NeutralHints = neutral
-				if tc.handler != nil {
-					opts.Tokens = oauthTokens(opts, tc.handler)
-					if h, ok := tc.handler.(*hintHandler); ok {
+				if tc.source != nil {
+					opts.Tokens = oauthTokens(opts, tc.source)
+					if h, ok := tc.source.(*hintSource); ok {
 						h.calls.Store(0)
 					}
 				}
@@ -835,29 +834,27 @@ func TestNeutralHints(t *testing.T) {
 	}
 }
 
-var daemonStyle = auth.NewAuthRequiredError("srv", "", "run `hub login srv`", "refused")
+var errSignIn = auth.NewAuthRequiredError("srv", "", "run `hub login srv`", "refused")
 
-// hintHandler fails where it is told to, the way the daemon's handler does.
-type hintHandler struct {
-	source, token, authorize error
+// hintSource fails where it is told to, the way the stored sign-in does.
+type hintSource struct {
+	token, rejected error
 	// after gives a token to the streamable attempt and none afterwards, so
 	// that the SSE round tripper is the one to complain.
 	after bool
 	calls atomic.Int32
 }
 
-func (h *hintHandler) Token(context.Context) (string, error) {
+func (h *hintSource) Token(context.Context) (string, error) {
 	switch {
-	case h.source != nil:
-		return "", h.source
 	case h.token != nil:
 		return "", h.token
 	case h.after && h.calls.Add(1) > 1:
-		return "", daemonStyle
+		return "", errSignIn
 	}
 	return testToken, nil
 }
 
-func (h *hintHandler) Rejected(context.Context, string, auth.Rejection) error {
-	return h.authorize
+func (h *hintSource) Rejected(context.Context, string, auth.Rejection) error {
+	return h.rejected
 }
