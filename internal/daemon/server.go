@@ -23,7 +23,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -63,11 +62,6 @@ type daemonPaths struct {
 	cacheDir   string
 	authDir    string
 	trustPath  string
-}
-
-type oauthHandlerKey struct {
-	storeKey string
-	endpoint string
 }
 
 // Daemon serves the local mcp-hub HTTP/1.1 Unix socket API and proxies upgraded
@@ -121,10 +115,6 @@ type Daemon struct {
 	serverErrors     map[string]string
 	serverAuthErrors map[string]bool
 	serverErrorAt    map[string]time.Time
-
-	oauthMu        sync.Mutex
-	oauthHandlers  map[oauthHandlerKey]*auth.DaemonOAuthHandler
-	oauthRepoPaths map[string]string // storeKey -> canonical repoPath for repo-scoped OAuth handlers
 
 	httpMu            sync.RWMutex
 	boundHTTPAddr     string
@@ -204,16 +194,12 @@ func New(opts Options) (*Daemon, error) {
 		serverErrors:       make(map[string]string),
 		serverAuthErrors:   make(map[string]bool),
 		serverErrorAt:      make(map[string]time.Time),
-		oauthHandlers:      make(map[oauthHandlerKey]*auth.DaemonOAuthHandler),
-		oauthRepoPaths:     make(map[string]string),
 		sessionCtx:         sessionCtx,
 		sessionCancel:      sessionCancel,
 		activeConns:        make(map[net.Conn]struct{}),
 		activeHTTPSessions: make(map[string]*mcp.ServerSession),
 	}
-	if d.poolOpts.OAuthHandlerFactory == nil {
-		d.poolOpts.OAuthHandlerFactory = d.oauthHandlerForSpec
-	}
+	d.poolOpts.Tokens = PoolTokens(d.poolOpts, "", nil)
 	d.subHub = newSubscriptionHub(d)
 	d.bridges = newSessionBridgeManager(d)
 	livePoolOpts := d.poolOpts
@@ -278,172 +264,6 @@ func resolvePoolOptions(base pool.Options, authDir, version string, logger *slog
 		poolOpts.TokenStore = tokenStore
 	}
 	return poolOpts, tokenStore
-}
-
-func (d *Daemon) oauthHandlerForSpec(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
-	endpoint := strings.TrimSpace(spec.URL)
-	key := oauthHandlerKey{
-		storeKey: spec.Name,
-		endpoint: endpoint,
-	}
-
-	d.oauthMu.Lock()
-	defer d.oauthMu.Unlock()
-
-	if d.oauthHandlers == nil {
-		d.oauthHandlers = make(map[oauthHandlerKey]*auth.DaemonOAuthHandler)
-	}
-	if existing, ok := d.oauthHandlers[key]; ok {
-		return existing
-	}
-
-	// Scope OAuth token lookups by spec.Name (TokenStoreKey for repo servers) while
-	// displaying the logical server name in auth errors and sharing one refresh mutex
-	// across concurrent sessions and syncs per (storeKey, endpoint).
-	h := auth.NewDaemonOAuthHandler(auth.DaemonOAuthHandlerOptions{
-		Server:     logicalServerName(spec.Name),
-		TokenKey:   spec.Name,
-		Endpoint:   endpoint,
-		Store:      d.tokenStore,
-		HTTPClient: d.poolOpts.HTTPClient,
-		Logger:     d.poolOpts.Logger,
-	})
-	d.oauthHandlers[key] = h
-	return h
-}
-
-func (d *Daemon) recordOAuthRepoPath(storeKey, repoPath string) {
-	if storeKey == "" || repoPath == "" {
-		return
-	}
-	d.oauthMu.Lock()
-	if d.oauthRepoPaths == nil {
-		d.oauthRepoPaths = make(map[string]string)
-	}
-	d.oauthRepoPaths[storeKey] = repoPath
-	d.oauthMu.Unlock()
-}
-
-func (d *Daemon) evictOAuthHandlers(storeKey, keepEndpoint string) {
-	keepEndpoint = strings.TrimSpace(keepEndpoint)
-
-	var (
-		evicted   []*auth.DaemonOAuthHandler
-		remaining bool
-	)
-	d.oauthMu.Lock()
-	for key, h := range d.oauthHandlers {
-		if key.storeKey != storeKey {
-			continue
-		}
-		if keepEndpoint != "" && key.endpoint == keepEndpoint {
-			remaining = true
-			continue
-		}
-		delete(d.oauthHandlers, key)
-		if h != nil {
-			evicted = append(evicted, h)
-		}
-	}
-	if !remaining {
-		delete(d.oauthRepoPaths, storeKey)
-	}
-	d.oauthMu.Unlock()
-
-	for _, h := range evicted {
-		h.CloseIdleConnections()
-	}
-}
-
-func (d *Daemon) evictOAuthHandlersByPrefix(prefix string) {
-	if prefix == "" {
-		return
-	}
-	var evicted []*auth.DaemonOAuthHandler
-	d.oauthMu.Lock()
-	for key, h := range d.oauthHandlers {
-		if !strings.HasPrefix(key.storeKey, prefix) {
-			continue
-		}
-		delete(d.oauthHandlers, key)
-		if h != nil {
-			evicted = append(evicted, h)
-		}
-	}
-	for storeKey := range d.oauthRepoPaths {
-		if strings.HasPrefix(storeKey, prefix) {
-			delete(d.oauthRepoPaths, storeKey)
-		}
-	}
-	d.oauthMu.Unlock()
-
-	for _, h := range evicted {
-		h.CloseIdleConnections()
-	}
-}
-
-func (d *Daemon) evictStaleRepoOAuthHandlers(repoPath string, activeRepo map[string]config.ServerConfig) {
-	prefix := repoPoolKeyPrefix(repoPath)
-	if prefix == "" {
-		return
-	}
-	var keys []string
-	d.oauthMu.Lock()
-	for storeKey, rp := range d.oauthRepoPaths {
-		if rp == repoPath && strings.HasPrefix(storeKey, prefix) {
-			keys = append(keys, storeKey)
-		}
-	}
-	d.oauthMu.Unlock()
-
-	for _, storeKey := range keys {
-		srvCfg, ok := activeRepo[logicalServerName(storeKey)]
-		if !ok || srvCfg.Transport != config.TransportHTTP || srvCfg.Auth != config.AuthOAuth {
-			d.evictOAuthHandlers(storeKey, "")
-			continue
-		}
-		d.evictOAuthHandlers(storeKey, strings.TrimSpace(srvCfg.URL))
-	}
-}
-
-func (d *Daemon) evictChangedGlobalOAuthHandlers(oldCfg, newCfg *config.Config) {
-	if oldCfg == nil {
-		return
-	}
-	for name, oldSrv := range oldCfg.Servers {
-		if oldSrv.Transport != config.TransportHTTP || oldSrv.Auth != config.AuthOAuth {
-			continue
-		}
-		newSrv, exists := newCfg.Servers[name]
-		if !exists || newSrv.Transport != config.TransportHTTP || newSrv.Auth != config.AuthOAuth {
-			d.evictOAuthHandlers(name, "")
-			continue
-		}
-		newURL := strings.TrimSpace(newSrv.URL)
-		if newURL != strings.TrimSpace(oldSrv.URL) {
-			d.evictOAuthHandlers(name, newURL)
-		}
-	}
-}
-
-func (d *Daemon) closeAllOAuthHandlers() {
-	var evicted []*auth.DaemonOAuthHandler
-	d.oauthMu.Lock()
-	if len(d.oauthHandlers) > 0 {
-		evicted = make([]*auth.DaemonOAuthHandler, 0, len(d.oauthHandlers))
-		for key, h := range d.oauthHandlers {
-			delete(d.oauthHandlers, key)
-			if h != nil {
-				evicted = append(evicted, h)
-			}
-		}
-	}
-	clear(d.oauthRepoPaths)
-	d.oauthMu.Unlock()
-
-	for _, h := range evicted {
-		h.CloseIdleConnections()
-	}
 }
 
 // flushTokens is for the end of the process: it gives a token refresh in flight,
@@ -586,7 +406,6 @@ func (d *Daemon) abortStartup() {
 	defer cancel()
 	_ = d.pool.Close(ctx)
 	waitClosedBridges(bridges)
-	d.closeAllOAuthHandlers()
 	d.cleanupHTTPToken()
 }
 
@@ -794,7 +613,6 @@ func (d *Daemon) shutdownResources(sockPath string) error {
 		)
 	}
 	waitClosedBridges(bridges)
-	d.closeAllOAuthHandlers()
 
 	if err := removeStaleSocket(sockPath); err != nil {
 		d.logger.Warn("failed to remove unix socket on shutdown",

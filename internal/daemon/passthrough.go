@@ -824,6 +824,7 @@ func buildHijackedTransport(conn net.Conn, br *bufio.Reader) *mcp.IOTransport {
 func serverConfigToSpec(poolName string, srv config.ServerConfig) pool.UpstreamSpec {
 	return pool.UpstreamSpec{
 		Name:        poolName,
+		Label:       logicalServerName(poolName),
 		Transport:   srv.Transport,
 		Command:     srv.Command,
 		Args:        srv.Args,

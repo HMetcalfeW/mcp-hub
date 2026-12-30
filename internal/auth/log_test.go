@@ -8,19 +8,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
 )
 
 func TestNoLoggerDiscards(t *testing.T) {
 	t.Parallel()
 
-	ts, err := NewPersistingTokenSource(nil, TokenRecord{Server: "srv", Token: &oauth2.Token{}}, nil, nil)
-	require.NoError(t, err)
-	handler := NewDaemonOAuthHandler(DaemonOAuthHandlerOptions{Server: "srv"})
+	tokens := NewStoredTokens(StoredTokensOptions{Server: "srv"})
 	login, err := resolveLoginOptions(LoginOptions{Server: "srv", Endpoint: "https://example.com/mcp", Store: NewFileStore("t")})
 	require.NoError(t, err)
 
-	for name, log := range map[string]*slog.Logger{"token source": ts.refresher.logger, "handler": handler.logger, "login": login.logger} {
+	for name, log := range map[string]*slog.Logger{"stored tokens": tokens.refresher.logger, "login": login.logger} {
 		assert.False(t, log.Enabled(t.Context(), slog.LevelError), name)
 	}
 }

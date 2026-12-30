@@ -236,7 +236,7 @@ func TestCloseKeepsTheURLOutOfItsErrorAndTheLog(t *testing.T) {
 				HTTPClient: &http.Client{Transport: transport},
 			})
 			_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{
-				Name: "a", Transport: TransportHTTP, URL: ts.URL + "?api_key=SECRET", Scope: ScopeShared,
+				Name: "key", Label: "a", Transport: TransportHTTP, URL: ts.URL + "?api_key=SECRET", Scope: ScopeShared,
 			})
 			require.NoError(t, err)
 			if gone {

@@ -26,7 +26,6 @@ type signInServer struct {
 	probeTo  string // where the SSE probe is redirected
 	prmTo    string // where the resource metadata is redirected
 	tls      bool
-	expired  bool // the exchange answers with a token that is already stale
 	client   *http.Client
 
 	mu    sync.Mutex
@@ -76,10 +75,6 @@ func (s *signInServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"token_endpoint_auth_methods_supported": []string{"client_secret_post"},
 		})
 	case "/token":
-		if s.expired && r.PostFormValue("grant_type") == "authorization_code" {
-			writeJSON(http.StatusOK, map[string]any{"access_token": "a", "token_type": "Bearer", "refresh_token": "r", "expires_in": 1})
-			return
-		}
 		if s.redirect != 0 {
 			http.Redirect(w, r, s.to, s.redirect)
 			return
@@ -176,16 +171,6 @@ func TestCodeExchangeRedirects(t *testing.T) {
 			}
 		}
 	}
-}
-
-// A token that is stale when it arrives is refreshed during sign-in, with the
-// sign-in's own client.
-func TestRefreshDuringSignInStaysOnItsOrigin(t *testing.T) {
-	other := newSignInServer(t, &signInServer{})
-	s := newSignInServer(t, &signInServer{expired: true, redirect: http.StatusTemporaryRedirect})
-	s.to = other.url + "/moved-token"
-	_ = signIn(t, s)
-	assert.Empty(t, other.moved)
 }
 
 func TestCodeExchangeKeepsItsMethod(t *testing.T) {

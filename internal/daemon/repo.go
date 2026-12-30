@@ -10,8 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
-
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
@@ -139,24 +138,30 @@ func (d *Daemon) poolOptsForView(view effectiveView) pool.Options {
 	if len(view.repoServers) == 0 || view.repoPath == "" {
 		return opts
 	}
-	baseFactory := opts.OAuthHandlerFactory
-	repoPath := view.repoPath
-	repoServers := view.repoServers
-	opts.OAuthHandlerFactory = func(spec pool.UpstreamSpec) mcpauth.OAuthHandler {
-		if !isRepoPoolKey(spec.Name) {
-			if _, isRepo := repoServers[spec.Name]; isRepo {
-				spec.Name = TokenStoreKey(repoPath, spec.Name)
-			}
-		}
-		if isRepoPoolKey(spec.Name) {
-			d.recordOAuthRepoPath(spec.Name, repoPath)
-		}
-		if baseFactory != nil {
-			return baseFactory(spec)
-		}
-		return d.oauthHandlerForSpec(spec)
-	}
+	opts.Tokens = PoolTokens(opts, view.repoPath, view.repoServers)
 	return opts
+}
+
+// PoolTokens is opts.Tokens for the daemon and for the commands that connect as
+// it does. A server of the repo at repoPath, one of repoServers, reads the OAuth
+// sign-in of its own key, never the global one of the same name, and errors name
+// the server without that key's prefix.
+func PoolTokens(
+	opts pool.Options, repoPath string, repoServers map[string]struct{},
+) func(pool.UpstreamSpec) auth.TokenSource {
+	next := opts.Tokens
+	if next == nil {
+		next = opts.DefaultTokens
+	}
+	if repoPath == "" || len(repoServers) == 0 {
+		return next
+	}
+	return func(spec pool.UpstreamSpec) auth.TokenSource {
+		if _, isRepo := repoServers[spec.Name]; isRepo && spec.Auth == pool.AuthOAuth {
+			spec.Label, spec.Name = spec.Name, TokenStoreKey(repoPath, spec.Name)
+		}
+		return next(spec)
+	}
 }
 
 func (d *Daemon) catalogForView(view effectiveView) *catalog.Catalog {
@@ -460,11 +465,6 @@ func (d *Daemon) collectKnownRepoPaths(trackedByRepo map[string][]trackedRepoSer
 		seen[repoPath] = struct{}{}
 	}
 	d.catMu.RUnlock()
-	d.oauthMu.Lock()
-	for _, repoPath := range d.oauthRepoPaths {
-		seen[repoPath] = struct{}{}
-	}
-	d.oauthMu.Unlock()
 
 	return slices.Sorted(maps.Keys(seen))
 }

@@ -63,9 +63,11 @@ func newCredentialState() *credentialState {
 	return &credentialState{turn: make(chan struct{}, 1)}
 }
 
-// seed is a credential its owner already read, offered to the state once.
+// seed is what its owner offers the state once: a credential already read, or
+// how to read one.
 type seed struct {
 	secretive
+	read func() (Credential, error) // called in the turn; nil when cred is set
 	cred Credential
 	used bool // guarded by the state's turn
 }
@@ -82,8 +84,7 @@ func newRefresher(opts RefresherOptions, client *http.Client, state *credentialS
 // Token returns the credential with a usable access token, refreshing it first
 // when it has run out.
 func (r *Refresher) Token(ctx context.Context) (Credential, error) {
-	cred, _, err := r.token(ctx, nil)
-	return cred, err
+	return r.token(ctx, nil)
 }
 
 // SavePending reports that the newest refresh token is not in the store yet.
@@ -144,26 +145,31 @@ func (r *Refresher) lock(ctx context.Context) error {
 	return nil
 }
 
-// token also returns when the store was written, or zero when it was not.
-func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, time.Time, error) {
+// token is Token, taking what its owner offers the state first.
+func (r *Refresher) token(ctx context.Context, offered *seed) (Credential, error) {
 	if err := r.acquire(ctx); err != nil {
-		return Credential{}, time.Time{}, err
+		return Credential{}, err
 	}
 	defer r.release()
 
 	st := r.state
 	if offered != nil && !offered.used {
+		if offered.read != nil {
+			var err error
+			if offered.cred, err = offered.read(); err != nil {
+				return Credential{}, err
+			}
+		}
 		offered.used = true
 		r.offer(ctx, offered.cred)
 	}
 	if st.cred.oauth2Token().Valid() {
-		return st.cred.clone(), time.Time{}, nil
+		return st.cred.clone(), nil
 	}
-	saved, err := r.refresh(ctx)
-	if err != nil {
-		return Credential{}, time.Time{}, err
+	if err := r.refresh(ctx); err != nil {
+		return Credential{}, err
 	}
-	return st.cred.clone(), saved, nil
+	return st.cred.clone(), nil
 }
 
 // offer takes a record that its reader has just seen. One dated before the last
@@ -204,7 +210,7 @@ func (r *Refresher) forget() {
 
 // refresh leaves a usable access token in the state, from the store when another
 // process got there first.
-func (r *Refresher) refresh(ctx context.Context) (time.Time, error) {
+func (r *Refresher) refresh(ctx context.Context) error {
 	st := r.state
 	if r.opts.Store != nil {
 		lockCtx, cancel := context.WithTimeout(ctx, lockWait)
@@ -216,50 +222,50 @@ func (r *Refresher) refresh(ctx context.Context) (time.Time, error) {
 			if errors.Is(err, context.DeadlineExceeded) {
 				op = "another process is still refreshing or saving, try again: lock"
 			}
-			return time.Time{}, r.storeError(op, err, ErrUnavailable)
+			return r.storeError(op, err, ErrUnavailable)
 		}
 
-		var saved time.Time
 		if st.pending.Load() {
-			if saved = r.save(ctx); !saved.IsZero() && st.cred.oauth2Token().Valid() {
-				return saved, nil
+			if !r.save(ctx).IsZero() && st.cred.oauth2Token().Valid() {
+				return nil
 			}
 		}
 		stored, err := r.opts.Store.Load(lockCtx, r.opts.Key)
 		switch {
 		case errors.Is(err, ErrTokenNotFound):
 			r.forget()
-			return saved, r.authRequired("no stored OAuth token")
+			return r.authRequired("no stored OAuth token")
 		case err == nil:
 			r.adopt(stored)
 		case !st.pending.Load():
 			// Another process may have spent the token in memory.
-			return saved, r.storeError("load", err)
+			return r.storeError("load", err)
 		}
 		if st.cred.oauth2Token().Valid() {
-			return saved, nil
+			return nil
 		}
 	}
 
 	switch {
 	case st.cred.RefreshToken != "" && slices.Contains(st.dead[:], st.cred.RefreshToken):
-		return time.Time{}, r.authRequired("token refresh failed (invalid_grant)")
+		return r.authRequired("token refresh failed (invalid_grant)")
 	case st.cred.RefreshToken == "":
-		return time.Time{}, r.authRequired("access token expired without refresh token")
+		return r.authRequired("access token expired without refresh token")
 	case st.cred.TokenURL == "":
-		return time.Time{}, r.authRequired("access token expired and token endpoint is unavailable")
+		return r.authRequired("access token expired and token endpoint is unavailable")
 	}
 
 	next, err := requestRefresh(ctx, r.client, st.cred)
 	if err != nil {
-		return time.Time{}, r.refreshFailed(ctx, err)
+		return r.refreshFailed(ctx, err)
 	}
 	st.cred = next
 	if r.opts.Store == nil {
-		return time.Now().UTC(), nil
+		return nil
 	}
 	st.pending.Store(true)
-	return r.save(ctx), nil
+	r.save(ctx)
+	return nil
 }
 
 // refreshFailed returns nil when the access token in hand still serves.

@@ -82,13 +82,12 @@ var redirectCases = map[string]bool{
 func TestTokenRefreshKeepsItsMethod(t *testing.T) {
 	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
 		s := newTokenServers(t, status, "another path")
-		source, err := NewPersistingTokenSource(nil, TokenRecord{
+		tokens, _ := storedTokens(t, TokenRecord{
 			Server: "srv", TokenURL: s.endpoint.URL + "/token", ClientID: "client",
 			Token: &oauth2.Token{AccessToken: "old", RefreshToken: "r", Expiry: time.Now().Add(-time.Hour)},
-		}, s.client, nil)
-		require.NoError(t, err)
+		}, s.client)
 
-		_, err = source.Token()
+		_, err := tokens.Token(t.Context())
 		require.ErrorIs(t, err, ErrAuthRequired)
 		s.mu.Lock()
 		assert.Empty(t, s.received, status)
@@ -102,7 +101,7 @@ func TestTokenRefreshRedirects(t *testing.T) {
 			for _, resource := range []string{"", "https://mcp.example.com/mcp"} {
 				t.Run(fmt.Sprintf("%d/%s/resource=%q", status, target, resource), func(t *testing.T) {
 					s := newTokenServers(t, status, target)
-					source, err := NewPersistingTokenSource(nil, TokenRecord{
+					tokens, _ := storedTokens(t, TokenRecord{
 						Server:   "srv",
 						Resource: resource,
 						TokenURL: s.endpoint.URL + "/token",
@@ -112,10 +111,9 @@ func TestTokenRefreshRedirects(t *testing.T) {
 							RefreshToken: "refresh-secret",
 							Expiry:       time.Now().Add(-time.Hour),
 						},
-					}, s.client, nil)
-					require.NoError(t, err)
+					}, s.client)
 
-					token, err := source.Token()
+					token, err := tokens.Token(t.Context())
 					s.mu.Lock()
 					defer s.mu.Unlock()
 					if !followed {
@@ -125,7 +123,7 @@ func TestTokenRefreshRedirects(t *testing.T) {
 						return
 					}
 					require.NoError(t, err)
-					assert.Equal(t, "new", token.AccessToken)
+					assert.Equal(t, "new", token)
 					require.Len(t, s.received, 1)
 					assert.Contains(t, s.received[0], "refresh_token=refresh-secret")
 					if resource != "" {
