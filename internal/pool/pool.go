@@ -87,6 +87,7 @@ type resolvedOptions struct {
 	noInputRounds       bool
 	abort               context.Context // ends to cut requests and processes
 	closing             context.Context // ends when the pool begins to close
+	asking              context.Context // ends what a server has asked the client
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -149,6 +150,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		closeGrace:          cmp.Or(opts.CloseGrace, DefaultCloseGrace),
 		abort:               context.Background(),
 		closing:             context.Background(),
+		asking:              context.Background(),
 		now:                 now,
 	}
 }
@@ -572,6 +574,11 @@ func (p *Pool) runSessionStart(
 ) {
 	defer p.startWG.Done()
 	defer ps.cancel()
+	// What the server asks the client ends with a start that is given up, whose
+	// connection cannot close before. It outlives a start that goes well.
+	asking, endAsking := context.WithCancel(context.Background())
+	defer context.AfterFunc(ctx, endAsking)()
+	opts.asking = asking
 	var u *Upstream
 	err := errPanicked // unless the connect returns
 	defer func() { p.finishSessionStart(sessionID, ps, u, err) }()

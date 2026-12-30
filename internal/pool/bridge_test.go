@@ -1527,3 +1527,51 @@ func TestAServerThatAsksTheClientWhileItStartsAsksOnceForAllCalls(t *testing.T) 
 	assert.Same(t, a.u, b.u)
 	assert.Empty(t, asked)
 }
+
+// A connection cannot close with a question open, so a start that nobody waits for
+// ends the question, or later calls would wait for that start.
+func TestAStartThatIsGivenUpEndsWhatItsServerAsked(t *testing.T) {
+	over, end := context.WithCancel(context.Background())
+	srv, _ := newBridgeMCPServer(bridgeMockConfig{legacy: true})
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if ss, ok := req.GetSession().(*mcp.ServerSession); ok && method == "tools/list" {
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				defer context.AfterFunc(over, cancel)()
+				if _, err := ss.Elicit(ctx, &mcp.ElicitParams{Message: "may I start?"}); err != nil {
+					return nil, err
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
+	s := newTestHTTPServer(t, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	p := newTestPool(t, Options{})
+	t.Cleanup(end)
+	asked, ended := make(chan struct{}, 2), make(chan struct{}, 2)
+	p.SetSessionBridge("s", &SessionBridge{
+		CapabilitiesForServer: func(string) *mcp.ClientCapabilities {
+			return &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}}
+		},
+		Elicit: func(ctx context.Context, _ string, _ *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+			asked <- struct{}{}
+			select {
+			case <-ctx.Done():
+				ended <- struct{}{}
+			case <-over.Done():
+			}
+			return nil, context.Canceled
+		},
+	})
+	spec := UpstreamSpec{Name: "asks", Transport: TransportHTTP, URL: s.URL, Scope: ScopeSession}
+	ctx, giveUp := context.WithCancel(context.Background())
+	defer giveUp()
+	call := acquiring(ctx, t, p, "s", spec)
+	within(t, asked, "the client to be asked")
+	giveUp()
+	within(t, ended, "the question to end")
+	end() // the server may not have heard of it: the SDK does not wait for that
+	require.ErrorIs(t, within(t, call, "the call to end").err, context.Canceled)
+	assert.Zero(t, startsUnderWay(p))
+}

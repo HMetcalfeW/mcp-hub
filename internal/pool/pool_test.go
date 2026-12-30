@@ -1299,6 +1299,30 @@ func TestCallsOfASessionThatArriveWhileItsServerStartsShareThatStart(t *testing.
 		}
 	})
 
+	for name, joins := range map[string]bool{"the start": false, "a call that joins the start": true} {
+		t.Run(name+" closes the connection made under other settings", func(t *testing.T) {
+			spec, starts := heldServer(t)
+			p := newTestPool(t, Options{})
+			changed := spec
+			changed.MaxInflight = 3
+			first := acquiring(ctx, t, p, "s", spec)
+			one := within(t, starts, "a start")
+			calls := []<-chan acquireResult{acquiring(ctx, t, p, "s", changed)}
+			two := within(t, starts, "a start under the new settings")
+			one <- true
+			old := within(t, first, "the first connection")
+			require.NoError(t, old.err)
+			if joins {
+				calls = append(calls, acquiring(ctx, t, p, "s", changed))
+			}
+			two <- true
+			for _, call := range calls {
+				require.NoError(t, within(t, call, "a connection").err)
+			}
+			assert.Eventually(t, old.u.closed.Load, 5*time.Second, 5*time.Millisecond)
+		})
+	}
+
 	t.Run("a start that panics answers them", func(t *testing.T) {
 		reached, fail := make(chan struct{}), make(chan struct{})
 		var panicked atomic.Bool
@@ -1362,7 +1386,9 @@ func TestNoProcessIsLeftWhenTheCallsThatShareAStartEnd(t *testing.T) {
 				return err == nil && len(pids) > 0
 			}, 5*time.Second, 5*time.Millisecond)
 
-			require.NoError(t, tc.end(p, giveUp))
+			ended := make(chan error, 1)
+			go func() { ended <- tc.end(p, giveUp) }()
+			require.NoError(t, within(t, ended, "the start to be ended"))
 			for _, call := range calls {
 				require.ErrorIs(t, within(t, call, "a call to end").err, tc.want)
 			}
