@@ -788,31 +788,71 @@ func TestStoredTokensCheckTheAddressOfTheSecondRead(t *testing.T) {
 // credential's state, so the second gets a token that could not be saved.
 func TestStoredTokensShareAnUnsavedTokenAcrossSpellingsOfAnAddress(t *testing.T) {
 	t.Parallel()
-	issuer := &memoryIssuer{}
-	dir := t.TempDir()
-	store := NewFileStore(filepath.Join(dir, "tokens.json"))
-	require.NoError(t, store.Put(withCredential(TokenRecord{Server: testKey, Endpoint: tokenEndpoint}, expiredCredential())))
-	blocked := &blockedWrites{dir: dir}
-	client := issuer.client()
-	inner := client.Transport
-	client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		blocked.block(t)
+	u := newUnsavedToken(t)
+	u.store(t, tokenEndpoint, expiredCredential())
+	for _, endpoint := range []string{tokenEndpoint, tokenEndpoint + "/"} {
+		assert.Equal(t, "access-1", u.token(t, endpoint), endpoint)
+	}
+	assert.Len(t, u.issuer.requests(), 1)
+
+	u.blocked.unblock(t)
+	require.NoError(t, u.files.Flush(t.Context()))
+}
+
+// A token refreshed for a server's new address and not saved yet is saved at
+// the end, although the same server had a connection to the old address.
+func TestFlushSavesTheTokenOfANewAddress(t *testing.T) {
+	t.Parallel()
+	const moved = "https://elsewhere.example/mcp"
+	u := newUnsavedToken(t)
+	fresh := expiredCredential()
+	fresh.Expiry = time.Now().Add(time.Hour)
+	u.store(t, tokenEndpoint, fresh)
+	u.token(t, tokenEndpoint)
+	u.store(t, moved, expiredCredential())
+	require.Equal(t, "access-1", u.token(t, moved))
+
+	u.blocked.unblock(t)
+	require.NoError(t, u.files.Flush(t.Context()))
+	saved, err := u.files.Get(testKey)
+	require.NoError(t, err)
+	assert.Equal(t, "refresh-1", saved.Token.RefreshToken)
+}
+
+// unsavedToken is a token file that cannot be written from the first refresh on.
+type unsavedToken struct {
+	files   *FileStore
+	issuer  *memoryIssuer
+	client  *http.Client
+	blocked *blockedWrites
+}
+
+func newUnsavedToken(t *testing.T) *unsavedToken {
+	t.Helper()
+	dir, issuer := t.TempDir(), &memoryIssuer{}
+	u := &unsavedToken{NewFileStore(filepath.Join(dir, "tokens.json")), issuer, issuer.client(), &blockedWrites{dir: dir}}
+	inner := u.client.Transport
+	u.client.Transport = testutil.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u.blocked.block(t)
 		return inner.RoundTrip(req)
 	})
+	return u
+}
 
+func (u *unsavedToken) store(t *testing.T, endpoint string, c Credential) {
+	t.Helper()
+	require.NoError(t, u.files.Put(withCredential(TokenRecord{Server: testKey, Endpoint: endpoint}, c)))
+}
+
+func (u *unsavedToken) token(t *testing.T, endpoint string) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	for _, endpoint := range []string{tokenEndpoint, tokenEndpoint + "/"} {
-		token, err := NewStoredTokens(StoredTokensOptions{
-			Server: testKey, Endpoint: endpoint, Store: store, HTTPClient: client,
-		}).Token(ctx)
-		require.NoError(t, err, endpoint)
-		assert.Equal(t, "access-1", token, endpoint)
-	}
-	assert.Len(t, issuer.requests(), 1)
-
-	blocked.unblock(t)
-	require.NoError(t, store.Flush(ctx))
+	token, err := NewStoredTokens(StoredTokensOptions{
+		Server: testKey, Endpoint: endpoint, Store: u.files, HTTPClient: u.client,
+	}).Token(ctx)
+	require.NoError(t, err, endpoint)
+	return token
 }
 
 func TestStoredTokensStopWaitingWhenTheCallEnds(t *testing.T) {

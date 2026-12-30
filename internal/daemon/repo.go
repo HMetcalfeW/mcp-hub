@@ -151,22 +151,14 @@ func PoolTokens(
 ) func(pool.UpstreamSpec) auth.TokenSource {
 	next := opts.Tokens
 	if next == nil {
-		next = func(spec pool.UpstreamSpec) auth.TokenSource {
-			if spec.Auth != pool.AuthOAuth {
-				return opts.DefaultTokens(spec)
-			}
-			return auth.NewStoredTokens(auth.StoredTokensOptions{
-				Server: logicalServerName(spec.Name), Key: spec.Name, Endpoint: spec.URL,
-				Store: opts.TokenStore, HTTPClient: opts.HTTPClient, Logger: opts.Logger,
-			})
-		}
+		next = opts.DefaultTokens
 	}
 	if repoPath == "" || len(repoServers) == 0 {
 		return next
 	}
 	return func(spec pool.UpstreamSpec) auth.TokenSource {
 		if _, isRepo := repoServers[spec.Name]; isRepo && spec.Auth == pool.AuthOAuth {
-			spec.Name = TokenStoreKey(repoPath, spec.Name)
+			spec.Label, spec.Name = spec.Name, TokenStoreKey(repoPath, spec.Name)
 		}
 		return next(spec)
 	}

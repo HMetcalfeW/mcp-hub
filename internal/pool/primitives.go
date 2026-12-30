@@ -568,7 +568,7 @@ func (u *Upstream) RefreshResources(ctx context.Context) ([]*mcp.Resource, error
 	resources, err := listResources(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
 		err = u.classifyCallError(ctx, err)
-		return nil, fmt.Errorf("refresh resources for upstream %q: %w", u.spec.Name, err)
+		return nil, fmt.Errorf("refresh resources for upstream %q: %w", u.spec.label(), err)
 	}
 	u.publish(func(l *Lists) { l.resources = resources })
 	return cloneResources(resources), nil
@@ -586,7 +586,7 @@ func (u *Upstream) RefreshResourceTemplates(ctx context.Context) ([]*mcp.Resourc
 	templates, err := listResourceTemplates(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
 		err = u.classifyCallError(ctx, err)
-		return nil, fmt.Errorf("refresh resource templates for upstream %q: %w", u.spec.Name, err)
+		return nil, fmt.Errorf("refresh resource templates for upstream %q: %w", u.spec.label(), err)
 	}
 	u.publish(func(l *Lists) { l.resourceTemplates = templates })
 	return cloneResourceTemplates(templates), nil
@@ -603,7 +603,7 @@ func (u *Upstream) RefreshPrompts(ctx context.Context) ([]*mcp.Prompt, error) {
 	prompts, err := listPrompts(ctx, u.session, u.spec.Name, u.listToolsTimeout, u.logger)
 	if err != nil {
 		err = u.classifyCallError(ctx, err)
-		return nil, fmt.Errorf("refresh prompts for upstream %q: %w", u.spec.Name, err)
+		return nil, fmt.Errorf("refresh prompts for upstream %q: %w", u.spec.label(), err)
 	}
 	u.publish(func(l *Lists) { l.prompts = prompts })
 	return clonePrompts(prompts), nil

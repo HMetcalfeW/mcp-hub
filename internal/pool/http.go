@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -57,7 +56,7 @@ type httpStatusObserver struct {
 func newHTTPStatusObserver(spec UpstreamSpec, cancelProbe context.CancelFunc) *httpStatusObserver {
 	return &httpStatusObserver{
 		server:      spec.Name,
-		label:       cmp.Or(spec.Label, spec.Name),
+		label:       spec.label(),
 		endpoint:    spec.URL,
 		authMode:    spec.Auth,
 		authEnv:     spec.AuthEnv,
@@ -274,9 +273,9 @@ func connectHTTP(ctx context.Context, spec UpstreamSpec, sessionID string, opts 
 			return nil, authErr
 		}
 		if errors.Is(err, mcp.ErrSessionMissing) || res.observer.SessionReset() {
-			return nil, fmt.Errorf("%w: %s for upstream %s: %w", ErrSessionReset, stage, spec.Name, err)
+			return nil, fmt.Errorf("%w: %s for upstream %s: %w", ErrSessionReset, stage, spec.label(), err)
 		}
-		return nil, fmt.Errorf("%s for upstream %s: %w", stage, spec.Name, err)
+		return nil, fmt.Errorf("%s for upstream %s: %w", stage, spec.label(), err)
 	}
 
 	u := &Upstream{
@@ -322,7 +321,7 @@ func connectHTTPSession(
 	if err == nil {
 		return res, nil
 	}
-	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.Name, observer, err); nonFallbackErr != nil {
+	if nonFallbackErr := streamableFailureWithoutFallback(connectCtx, spec.label(), observer, err); nonFallbackErr != nil {
 		return nil, nonFallbackErr
 	}
 
@@ -451,7 +450,7 @@ func connectLegacySSE(
 		if authErr := resolveAuthError(sseObserver.AuthErr(), err); authErr != nil {
 			return nil, authErr
 		}
-		return nil, fmt.Errorf("connect HTTP upstream %s (SSE fallback): %w", spec.Name, err)
+		return nil, fmt.Errorf("connect HTTP upstream %s (SSE fallback): %w", spec.label(), err)
 	}
 	return &httpConnectResult{
 		client:    client,
@@ -498,7 +497,7 @@ func serverTransport(spec UpstreamSpec, client *http.Client, observer *httpStatu
 	rt = &retryAfterRoundTripper{base: traceRoundTripper{rt}}
 	rt = &limitedRoundTripper{base: rt, limit: spec.ResponseBytes, observer: observer}
 	if spec.Auth != AuthNone {
-		rt = auth.NewOriginRoundTripper(spec.Name, spec.URL, rt)
+		rt = auth.NewOriginRoundTripper(spec.label(), spec.URL, rt)
 	}
 	return rt, closeIdle
 }

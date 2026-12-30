@@ -290,13 +290,15 @@ func TestLegacySSEMessageAddressOnAnotherOrigin(t *testing.T) {
 						srv := &legacySSE{refuse: refused, refuseWith: status}
 						rawURL := startLegacySSE(t, srv, address)
 
-						u, err := newTestPool(t, dialLocalhostAsTheServer(tokenOptions())).Acquire(t.Context(), "", "", legacyAuthSpec(rawURL, mode))
+						spec := legacyAuthSpec(rawURL, mode)
+						spec.Label = "shown"
+						u, err := newTestPool(t, dialLocalhostAsTheServer(tokenOptions())).Acquire(t.Context(), "", "", spec)
 						if refused == "tools/call" {
 							require.NoError(t, err)
 							_, err = u.CallTool(t.Context(), "ping_tool", nil)
 						}
 						require.Error(t, err)
-						assert.Contains(t, err.Error(), "named the message address http://")
+						assert.Contains(t, err.Error(), `server "shown" named the message address http://`)
 						assert.Contains(t, err.Error(), fmt.Sprintf("answered HTTP %d", status))
 						require.NotErrorIs(t, err, auth.ErrAuthRequired)
 						require.NotErrorIs(t, err, auth.ErrForbidden)

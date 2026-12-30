@@ -2,6 +2,7 @@
 package pool
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -89,6 +90,9 @@ type UpstreamSpec struct {
 	// does not know (http only). Empty is Name.
 	Label string
 }
+
+// label is the server's name in error texts.
+func (s UpstreamSpec) label() string { return cmp.Or(s.Label, s.Name) }
 
 // Normalized returns a copy of s with default transport, scope, auth (for HTTP),
 // and max-inflight values applied and slice fields cloned so callers cannot mutate pool state.

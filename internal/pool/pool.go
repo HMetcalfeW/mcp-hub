@@ -96,10 +96,11 @@ type resolvedOptions struct {
 func (o Options) DefaultTokens(spec UpstreamSpec) auth.TokenSource {
 	if spec.Auth == AuthOAuth {
 		return auth.NewStoredTokens(auth.StoredTokensOptions{
-			Server: spec.Name, Endpoint: spec.URL, Store: o.TokenStore, HTTPClient: o.HTTPClient, Logger: o.Logger,
+			Server: spec.label(), Key: spec.Name, Endpoint: spec.URL,
+			Store: o.TokenStore, HTTPClient: o.HTTPClient, Logger: o.Logger,
 		})
 	}
-	return auth.EnvTokens{Server: spec.Name, Endpoint: spec.URL, Variable: spec.AuthEnv, Lookup: o.EnvLookup}
+	return auth.EnvTokens{Server: spec.label(), Endpoint: spec.URL, Variable: spec.AuthEnv, Lookup: o.EnvLookup}
 }
 
 func resolveOptions(opts Options) resolvedOptions {

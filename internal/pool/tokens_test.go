@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -164,4 +165,30 @@ func TestBearerTransportRefusals(t *testing.T) {
 		reset := errors.New("connection reset")
 		require.ErrorIs(t, answered(t, nil, reset), reset)
 	})
+}
+
+func TestErrorsNameAServerByItsLabel(t *testing.T) {
+	refused := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	for name, tc := range map[string]struct {
+		spec UpstreamSpec
+		want string
+	}{
+		"no token": {
+			UpstreamSpec{Transport: TransportHTTP, URL: refused.URL, Auth: AuthBearer, AuthEnv: "TOK"},
+			`server "s": environment variable TOK is not set`,
+		},
+		"HTTP server":        {UpstreamSpec{Transport: TransportHTTP, URL: refused.URL}, "connect HTTP upstream s"},
+		"no such command":    {UpstreamSpec{Command: "/nonexistent/server"}, "start upstream s"},
+		"command that stops": {UpstreamSpec{Command: os.Args[0], Args: []string{"-test.run=^$"}}, "connect upstream s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.spec.Name, tc.spec.Label, tc.spec.Scope = "key", "s", ScopeShared
+			_, err := newTestPool(t, Options{EnvLookup: func(string) (string, bool) { return "", false }}).
+				Acquire(t.Context(), "", "", tc.spec)
+			require.ErrorContains(t, err, tc.want)
+			assert.NotContains(t, err.Error(), "key")
+		})
+	}
 }

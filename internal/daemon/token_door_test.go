@@ -640,10 +640,20 @@ func TestRefreshedTokenThatCannotBeSaved(t *testing.T) {
 	assert.Contains(t, d.lines.text(), `"msg":"failed to persist refreshed OAuth token"`)
 }
 
-// A log line about a repository's server suggests the command with the name in
-// the repository's file, not the one the daemon keeps the connection under.
+// An error in a log line names a repository's server, and the command to run for
+// it, as the repository's file does, not by the key of the daemon's connection.
 func TestLogNamesARepoServerAsItsFileDoes(t *testing.T) {
 	t.Parallel()
+	for authMode, hint := range map[string]string{config.AuthOAuth: "run `hub login s`", config.AuthNone: `for server "s" in config.toml`} {
+		t.Run(authMode, func(t *testing.T) {
+			t.Parallel()
+			testLogNamesARepoServer(t, authMode, hint)
+		})
+	}
+}
+
+func testLogNamesARepoServer(t *testing.T, authMode, hint string) {
+	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "tokened", Version: "1"}, nil)
 	addPong(server, "ping", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	sse := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)
@@ -665,7 +675,9 @@ func TestLogNamesARepoServerAsItsFileDoes(t *testing.T) {
 
 	dir := shortTempDir(t)
 	repo := createTestGitRepo(t, "r")
-	repoConfig := writeRepoConfig(t, repo, map[string]config.ServerConfig{"s": oauthServer(ts.URL)})
+	repoConfig := writeRepoConfig(t, repo, map[string]config.ServerConfig{
+		"s": {Transport: config.TransportHTTP, URL: ts.URL, Auth: authMode},
+	})
 	trust := filepath.Join(dir, "trust.json")
 	trustRepoConfig(t, trust, repoConfig)
 	loaded, err := config.LoadRepoConfig(repoConfig)
@@ -690,6 +702,9 @@ func TestLogNamesARepoServerAsItsFileDoes(t *testing.T) {
 
 	const exited = `"msg":"upstream exited unexpectedly"`
 	require.Eventually(t, func() bool { return strings.Contains(lines.text(), exited) }, 10*time.Second, 5*time.Millisecond)
-	assert.Contains(t, lines.text(), "run `hub login s`")
-	assert.NotContains(t, lines.text(), "hub login repo:")
+	logged := strings.ReplaceAll(lines.text(), `\"`, `"`)
+	assert.Contains(t, logged, hint)
+	assert.Contains(t, logged, `authentication required for server "s"`)
+	assert.NotContains(t, logged, "hub login repo:")
+	assert.NotContains(t, logged, `server "repo:`)
 }
