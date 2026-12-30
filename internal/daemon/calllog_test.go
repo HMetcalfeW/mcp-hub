@@ -40,6 +40,13 @@ func (l *callLines) Write(p []byte) (int, error) {
 	return l.buf.Write(p)
 }
 
+// text is every line so far.
+func (l *callLines) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
 // calls are the lines so far, without what differs from run to run.
 func (l *callLines) calls(t *testing.T) []map[string]any {
 	t.Helper()

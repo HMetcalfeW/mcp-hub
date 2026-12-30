@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -22,20 +21,24 @@ import (
 
 // Options configures Pool timeouts, logging, environment lookup, HTTP/OAuth clients, and stderr handling.
 type Options struct {
-	Logger              *slog.Logger
-	ClientInfo          *mcp.Implementation               // default: {Name: "mcp-hub", Version: "dev"}
-	ConnectTimeout      time.Duration                     // default: 15s
-	ListToolsTimeout    time.Duration                     // default: 15s
-	TerminateDuration   time.Duration                     // default: 3s
-	EnvLookup           func(string) (string, bool)       // default: os.LookupEnv
-	StderrWriter        func(serverName string) io.Writer // optional override; default bounded slog line writer
-	HTTPClient          *http.Client                      // optional base client (transport/TLS cloned; Timeout kept 0 for SSE)
-	TokenStore          auth.Store
-	OAuthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
-	Events              *UpstreamEventCallbacks // optional; leave nil during cold sync to avoid background subscriptions/listen
+	Logger            *slog.Logger
+	ClientInfo        *mcp.Implementation               // default: {Name: "mcp-hub", Version: "dev"}
+	ConnectTimeout    time.Duration                     // default: 15s
+	ListToolsTimeout  time.Duration                     // default: 15s
+	TerminateDuration time.Duration                     // default: 3s
+	EnvLookup         func(string) (string, bool)       // default: os.LookupEnv
+	StderrWriter      func(serverName string) io.Writer // optional override; default bounded slog line writer
+	HTTPClient        *http.Client                      // optional base client (transport/TLS cloned; Timeout kept 0 for SSE)
+	TokenStore        auth.Store
+	Events            *UpstreamEventCallbacks // optional; leave nil during cold sync to avoid background subscriptions/listen
 	// NeutralHints keeps this program's commands and config file out of
 	// authentication errors, for a caller that is another program.
 	NeutralHints bool
+
+	// Tokens gives the source of the token for a server with auth "bearer" or
+	// "oauth"; nil is DefaultTokens. The pool asks when it connects, and the
+	// connection keeps the source.
+	Tokens func(spec UpstreamSpec) auth.TokenSource
 
 	// Fresh is how old a list may be before FreshTools, RereadTools and
 	// FreshLists read it again. Zero is DefaultFresh. A negative value keeps the
@@ -62,32 +65,43 @@ type Options struct {
 const DefaultFresh = 10 * time.Minute
 
 type resolvedOptions struct {
-	logger              *slog.Logger
-	clientInfo          *mcp.Implementation
-	connectTimeout      time.Duration
-	listToolsTimeout    time.Duration
-	terminateDuration   time.Duration
-	envLookup           func(string) (string, bool)
-	stderrWriter        func(serverName string) io.Writer
-	httpClient          *http.Client
-	tokenStore          auth.Store
-	oauthHandlerFactory func(spec UpstreamSpec) mcpauth.OAuthHandler
-	events              *UpstreamEventCallbacks
-	subTracker          *resourceSubTracker
-	bridge              *SessionBridge
-	neutralHints        bool
-	fresh               time.Duration
-	retryMax            time.Duration
-	closeGrace          time.Duration
-	now                 func() time.Time
-	marks               *listMarks
-	countPanic          func(server string) int
-	toolsOnly           bool
-	maxTools            int
-	noInputRounds       bool
-	abort               context.Context // ends to cut requests and processes
-	closing             context.Context // ends when the pool begins to close
-	asking              context.Context // ends what a server has asked the client
+	logger            *slog.Logger
+	clientInfo        *mcp.Implementation
+	connectTimeout    time.Duration
+	listToolsTimeout  time.Duration
+	terminateDuration time.Duration
+	envLookup         func(string) (string, bool)
+	stderrWriter      func(serverName string) io.Writer
+	httpClient        *http.Client
+	tokens            func(spec UpstreamSpec) auth.TokenSource
+	events            *UpstreamEventCallbacks
+	subTracker        *resourceSubTracker
+	bridge            *SessionBridge
+	neutralHints      bool
+	fresh             time.Duration
+	retryMax          time.Duration
+	closeGrace        time.Duration
+	now               func() time.Time
+	marks             *listMarks
+	countPanic        func(server string) int
+	toolsOnly         bool
+	maxTools          int
+	noInputRounds     bool
+	abort             context.Context // ends to cut requests and processes
+	closing           context.Context // ends when the pool begins to close
+}
+
+// DefaultTokens is the source of spec's token where Options.Tokens gives none:
+// the stored sign-in for "oauth", and otherwise the variable that auth_env names.
+func (o Options) DefaultTokens(spec UpstreamSpec) auth.TokenSource {
+	if spec.Auth == AuthOAuth {
+		return auth.NewStoredTokens(auth.StoredTokensOptions{
+			Server: spec.label(), Key: spec.Name, Endpoint: spec.URL,
+			Store: o.TokenStore, HTTPClient: o.HTTPClient, Logger: o.Logger,
+		})
+	}
+	return auth.EnvTokens{Server: spec.label(), Endpoint: spec.URL, Variable: spec.AuthEnv, Lookup: o.EnvLookup}
+	asking            context.Context // ends what a server has asked the client
 }
 
 func resolveOptions(opts Options) resolvedOptions {
@@ -118,6 +132,11 @@ func resolveOptions(opts Options) resolvedOptions {
 	if envLookup == nil {
 		envLookup = os.LookupEnv
 	}
+	tokens := opts.Tokens
+	if tokens == nil {
+		opts.Logger, opts.EnvLookup = logger, envLookup
+		tokens = opts.DefaultTokens
+	}
 	var events *UpstreamEventCallbacks
 	if opts.Events != nil {
 		cp := *opts.Events
@@ -130,28 +149,27 @@ func resolveOptions(opts Options) resolvedOptions {
 		now = time.Now
 	}
 	return resolvedOptions{
-		logger:              logger,
-		clientInfo:          clientInfo,
-		connectTimeout:      connectTimeout,
-		listToolsTimeout:    listToolsTimeout,
-		terminateDuration:   terminateDuration,
-		envLookup:           envLookup,
-		stderrWriter:        opts.StderrWriter,
-		httpClient:          opts.HTTPClient,
-		tokenStore:          opts.TokenStore,
-		oauthHandlerFactory: opts.OAuthHandlerFactory,
-		events:              events,
-		neutralHints:        opts.NeutralHints,
-		toolsOnly:           opts.ToolsOnly,
-		maxTools:            opts.MaxTools,
-		noInputRounds:       opts.NoInputRounds,
-		fresh:               cmp.Or(opts.Fresh, DefaultFresh),
-		retryMax:            cmp.Or(max(opts.RetryMax, 0), DefaultRetryMax),
-		closeGrace:          cmp.Or(opts.CloseGrace, DefaultCloseGrace),
-		abort:               context.Background(),
-		closing:             context.Background(),
-		asking:              context.Background(),
-		now:                 now,
+		logger:            logger,
+		clientInfo:        clientInfo,
+		connectTimeout:    connectTimeout,
+		listToolsTimeout:  listToolsTimeout,
+		terminateDuration: terminateDuration,
+		envLookup:         envLookup,
+		stderrWriter:      opts.StderrWriter,
+		httpClient:        opts.HTTPClient,
+		tokens:            tokens,
+		events:            events,
+		neutralHints:      opts.NeutralHints,
+		toolsOnly:         opts.ToolsOnly,
+		maxTools:          opts.MaxTools,
+		noInputRounds:     opts.NoInputRounds,
+		fresh:             cmp.Or(opts.Fresh, DefaultFresh),
+		retryMax:          cmp.Or(max(opts.RetryMax, 0), DefaultRetryMax),
+		closeGrace:        cmp.Or(opts.CloseGrace, DefaultCloseGrace),
+		abort:             context.Background(),
+		closing:           context.Background(),
+		now:               now,
+	asking            context.Context // ends what a server has asked the client
 	}
 }
 

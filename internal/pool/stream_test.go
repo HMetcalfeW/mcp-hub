@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
+
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 )
 
 // fastStream shortens the stream's timings for one test.
@@ -391,7 +391,7 @@ func TestStandaloneStreamOAuthToken(t *testing.T) {
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	p := New(Options{OAuthHandlerFactory: func(UpstreamSpec) mcpauth.OAuthHandler { return source }})
+	p := New(Options{Tokens: func(UpstreamSpec) auth.TokenSource { return source }})
 	defer func() { require.NoError(t, p.Close(context.Background())) }()
 	u, err := p.Acquire(t.Context(), "", "", UpstreamSpec{Name: "srv", Transport: TransportHTTP, URL: ts.URL, Auth: AuthOAuth})
 	require.NoError(t, err)
@@ -419,18 +419,13 @@ func (c *changingToken) set(token string, err error) {
 	c.token, c.err = token, err
 }
 
-func (c *changingToken) TokenSource(context.Context) (oauth2.TokenSource, error) { return c, nil }
-
-func (c *changingToken) Token() (*oauth2.Token, error) {
+func (c *changingToken) Token(context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.err != nil {
-		return nil, c.err
-	}
-	return &oauth2.Token{AccessToken: c.token}, nil
+	return c.token, c.err
 }
 
-func (c *changingToken) Authorize(context.Context, *http.Request, *http.Response) error {
+func (c *changingToken) Rejected(context.Context, string, auth.Rejection) error {
 	return errors.New("sign in")
 }
 

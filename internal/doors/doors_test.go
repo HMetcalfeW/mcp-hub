@@ -27,14 +27,13 @@ import (
 	"testing"
 	"time"
 
-	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
 
 	"github.com/HMetcalfeW/mcp-hub/hub"
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/daemon"
 	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
@@ -439,18 +438,11 @@ func (s *rotating) Rejected(context.Context, string, hub.Rejection) error {
 	return nil
 }
 
-// renewing is rotating as an OAuth handler of the daemon's. Unlike the one the
-// daemon ships, it has the call sent again.
+// renewing is rotating as a source of the daemon's.
 type renewing struct{ *rotating }
 
-func (h renewing) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
-	token, err := h.Token(ctx)
-	return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token}), err
-}
-
-func (h renewing) Authorize(ctx context.Context, _ *http.Request, resp *http.Response) error {
-	_ = resp.Body.Close()
-	return h.Rejected(ctx, "", hub.Rejection{})
+func (h renewing) Rejected(ctx context.Context, token string, r auth.Rejection) error {
+	return h.rotating.Rejected(ctx, token, hub.Rejection(r))
 }
 
 // redial carries the requests, and after lose sends the next call to where
@@ -685,17 +677,17 @@ func daemonCaller(t *testing.T, door, url string, r row) caller {
 	if r.fault.token {
 		server.Auth, server.AuthEnv = config.AuthBearer, "DOORS_TOKEN"
 	}
-	// Only the rows with renews have the daemon sign in by OAuth: its handler is
+	// Only the rows with renews have the daemon sign in by OAuth: its source is
 	// not the one it ships.
 	pooled := pool.Options{EnvLookup: func(string) (string, bool) { return oldToken, true }}
 	if r.renews {
 		server.Auth, server.AuthEnv = config.AuthOAuth, ""
-		handler := renewing{&rotating{}}
+		tokens := &rotating{}
 		if r.fault.noRedial {
 			wire := newRedial(t)
-			pooled.HTTPClient, handler.then = &http.Client{Transport: wire}, wire.lose
+			pooled.HTTPClient, tokens.then = &http.Client{Transport: wire}, wire.lose
 		}
-		pooled.OAuthHandlerFactory = func(pool.UpstreamSpec) mcpauth.OAuthHandler { return handler }
+		pooled.Tokens = func(pool.UpstreamSpec) auth.TokenSource { return renewing{tokens} }
 	}
 	if r.legacy || r.scoped {
 		server.Scope = config.ScopeSession

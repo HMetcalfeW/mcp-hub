@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
@@ -15,11 +14,14 @@ import (
 // newTransport carries one server's requests. The token is added above a guard
 // that keeps it on the server's origin, redirects included.
 func newTransport(s Server, base http.RoundTripper) *tokenTransport {
-	return &tokenTransport{tokens: s.Tokens, next: auth.NewOriginRoundTripper(s.Spec.Name, s.Spec.URL, base)}
+	return &tokenTransport{
+		tokens: auth.NewTokenLayer(s.Spec.URL, s.Tokens),
+		next:   auth.NewOriginRoundTripper(s.Spec.Name, s.Spec.URL, base),
+	}
 }
 
 type tokenTransport struct {
-	tokens TokenSource // nil adds nothing
+	tokens auth.TokenLayer // the zero value adds nothing
 	next   http.RoundTripper
 
 	// What became of the last POST, for Status to say of a connection at rest that
@@ -61,14 +63,14 @@ func (t *tokenTransport) signedOut() (bool, int) {
 func (t *tokenTransport) record(resp *http.Response, err error) {
 	// Before the lock: errors.Is and As run the methods of the program's errors,
 	// which may ask for the status.
-	signIn := needsSignIn(err)
+	signIn := auth.NeedsSignIn(err)
 	gone := goneBy(err)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.gone, t.status = gone, 0
 	switch {
 	case err == nil:
-		t.status, t.unsigned = resp.StatusCode, refused(resp)
+		t.status, t.unsigned = resp.StatusCode, auth.RefusedToken(resp)
 	case signIn:
 		t.unsigned = true
 	}
@@ -146,7 +148,7 @@ func (a *Attempt) SessionLost() bool {
 
 func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method != http.MethodPost {
-		return t.authorized(req, nil)
+		return t.send(req, nil)
 	}
 	// The context of a call also carries what is not the call: the notice that it
 	// was cancelled, and a new read of the list.
@@ -155,120 +157,28 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if method == "tools/call" {
 		a, _ = req.Context().Value(attemptKey{}).(*Attempt)
 	}
-	resp, err := t.authorized(req, a)
+	resp, err := t.send(req, a)
 	if method != netutil.CancelledNotice {
 		t.record(resp, err)
 	}
 	return resp, err
 }
 
-// authorized sends req with a token, and once more with a new one if the server
-// refuses the first. What req meets is recorded in a, which may be nil.
-func (t *tokenTransport) authorized(req *http.Request, a *Attempt) (*http.Response, error) {
-	token, err := t.token(req.Context())
-	if err != nil {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
-		return nil, err
-	}
-	resp, err := t.send(req, a, token)
-	if err != nil || t.tokens == nil || !refused(resp) {
-		return resp, err
-	}
-
-	// The server did not run a request whose token it refused.
-	r := Rejection{Status: resp.StatusCode, Challenge: resp.Header.Values("WWW-Authenticate")}
-	next, err := t.renewed(req.Context(), token, r)
-	if err != nil && !needsSignIn(err) {
-		netutil.DrainAndClose(resp.Body, 0)
-		return nil, err
-	}
-	if err != nil || next == token || (req.Body != nil && req.GetBody == nil) {
-		return resp, nil
-	}
-	again := req.Clone(req.Context())
-	if req.GetBody != nil {
-		if again.Body, err = req.GetBody(); err != nil {
-			return resp, nil
-		}
-	}
-	netutil.DrainAndClose(resp.Body, 0)
-	return t.send(again, a, next)
+// send sends req with the server's token. What it meets is recorded in a, which
+// may be nil.
+func (t *tokenTransport) send(req *http.Request, a *Attempt) (*http.Response, error) {
+	return t.tokens.Over(recorded{a, t.next}).RoundTrip(req)
 }
 
-func refused(resp *http.Response) bool {
-	return resp.StatusCode == http.StatusUnauthorized ||
-		(resp.StatusCode == http.StatusForbidden && auth.IsInsufficientScope(resp.Header))
+// recorded records in an Attempt each time its request is sent.
+type recorded struct {
+	a    *Attempt // may be nil
+	next http.RoundTripper
 }
 
-func (t *tokenTransport) send(req *http.Request, a *Attempt, token string) (*http.Response, error) {
-	if token != "" {
-		req = req.Clone(req.Context())
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	// A call that is over does not leave, and the server's last answer stands.
-	if err := req.Context().Err(); err != nil {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
-		return nil, err
-	}
-	a.sending()
-	resp, err := t.next.RoundTrip(req)
-	a.answered(req, resp, err)
+func (r recorded) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.a.sending()
+	resp, err := r.next.RoundTrip(req)
+	r.a.answered(req, resp, err)
 	return resp, err
-}
-
-func (t *tokenTransport) token(ctx context.Context) (string, error) {
-	if t.tokens == nil {
-		return "", nil
-	}
-	token, err := t.tokens.Token(ctx)
-	if err != nil {
-		return "", noToken(ctx, err)
-	}
-	return token, nil
-}
-
-// renewed is the token to try after the server refused one.
-func (t *tokenTransport) renewed(ctx context.Context, old string, r Rejection) (string, error) {
-	if err := t.tokens.Rejected(ctx, old, r); err != nil {
-		return "", noToken(ctx, err)
-	}
-	return t.token(ctx)
-}
-
-// noToken is a TokenError for err, or why ctx ended: a source that was not
-// waited for has not said that it has no token.
-func noToken(ctx context.Context, err error) error {
-	if over := ctx.Err(); over != nil {
-		return over
-	}
-	// A source that has the deadline on its own socket can be the first to see it.
-	if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) {
-		return context.DeadlineExceeded
-	}
-	return &TokenError{err}
-}
-
-// needsSignIn says that err is a token that only a sign-in brings.
-func needsSignIn(err error) bool {
-	var e *TokenError
-	return errors.As(err, &e) && !errors.Is(err, ErrLater)
-}
-
-// TokenError is a token that could not be had. Its text leaves out the source's
-// own, which may quote what it should not.
-type TokenError struct{ cause error }
-
-// Error says only that there was no token.
-func (e *TokenError) Error() string { return "no access token" }
-
-// Unwrap says whether signing in or waiting will help.
-func (e *TokenError) Unwrap() []error {
-	if errors.Is(e.cause, ErrLater) {
-		return []error{e.cause}
-	}
-	return []error{auth.ErrAuthRequired, e.cause}
 }

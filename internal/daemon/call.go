@@ -332,11 +332,15 @@ func (h *daemonHost) beforeSend(ctx context.Context, t core.Target, u *pool.Upst
 		srv, cfg, ok := d.currentServer(h.view.isRepoServer(t.Server), h.cwd, t.Server)
 		// u is a connection to the server as it was configured when the call arrived.
 		if !ok || !serverConfigToSpec(t.Server, srv).Equal(serverConfigToSpec(t.Server, h.srvCfg)) {
-			return &core.Refusal{Kind: core.ServerChanged, Reason: fmt.Sprintf(
-				"the configuration of server %q changed or is no longer trusted, so the call was not sent", t.Server)}
+			return serverChanged(t.Server)
 		}
 		return core.CheckBeforeSend(serverTarget(cfg, srv, t.ID, t.Server, t.Name), u.Tools(), a)
 	}
+}
+
+func serverChanged(server string) *core.Refusal {
+	return &core.Refusal{Kind: core.ServerChanged, Reason: fmt.Sprintf(
+		"the configuration of server %q changed or is no longer trusted, so the call was not sent", server)}
 }
 
 // Cached reads the catalog, syncing a server that was never indexed.

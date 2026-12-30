@@ -1,6 +1,6 @@
-// Package auth implements OAuth 2.1 token persistence, non-interactive daemon
-// authorization handlers, Bearer/OAuth HTTP RoundTrippers, and interactive
-// loopback login/logout flows for mcp-hub.
+// Package auth implements OAuth 2.1 token persistence, the sources of a server's
+// token and the HTTP layer that adds it, and interactive loopback login/logout
+// flows for mcp-hub.
 package auth
 
 import (

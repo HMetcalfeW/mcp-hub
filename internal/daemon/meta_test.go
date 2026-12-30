@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,7 @@ import (
 )
 
 func runMetaMockUpstream(extra []string) int {
-	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, onlyOne string
+	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile, onlyOne string
 	for i := 0; i < len(extra)-1; i++ {
 		switch extra[i] {
 		case "--state-file":
@@ -47,9 +48,14 @@ func runMetaMockUpstream(extra []string) int {
 			listStartedFile = extra[i+1]
 		case "--list-release-file":
 			listReleaseFile = extra[i+1]
+		case "--pid-file":
+			pidFile = extra[i+1]
 		case "--only-one":
 			onlyOne = extra[i+1]
 		}
+	}
+	if pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
 	}
 
 	appendCounterLine(startCounter, "start")

@@ -161,7 +161,7 @@ func connectStdio(
 		bridgeDisp.close()
 		events.close()
 		stderrCol.Flush()
-		return nil, wrapWithStderr(stage+" for upstream "+spec.Name, err, stderrCol)
+		return nil, wrapWithStderr(stage+" for upstream "+spec.label(), err, stderrCol)
 	}
 
 	u := &Upstream{
@@ -203,12 +203,12 @@ func connectWithFallback(
 	}
 	if !started {
 		stderrCol.Flush()
-		return nil, nil, 0, nil, wrapWithStderr("start upstream "+spec.Name, err, stderrCol)
+		return nil, nil, 0, nil, wrapWithStderr("start upstream "+spec.label(), err, stderrCol)
 	}
 	killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 	stderrCol.Flush()
 	if connectCtx.Err() != nil {
-		return nil, nil, 0, nil, wrapWithStderr("connect upstream "+spec.Name, err, stderrCol)
+		return nil, nil, 0, nil, wrapWithStderr("connect upstream "+spec.label(), err, stderrCol)
 	}
 
 	opts.logger.Warn("upstream handshake failed; retrying with legacy protocol version",
@@ -224,7 +224,7 @@ func connectWithFallback(
 			killProcessGroup(pgid, opts.terminateDuration, opts.logger)
 		}
 		stderrCol.Flush()
-		return nil, nil, 0, nil, wrapWithStderr("connect upstream "+spec.Name+" (legacy fallback)", err, stderrCol)
+		return nil, nil, 0, nil, wrapWithStderr("connect upstream "+spec.label()+" (legacy fallback)", err, stderrCol)
 	}
 	return client, session, pgid, stderrCol, nil
 }
@@ -266,6 +266,7 @@ func newMCPClient(
 	tracker *progressTracker,
 	events *eventDispatcher,
 	bridgeDisp *bridgeDispatcher,
+	below ...mcp.Middleware, // run before quoteErrors rewrites an address
 ) *mcp.Client {
 	clientOpts := &mcp.ClientOptions{
 		Logger: opts.logger,
@@ -285,6 +286,7 @@ func newMCPClient(
 		clientOpts.Logger = slog.New(quotingHandler{opts.logger.Handler(), address})
 	}
 	client := mcp.NewClient(opts.clientInfo, clientOpts)
+	client.AddSendingMiddleware(below...)
 	client.AddSendingMiddleware(quoteErrors(address))
 	client.AddSendingMiddleware(noListCache)
 	if opts.subTracker != nil {
@@ -561,7 +563,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout, u.maxTools)
 	if err != nil {
 		err = u.gate.explain(u.classifyCallError(ctx, err))
-		return nil, tracedError{fmt.Errorf("refresh tools for upstream %q: %w", u.spec.Name, err), met}
+		return nil, tracedError{fmt.Errorf("refresh tools for upstream %q: %w", u.spec.label(), err), met}
 	}
 	// A read that began earlier and finished later has the older list.
 	u.publish(func(l *Lists) {
@@ -715,7 +717,7 @@ func (u *Upstream) Close() error {
 
 		u.closeErr = closeSessionAndGroup(u.session, u.pgid, u.terminateDuration, u.namedLogger(), u.stderr, u.killProcessGroupOnce)
 		if u.closeErr != nil {
-			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.Name, cleanError(u.closeErr, u.spec.URL))
+			u.closeErr = fmt.Errorf("close server %q: %w", u.spec.label(), cleanError(u.closeErr, u.spec.URL))
 		}
 		if u.monDone != nil {
 			<-u.monDone
