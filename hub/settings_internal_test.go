@@ -46,7 +46,7 @@ func TestReplacedServerIsNotConnected(t *testing.T) {
 	old := h.server("fake")
 	require.NoError(t, h.SetServers(nil))
 
-	ld := h.load(old.link)
+	ld := old.link.load()
 	<-ld.done
 	require.Error(t, ld.err)
 	assert.Empty(t, s.Requests())
@@ -112,7 +112,7 @@ func TestACallHoldingARemovedServerIsNotSent(t *testing.T) {
 	set := Server{Name: "fake", URL: s.URL(), Transport: s.Transport()}
 	h := internalHub(t, Options{}, set)
 	c := &call{h: h, server: h.server("fake"), record: CallRecord{Tool: "change"}}
-	ld := h.load(c.server.link)
+	ld := c.server.link.load()
 	<-ld.done
 	require.NoError(t, ld.err)
 

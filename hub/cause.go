@@ -1,9 +1,6 @@
 package hub
 
-import (
-	"github.com/HMetcalfeW/mcp-hub/internal/failure"
-	"github.com/HMetcalfeW/mcp-hub/internal/pool"
-)
+import "github.com/HMetcalfeW/mcp-hub/internal/failure"
 
 // Cause is why a server could not be used, for a program to group failures by.
 type Cause string
@@ -27,12 +24,4 @@ const (
 func causeOf(err, wire error, status int) (Cause, int) {
 	cause, status := failure.CauseOf(err, wire, status)
 	return Cause(cause), status
-}
-
-// causeOfUnready is why a server could not be connected to or listed, and the
-// status it answered with. err carries what the requests of that connect or list
-// met. What else its connection sends, such as an event stream, is not among them.
-func causeOfUnready(err error) (Cause, int) {
-	_, status, wire := pool.TraceOf(err, &pool.Trace{}).Result()
-	return causeOf(err, wire, status)
 }

@@ -59,41 +59,25 @@ type Match struct {
 
 // server is one Server as set, over its connection.
 type server struct {
-	cfg  Server
-	link *link
+	cfg      Server
+	settings core.Server // cfg as the core takes it
+	limits   Limits      // resolved
+	link     *link
 
-	// Guarded by link.mu.
+	// Guarded by Hub.mu.
 	listing    []Tool // List's copies, made at listingGen
 	listingGen uint64
-}
-
-// entry is a listed tool with what one server's settings make of it.
-type entry struct {
-	def    *mcp.Tool
-	tier   Tier
-	source TierSource
-	hash   string
-	doc    catalog.Doc
 }
 
 // list returns the server's tools that are not hidden, and false before a list
 // was ever read. The map is not to be changed.
 func (s *server) list() (map[string]*entry, bool) {
-	l := s.link
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.tools.entries, l.read != nil
+	entries, _, listed := s.link.list()
+	return entries, listed
 }
 
-func newEntry(set Server, def *mcp.Tool) *entry {
-	c, err := core.Classify((&server{cfg: set}).target(def.Name), def)
-	if err != nil {
-		return nil
-	}
-	return &entry{
-		def: def, tier: Tier(c.Tier), source: TierSource(c.Source), hash: c.Hash,
-		doc: catalog.NewDoc(set.Name, set.Tags, def),
-	}
+func (s *server) toolOf(e *entry) Tool {
+	return s.tool(e.def, Tier(e.tier), TierSource(e.source), e.hash)
 }
 
 func (s *server) tool(def *mcp.Tool, tier Tier, source TierSource, hash string) Tool {
@@ -140,14 +124,12 @@ func (h *Hub) Search(ctx context.Context, q SearchRequest) (SearchResult, error)
 	for _, s := range servers {
 		entries, listed := s.list()
 		if !listed {
-			out.Unavailable = append(out.Unavailable, s.link.status())
+			out.Unavailable = append(out.Unavailable, s.status())
 			continue
 		}
 		for name, e := range entries {
 			docs = append(docs, e.doc)
-			found[catalog.CanonicalToolID(s.cfg.Name, name)] = func() Tool {
-				return s.tool(e.def, e.tier, e.source, e.hash)
-			}
+			found[catalog.CanonicalToolID(s.cfg.Name, name)] = func() Tool { return s.toolOf(e) }
 		}
 	}
 	out.Tools = len(docs)
@@ -173,7 +155,7 @@ func (h *Hub) await(ctx context.Context, op string, servers []*server, wait time
 	}
 	loads := make([]*load, len(servers))
 	for i, s := range servers {
-		loads[i] = h.load(s.link)
+		loads[i] = s.link.load()
 	}
 	timer := time.NewTimer(max(wait, 0))
 	defer timer.Stop()
@@ -204,7 +186,7 @@ func (h *Hub) Tool(ctx context.Context, id string) (Tool, error) {
 	if err != nil {
 		return Tool{}, err
 	}
-	return s.tool(e.def, e.tier, e.source, e.hash), nil
+	return s.toolOf(e), nil
 }
 
 func (h *Hub) resolve(id string) (*server, string, error) {
@@ -236,7 +218,7 @@ func (h *Hub) find(ctx context.Context, s *server, name string) (*entry, *load, 
 		lost *pool.Upstream
 	)
 	for {
-		ld = h.load(s.link)
+		ld = s.link.load()
 		select {
 		case <-ld.done:
 		case <-ctx.Done():

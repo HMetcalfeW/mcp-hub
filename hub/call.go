@@ -21,7 +21,6 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/goroutine"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
-	"github.com/HMetcalfeW/mcp-hub/internal/servercfg"
 )
 
 // CallRequest is one tool call.
@@ -31,19 +30,6 @@ type CallRequest struct {
 	Caller   string          // who asks; opaque, copied to PolicyCall and CallRecord
 	Approval string          // ApprovalError.State, once a person has agreed
 	Progress func(*mcp.ProgressNotificationParams)
-}
-
-func (s *server) target(name string) core.Target {
-	t := core.Target{
-		ID:               catalog.CanonicalToolID(s.cfg.Name, name),
-		Server:           s.cfg.Name,
-		Name:             name,
-		TrustAnnotations: s.cfg.TrustAnnotations,
-	}
-	if hash, ok := s.cfg.Accepted[name]; ok {
-		t.Overrides = []servercfg.ReadOnlyOverride{{Tool: name, DefinitionHash: hash}}
-	}
-	return t
 }
 
 // CallResult is the answer to a call the server ran.
@@ -102,11 +88,11 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 	}
 	c.entry = e
 	c.record.Tool, c.record.Hash = name, e.hash
-	c.record.Tier, c.record.TierSource = e.tier, e.source
+	c.record.Tier, c.record.TierSource = Tier(e.tier), TierSource(e.source)
 	c.record.ProtocolVersion = ld.up.ProtocolVersion()
 
 	reply, err := core.Run(ctx, c, core.Request{
-		Tool:    s.target(name),
+		Tool:    s.settings.Target(name),
 		Args:    args,
 		Confirm: c.confirm,
 		Send:    c.send,
@@ -152,7 +138,7 @@ func (c *call) canonical(raw json.RawMessage) (json.RawMessage, error) {
 func (c *call) Cached(context.Context, core.Target) (*mcp.Tool, error) { return c.entry.def, nil }
 
 func (c *call) Connect(ctx context.Context, _ core.Target) (*pool.Upstream, error) {
-	return c.h.connect(ctx, c.server.link)
+	return c.server.link.connect(ctx)
 }
 
 func (c *call) Recheck(core.Target, *pool.Upstream) error { return nil }
@@ -194,7 +180,7 @@ func (c *call) Decide(ctx context.Context, cand core.Candidate) guard.Decision {
 		Args:   bytes.Clone(args),
 
 		Unlisted: slices.Clone(cand.Unlisted.Names),
-	}, c.server.link.limits)
+	}, c.server.limits)
 	c.record.Rule, c.record.Reason = v.Rule, v.Reason
 	switch v.Action {
 	case Allow:
@@ -306,7 +292,7 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, a core.Allowed)
 	}
 	entries, _ := now.list()
 	e := entries[tool]
-	if e == nil || !a.Holds(catalog.Classification{Tier: guard.Tier(e.tier), Source: catalog.TierSource(e.source), Hash: e.hash}) {
+	if e == nil || !a.Holds(catalog.Classification{Tier: e.tier, Source: e.source, Hash: e.hash}) {
 		return toolChanged(name, tool)
 	}
 	return nil
@@ -319,7 +305,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 	if err != nil {
 		return nil, false, c.callError(false, err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.server.link.limits.Call)
+	ctx, cancel := context.WithTimeout(ctx, c.server.limits.Call)
 	defer cancel()
 
 	opts := pool.CallOptions{Before: func() error { return c.unchanged(ctx, up, a) }}
@@ -332,13 +318,13 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 		}
 	}
 	for try := 0; ; try++ {
-		at := &attempt{}
+		recorded, at := withAttempt(ctx)
 		var res *mcp.CallToolResult
-		goroutine.Do(context.WithValue(ctx, attemptKey{}, at), func(ctx context.Context) {
+		goroutine.Do(recorded, func(ctx context.Context) {
 			res, err = up.CallToolWithOptions(ctx, c.record.Tool, args, opts)
 		})
 		if err != nil && try == 0 && at.sessionLost() && ctx.Err() == nil {
-			if fresh, connectErr := c.h.connect(ctx, c.server.link); connectErr == nil {
+			if fresh, connectErr := c.server.link.connect(ctx); connectErr == nil {
 				up = fresh
 				continue
 			}
@@ -368,10 +354,7 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 
 // sendFailure says whether the server may have run the call, and why it failed.
 func (c *call) sendFailure(ctx context.Context, a *attempt, err error) (sent bool, cause error) {
-	// A copy: the reads of the errors below run the program's methods.
-	a.mu.Lock()
-	posted, wire, status, scope, session := a.posted, a.err, a.status, a.scope, a.session
-	a.mu.Unlock()
+	posted, status, scope, session, wire := a.result()
 	name := c.server.cfg.Name
 	why, code := causeOf(err, wire, status)
 	as := func(why Cause, what, next string, causes ...error) *ServerError {
@@ -510,8 +493,9 @@ func (h *Hub) unusable(ctx context.Context, s *server, err error) error {
 	case gone != nil:
 		return gone
 	}
-	cause, code := causeOfUnready(err)
-	_, reason := describe(cause, code)
+	word, code := causeOfUnready(err)
+	_, reason := describe(word, code)
+	cause := Cause(word)
 	next, sentinel := "call again later", ErrUnavailable
 	switch cause {
 	case CauseSignIn:
