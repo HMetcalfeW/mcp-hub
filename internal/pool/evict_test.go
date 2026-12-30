@@ -41,6 +41,27 @@ func TestEvictEndsEveryConnectionItsMatchAcceptsAndNoOther(t *testing.T) {
 	assert.Len(t, p.Status(), len(left))
 }
 
+// A session can hold a connection under the name of a shared server, from before
+// the server became a shared one.
+func TestEvictSharedLeavesASessionsConnectionOfTheSameName(t *testing.T) {
+	ctx := context.Background()
+	for name, evict := range map[string]func(*Pool, UpstreamSpec) error{
+		"by name":     func(p *Pool, s UpstreamSpec) error { return p.EvictShared(ctx, s.Name) },
+		"by settings": func(p *Pool, s UpstreamSpec) error { return p.EvictSharedIfSpec(ctx, s.Name, s) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestPool(t, Options{})
+			spec := mockSpec(t, "srv", ScopeSession, "normal")
+			u, err := p.Acquire(ctx, "s", t.TempDir(), spec)
+			require.NoError(t, err)
+
+			require.NoError(t, evict(p, spec))
+
+			assert.True(t, u.Healthy())
+		})
+	}
+}
+
 func TestEvictEndsAStartAndEveryCallThatWaitsForIt(t *testing.T) {
 	ctx := context.Background()
 	spec, starts := heldServer(t)
