@@ -247,6 +247,7 @@ func (d *Daemon) acquireSessionUpstreams(
 		wg.Add(1)
 		go func(idx int, serverName string, cfg config.ServerConfig) {
 			defer wg.Done()
+			asked := time.Now()
 			// A session keeps the servers it starts with, so it asks for another try.
 			d.pool.RetryNow(poolServerKey(view, serverName))
 			// A starting session makes no request yet, so it does not wait.
@@ -261,7 +262,7 @@ func (d *Daemon) acquireSessionUpstreams(
 				return
 			}
 			d.relistForListing(ctx, view, []liveServer{{name: serverName, cfg: cfg, u: u}}, toolList(pool.SessionListAge))
-			d.keepSessionTools(view, serverName, cfg, u)
+			d.keepSessionTools(view, serverName, cfg, u, asked)
 			results[idx] = u
 		}(i, name, srvCfg)
 	}
@@ -286,11 +287,10 @@ func (d *Daemon) acquireSessionUpstreams(
 }
 
 // keepSessionTools gives a server's tools to the catalog where its lists could
-// not be read and a session's connection has read its tools since.
-func (d *Daemon) keepSessionTools(view effectiveView, name string, srvCfg config.ServerConfig, u *pool.Upstream) {
-	// A connection that listed before the failure says nothing about it.
-	if !listFailed(d.catalogForView(view), name, srvCfg) ||
-		d.failedSince(poolServerKey(view, name), u.Lists().ToolsReadAt()) {
+// not be read and a session that asked for it at asked has read its tools since.
+func (d *Daemon) keepSessionTools(view effectiveView, name string, srvCfg config.ServerConfig, u *pool.Upstream, asked time.Time) {
+	// A connection that listed before says nothing about the failure.
+	if u.Lists().ToolsReadAt().Before(asked) || !listFailed(d.catalogForView(view), name, srvCfg) {
 		return
 	}
 	d.updateServerCatalogTools(view, name, srvCfg, u.Tools())

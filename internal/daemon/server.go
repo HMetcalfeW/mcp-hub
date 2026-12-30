@@ -1052,11 +1052,13 @@ func (d *Daemon) setServerError(poolKey, msg string, authRequired bool) {
 	d.errMu.Unlock()
 }
 
-// failedSince reports that the server's last failure came after at.
-func (d *Daemon) failedSince(poolKey string, at time.Time) bool {
+// failedLately reports that the server's last failure is less than listAgainAfter
+// old. One in the future, after a clock was set back, does not count.
+func (d *Daemon) failedLately(poolKey string) bool {
 	d.errMu.RLock()
 	defer d.errMu.RUnlock()
-	return d.serverErrorAt[poolKey].After(at)
+	age := time.Since(d.serverErrorAt[poolKey])
+	return age >= 0 && age < listAgainAfter
 }
 
 // signInNeeded reports that the server's last failure was a refused sign-in.
