@@ -4,12 +4,14 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -243,6 +245,26 @@ func redactErrorURLs(err error, endpoints ...string) error {
 // mismatch is go-sdk naming two issuers, or two resources, that differ. Cut to
 // their hosts, they can read the same.
 var mismatch = regexp.MustCompile(`(?:got )?metadata (issuer|resource) ("[^"]*")(?: does not match issuer URL|, want) ("[^"]*")`)
+
+// quotedAddress is an address in a reason go-sdk gives for not using a
+// document. redactErrorURLs already cuts those of requests and of parse errors.
+var quotedAddress = regexp.MustCompile(`((?:URL|resource|want) )"((?:[^"\\]|\\.)*)"`)
+
+// metadataReason is err, from reading resource metadata, without what in it can
+// hold the server's key: each address it quotes is cut to its origin, and what
+// the JSON decoder says is left out, as it quotes the start of what it could
+// not read.
+func metadataReason(err error) error {
+	var syntax *json.SyntaxError
+	var mistyped *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &mistyped) {
+		return errors.New("it is not the JSON expected")
+	}
+	return netutil.Reword(err, quotedAddress.ReplaceAllStringFunc(err.Error(), func(found string) string {
+		parts := quotedAddress.FindStringSubmatch(found)
+		return parts[1] + strconv.Quote(originURL(parts[2]))
+	}))
+}
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,
 // whose text may quote a secret.

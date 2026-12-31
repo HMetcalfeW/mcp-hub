@@ -512,7 +512,8 @@ func loginResultFromRecord(server string, rec *TokenRecord) *LoginResult {
 
 // authorizeSignIn is go-sdk's Authorize. go-sdk does not say why it passed over
 // the resource metadata the server named, so after a failure that document is
-// read again and its error is put in front.
+// read again and its error is put in front. Not so when the sign-in server sent
+// the error back: it was found, and the document had no part in its answer.
 func authorizeSignIn(
 	ctx context.Context,
 	handler *mcpauth.AuthorizationCodeHandler,
@@ -522,13 +523,20 @@ func authorizeSignIn(
 ) error {
 	discovery := *client // the sign-in changes the redirect rule of client
 	err := handler.Authorize(ctx, req, resp)
-	if err == nil || ctx.Err() != nil {
+	if err == nil || ctx.Err() != nil || errors.Is(err, errServerReturnedError) {
 		return err
 	}
+	// The one go-sdk takes: the first Bearer challenge that names a document,
+	// else the first challenge that does.
 	var named string
 	challenges, _ := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate"))
 	for _, c := range challenges {
-		if u := c.Params["resource_metadata"]; u != "" && (named == "" || c.Scheme == "bearer") {
+		u := c.Params["resource_metadata"]
+		if u != "" && c.Scheme == "bearer" {
+			named = u
+			break
+		}
+		if named == "" {
 			named = u
 		}
 	}
@@ -536,13 +544,12 @@ func authorizeSignIn(
 		return err
 	}
 	_, readErr := oauthex.GetProtectedResourceMetadata(ctx, named, req.URL.String(), &discovery)
-	// go-sdk's error starts with the address of the document, whose path can hold
-	// the server's key. What it wraps does not.
-	cause := errors.Unwrap(readErr)
-	if cause == nil {
+	cause := errors.Unwrap(readErr) // go-sdk's own text starts with the document's address
+	// An interrupt during that read says nothing about the document.
+	if cause == nil || ctx.Err() != nil {
 		return err
 	}
-	return fmt.Errorf("the resource metadata the server named cannot be used: %w; %w", cause, err)
+	return fmt.Errorf("the resource metadata the server named cannot be used: %w; %w", metadataReason(cause), err)
 }
 
 type loginProbeRoundTripper struct {
