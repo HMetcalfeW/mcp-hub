@@ -59,6 +59,16 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, last)
 }
 
+// A call that was given up does not keep out the refusal of one sent before it.
+func TestACallGivenUpDoesNotHideAnEarlierRefusal(t *testing.T) {
+	wire := &tokenTransport{}
+	wire.record(2, nil, context.Canceled)
+	wire.record(1, &http.Response{StatusCode: http.StatusUnauthorized}, nil)
+	signedOut, status := wire.signedOut()
+	assert.True(t, signedOut)
+	assert.Equal(t, http.StatusUnauthorized, status)
+}
+
 // lockProbe is an error that notes whether mu was held while it was read.
 type lockProbe struct {
 	mu         *sync.Mutex

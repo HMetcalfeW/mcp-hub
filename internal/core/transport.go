@@ -32,7 +32,7 @@ type tokenTransport struct {
 	// count: the notice that one was cancelled, the ask for the event stream, and
 	// the reply to a request of the server's, such as a ping.
 	mu       sync.Mutex
-	newest   uint64 // its number; an answer to an earlier one comes too late to count
+	newest   uint64 // of those that said something; an answer to an earlier one comes too late to count
 	gone     string // why it did not get to the server; see goneBy
 	status   int
 	unsigned bool // the last answer asked for a sign-in
@@ -74,7 +74,10 @@ func (t *tokenTransport) record(post uint64, resp *http.Response, err error) {
 	if post < t.newest {
 		return
 	}
-	t.newest, t.gone, t.status = post, gone, 0
+	if err == nil || signIn || gone != "" { // one given up says nothing
+		t.newest = post
+	}
+	t.gone, t.status = gone, 0
 	switch {
 	case err == nil:
 		t.status, t.unsigned = resp.StatusCode, auth.RefusedToken(resp)
