@@ -464,3 +464,32 @@ func TestRunLoginAndLogout(t *testing.T) {
 		assert.NotContains(t, confirmBuf.String(), "#frag")
 	})
 }
+
+func TestRunLoginConsentPromptFlag(t *testing.T) {
+	for name, c := range map[string]struct {
+		flags  []string
+		prompt string
+	}{
+		"added":    {prompt: "consent"},
+		"left out": {flags: []string{"--no-consent-prompt"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setupIsolatedEnv(t)
+			oauthSrv := testutil.NewMockOAuthMCPServer(t, testutil.MockOAuthMCPConfig{AuthMode: config.AuthOAuth})
+			_, stderr, code := invokeRun(t.Context(), []string{"add", "srv", "--url", oauthSrv.Endpoint(), "--auth", "oauth"})
+			require.Equal(t, exitOK, code, "stderr: %s", stderr)
+			openBrowser, waitBrowser := testutil.SimulateBrowser(t, oauthSrv.Server.Client())
+			origOpener := loginOpenBrowser
+			loginOpenBrowser = openBrowser
+			t.Cleanup(func() { loginOpenBrowser = origOpener })
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			_, stderr, code = invokeRun(ctx, append([]string{"login", "srv"}, c.flags...))
+			waitBrowser()
+
+			require.Equal(t, exitOK, code, "stderr: %s", stderr)
+			assert.Equal(t, c.prompt, oauthSrv.LastAuthParams().Get("prompt"))
+		})
+	}
+}

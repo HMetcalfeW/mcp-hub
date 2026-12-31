@@ -246,7 +246,7 @@ func TestRunHelpAndUnknown(t *testing.T) {
 			name:           "login --help",
 			args:           []string{"login", "--help"},
 			wantCode:       exitOK,
-			wantStdoutSub:  "Usage: hub login",
+			wantStdoutSub:  "Usage: hub login <server> [--no-browser] [--no-consent-prompt]",
 			wantEmptyError: true,
 		},
 		{
