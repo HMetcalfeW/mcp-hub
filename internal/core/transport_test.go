@@ -47,6 +47,11 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	_, last = wire.signedOut()
 	assert.Equal(t, http.StatusOK, last)
 
+	// The reply to a ping of the server's.
+	post(`{"jsonrpc":"2.0","id":4,"result":{}}`, http.StatusUnauthorized)
+	_, last = wire.signedOut()
+	assert.Equal(t, http.StatusOK, last)
+
 	// A read of the list is the server's, not the call's.
 	post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, http.StatusUnauthorized)
 	assert.Equal(t, http.StatusOK, a.status)
@@ -119,7 +124,8 @@ func TestARefusalFromElsewhereIsNotASignIn(t *testing.T) {
 		testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: http.NoBody}, nil
 		}))
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://elsewhere.example/messages", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://elsewhere.example/messages",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
 	require.NoError(t, err)
 	resp, err := wire.RoundTrip(req)
 	if resp != nil {

@@ -158,6 +158,33 @@ func TestAFailedListNamesItsOwnAnswer(t *testing.T) {
 	}
 }
 
+// The same for a list read again on a connection made before.
+func TestAListReadAgainNamesItsOwnAnswer(t *testing.T) {
+	var broken atomic.Bool
+	server := hubtest.NewServer(t, hubtest.ServerOptions{
+		Tools: []hubtest.Tool{named("a", "")},
+		Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+			body, _ := io.ReadAll(r.Body)
+			if !broken.Load() || !bytes.Contains(body, []byte(`"tools/list"`)) {
+				return false
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return true
+		},
+	})
+	h := newHub(t, hub.Options{Policy: allow, Limits: hub.Limits{Fresh: time.Nanosecond}}, fake(server))
+	_, err := call(t, h, "fake__a", "")
+	require.NoError(t, err)
+
+	broken.Store(true)
+	nextTick()
+	_, err = call(t, h, "fake__a", "")
+	var failure *hub.ServerError
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, hub.CauseHTTP, failure.Cause)
+	assert.Equal(t, http.StatusBadGateway, failure.HTTPStatus)
+}
+
 // The answer that opens the event stream can come after a call was refused. The refusal stays in the status.
 func TestAStreamOpenedLateDoesNotHideARefusedCall(t *testing.T) {
 	refused, opened := make(chan struct{}), make(chan struct{})
@@ -193,31 +220,38 @@ func TestAStreamOpenedLateDoesNotHideARefusedCall(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, now.HTTPStatus)
 }
 
-// The same for a list read again on a connection made before.
-func TestAListReadAgainNamesItsOwnAnswer(t *testing.T) {
-	var broken atomic.Bool
-	server := hubtest.NewServer(t, hubtest.ServerOptions{
-		Tools: []hubtest.Tool{named("a", "")},
-		Intercept: func(w http.ResponseWriter, r *http.Request) bool {
-			body, _ := io.ReadAll(r.Body)
-			if !broken.Load() || !bytes.Contains(body, []byte(`"tools/list"`)) {
-				return false
+// A slow call sent before the token ran out can be answered after a later call was refused.
+func TestASlowCallAnsweredLateDoesNotHideARefusedCall(t *testing.T) {
+	sent, answer := make(chan struct{}), make(chan struct{})
+	answerSlow := closeOnce(answer)
+	defer answerSlow()
+	next := withoutSessions(t)
+	var calls atomic.Int32
+	h := newHub(t, hub.Options{Policy: allow}, hub.Server{Name: "s", URL: "http://localhost/mcp", Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if netutil.MessageMethod(r) == "tools/call" {
+			if calls.Add(1) > 1 {
+				return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Request: r, Body: http.NoBody}, nil
 			}
-			w.WriteHeader(http.StatusBadGateway)
-			return true
-		},
-	})
-	h := newHub(t, hub.Options{Policy: allow, Limits: hub.Limits{Fresh: time.Nanosecond}}, fake(server))
-	_, err := call(t, h, "fake__a", "")
-	require.NoError(t, err)
+			close(sent)
+			<-answer
+		}
+		return next.RoundTrip(r)
+	})})
 
-	broken.Store(true)
-	nextTick()
-	_, err = call(t, h, "fake__a", "")
-	var failure *hub.ServerError
-	require.ErrorAs(t, err, &failure)
-	assert.Equal(t, hub.CauseHTTP, failure.Cause)
-	assert.Equal(t, http.StatusBadGateway, failure.HTTPStatus)
+	slow := make(chan error, 1)
+	go func() {
+		_, err := h.Call(t.Context(), hub.CallRequest{ID: "s__a"})
+		slow <- err
+	}()
+	<-sent
+	_, err := call(t, h, "s__a", "")
+	require.ErrorIs(t, err, hub.ErrSignInRequired)
+	answerSlow()
+	require.NoError(t, <-slow)
+
+	now := h.Status()[0]
+	assert.Equal(t, hub.CauseSignIn, now.Cause)
+	assert.Equal(t, http.StatusUnauthorized, now.HTTPStatus)
 }
 
 // A list over the size limit has the status it came with, as a call has.
