@@ -48,7 +48,6 @@ type liveUpstreamRef struct {
 	upstream   *pool.Upstream
 	serverName string
 	repoPath   string
-	srvCfg     config.ServerConfig
 	// resubscribed closes when the subscriptions held before this instance have
 	// been sent to it. It is nil when there were none.
 	resubscribed <-chan struct{}
@@ -186,11 +185,6 @@ func (h *subscriptionHub) unregisterSession(sessionID string) {
 	h.executePendingUnsubscribes(toUnsub)
 }
 
-func cloneServerConfigProfiles(srvCfg config.ServerConfig) config.ServerConfig {
-	srvCfg.Profiles = slices.Clone(srvCfg.Profiles)
-	return srvCfg
-}
-
 // awaitResubscribe holds a caller of a restarted stdio server until restored
 // closes or ctx ends, and reports whether restored closed.
 // Its next request would otherwise overtake the subscriptions on the same pipe.
@@ -212,7 +206,6 @@ func (h *subscriptionHub) awaitResubscribe(ctx context.Context, transport string
 // It is nil when there is nothing to wait for.
 func (h *subscriptionHub) recordLiveUpstream(
 	poolKey, ownerSessionID, serverName, repoPath string,
-	srvCfg config.ServerConfig,
 	u *pool.Upstream,
 ) <-chan struct{} {
 	if h == nil || poolKey == "" || u == nil {
@@ -245,7 +238,6 @@ func (h *subscriptionHub) recordLiveUpstream(
 			upstream:     u,
 			serverName:   serverName,
 			repoPath:     repoPath,
-			srvCfg:       cloneServerConfigProfiles(srvCfg),
 			resubscribed: resubscribed,
 		}
 	}
@@ -451,21 +443,6 @@ func (h *subscriptionHub) removeLiveUpstreamForSession(sessionID, poolKey string
 	key := upstreamInstanceKey{poolKey: poolKey, ownerSessionID: sessionID}
 	h.mu.Lock()
 	delete(h.liveUpstreams, key)
-	h.mu.Unlock()
-}
-
-func (h *subscriptionHub) updateLiveUpstreamConfig(poolKey string, srvCfg config.ServerConfig) {
-	if h == nil || poolKey == "" {
-		return
-	}
-	h.mu.Lock()
-	for instKey, ref := range h.liveUpstreams {
-		if instKey.poolKey != poolKey {
-			continue
-		}
-		ref.srvCfg = cloneServerConfigProfiles(srvCfg)
-		h.liveUpstreams[instKey] = ref
-	}
 	h.mu.Unlock()
 }
 
@@ -781,7 +758,6 @@ func (h *subscriptionHub) reconcileConfigReload(oldCfg, newCfg *config.Config) {
 			h.detachPoolKey(name)
 			continue
 		}
-		h.updateLiveUpstreamConfig(name, newSrv)
 		if !slices.Equal(oldSrv.Profiles, newSrv.Profiles) {
 			h.dropIneligibleProfileSubscriptions(name, newSrv)
 		}

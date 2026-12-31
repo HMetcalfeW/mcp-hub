@@ -43,7 +43,6 @@ type passthroughServerHandle struct {
 	sessionID  string
 
 	mu       sync.Mutex
-	srvCfg   config.ServerConfig
 	upstream *pool.Upstream
 
 	toolsMu sync.Mutex
@@ -193,7 +192,6 @@ func (d *Daemon) runPassthroughSession(
 func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 	bridge := d.bridges.detach(sessionID)
 	d.subHub.unregisterSession(sessionID)
-	d.untrackRepoSession(sessionID)
 
 	// Use a fresh background context so session subprocess teardown always completes
 	// even when the parent session context was canceled.
@@ -279,7 +277,6 @@ func (d *Daemon) acquireSessionUpstreams(
 				cwd:        params.cwd,
 				profile:    params.profile,
 				sessionID:  sessionID,
-				srvCfg:     view.cfg.Servers[name],
 				upstream:   u,
 			})
 		}
@@ -368,10 +365,9 @@ func (d *Daemon) resolvePassthroughUpstream(
 
 	handle.mu.Lock()
 	cur := handle.upstream
-	specMatches := serverConfigToSpec(poolKey, handle.srvCfg).Equal(wantSpec)
 	handle.mu.Unlock()
 
-	if cur != nil && cur.Healthy() && specMatches {
+	if cur != nil && cur.Healthy() && cur.SpecEqual(wantSpec) {
 		return view, srvCfg, cur, "", nil
 	}
 
@@ -386,7 +382,6 @@ func (d *Daemon) resolvePassthroughUpstream(
 
 	handle.mu.Lock()
 	handle.upstream = fresh
-	handle.srvCfg = srvCfg
 	handle.mu.Unlock()
 	d.offerListed(fresh) // the server may have been started again with other tools
 	return view, srvCfg, fresh, "", nil

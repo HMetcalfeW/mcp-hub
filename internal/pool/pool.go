@@ -730,63 +730,63 @@ func (p *Pool) detachSessionLocked(sessionID string) ([]*Upstream, []<-chan stru
 	return upstreams, dones
 }
 
-// EvictShared removes and closes the named shared upstream, if present, and
-// aborts and awaits teardown of any in-flight shared start for that server name.
+// EvictShared is Evict for the named shared upstream.
 func (p *Pool) EvictShared(ctx context.Context, serverName string) error {
-	p.mu.Lock()
-	u := p.shared[serverName]
-	delete(p.shared, serverName)
-	pending := p.starting[serverName]
-	if pending != nil {
-		pending.evicted = true
-		if pending.cancel != nil {
-			pending.cancel()
-		}
-	}
-	p.mu.Unlock()
-
-	var closeErr, waitErr error
-	if u != nil {
-		closeErr = closeUpstreams(ctx, []*Upstream{u})
-	}
-	if pending != nil {
-		waitErr = waitPending(ctx, pending.done)
-	}
-	return errors.Join(closeErr, waitErr)
+	return p.Evict(ctx, func(s UpstreamSpec) bool { return s.Scope == ScopeShared && s.Name == serverName })
 }
 
-// EvictSharedIfSpec removes and closes the running shared upstream and/or aborts
-// an in-flight shared start for serverName ONLY when its spec matches oldSpec.
-// A newly started replacement with a different spec (e.g., v2 during reload) is untouched.
+// EvictSharedIfSpec is EvictShared for one that runs or starts as oldSpec says.
+// A replacement with a different spec (v2 during a reload) is untouched.
 func (p *Pool) EvictSharedIfSpec(ctx context.Context, serverName string, oldSpec UpstreamSpec) error {
-	target := oldSpec.Normalized()
+	return p.Evict(ctx, func(s UpstreamSpec) bool {
+		return s.Scope == ScopeShared && s.Name == serverName && s.Equal(oldSpec)
+	})
+}
 
+// Evict removes and closes every upstream that match accepts, shared and of any
+// session, ends those that are starting, and waits for them until ctx ends. The
+// calls that wait for an ended start get ErrUpstreamClosed. match runs under the
+// pool's lock.
+func (p *Pool) Evict(ctx context.Context, match func(UpstreamSpec) bool) error {
 	var (
-		u       *Upstream
-		pending *pendingStart
+		upstreams []*Upstream
+		dones     []<-chan struct{}
 	)
 	p.mu.Lock()
-	if cur := p.shared[serverName]; cur != nil && cur.SpecEqual(target) {
-		u = cur
-		delete(p.shared, serverName)
-	}
-	if pend := p.starting[serverName]; pend != nil && pend.spec.Equal(target) {
-		pend.evicted = true
-		if pend.cancel != nil {
-			pend.cancel()
+	for name, u := range p.shared {
+		if match(u.spec) {
+			delete(p.shared, name)
+			upstreams = append(upstreams, u)
 		}
-		pending = pend
+	}
+	for _, pending := range p.starting {
+		if match(pending.spec) {
+			pending.evicted = true
+			pending.cancel()
+			dones = append(dones, pending.done)
+		}
+	}
+	for _, byName := range p.sessions {
+		for _, u := range byName {
+			if match(u.spec) {
+				// It leaves the list as its process ends, so that a session which
+				// starts the server again meanwhile waits for that: see retire.
+				u.closed.Store(true)
+				upstreams = append(upstreams, u)
+			}
+		}
+	}
+	for _, starts := range p.sessionStarts {
+		for ps := range starts {
+			if match(ps.spec) {
+				ps.released = true
+				ps.cancel()
+				dones = append(dones, ps.done)
+			}
+		}
 	}
 	p.mu.Unlock()
-
-	var closeErr, waitErr error
-	if u != nil {
-		closeErr = closeUpstreams(ctx, []*Upstream{u})
-	}
-	if pending != nil {
-		waitErr = waitPending(ctx, pending.done)
-	}
-	return errors.Join(closeErr, waitErr)
+	return errors.Join(closeUpstreams(ctx, upstreams), waitPending(ctx, dones...))
 }
 
 func waitPending(ctx context.Context, dones ...<-chan struct{}) error {

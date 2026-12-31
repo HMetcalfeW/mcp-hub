@@ -1827,7 +1827,7 @@ func TestDiscardUntrustedUpstreamTransientRetrustTracking(t *testing.T) {
 		require.NoError(t, err)
 		otherPayload := callRichToolDirect(ctx, t, uOther)
 
-		// Raced session acquired uDiscarded before trackRepoSessionUpstream ran.
+		// Another session started its own, for a caller that is now refused.
 		uDiscarded, err := d.pool.Acquire(ctx, "sess-raced", repoDir, spec)
 		require.NoError(t, err)
 		discardedPayload := callRichToolDirect(ctx, t, uDiscarded)
@@ -1840,10 +1840,6 @@ func TestDiscardUntrustedUpstreamTransientRetrustTracking(t *testing.T) {
 
 		assert.True(t, uOther.Healthy(), "other healthy session upstream must stay alive")
 		require.True(t, testutil.ProcessAlive(otherPayload.PID))
-		d.repoMu.Lock()
-		_, otherTracked := d.repoSessions[view.repoPath]["sess-other"][poolKey]
-		d.repoMu.Unlock()
-		assert.True(t, otherTracked)
 	})
 }
 

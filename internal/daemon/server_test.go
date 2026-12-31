@@ -2347,8 +2347,9 @@ func TestUntrustStopsAServerThatStillStarts(t *testing.T) {
 }
 
 // A repository's server is taken away, and is back and started again before the old
-// process has ended. The daemon must know the new one, or no untrust stops it.
-func TestUntrustStopsAServerThatStartedAsTheOldOneStopped(t *testing.T) {
+// process has ended. The daemon must know the new one, or it runs on once it is taken
+// out of the file. An untrust stops it known or not.
+func TestAServerThatStartedAsTheOldOneStoppedStaysKnown(t *testing.T) {
 	t.Parallel()
 	for _, taken := range []string{"untrusted", "out_of_the_file", "changed", "refused_to_a_caller"} {
 		t.Run(taken, func(t *testing.T) {
@@ -2405,45 +2406,64 @@ func TestUntrustStopsAServerThatStartedAsTheOldOneStopped(t *testing.T) {
 			require.NoError(t, <-stopped)
 			require.Len(t, d.pool.Status(), 1)
 
-			untrustAndReload(ctx, t, sock, trustPath, repoCfgPath)
+			write("other", up)
+			_, err := NewClient(sock).Reload(ctx)
+			require.NoError(t, err)
 
-			assert.Empty(t, d.pool.Status(), "the server of an untrusted repository runs")
+			assert.Empty(t, d.pool.Status(), "a server that its file no longer has runs")
 		})
 	}
 }
 
-// A repository is untrusted and trusted again while a session's server starts. A later
+// A repository is untrusted and trusted again just as its server starts, after the
+// daemon asked and before the pool knows of the start, so the start goes on. A later
 // reload must still know the server, to stop it once it is taken out of the file.
 func TestAServerTrustedAgainAsItStartsStaysKnown(t *testing.T) {
 	t.Parallel()
 	runtimeDir := shortTempDir(t)
-	started, release := filepath.Join(runtimeDir, "started"), filepath.Join(runtimeDir, "release")
 	trustPath := config.TrustedPath(runtimeDir)
 	repoDir := createTestGitRepo(t, "stays-known")
 	repoCfgPath := writeRepoConfig(t, repoDir, map[string]config.ServerConfig{
-		"up": mockUpstreamConfig(config.ScopeSession, "meta", "--list-started-file", started, "--list-release-file", release),
+		"up": mockUpstreamConfig(config.ScopeShared, "rich"),
 	})
 	trustRepoConfig(t, trustPath, repoCfgPath)
+	// The pool reads the clock before it notes a shared start.
+	var hold atomic.Bool
+	reached, release := make(chan struct{}), make(chan struct{})
 	sock, d := startTestDaemonWithInstance(t, Options{
 		RuntimeDir: runtimeDir, CacheDir: runtimeDir, TrustPath: trustPath,
 		ConfigPath: writeTestConfig(t, runtimeDir, config.Default()),
+		PoolOpts: pool.Options{Now: func() time.Time {
+			if hold.CompareAndSwap(true, false) {
+				close(reached)
+				<-release
+			}
+			return time.Now()
+		}},
 	})
+	goOn := sync.OnceFunc(func() { close(release) })
+	defer goOn()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	view := d.resolveEffectiveView(repoDir)
 	answer := make(chan error, 1)
+	hold.Store(true)
 	go func() {
 		_, _, err := d.startUpstream(ctx, view, "session", repoDir, "up", view.cfg.Servers["up"])
 		answer <- err
 	}()
-	waitForFile(t, started)
+	select {
+	case <-reached:
+	case <-ctx.Done():
+		t.Fatal("the start never reached the pool")
+	}
 	untrustAndReload(ctx, t, sock, trustPath, repoCfgPath)
 	trustRepoConfig(t, trustPath, repoCfgPath)
-	require.NoError(t, os.WriteFile(release, []byte("go\n"), 0o600))
+	goOn()
 	require.NoError(t, <-answer)
 	require.Len(t, d.pool.Status(), 1)
 
-	writeRepoConfig(t, repoDir, map[string]config.ServerConfig{"other": mockUpstreamConfig(config.ScopeSession, "rich")})
+	writeRepoConfig(t, repoDir, map[string]config.ServerConfig{"other": mockUpstreamConfig(config.ScopeShared, "rich")})
 	trustRepoConfig(t, trustPath, repoCfgPath)
 	_, err := NewClient(sock).Reload(ctx)
 	require.NoError(t, err)
@@ -2700,7 +2720,7 @@ func TestAReloadDuringAStartLeavesOtherSessionsAlone(t *testing.T) {
 // record with the process that runs, so it must be the newer one.
 func TestAStartThatEndsLateLeavesTheNewerRecord(t *testing.T) {
 	t.Parallel()
-	d := &Daemon{trackedRepo: map[string]trackedRepoServer{}}
+	d := &Daemon{trackedRepo: map[string]trackedRepoServer{}, knownRepos: map[string]struct{}{}}
 	older, newer := mockUpstreamConfig(config.ScopeShared, "rich"), mockUpstreamConfig(config.ScopeShared, "meta")
 	record := func(srv config.ServerConfig) {
 		d.trackRepoServer("key", "/repo", "up", srv, serverConfigToSpec("key", srv))
@@ -3794,10 +3814,8 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 
 		d.repoMu.Lock()
 		_, tracked := d.trackedRepo[poolKey]
-		_, sessBTracked := d.repoSessions[viewV1.repoPath]["sess-b"][poolKey]
 		d.repoMu.Unlock()
 		assert.True(t, tracked)
-		assert.True(t, sessBTracked)
 
 		d.catMu.RLock()
 		repoCat := d.repoCats[viewV1.repoPath].Clone()
@@ -3805,7 +3823,7 @@ func TestUnchangedRepoServerRetrustPreservesUpstreamsAndCatalog(t *testing.T) {
 		require.NotNil(t, repoCat)
 		assert.Equal(t, catalog.StaticConfigHash(srvSess), repoCat.Servers["repo_sess"].StaticConfigHash)
 
-		// Negative case: untrusting and reconciling closes Session B (confirming it remained tracked).
+		// Negative case: untrusting and reconciling closes Session B.
 		removed, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
 		require.NoError(t, err)
 		assert.True(t, removed)
@@ -4256,7 +4274,7 @@ func TestUntrustedServerMessage(t *testing.T) {
 	}
 }
 
-func TestCloseRepoSessionUpstreamsConcurrent(t *testing.T) {
+func TestAnUntrustedRepositorysSessionServersCloseAtOnce(t *testing.T) {
 	t.Parallel()
 
 	runtimeDir := shortTempDir(t)
@@ -4280,43 +4298,30 @@ func TestCloseRepoSessionUpstreamsConcurrent(t *testing.T) {
 		PoolOpts:   pool.Options{TerminateDuration: 600 * time.Millisecond},
 	})
 
-	// Empty and nil-upstream slices are handled safely.
-	d.closeRepoSessionUpstreams(nil)
-	d.closeRepoSessionUpstreams([]repoSessionEntry{{repoPath: repoCfgPath, sessionID: "nil-sess", serverName: "repo_slow"}})
-
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
 	view := d.resolveEffectiveView(repoDir)
-	poolKey := poolServerKey(view, "repo_slow")
 
 	const count = 4
-	entries := make([]repoSessionEntry, 0, count+1)
-	entries = append(entries, repoSessionEntry{repoPath: view.repoPath, sessionID: "nil-entry", poolKey: poolKey, serverName: "repo_slow"})
 	upstreams := make([]*pool.Upstream, 0, count)
 	for i := range count {
-		sessID := fmt.Sprintf("sess-%d", i)
-		u, err := d.acquireUpstream(ctx, view, sessID, repoDir, "repo_slow", srvSess)
+		u, err := d.acquireUpstream(ctx, view, fmt.Sprintf("sess-%d", i), repoDir, "repo_slow", srvSess)
 		require.NoError(t, err)
 		upstreams = append(upstreams, u)
-		entries = append(entries, repoSessionEntry{
-			repoPath:   view.repoPath,
-			sessionID:  sessID,
-			poolKey:    poolKey,
-			serverName: "repo_slow",
-			upstream:   u,
-		})
 	}
+	_, err := config.NewTrustStore(trustPath).Untrust(repoCfgPath)
+	require.NoError(t, err)
 
 	start := time.Now()
-	d.closeRepoSessionUpstreams(entries)
+	d.reconcileReposOnReload(d.configSnapshot())
 	elapsed := time.Since(start)
 
 	for _, u := range upstreams {
-		assert.False(t, u.Healthy(), "every detached session upstream must be closed")
+		assert.False(t, u.Healthy(), "every session upstream must be closed")
 	}
 	// Four 400ms close delays run concurrently (~450ms) rather than serially (>=1600ms).
-	assert.Less(t, elapsed, 1300*time.Millisecond, "closeRepoSessionUpstreams should close upstreams concurrently")
+	assert.Less(t, elapsed, 1300*time.Millisecond, "the session upstreams should close concurrently")
 }
 
 func TestRepoKeySanitizedInDaemonErrors(t *testing.T) {
