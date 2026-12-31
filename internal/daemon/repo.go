@@ -389,63 +389,23 @@ func (d *Daemon) collectKnownRepoPaths() []string {
 }
 
 func (d *Daemon) deleteRepoCatalog(repoPath string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-	d.catMu.Lock()
-	delete(d.repoCats, repoPath)
-	d.catMu.Unlock()
+	if repoPath == "" {
+		return // to dropFromCatalog this is the global catalog
+	}
+	d.dropFromCatalog(repoPath, func(string, catalog.ServerEntry) bool { return true })
 }
 
 func (d *Daemon) deleteRepoCatalogServerIfHash(repoPath, serverName, staleHash string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	cur := d.repoCats[repoPath]
-	if cur == nil {
-		return
-	}
-	entry, ok := cur.Servers[serverName]
-	if !ok || entry.StaticConfigHash != staleHash {
-		return
-	}
-	next := cur.Clone()
-	delete(next.Servers, serverName)
-	if len(next.Servers) == 0 {
-		delete(d.repoCats, repoPath)
-		return
-	}
-	d.repoCats[repoPath] = next
+	d.dropFromCatalog(repoPath, func(name string, entry catalog.ServerEntry) bool {
+		return name == serverName && entry.StaticConfigHash == staleHash
+	})
 }
 
 func (d *Daemon) pruneRepoCatalog(repoPath string, activeRepo map[string]config.ServerConfig) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	cur := d.repoCats[repoPath]
-	if cur == nil {
-		return
-	}
-	next := cur.Clone()
-	changed := false
-	for name, entry := range next.Servers {
+	d.dropFromCatalog(repoPath, func(name string, entry catalog.ServerEntry) bool {
 		srvCfg, ok := activeRepo[name]
-		if !ok || catalog.StaticConfigHash(srvCfg) != entry.StaticConfigHash {
-			delete(next.Servers, name)
-			changed = true
-		}
-	}
-	if !changed {
-		return
-	}
-	if len(next.Servers) == 0 {
-		delete(d.repoCats, repoPath)
-		return
-	}
-	d.repoCats[repoPath] = next
+		return !ok || catalog.StaticConfigHash(srvCfg) != entry.StaticConfigHash
+	})
 }
 
 func repoPoolKeyPrefix(repoPath string) string {
