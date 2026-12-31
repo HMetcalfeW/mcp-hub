@@ -393,9 +393,9 @@ func TestAStopEndsAReadOfListsAndWaitsForIt(t *testing.T) {
 	})
 }
 
-// A server drops an idle session, and the first request that finds out is the
-// one for its list. The caller is told that another try will do.
-func TestAnOldListOfAForgottenSessionSaysToTryAgain(t *testing.T) {
+// A server drops an idle session and cannot be listed on a new one either. The
+// caller is told that another try will do, once the pause after it is over.
+func TestAForgottenSessionThatCannotBeListedAgainSaysToTryAgain(t *testing.T) {
 	t.Parallel()
 	uses := map[string]func(context.Context, *mcp.ClientSession) (string, error){
 		"a tool": func(ctx context.Context, session *mcp.ClientSession) (string, error) {
@@ -429,6 +429,7 @@ func TestAnOldListOfAForgottenSessionSaysToTryAgain(t *testing.T) {
 			assert.Contains(t, said, `session for server "up" expired and was reset`)
 			assert.Contains(t, said, "retry the call to reconnect")
 			up.refuseList.Store(0)
+			clock.pass(time.Minute) // past the pause after the failed connect
 			said, err = use(ctx, session)
 			require.NoError(t, err)
 			assert.Empty(t, said)

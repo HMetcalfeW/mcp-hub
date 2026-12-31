@@ -318,19 +318,23 @@ func (d *Daemon) resolveForUse(
 	callCtx context.Context,
 	handle *passthroughServerHandle,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
-	view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
-	if u == nil || errMsg != "" || err != nil {
-		return view, srvCfg, u, errMsg, err
+	u, err = d.connectAndRelist(callCtx, handle.serverName, func() (effectiveView, config.ServerConfig, *pool.Upstream, error) {
+		var connected *pool.Upstream
+		var failed error
+		view, srvCfg, connected, errMsg, failed = d.resolvePassthroughUpstream(callCtx, handle)
+		return view, srvCfg, connected, failed
+	})
+	switch {
+	case u == nil:
+		return view, srvCfg, nil, errMsg, err
+	case err == nil:
+		return view, srvCfg, u, "", nil
+	case callCtx.Err() != nil:
+		return view, srvCfg, nil, "", callCtx.Err()
 	}
-	if err := d.relist(callCtx, view, handle.serverName, srvCfg, u, toolList(0)); err != nil {
-		if callCtx.Err() != nil {
-			return view, srvCfg, nil, "", callCtx.Err()
-		}
-		// The list could not be read again, so the request is not sent.
-		lead := fmt.Sprintf("server %q: ", handle.serverName)
-		return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, false, err).msg, err
-	}
-	return view, srvCfg, u, "", nil
+	// The list could not be read again, so the request is not sent.
+	lead := fmt.Sprintf("server %q: ", handle.serverName)
+	return view, srvCfg, nil, failureWords(handle.serverName, srvCfg, lead, lead, false, err).msg, err
 }
 
 // resolvePassthroughUpstream is a session's connection to one server, made again

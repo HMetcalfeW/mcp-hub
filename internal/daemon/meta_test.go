@@ -33,7 +33,7 @@ import (
 )
 
 func runMetaMockUpstream(extra []string) int {
-	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile, onlyOne string
+	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile, onlyOne, exitOnList string
 	for i := 0; i < len(extra)-1; i++ {
 		switch extra[i] {
 		case "--state-file":
@@ -52,6 +52,8 @@ func runMetaMockUpstream(extra []string) int {
 			pidFile = extra[i+1]
 		case "--only-one":
 			onlyOne = extra[i+1]
+		case "--exit-on-list": // ends at a tools/list once this file exists
+			exitOnList = extra[i+1]
 		}
 	}
 	if pidFile != "" {
@@ -88,6 +90,16 @@ func runMetaMockUpstream(extra []string) int {
 
 	var schemaV2 atomic.Bool
 	srv := mcp.NewServer(&mcp.Implementation{Name: "mock-meta", Version: "1.0.0"}, nil)
+	if exitOnList != "" {
+		srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "tools/list" && os.Remove(exitOnList) == nil {
+					os.Exit(1)
+				}
+				return next(ctx, method, req)
+			}
+		})
+	}
 
 	srv.AddTool(&mcp.Tool{
 		Name:        "get_items",

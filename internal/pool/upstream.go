@@ -682,7 +682,7 @@ func (u *Upstream) reportLost() {
 		return
 	}
 	u.lossLogged.Do(func() {
-		u.logger.Warn("HTTP session lost; the next call connects again",
+		u.logger.Warn("HTTP session lost; a new one is made when needed",
 			"func", "pool.Upstream.reportLost",
 			"server", u.spec.Name,
 			"scope", u.spec.Scope,

@@ -485,21 +485,42 @@ func parseOptionalTier(raw string) (guard.Tier, bool, error) {
 
 // acquireUpstream returns the upstream for a caller that is about to use it,
 // with its tool list read again where that may be old. A prompt or a resource goes
-// to the server by name, so its lists are read again for a listing alone.
+// to the server by name, so its lists are read again for a listing alone. With an
+// error, u is nil only where it could not connect.
 func (d *Daemon) acquireUpstream(
 	ctx context.Context,
 	view effectiveView,
 	sessionID, cwd, srvName string,
 	srvCfg config.ServerConfig,
 ) (*pool.Upstream, error) {
-	u, err := d.connectUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
-	if err != nil {
-		return nil, err
+	return d.connectAndRelist(ctx, srvName, func() (effectiveView, config.ServerConfig, *pool.Upstream, error) {
+		u, err := d.connectUpstream(ctx, view, sessionID, cwd, srvName, srvCfg)
+		return view, srvCfg, u, err
+	})
+}
+
+// connectAndRelist connects with connect and reads the tool list again where it
+// may be old, both before anything of a request is sent. A server that has
+// forgotten an idle session says so only to the next thing it is asked. Where that
+// is this read, and the connection is lost by it, both are done once more. With an
+// error, u is nil only where connect failed.
+func (d *Daemon) connectAndRelist(
+	ctx context.Context,
+	srvName string,
+	connect func() (effectiveView, config.ServerConfig, *pool.Upstream, error),
+) (*pool.Upstream, error) {
+	for again := false; ; again = true {
+		view, srvCfg, u, err := connect()
+		if u == nil || err != nil {
+			return nil, err
+		}
+		err = d.relist(ctx, view, srvName, srvCfg, u, toolList(0))
+		// Only a lost connection is worth a second try. A rejected token can end
+		// one (legacy SSE), and a new connection would not sign in.
+		if err == nil || again || u.Healthy() || ctx.Err() != nil || errors.Is(err, auth.ErrAuthRequired) {
+			return u, err
+		}
 	}
-	if err := d.relist(ctx, view, srvName, srvCfg, u, toolList(0)); err != nil {
-		return nil, err
-	}
-	return u, nil
 }
 
 // connectUpstream is acquireUpstream for a caller that reads the lists again

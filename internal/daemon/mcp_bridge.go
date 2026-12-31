@@ -798,14 +798,14 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 		return authz, nil
 	}
 
-	u, err := d.connectUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg)
-	doing := "connect to"
-	if err == nil {
-		doing, err = "refresh tools for", d.relist(ctx, authz.view, authz.srvName, authz.srvCfg, u, toolList(0))
-	}
+	u, err := d.acquireUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg)
 	if err != nil {
 		if ctx.Err() != nil {
 			return authorizedBridgeServer{}, ctx.Err()
+		}
+		doing := "connect to"
+		if u != nil {
+			doing = "refresh tools for"
 		}
 		lead := fmt.Sprintf("failed to %s server %q: ", doing, authz.srvName)
 		out := failureWords(authz.srvName, authz.srvCfg, lead, lead, false, err)

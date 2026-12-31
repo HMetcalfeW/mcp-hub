@@ -41,6 +41,7 @@ type pickyServer struct {
 	offline  atomic.Bool
 	failList atomic.Bool
 	gets     atomic.Int32
+	posts    atomic.Int32
 }
 
 func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
@@ -70,6 +71,9 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 	p := &pickyServer{mcp: server}
 	p.status.Store(http.StatusForbidden)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			p.posts.Add(1)
+		}
 		if p.offline.Load() {
 			if r.Method == http.MethodGet {
 				p.gets.Add(1)
