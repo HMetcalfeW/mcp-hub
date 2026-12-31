@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -45,9 +46,11 @@ func TestPassthroughListsWithoutTheServerThatIsDown(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			down, well := startFaultyServer(t), startFaultyServer(t)
-			sock, _ := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{
+			opts, log := sameFiles(t, map[string]config.ServerConfig{
 				"down": down.config(), "well": well.config(),
-			}))
+			}), &callLines{}
+			opts.Logger = slog.New(slog.NewJSONHandler(log, nil))
+			sock, _ := startTestDaemonWithInstance(t, opts)
 			sess := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
 			before, err := sess.ListResources(ctx, nil)
 			require.NoError(t, err)
@@ -65,7 +68,8 @@ func TestPassthroughListsWithoutTheServerThatIsDown(t *testing.T) {
 				assert.Equal(t, "well__greet", prompts.Prompts[0].Name)
 			}
 			_, err = sess.ListResourceTemplates(ctx, nil)
-			assert.NoError(t, err)
+			require.NoError(t, err)
+			assert.Contains(t, log.text(), "listing without a server that cannot be connected to")
 		})
 	}
 }
@@ -273,9 +277,11 @@ func TestAServerThatIsDownIsNotInvalidParams(t *testing.T) {
 					}
 					return false
 				})
-				sock, _ := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{
+				opts, log := sameFiles(t, map[string]config.ServerConfig{
 					"s": {Transport: config.TransportHTTP, URL: up.url + "?key=not-to-be-shown", Scope: config.ScopeShared},
-				}))
+				}), &callLines{}
+				opts.Logger = slog.New(slog.NewJSONHandler(log, nil))
+				sock, _ := startTestDaemonWithInstance(t, opts)
 				sess := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: mode})
 				list, err := sess.ListPrompts(ctx, nil)
 				require.NoError(t, err)
@@ -284,15 +290,21 @@ func TestAServerThatIsDownIsNotInvalidParams(t *testing.T) {
 				_, err = sess.GetPrompt(ctx, prompt)
 				require.NoError(t, err)
 
-				status.Store(http.StatusNotFound) // the session is lost
-				_, _ = sess.GetPrompt(ctx, prompt)
-				status.Store(tc.status)
-				_, err = sess.GetPrompt(ctx, prompt)
-				var rpc *jsonrpc.Error
-				require.ErrorAs(t, err, &rpc)
-				assert.Equal(t, tc.code, rpc.Code)
-				assert.Contains(t, rpc.Message, `server "s"`)
-				assert.NotContains(t, rpc.Message, "not-to-be-shown")
+				for _, lost := range []bool{false, true} { // the session, by the time the server is down
+					if lost {
+						status.Store(http.StatusNotFound)
+						_, _ = sess.GetPrompt(ctx, prompt)
+					}
+					status.Store(tc.status)
+					_, err = sess.GetPrompt(ctx, prompt)
+					var rpc *jsonrpc.Error
+					require.ErrorAs(t, err, &rpc)
+					assert.Equal(t, tc.code, rpc.Code)
+					assert.Contains(t, rpc.Message, `server "s"`)
+					assert.NotContains(t, rpc.Message, "not-to-be-shown")
+				}
+				assert.Equal(t, 1, strings.Count(log.text(), "resource or prompt request could not use the server"))
+				assert.NotContains(t, log.text(), "not-to-be-shown")
 			})
 		}
 	}
@@ -461,4 +473,21 @@ func TestTrustThatEndsWhileAServerIsConnectedToAgain(t *testing.T) {
 				UntrustedServerMessage("s", config.TrustStatusUntrusted), rpc.Message)
 		})
 	}
+}
+
+// The log says once why a server cannot be used, not at every request in the pause
+// before the next try, and nothing for a caller who gave up.
+func TestWhyAServerCannotBeUsedIsLoggedOnce(t *testing.T) {
+	t.Parallel()
+	log := &callLines{}
+	d := &Daemon{logger: slog.New(slog.NewTextHandler(log, nil))}
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	d.warnUnusable(gone, "listing", "s", io.EOF, "it broke")
+	d.warnUnusable(t.Context(), "listing", "s", fmt.Errorf("%w: it broke", pool.ErrBackingOff), "it broke")
+	assert.Empty(t, log.text())
+
+	d.warnUnusable(t.Context(), "listing", "s", io.EOF, "it broke")
+	assert.Contains(t, log.text(), `msg=listing func=daemon.warnUnusable server=s error="it broke"`)
 }
