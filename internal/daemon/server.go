@@ -101,9 +101,9 @@ type Daemon struct {
 	cat         *catalog.Catalog
 	repoCats    map[string]*catalog.Catalog // keyed by canonical repoPath; never persisted to global catalog.json
 
-	repoMu       sync.Mutex
-	trackedRepo  map[string]trackedRepoServer                      // keyed by poolKey
-	repoSessions map[string]map[string]map[string]repoSessionEntry // repoPath -> sessionID -> poolKey -> entry
+	repoMu      sync.Mutex
+	trackedRepo map[string]trackedRepoServer // keyed by poolKey
+	knownRepos  map[string]struct{}          // every repoPath that has had a record
 
 	syncMu           sync.Mutex
 	syncShuttingDown bool
@@ -188,7 +188,7 @@ func New(opts Options) (*Daemon, error) {
 		cat:                cat,
 		repoCats:           make(map[string]*catalog.Catalog),
 		trackedRepo:        make(map[string]trackedRepoServer),
-		repoSessions:       make(map[string]map[string]map[string]repoSessionEntry),
+		knownRepos:         make(map[string]struct{}),
 		syncInflight:       make(map[string]*inflightSync),
 		listReads:          make(map[*pool.Upstream]*listRead),
 		serverErrors:       make(map[string]string),
