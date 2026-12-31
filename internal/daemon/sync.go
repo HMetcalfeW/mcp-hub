@@ -26,6 +26,8 @@ const (
 
 type inflightSync struct {
 	configHash string
+	started    time.Time
+	cancel     context.CancelFunc
 	done       chan struct{}
 	err        error
 }
@@ -101,6 +103,7 @@ func (d *Daemon) applySyncResult(
 	syncedCat *catalog.Catalog,
 	report *catalog.SyncReport,
 ) error {
+	// Held for both catalogs and for what is recorded of the servers.
 	d.catUpdateMu.Lock()
 	defer d.catUpdateMu.Unlock()
 
@@ -108,41 +111,55 @@ func (d *Daemon) applySyncResult(
 		return err
 	}
 
-	latestGlobal := d.configSnapshot()
-	mergedGlobal := d.cloneGlobalCatalogForSync(latestGlobal, serverFilter)
-	mergedRepo, repoPruned := d.cloneRepoCatalogForSync(view, latestGlobal, serverFilter)
-	globalCommitted, repoCommitted := d.mergeSyncedCatalogEntries(
-		view, latestGlobal, mergedGlobal, mergedRepo, syncedCat, report,
-	)
-
-	if serverFilter == "" || len(globalCommitted) > 0 {
-		if err := d.commitGlobalSyncCatalog(mergedGlobal); err != nil {
-			return err
+	latest := d.configSnapshot()
+	all := serverFilter == "" // a sync of every server also drops those that are gone
+	var taken []catalog.ServerSyncReport
+	// take puts in next what was read for the global servers, or for the repository's.
+	take := func(next *catalog.Catalog, repo bool) bool {
+		before := len(taken)
+		for _, srvRep := range report.Servers {
+			name := srvRep.Server
+			entry, ok := syncedCat.Servers[name]
+			if ok && view.isRepoServer(name) == repo && d.takeEntry(view, next, name, entry) {
+				taken = append(taken, srvRep)
+			}
 		}
-	}
-	if view.repoPath != "" && (len(repoCommitted) > 0 || repoPruned) {
-		d.commitRepoSyncCatalog(view, mergedRepo, repoCommitted)
+		return len(taken) > before
 	}
 
-	d.applySyncReportErrors(view, globalCommitted)
-	d.applySyncReportErrors(view, repoCommitted)
+	old := d.catalogSnapshot()
+	err := d.changeCatalogLocked("", func(next *catalog.Catalog) bool {
+		if all {
+			maps.DeleteFunc(next.Servers, func(name string, _ catalog.ServerEntry) bool {
+				_, ok := latest.Servers[name]
+				return !ok
+			})
+		}
+		return take(next, false) || all
+	})
+	if err != nil {
+		// Lists that were not saved are not used either: the next sync has to show again what changed.
+		d.catMu.Lock()
+		d.cat = old
+		d.catMu.Unlock()
+		return err
+	}
+	if view.repoPath != "" {
+		// A repository's catalog has no file, so this cannot fail.
+		_ = d.changeCatalogLocked(view.repoPath, func(next *catalog.Catalog) bool {
+			held := len(next.Servers)
+			if all {
+				repo, _ := d.loadTrustedRepo(view.repoPath) // nil without trust: every entry goes
+				maps.DeleteFunc(next.Servers, func(name string, _ catalog.ServerEntry) bool {
+					return !isActiveTrustedRepoServer(latest, repo, name)
+				})
+			}
+			pruned := len(next.Servers) < held
+			return take(next, true) || pruned
+		})
+	}
+	d.applySyncReportErrors(view, taken)
 	return nil
-}
-
-func (d *Daemon) cloneGlobalCatalogForSync(latestGlobal *config.Config, serverFilter string) *catalog.Catalog {
-	mergedGlobal := d.catalogSnapshot().Clone()
-	if mergedGlobal == nil {
-		mergedGlobal = catalog.NewCatalog()
-	}
-	if serverFilter != "" {
-		return mergedGlobal
-	}
-	for name := range mergedGlobal.Servers {
-		if _, ok := latestGlobal.Servers[name]; !ok {
-			delete(mergedGlobal.Servers, name)
-		}
-	}
-	return mergedGlobal
 }
 
 func isActiveTrustedRepoServer(
@@ -160,100 +177,79 @@ func isActiveTrustedRepoServer(
 	return ok
 }
 
-func (d *Daemon) cloneRepoCatalogForSync(
-	view effectiveView,
-	latestGlobal *config.Config,
-	serverFilter string,
-) (*catalog.Catalog, bool) {
-	if view.repoPath == "" {
-		return nil, false
-	}
+// changeCatalogLocked swaps in a changed copy of the catalog of repoPath, or of
+// the global one where that is empty, which is saved to its file first. change
+// returns false to leave the catalog as it is. The copy is swapped in even where
+// the save fails: the error is for the caller to report. catUpdateMu is held.
+func (d *Daemon) changeCatalogLocked(repoPath string, change func(next *catalog.Catalog) bool) error {
 	d.catMu.RLock()
-	existingRepo := d.repoCats[view.repoPath]
+	held := d.cat
+	if repoPath != "" {
+		held = d.repoCats[repoPath]
+	}
 	d.catMu.RUnlock()
-	if existingRepo == nil {
-		return catalog.NewCatalog(), false
-	}
-	mergedRepo := existingRepo.Clone()
-	if serverFilter != "" {
-		return mergedRepo, false
-	}
-	if latestGlobal == nil {
-		latestGlobal = d.configSnapshot()
-	}
-	trustedRepo, repoTrusted := d.loadTrustedRepo(view.repoPath)
-	pruned := false
-	for name := range mergedRepo.Servers {
-		if !repoTrusted || !isActiveTrustedRepoServer(latestGlobal, trustedRepo, name) {
-			delete(mergedRepo.Servers, name)
-			pruned = true
-		}
-	}
-	return mergedRepo, pruned
-}
 
-func (d *Daemon) mergeSyncedCatalogEntries(
-	view effectiveView,
-	latestGlobal *config.Config,
-	mergedGlobal, mergedRepo, syncedCat *catalog.Catalog,
-	report *catalog.SyncReport,
-) (globalCommitted, repoCommitted []catalog.ServerSyncReport) {
-	for _, srvRep := range report.Servers {
-		entry, ok := syncedCat.Servers[srvRep.Server]
-		if !ok {
-			continue
-		}
-		if view.isRepoServer(srvRep.Server) && view.repoPath != "" {
-			if !d.isRepoServerHashCurrent(view.repoPath, srvRep.Server, entry.StaticConfigHash) {
-				continue
-			}
-			mergedRepo.Servers[srvRep.Server] = keepToolsWithoutSignIn(mergedRepo, srvRep.Server, entry)
-			repoCommitted = append(repoCommitted, srvRep)
-			continue
-		}
-		latestSrv, exists := latestGlobal.Servers[srvRep.Server]
-		if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
-			d.logger.Debug("skipping stale sync entry after concurrent config reload",
-				"func", "daemon.mergeSyncedCatalogEntries",
-				"server", srvRep.Server,
-			)
-			continue
-		}
-		mergedGlobal.Servers[srvRep.Server] = keepToolsWithoutSignIn(mergedGlobal, srvRep.Server, entry)
-		globalCommitted = append(globalCommitted, srvRep)
+	next := held.Clone()
+	if next == nil {
+		next = catalog.NewCatalog()
 	}
-	return globalCommitted, repoCommitted
-}
+	if !change(next) {
+		return nil
+	}
 
-func (d *Daemon) commitGlobalSyncCatalog(mergedGlobal *catalog.Catalog) error {
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), mergedGlobal); err != nil {
-		return err
+	var err error
+	if repoPath == "" {
+		err = catalog.Save(config.CatalogPath(d.cacheDir), next)
 	}
 	d.catMu.Lock()
-	d.cat = mergedGlobal
-	d.catMu.Unlock()
-	return nil
+	defer d.catMu.Unlock()
+	switch {
+	case repoPath == "":
+		d.cat = next
+	case len(next.Servers) == 0:
+		delete(d.repoCats, repoPath)
+	default:
+		d.repoCats[repoPath] = next
+	}
+	return err
 }
 
-func (d *Daemon) commitRepoSyncCatalog(
-	view effectiveView,
-	mergedRepo *catalog.Catalog,
-	repoCommitted []catalog.ServerSyncReport,
-) {
-	d.catMu.Lock()
-	if len(mergedRepo.Servers) == 0 {
-		delete(d.repoCats, view.repoPath)
-	} else {
-		d.repoCats[view.repoPath] = mergedRepo
+// dropFromCatalog removes the entries that gone picks from the catalog of
+// repoPath, or from the global one where that is empty.
+func (d *Daemon) dropFromCatalog(repoPath string, gone func(string, catalog.ServerEntry) bool) {
+	d.catUpdateMu.Lock()
+	defer d.catUpdateMu.Unlock()
+	err := d.changeCatalogLocked(repoPath, func(next *catalog.Catalog) bool {
+		held := len(next.Servers)
+		maps.DeleteFunc(next.Servers, gone)
+		return len(next.Servers) < held
+	})
+	if err != nil {
+		d.logger.Warn("failed to persist catalog after removing entries",
+			"func", "daemon.dropFromCatalog",
+			"error", err,
+		)
 	}
-	d.catMu.Unlock()
+}
 
-	for _, srvRep := range repoCommitted {
-		if srvCfg, ok := view.cfg.Servers[srvRep.Server]; ok {
-			poolKey := poolServerKey(view, srvRep.Server)
-			d.trackRepoServer(poolKey, view.repoPath, srvRep.Server, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-		}
+// takeEntry puts entry in next, keeping lists as catalog.KeepLists says, unless
+// the server's settings, or the trust in its repository, have changed since it
+// was read. A repository's server is noted, so that a reload looks at it.
+func (d *Daemon) takeEntry(view effectiveView, next *catalog.Catalog, name string, entry catalog.ServerEntry) bool {
+	if !d.isServerConfigCurrent(view, name, entry.StaticConfigHash) {
+		d.logger.Debug("skipping a stale catalog entry after a config or trust change",
+			"func", "daemon.takeEntry",
+			"repo_path", view.repoPath,
+			"server", name,
+		)
+		return false
 	}
+	next.Servers[name] = catalog.KeepLists(next.Servers[name], entry)
+	if srvCfg, ok := view.cfg.Servers[name]; ok && view.isRepoServer(name) {
+		poolKey := poolServerKey(view, name)
+		d.trackRepoServer(poolKey, view.repoPath, name, srvCfg, serverConfigToSpec(poolKey, srvCfg))
+	}
+	return true
 }
 
 func (d *Daemon) applySyncReportErrors(view effectiveView, committed []catalog.ServerSyncReport) {
@@ -358,23 +354,6 @@ func (d *Daemon) commitServerCatalogEntry(
 	d.commitServerCatalogEntryWithOptions(view, serverName, entry, syncErr, isAuthErr, false)
 }
 
-// keepToolsWithoutSignIn returns the entry base already has when entry says only
-// that the server wants a sign-in and base knows its tools. The daemon's error
-// state says the sign-in is needed, so the tools stay searchable. They are marked
-// stale: what a server offers after a rejected token is not assumed.
-func keepToolsWithoutSignIn(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
-	if base == nil || !entry.AuthRequired {
-		return entry
-	}
-	prev, ok := base.Servers[serverName]
-	if !ok || prev.StaticConfigHash != entry.StaticConfigHash || prev.AuthRequired || len(prev.Tools) == 0 {
-		return entry
-	}
-	kept := prev.Clone()
-	kept.ToolsStale = true
-	return kept
-}
-
 func preserveCatalogPrimitives(base *catalog.Catalog, serverName string, entry catalog.ServerEntry) catalog.ServerEntry {
 	if base == nil {
 		return entry
@@ -385,7 +364,8 @@ func preserveCatalogPrimitives(base *catalog.Catalog, serverName string, entry c
 	}
 	cloned := prev.Clone()
 	entry.Capabilities = cloned.Capabilities
-	entry.CapabilitiesKnown = true
+	// Those from before a failure are listed again by the next listing of them.
+	entry.CapabilitiesKnown = !prev.ToolsStale
 	entry.Resources = cloned.Resources
 	entry.ResourceTemplates = cloned.ResourceTemplates
 	entry.Prompts = cloned.Prompts
@@ -400,82 +380,32 @@ func (d *Daemon) commitServerCatalogEntryWithOptions(
 	isAuthErr bool,
 	preservePrimitives bool,
 ) catalog.ServerEntry {
-	poolKey := poolServerKey(view, serverName)
+	repoPath := ""
+	if view.isRepoServer(serverName) {
+		repoPath = view.repoPath
+	}
 
 	d.catUpdateMu.Lock()
 	defer d.catUpdateMu.Unlock()
 
-	if view.isRepoServer(serverName) && view.repoPath != "" {
-		return d.commitRepoServerCatalogEntryLocked(view, poolKey, serverName, entry, syncErr, isAuthErr, preservePrimitives)
-	}
-
-	latestSrv, exists := d.configSnapshot().Servers[serverName]
-	if !exists || catalog.StaticConfigHash(latestSrv) != entry.StaticConfigHash {
-		d.logger.Debug("skipping stale catalog commit after concurrent config reload",
-			"func", "daemon.commitServerCatalogEntry",
-			"server", serverName,
-		)
-		return entry
-	}
-
-	next := d.catalogSnapshot().Clone()
-	if next == nil {
-		next = catalog.NewCatalog()
-	}
-	if preservePrimitives {
-		entry = preserveCatalogPrimitives(next, serverName, entry)
-	}
-	entry = keepToolsWithoutSignIn(next, serverName, entry)
-	next.Servers[serverName] = entry
-
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
+	taken := false
+	err := d.changeCatalogLocked(repoPath, func(next *catalog.Catalog) bool {
+		if preservePrimitives {
+			entry = preserveCatalogPrimitives(next, serverName, entry)
+		}
+		taken = d.takeEntry(view, next, serverName, entry)
+		return taken
+	})
+	if err != nil {
 		d.logger.Warn("failed to persist updated catalog.json",
 			"func", "daemon.commitServerCatalogEntry",
 			"server", serverName,
 			"error", err,
 		)
 	}
-	d.catMu.Lock()
-	d.cat = next
-	d.catMu.Unlock()
-
-	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
-	return entry.Clone()
-}
-
-func (d *Daemon) commitRepoServerCatalogEntryLocked(
-	view effectiveView,
-	poolKey, serverName string,
-	entry catalog.ServerEntry,
-	syncErr string,
-	isAuthErr bool,
-	preservePrimitives bool,
-) catalog.ServerEntry {
-	if !d.isRepoServerHashCurrent(view.repoPath, serverName, entry.StaticConfigHash) {
-		d.logger.Debug("skipping stale repo catalog commit after repo config or trust change",
-			"func", "daemon.commitServerCatalogEntry",
-			"repo_path", view.repoPath,
-			"server", serverName,
-		)
-		return entry
+	if taken {
+		d.updateServerErrorState(poolServerKey(view, serverName), syncErr, isAuthErr)
 	}
-	d.catMu.Lock()
-	nextRepo := d.repoCats[view.repoPath].Clone()
-	if nextRepo == nil {
-		nextRepo = catalog.NewCatalog()
-	}
-	if preservePrimitives {
-		entry = preserveCatalogPrimitives(nextRepo, serverName, entry)
-	}
-	entry = keepToolsWithoutSignIn(nextRepo, serverName, entry)
-	nextRepo.Servers[serverName] = entry
-	d.repoCats[view.repoPath] = nextRepo
-	d.catMu.Unlock()
-
-	if srvCfg, ok := view.cfg.Servers[serverName]; ok {
-		d.trackRepoServer(poolKey, view.repoPath, serverName, srvCfg, serverConfigToSpec(poolKey, srvCfg))
-	}
-	d.updateServerErrorState(poolKey, syncErr, isAuthErr)
 	return entry.Clone()
 }
 
@@ -498,8 +428,12 @@ func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog
 		Limit:  req.Limit,
 	}
 	targets := discoverSyncTargets(view.cfg, req.Profile, searchReq)
-	cat := d.ensureServersIndexed(ctx, view, targets, cwd)
-	cat = d.relistStale(ctx, view, cat, req.IDs, cwd)
+	// At the same time, so that a search waits once for the servers that failed.
+	var stale sync.WaitGroup
+	stale.Go(func() { d.relistStale(ctx, view, req.IDs, cwd) })
+	d.ensureServersIndexed(ctx, view, targets, cwd)
+	stale.Wait()
+	cat := d.catalogForView(view)
 	resp := catalog.SearchWithUntrusted(cat, view.cfg, view.untrustedServers, req.Profile, searchReq)
 	d.markSignInNeeded(view, resp.Servers)
 	return resp
@@ -507,28 +441,21 @@ func (d *Daemon) discoverTools(ctx context.Context, req DiscoverRequest) catalog
 
 // relistStale lists again, before their definitions are shown, the servers named
 // by ids whose tools are stale.
-func (d *Daemon) relistStale(
-	ctx context.Context,
-	view effectiveView,
-	cat *catalog.Catalog,
-	ids []string,
-	cwd string,
-) *catalog.Catalog {
+func (d *Daemon) relistStale(ctx context.Context, view effectiveView, ids []string, cwd string) {
+	cat := d.catalogForView(view)
 	if cat == nil || len(ids) == 0 {
-		return cat
+		return
 	}
 	names := slices.Sorted(maps.Keys(view.cfg.Servers))
-	listed := map[string]bool{}
+	var stale []string
 	for _, id := range ids {
 		name, _, _, err := catalog.ResolveToolID(id, names)
-		if err != nil || listed[name] || !cat.Servers[name].ToolsStale {
-			continue
+		if err == nil && cat.Servers[name].ToolsStale {
+			stale = append(stale, name)
 		}
-		listed[name] = true
-		// A failure leaves the entry stale, and the next call lists again.
-		_ = d.syncServerSingleflightInternal(ctx, view, name, cwd, true)
 	}
-	return d.catalogForView(view)
+	// A failure leaves the entry stale, and a later lookup or use lists again.
+	d.ensureServersIndexedForCapabilities(ctx, view, stale, cwd)
 }
 
 // manifestCatalog is cat as the server manifest should show it: a server whose
@@ -601,7 +528,12 @@ func discoverSyncTargets(cfg *config.Config, profile string, req catalog.SearchR
 	return slices.Sorted(maps.Keys(selected))
 }
 
-func needsServerSync(
+// listAgainAfter is how long searches and listings leave a server alone that
+// could not be listed.
+const listAgainAfter = 30 * time.Second
+
+func (d *Daemon) needsServerSync(
+	view effectiveView,
 	cat *catalog.Catalog,
 	serverName string,
 	srvCfg config.ServerConfig,
@@ -611,8 +543,25 @@ func needsServerSync(
 	if status == catalog.StatusUnindexed {
 		return true
 	}
-	return requireCapabilities && status == catalog.StatusIndexed &&
-		(entry == nil || !entry.CapabilitiesKnown || entry.ToolsStale)
+	poolKey := poolServerKey(view, serverName)
+	if status == catalog.StatusIndexed {
+		if !requireCapabilities || (entry.CapabilitiesKnown && !entry.ToolsStale) {
+			return false
+		}
+		// Where lists are held, a refused sign-in is tried at each use of them.
+		if d.signInNeeded(poolKey) {
+			return true
+		}
+	}
+	// A failure from before this daemon started has no time here.
+	return !d.failedLately(poolKey)
+}
+
+// listFailed reports that the last read of a server's lists failed: its entry
+// says why, or holds the lists read before, marked stale.
+func listFailed(cat *catalog.Catalog, serverName string, srvCfg config.ServerConfig) bool {
+	status, entry := catalog.ServerIndexStatus(cat, serverName, srvCfg)
+	return status != catalog.StatusUnindexed && (status != catalog.StatusIndexed || entry.ToolsStale)
 }
 
 func (d *Daemon) ensureServersIndexed(
@@ -651,7 +600,7 @@ func (d *Daemon) ensureServersIndexedInternal(
 		if !ok {
 			continue
 		}
-		if needsServerSync(cat, name, srvCfg, requireCapabilities) {
+		if d.needsServerSync(view, cat, name, srvCfg, requireCapabilities) {
 			unindexed = append(unindexed, name)
 		}
 	}
@@ -670,8 +619,11 @@ func (d *Daemon) ensureServersIndexedInternal(
 		wg.Add(1)
 		go func(srvName string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			// One that failed before is waited for briefly. Taking turns would add those waits up.
+			if !listFailed(cat, srvName, view.cfg.Servers[srvName]) {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+			}
 			_ = d.syncServerSingleflightInternal(ctx, view, srvName, cwd, requireCapabilities)
 		}(name)
 	}
@@ -691,6 +643,7 @@ func (d *Daemon) syncServerSingleflightInternal(
 	}
 	wantHash := catalog.StaticConfigHash(srvCfg)
 	poolKey := poolServerKey(view, serverName)
+	failed := listFailed(d.catalogForView(view), serverName, srvCfg)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -709,45 +662,50 @@ func (d *Daemon) syncServerSingleflightInternal(
 			d.syncMu.Unlock()
 			return nil
 		}
-		if !needsServerSync(d.catalogForView(view), serverName, srvCfg, requireCapabilities) {
+		if !d.needsServerSync(view, d.catalogForView(view), serverName, srvCfg, requireCapabilities) {
 			d.syncMu.Unlock()
 			return nil
 		}
-		if existing, running := d.syncInflight[poolKey]; running {
-			sameConfig := existing.configHash == wantHash
-			d.syncMu.Unlock()
-			select {
-			case <-existing.done:
-				if sameConfig {
-					return existing.err
-				}
-				// The completed sync targeted an older config hash; loop to index wantHash.
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
+		in, running := d.syncInflight[poolKey]
+		if running && in.configHash != wantHash {
+			in.cancel() // a read of older settings, which nobody can use
+		}
+		if !running {
+			readCtx, cancel := context.WithTimeout(d.sessionCtx, lazySyncTimeout)
+			in = &inflightSync{
+				configHash: wantHash,
+				started:    time.Now(),
+				cancel:     cancel,
+				done:       make(chan struct{}),
 			}
+			d.syncInflight[poolKey] = in
+			d.syncWG.Add(1)
+			go d.runLazyServerSync(readCtx, view, poolKey, serverName, srvCfg, view.cfg.Policy, cwd, in)
 		}
-
-		in := &inflightSync{
-			configHash: wantHash,
-			done:       make(chan struct{}),
-		}
-		d.syncInflight[poolKey] = in
-		d.syncWG.Add(1)
 		d.syncMu.Unlock()
 
-		go d.runLazyServerSync(view, poolKey, serverName, srvCfg, view.cfg.Policy, cwd, in)
-
+		// A server that failed before is waited for until relistWait after its read
+		// began, so a hung one holds up one search and not each. The read goes on.
+		var giveUp <-chan time.Time
+		if failed {
+			giveUp = time.After(time.Until(in.started.Add(relistWait)))
+		}
 		select {
 		case <-in.done:
-			return in.err
+		case <-giveUp:
+			return context.DeadlineExceeded
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if in.configHash == wantHash {
+			return in.err
+		}
+		// That read was of older settings: loop to read these.
 	}
 }
 
 func (d *Daemon) runLazyServerSync(
+	syncCtx context.Context,
 	view effectiveView,
 	poolKey, serverName string,
 	srvCfg config.ServerConfig,
@@ -765,8 +723,7 @@ func (d *Daemon) runLazyServerSync(
 		d.syncMu.Unlock()
 	}()
 
-	syncCtx, cancel := context.WithTimeout(d.sessionCtx, lazySyncTimeout)
-	defer cancel()
+	defer in.cancel()
 
 	var prev *catalog.ServerEntry
 	if cat := d.catalogForView(view); cat != nil {

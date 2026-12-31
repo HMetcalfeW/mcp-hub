@@ -4623,17 +4623,16 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 	trustRepoConfig(t, trustPath, repoCfgPath)
 	viewUpdated := d.resolveEffectiveView(repoDir)
 
-	// Filtered sync (serverFilter != "") must NOT prune other repo entries.
-	filteredCat, filteredPruned := d.cloneRepoCatalogForSync(viewUpdated, d.configSnapshot(), "repo_keep")
-	assert.False(t, filteredPruned)
-	assert.Contains(t, filteredCat.Servers, "repo_drop")
-
-	// Full sync (serverFilter == "") prunes repo_drop while keeping repo_keep.
 	syncedCat := catalog.NewCatalog()
 	syncedCat.Servers["repo_keep"] = catalog.BuildServerEntry("repo_keep", srvKeep, nil, time.Now().UTC(), nil)
 	report := &catalog.SyncReport{
 		Servers: []catalog.ServerSyncReport{{Server: "repo_keep", Status: catalog.SyncStatusOK}},
 	}
+	// Filtered sync (serverFilter != "") must NOT prune other repo entries.
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "repo_keep", syncedCat, report))
+	assert.Contains(t, d.catalogForView(viewInitial).Servers, "repo_drop")
+
+	// Full sync (serverFilter == "") prunes repo_drop while keeping repo_keep.
 	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", syncedCat, report))
 
 	d.catMu.RLock()
@@ -4688,9 +4687,19 @@ func TestSyncPrunesRemovedRepoCatalogEntries(t *testing.T) {
 	// Globally shadowed repo server IS pruned when global config shadows it.
 	shadowGlobal := config.Default()
 	shadowGlobal.Servers["repo_keep"] = srvKeep
-	shadowedCat, shadowedPruned := d.cloneRepoCatalogForSync(viewUpdated, shadowGlobal, "")
-	assert.True(t, shadowedPruned)
-	assert.NotContains(t, shadowedCat.Servers, "repo_keep", "repo server shadowed by global config must be pruned")
+	unshadowed := d.configSnapshot()
+	d.cfgMu.Lock()
+	d.cfg = shadowGlobal
+	d.cfgMu.Unlock()
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", staleSyncedCat, staleReport))
+	assert.NotContains(t, d.catalogForView(viewUpdated).Servers, "repo_keep", "repo server shadowed by global config must be pruned")
+
+	// Unshadowed and synced again, so that the last step has an entry to prune.
+	d.cfgMu.Lock()
+	d.cfg = unshadowed
+	d.cfgMu.Unlock()
+	require.NoError(t, d.applySyncResult(context.Background(), viewUpdated, "", staleSyncedCat, staleReport))
+	require.Contains(t, d.catalogForView(viewUpdated).Servers, "repo_keep")
 
 	// Full sync after repo becomes untrusted (even if called with a stale trusted view)
 	// prunes all entries and deletes the empty repo catalog entry.

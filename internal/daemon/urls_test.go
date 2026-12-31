@@ -286,7 +286,7 @@ func TestAServersAddressKeepsItsKeyOutOfErrors(t *testing.T) {
 					assert.NotContains(t, line, "K3y", where)
 				}
 			}
-			if !c.syncs {
+			if !c.syncs && !c.connected { // a server that was listed keeps its lists
 				assert.Contains(t, files.String(), "last_error")
 			}
 			assert.Contains(t, logged.String(), "keyed")

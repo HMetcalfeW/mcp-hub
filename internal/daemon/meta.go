@@ -614,7 +614,7 @@ func (d *Daemon) stillUsable(view effectiveView, srvName string, srvCfg config.S
 	return nil
 }
 
-// relistWait is how long showing lists waits for servers to be read again.
+// relistWait is how long a listing or a search waits for servers to be read again.
 var relistWait = 3 * time.Second
 
 type liveServer struct {
