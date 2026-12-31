@@ -372,21 +372,20 @@ func (d *Daemon) metaListSources(
 			liveByServer[name] = live
 			continue
 		}
-		if needsServerSync(cat, name, srvCfg, true) {
+		if d.needsServerSync(view, cat, name, srvCfg, true) {
 			needSync = append(needSync, name)
 		}
 	}
 
-	d.relistForListing(ctx, view, connected, everyList)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
+	// At the same time, so that a listing waits once for the servers that failed.
+	var relisted sync.WaitGroup
+	relisted.Go(func() { d.relistForListing(ctx, view, connected, everyList) })
 	if len(needSync) > 0 {
 		cat = d.ensureServersIndexedForCapabilities(ctx, view, needSync, sess.cwd)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	}
+	relisted.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	sources := make([]listSource, 0, len(names))
@@ -840,7 +839,7 @@ func (d *Daemon) coldCatalogCapabilities(
 		return catalog.ServerCapabilitiesSummary{}, false
 	}
 	status, entry := catalog.ServerIndexStatus(d.catalogForView(authz.view), authz.srvName, authz.srvCfg)
-	if status != catalog.StatusIndexed || entry == nil || !entry.CapabilitiesKnown {
+	if status != catalog.StatusIndexed || entry == nil || !entry.CapabilitiesKnown || entry.ToolsStale {
 		return catalog.ServerCapabilitiesSummary{}, false
 	}
 	return entry.Capabilities, true

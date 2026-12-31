@@ -612,6 +612,14 @@ func TestToolsListSaysWhyAServerHasNoTools(t *testing.T) {
 	require.NotNil(t, got[1].Reason)
 	assert.Equal(t, catalog.StatusUntrusted, got[1].Reason.Code)
 	assert.Contains(t, got[1].Reason.Detail, "trust")
+
+	// Trusted once and changed since: the reason `hub ls` gives.
+	trustRepoConfig(t, config.TrustedPath(filepath.Dir(cfgPath)), filepath.Join(repo, ".mcp-hub.toml"))
+	writeRepoConfig(t, repo, map[string]config.ServerConfig{"theirs": mockUpstreamConfig(config.ScopeShared, "meta")})
+	got = d.listTools(ctx, ToolsListRequest{Cwd: repo}).Servers
+	require.Len(t, got, 2)
+	require.NotNil(t, got[1].Reason)
+	assert.Equal(t, UntrustedServerMessage("theirs", config.TrustStatusChanged), got[1].Reason.Detail)
 }
 
 func TestToolsListMarksANameListedTwice(t *testing.T) {

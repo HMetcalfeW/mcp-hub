@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +16,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
+	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 // pickyServer has two tools. It answers a call of "refused" with status, and
@@ -302,13 +307,16 @@ func TestToolsAreKeptOnlyForTheSameConfig(t *testing.T) {
 		"s": {StaticConfigHash: "a", Tools: []catalog.ToolEntry{{Name: "ping"}}},
 	}}
 	rejected := func(hash string) catalog.ServerEntry {
-		return keepToolsWithoutSignIn(old, "s", catalog.ServerEntry{StaticConfigHash: hash, AuthRequired: true})
+		return catalog.KeepLists(old.Servers["s"], catalog.ServerEntry{StaticConfigHash: hash, AuthRequired: true})
 	}
 	assert.Len(t, rejected("a").Tools, 1)
 	assert.True(t, rejected("a").ToolsStale)
 	assert.False(t, old.Servers["s"].ToolsStale, "the catalog in use is not changed")
 	assert.Empty(t, rejected("b").Tools, "another server may be behind the same name")
 	assert.True(t, rejected("b").AuthRequired)
+	first := catalog.ServerEntry{StaticConfigHash: "a", LastError: "first"}
+	later := catalog.ServerEntry{StaticConfigHash: "a", LastError: "later"}
+	assert.Equal(t, "later", catalog.KeepLists(first, later).LastError, "with nothing to keep, the reason is the latest")
 }
 
 func TestRejectedTokenOnARepositoryServer(t *testing.T) {
@@ -520,4 +528,530 @@ func sameFiles(t *testing.T, servers map[string]config.ServerConfig) Options {
 		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), TrustPath: config.TrustedPath(dir),
 		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
 	}
+}
+
+// oneServer is sameFiles with the server "s" alone, in the settings of a trusted
+// repository where repo is set; cwd is then inside it.
+func oneServer(t *testing.T, srv config.ServerConfig, repo bool) (opts Options, cwd string) {
+	t.Helper()
+	if !repo {
+		return sameFiles(t, map[string]config.ServerConfig{"s": srv}), ""
+	}
+	opts, cwd = sameFiles(t, map[string]config.ServerConfig{}), createTestGitRepo(t, "repo")
+	trustRepoConfig(t, opts.TrustPath, writeRepoConfig(t, cwd, map[string]config.ServerConfig{"s": srv}))
+	return opts, cwd
+}
+
+// restarted is opts for the next daemon, which has a socket and a lock of its own.
+func restarted(t *testing.T, opts Options) Options {
+	t.Helper()
+	opts.RuntimeDir = shortTempDir(t)
+	return opts
+}
+
+// age makes every failure recorded so far this much older.
+func age(d *Daemon, by time.Duration) {
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
+	for key, at := range d.serverErrorAt {
+		d.serverErrorAt[key] = at.Add(-by)
+	}
+}
+
+// A server that could not be listed is listed again: by a search once the failure
+// is listAgainAfter old, and by the next daemon at its first search.
+func TestAServerThatCouldNotBeListedIsListedAgain(t *testing.T) {
+	const variable = "HUB_TEST_LATER_TOKEN"
+	signIn := func(t *testing.T, up *faultyServer, opts Options) {
+		t.Helper()
+		require.NoError(t, auth.NewFileStore(filepath.Join(opts.AuthDir, "tokens.json")).Put(auth.TokenRecord{
+			Server: "s", Endpoint: up.url, ClientID: "c",
+			Token: &oauth2.Token{AccessToken: "fresh", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+		}))
+	}
+	for name, tc := range map[string]struct {
+		auth    string
+		down    int32 // the status the server answers with at first
+		repo    bool  // the server is a repository's
+		restart bool  // the next search is another daemon's
+		want    string
+	}{
+		"down, up later":                  {down: http.StatusServiceUnavailable, want: catalog.StatusError},
+		"down, up for the next daemon":    {down: http.StatusServiceUnavailable, restart: true, want: catalog.StatusError},
+		"a repository's, down, up later":  {down: http.StatusServiceUnavailable, repo: true, want: catalog.StatusError},
+		"the variable of the token unset": {auth: config.AuthBearer, restart: true, want: catalog.StatusAuthRequired},
+		"signed in while no daemon ran":   {auth: config.AuthOAuth, restart: true, want: catalog.StatusAuthRequired},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(variable, "")
+			up := startFaultyServer(t)
+			up.status.Store(tc.down)
+			srv := up.config()
+			srv.Auth = tc.auth
+			if tc.auth == config.AuthBearer {
+				srv.AuthEnv = variable
+			}
+			opts, cwd := oneServer(t, srv, tc.repo)
+			d := newTestDaemonDirect(t, opts)
+			search := func() []catalog.ToolMatch {
+				return d.discoverTools(t.Context(), DiscoverRequest{Query: "read", Cwd: cwd}).Matches
+			}
+			status := func() string {
+				return d.discoverTools(t.Context(), DiscoverRequest{Server: "*", Cwd: cwd}).Servers[0].Status
+			}
+			require.Empty(t, search())
+			require.Equal(t, tc.want, status())
+
+			up.status.Store(0)
+			t.Setenv(variable, "token")
+			if tc.auth == config.AuthOAuth {
+				signIn(t, up, opts)
+			}
+			if tc.restart {
+				d = newTestDaemonDirect(t, restarted(t, opts))
+			} else {
+				age(d, listAgainAfter)
+			}
+
+			assert.NotEmpty(t, search())
+			assert.Equal(t, catalog.StatusIndexed, status())
+		})
+	}
+}
+
+// A listing that fails keeps the tools read before: search still finds them, a
+// call gives the reason, and the listings say that the server cannot be used.
+func TestAFailedSyncKeepsTheToolsKnown(t *testing.T) {
+	up := startFaultyServer(t)
+	opts := sameFiles(t, map[string]config.ServerConfig{"s": up.config()})
+	sock, _ := startTestDaemonWithInstance(t, opts)
+	client := NewClient(sock)
+	_, err := client.Sync(t.Context(), SyncRequest{})
+	require.NoError(t, err)
+
+	up.status.Store(http.StatusServiceUnavailable)
+	report, err := client.Sync(t.Context(), SyncRequest{})
+	require.NoError(t, err)
+	require.Equal(t, 1, report.Failed)
+
+	found, err := client.DiscoverTools(t.Context(), DiscoverRequest{Query: "read"})
+	require.NoError(t, err)
+	require.NotEmpty(t, found.Matches)
+	_, err = client.CallTool(t.Context(), ToolCallRequest{ID: "s__read"})
+	require.ErrorContains(t, err, "Service Unavailable")
+	servers, err := client.Servers(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, pool.StateError, servers.Servers[0].State)
+	listed, err := client.ListTools(t.Context(), ToolsListRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, catalog.StatusError, listed.Servers[0].Status)
+	assert.Len(t, listed.Servers[0].Tools, 2)
+
+	next := newTestDaemonDirect(t, restarted(t, opts))
+	assert.NotEmpty(t, next.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches, "after a restart")
+}
+
+// A sync reads for a while. A list stored in that time is newer than the one the
+// sync kept for a server it could not read.
+func TestAFailedSyncDoesNotTakeBackANewerList(t *testing.T) {
+	for name, repo := range map[string]bool{"global": false, "a repository's": true} {
+		t.Run(name, func(t *testing.T) {
+			up := startFaultyServer(t)
+			opts, cwd := oneServer(t, up.config(), repo)
+			d := newTestDaemonDirect(t, opts)
+			require.NotEmpty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read", Cwd: cwd}).Matches)
+			view := d.resolveEffectiveView(cwd)
+
+			up.status.Store(http.StatusServiceUnavailable)
+			synced, report, err := catalog.SyncAll(t.Context(), view.cfg, d.catalogForView(view), "", cwd, d.poolOptsForView(view))
+			require.NoError(t, err)
+			d.updateServerCatalogTools(view, "s", view.cfg.Servers["s"], []*mcp.Tool{{Name: "newer"}})
+			require.NoError(t, d.applySyncResult(t.Context(), view, "", synced, report))
+
+			entry := d.catalogForView(view).Servers["s"]
+			require.Len(t, entry.Tools, 1)
+			assert.Equal(t, "newer", entry.Tools[0].Name)
+		})
+	}
+}
+
+// A new session that lists a server that had failed puts it right for every listing.
+func TestAPassthroughSessionThatListsAFailedServerPutsItRight(t *testing.T) {
+	t.Setenv("HUB_TEST_TOKEN", "token")
+	for name, down := range map[string]int32{"down": http.StatusServiceUnavailable, "token refused": http.StatusUnauthorized} {
+		t.Run(name, func(t *testing.T) {
+			up := startFaultyServer(t)
+			up.status.Store(down)
+			srv := up.config()
+			srv.Auth, srv.AuthEnv = config.AuthBearer, "HUB_TEST_TOKEN"
+			sock, d := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{"s": srv}))
+			client := NewClient(sock)
+			found, err := client.DiscoverTools(t.Context(), DiscoverRequest{Query: "read"})
+			require.NoError(t, err)
+			require.Empty(t, found.Matches)
+
+			up.status.Store(0)
+			session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+			require.Equal(t, []string{"s__erase", "s__read"}, listedNames(t.Context(), t, session))
+
+			servers, err := client.Servers(t.Context(), "")
+			require.NoError(t, err)
+			assert.Equal(t, pool.StateRunning, servers.Servers[0].State)
+			listed, err := client.ListTools(t.Context(), ToolsListRequest{})
+			require.NoError(t, err)
+			assert.Equal(t, catalog.StatusIndexed, listed.Servers[0].Status)
+			found, err = client.DiscoverTools(t.Context(), DiscoverRequest{Query: "read"})
+			require.NoError(t, err)
+			assert.NotEmpty(t, found.Matches)
+
+			stored := d.catalogSnapshot().Servers["s"].SyncedAt
+			again := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+			require.Len(t, listedNames(t.Context(), t, again), 2)
+			assert.Equal(t, stored, d.catalogSnapshot().Servers["s"].SyncedAt, "not stored again by each session")
+		})
+	}
+}
+
+// What an earlier daemon found is in the catalog alone, and `hub ls` says it too,
+// before anything has tried the server again.
+func TestListingsAgreeAfterARestart(t *testing.T) {
+	up := startFaultyServer(t)
+	up.status.Store(http.StatusServiceUnavailable)
+	opts := sameFiles(t, map[string]config.ServerConfig{"s": up.config()})
+	first := newTestDaemonDirect(t, opts)
+	require.Empty(t, first.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
+
+	sock, _ := startTestDaemonWithInstance(t, restarted(t, opts))
+	servers, err := NewClient(sock).Servers(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, pool.StateError, servers.Servers[0].State)
+	assert.Contains(t, servers.Servers[0].LastError, "Service Unavailable")
+	listed, err := NewClient(sock).ListTools(t.Context(), ToolsListRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, catalog.StatusError, listed.Servers[0].Status)
+}
+
+// A server that keeps failing is tried once in listAgainAfter, not once in each
+// search or listing.
+func TestAServerThatKeepsFailingIsNotTriedByEachSearch(t *testing.T) {
+	type door func(t *testing.T, client *Client, meta *mcp.ClientSession)
+	discover := func(req DiscoverRequest) door {
+		return func(t *testing.T, client *Client, _ *mcp.ClientSession) {
+			t.Helper()
+			_, err := client.DiscoverTools(t.Context(), req)
+			require.NoError(t, err)
+		}
+	}
+	search := discover(DiscoverRequest{Query: "read"})
+	lookup := discover(DiscoverRequest{IDs: []string{"s__read"}})
+	for name, tc := range map[string]struct {
+		kept    bool  // the tools were listed before the server failed
+		command bool  // a command that does not start, in place of a server over HTTP
+		down    int32 // the status of the server over HTTP
+		each    bool  // it is tried each time
+		ask     door
+	}{
+		"search": {ask: search},
+		"hub tools": {ask: func(t *testing.T, client *Client, _ *mcp.ClientSession) {
+			t.Helper()
+			_, err := client.ListTools(t.Context(), ToolsListRequest{})
+			require.NoError(t, err)
+		}},
+		"a command":          {command: true, ask: search},
+		"lookup, tools kept": {kept: true, ask: lookup},
+		"resources, tools kept": {kept: true, ask: func(t *testing.T, _ *Client, meta *mcp.ClientSession) {
+			t.Helper()
+			_, err := meta.ListResources(t.Context(), nil)
+			require.NoError(t, err)
+		}},
+		// As before: a sign-in counts at once.
+		"lookup, token refused": {kept: true, down: http.StatusUnauthorized, each: true, ask: lookup},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := startFaultyServer(t)
+			srv, tries := up.config(), func() int { return int(up.connects.Load()) }
+			if tc.command {
+				counter := filepath.Join(shortTempDir(t), "starts")
+				srv = mockUpstreamConfig(config.ScopeSession, "fail", counter)
+				tries = func() int { return countLines(t, counter) }
+			}
+			sock, d := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{"s": srv}))
+			client := NewClient(sock)
+			meta := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+			if tc.kept {
+				search(t, client, meta)
+			}
+			up.status.Store(cmp.Or(tc.down, int32(http.StatusServiceUnavailable)))
+			mark := tries()
+			_, err := client.Sync(t.Context(), SyncRequest{})
+			require.NoError(t, err)
+			one := tries() - mark // a command is started once for each protocol tried
+
+			want := tries()
+			asked := func(times int) {
+				t.Helper()
+				tc.ask(t, client, meta)
+				tc.ask(t, client, meta)
+				if tc.each {
+					times = 2
+				}
+				want += times * one
+				assert.Equal(t, want, tries())
+			}
+			asked(0)
+			age(d, listAgainAfter-5*time.Second)
+			asked(0)
+			age(d, 5*time.Second)
+			asked(1)
+		})
+	}
+}
+
+// Servers that failed before hold up a search or a listing once and together,
+// however many they are. Their lists are read on behind it.
+func TestServersThatFailedDoNotAddUpInASearch(t *testing.T) {
+	wait := relistWait
+	t.Cleanup(func() { relistWait = wait })
+	relistWait = 1500 * time.Millisecond
+	const servers = lazySyncConcurrency + 2
+
+	discover := func(t *testing.T, client *Client, req DiscoverRequest) {
+		t.Helper()
+		_, err := client.DiscoverTools(t.Context(), req)
+		require.NoError(t, err)
+	}
+	resources := func(t *testing.T, _ *Client, meta *mcp.ClientSession, _ []string) {
+		t.Helper()
+		_, err := meta.ListResources(t.Context(), nil)
+		require.NoError(t, err)
+	}
+	for name, tc := range map[string]struct {
+		kept      int  // servers whose tools were listed before they failed
+		connected bool // and one that has a connection, with an old list
+		ask       func(t *testing.T, client *Client, meta *mcp.ClientSession, ids []string)
+	}{
+		"search": {ask: func(t *testing.T, client *Client, _ *mcp.ClientSession, _ []string) {
+			t.Helper()
+			discover(t, client, DiscoverRequest{Query: "read"})
+		}},
+		"hub tools": {ask: func(t *testing.T, client *Client, _ *mcp.ClientSession, _ []string) {
+			t.Helper()
+			_, err := client.ListTools(t.Context(), ToolsListRequest{})
+			require.NoError(t, err)
+		}},
+		"lookup by id": {kept: servers, ask: func(t *testing.T, client *Client, _ *mcp.ClientSession, ids []string) {
+			t.Helper()
+			discover(t, client, DiscoverRequest{IDs: ids})
+		}},
+		"search and lookup at once": {kept: servers / 2, ask: func(t *testing.T, client *Client, _ *mcp.ClientSession, ids []string) {
+			t.Helper()
+			discover(t, client, DiscoverRequest{Query: "read", IDs: ids})
+		}},
+		"resources":                       {kept: servers, ask: resources},
+		"resources, with a connected one": {connected: true, ask: resources},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			clock := &testClock{}
+			ups, cfgs, ids := map[string]*faultyServer{}, map[string]config.ServerConfig{}, []string{}
+			for i := range servers {
+				id := fmt.Sprintf("s%d", i)
+				ups[id] = startFaultyServer(t)
+				cfgs[id] = ups[id].config()
+				if i < tc.kept {
+					ids = append(ids, id+"__read")
+				}
+			}
+			opts := sameFiles(t, cfgs)
+			opts.PoolOpts = pool.Options{Now: clock.now}
+			sock, d := startTestDaemonWithInstance(t, opts)
+			client := NewClient(sock)
+			meta := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta})
+			if tc.connected {
+				_, err := client.CallTool(t.Context(), ToolCallRequest{ID: "s0__read"})
+				require.NoError(t, err)
+			}
+			// The ones whose tools are kept answer the first search, the others never do.
+			fail := func(from, to int) {
+				for i := from; i < to; i++ {
+					if !tc.connected || i > 0 {
+						ups[fmt.Sprintf("s%d", i)].status.Store(http.StatusServiceUnavailable)
+					}
+				}
+			}
+			fail(tc.kept, servers)
+			discover(t, client, DiscoverRequest{Query: "read"})
+			fail(0, tc.kept)
+			_, err := client.Sync(t.Context(), SyncRequest{})
+			require.NoError(t, err)
+
+			hold := make(chan struct{})
+			for _, up := range ups {
+				up.status.Store(0)
+				up.hold.Store(&hold)
+			}
+			age(d, listAgainAfter)
+			clock.pass(pool.DefaultFresh)
+			connects := func() (n int32) {
+				for _, up := range ups {
+					n += up.connects.Load()
+				}
+				return n
+			}
+			before := connects()
+
+			started := time.Now()
+			tc.ask(t, client, meta, ids)
+			assert.Less(t, time.Since(started), 2*relistWait-100*time.Millisecond, "one wait in all")
+			want := before + servers
+			if tc.connected {
+				want-- // it is read on its connection
+			}
+			assert.Equal(t, want, connects(), "each was tried")
+			if !tc.connected {
+				started = time.Now()
+				tc.ask(t, client, meta, ids)
+				assert.Less(t, time.Since(started), relistWait/2, "the reads have been waited for")
+				assert.Equal(t, want, connects())
+			}
+
+			close(hold)
+			assert.Eventually(t, func() bool {
+				for name := range ups {
+					entry := d.catalogSnapshot().Servers[name]
+					if len(entry.Tools) != 2 || entry.ToolsStale || entry.LastError != "" {
+						return false
+					}
+				}
+				return true
+			}, 10*time.Second, 20*time.Millisecond, "the reads went on")
+		})
+	}
+}
+
+// A server that was never listed is waited for as long as it takes.
+func TestAServerNeverListedIsWaitedFor(t *testing.T) {
+	wait := relistWait
+	t.Cleanup(func() { relistWait = wait })
+	relistWait = 50 * time.Millisecond
+	up := startFaultyServer(t)
+	hold := make(chan struct{})
+	up.hold.Store(&hold)
+	d := newTestDaemonDirect(t, sameFiles(t, map[string]config.ServerConfig{"s": up.config()}))
+	time.AfterFunc(10*relistWait, func() { close(hold) })
+
+	assert.NotEmpty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
+}
+
+// A session that is given a connection made before a server failed learns nothing
+// new of it: the lists in the catalog stay, and stay stale.
+func TestAnOlderConnectionDoesNotPutAFailedServerRight(t *testing.T) {
+	up := startFaultyServer(t)
+	sock, d := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{"s": up.config()}))
+	open := func() {
+		t.Helper()
+		session := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModePassthrough})
+		require.Len(t, listedNames(t.Context(), t, session), 2)
+	}
+	open()
+	view := d.resolveEffectiveView("")
+	d.updateServerCatalogTools(view, "s", view.cfg.Servers["s"], []*mcp.Tool{{Name: "newer"}})
+	up.status.Store(http.StatusServiceUnavailable)
+	_, err := NewClient(sock).Sync(t.Context(), SyncRequest{})
+	require.NoError(t, err)
+
+	open()
+
+	entry := d.catalogSnapshot().Servers["s"]
+	require.Len(t, entry.Tools, 1)
+	assert.Equal(t, "newer", entry.Tools[0].Name)
+	assert.True(t, entry.ToolsStale)
+}
+
+// Prompts and resources from before a failure are read again by the next listing
+// of them, also when a call has listed the tools meanwhile.
+func TestACallAfterAFailureDoesNotPassOldPromptsForNew(t *testing.T) {
+	up := startSilentServer(t)
+	sock, _ := startTestDaemonWithInstance(t, sameFiles(t, map[string]config.ServerConfig{
+		"s": {Transport: config.TransportHTTP, URL: up.url, Scope: config.ScopeSession},
+	}))
+	client := NewClient(sock)
+	prompts := func() int {
+		t.Helper()
+		listed, err := dialTestMCPClient(t, DialMCPOptions{SocketPath: sock, Mode: ModeMeta}).ListPrompts(t.Context(), nil)
+		require.NoError(t, err)
+		return len(listed.Prompts)
+	}
+	require.Equal(t, 1, prompts())
+	up.refuseList.Store(http.StatusServiceUnavailable)
+	report, err := client.Sync(t.Context(), SyncRequest{})
+	require.NoError(t, err)
+	require.Equal(t, 1, report.Failed)
+
+	addPrompt(up.mcp, "second")
+	up.refuseList.Store(0)
+	_, err = client.CallTool(t.Context(), ToolCallRequest{ID: "s__get"})
+	require.NoError(t, err)
+
+	assert.Equal(t, 2, prompts())
+}
+
+// What a server could do before it failed does not refuse a request of it.
+func TestCapabilitiesFromBeforeAFailureAreNotGoneBy(t *testing.T) {
+	d := newTestDaemonDirect(t, sameFiles(t, map[string]config.ServerConfig{"s": {Transport: config.TransportHTTP, URL: "http://127.0.0.1:1"}}))
+	view := d.resolveEffectiveView("")
+	srv := view.cfg.Servers["s"]
+	known := func() bool {
+		_, known := d.coldCatalogCapabilities(&mcpSessionHandle{mode: ModeMeta}, authorizedBridgeServer{
+			view: view, srvName: "s", srvCfg: srv, poolKey: "s",
+		})
+		return known
+	}
+	d.commitServerCatalogEntry(view, "s", catalog.BuildServerEntryFromSnapshot("s", srv, catalog.ServerSnapshot{}, time.Now(), nil), "", false)
+	require.True(t, known())
+	d.commitServerCatalogEntry(view, "s", catalog.ServerEntry{Name: "s", StaticConfigHash: catalog.StaticConfigHash(srv), LastError: "down"}, "down", false)
+	assert.False(t, known())
+}
+
+// A read that hangs under settings changed since does not hold up the read of the
+// new ones.
+func TestAHungReadOfOlderSettingsIsGivenUp(t *testing.T) {
+	bad, good := startFaultyServer(t), startFaultyServer(t)
+	bad.status.Store(http.StatusServiceUnavailable)
+	opts := sameFiles(t, map[string]config.ServerConfig{"s": bad.config()})
+	sock, d := startTestDaemonWithInstance(t, opts)
+	search := func(ctx context.Context) []catalog.ToolMatch {
+		return d.discoverTools(ctx, DiscoverRequest{Query: "read"}).Matches
+	}
+	require.Empty(t, search(t.Context()))
+	hold := make(chan struct{})
+	bad.hold.Store(&hold)
+	bad.status.Store(0)
+	age(d, listAgainAfter)
+	brief, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.Empty(t, search(brief)) // its read goes on
+
+	cfg := config.Default()
+	cfg.Servers["s"] = good.config()
+	require.NoError(t, config.Save(opts.ConfigPath, cfg))
+	_, err := NewClient(sock).Reload(t.Context())
+	require.NoError(t, err)
+
+	started := time.Now()
+	assert.NotEmpty(t, search(t.Context()))
+	assert.Less(t, time.Since(started), 4*time.Second)
+}
+
+// A clock set back leaves a failure in the future. It does not keep a server from
+// being listed again until the clock has caught up.
+func TestAClockSetBackDoesNotPutOffTheNextTry(t *testing.T) {
+	up := startFaultyServer(t)
+	up.status.Store(http.StatusServiceUnavailable)
+	d := newTestDaemonDirect(t, sameFiles(t, map[string]config.ServerConfig{"s": up.config()}))
+	require.Empty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
+	up.status.Store(0)
+	age(d, -time.Hour)
+
+	assert.NotEmpty(t, d.discoverTools(t.Context(), DiscoverRequest{Query: "read"}).Matches)
 }
