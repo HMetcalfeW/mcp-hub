@@ -43,6 +43,10 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	_, last := wire.signedOut()
 	assert.Equal(t, http.StatusOK, last)
 
+	post(`{"jsonrpc":"2.0","id":3,"method":"subscriptions/listen"}`, http.StatusUnauthorized)
+	_, last = wire.signedOut()
+	assert.Equal(t, http.StatusOK, last)
+
 	// A read of the list is the server's, not the call's.
 	post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, http.StatusUnauthorized)
 	assert.Equal(t, http.StatusOK, a.status)

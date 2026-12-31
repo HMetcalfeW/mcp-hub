@@ -26,8 +26,8 @@ type tokenTransport struct {
 
 	// What became of the last POST, for Status to say of a connection at rest that
 	// it is signed out or cannot be reached. Why a connect or a list failed is
-	// taken from its own requests. The notice that a request was cancelled does not
-	// count.
+	// taken from its own requests. What go-sdk posts beside the requests does not
+	// count: the notice that one was cancelled, and the ask for the event stream.
 	mu       sync.Mutex
 	gone     string // why it did not get to the server; see goneBy
 	status   int
@@ -158,7 +158,9 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		a, _ = req.Context().Value(attemptKey{}).(*Attempt)
 	}
 	resp, err := t.send(req, a)
-	if method != netutil.CancelledNotice {
+	switch method {
+	case netutil.CancelledNotice, "subscriptions/listen": // may be answered after a later request
+	default:
 		t.record(resp, err)
 	}
 	return resp, err

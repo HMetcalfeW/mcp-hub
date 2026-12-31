@@ -20,6 +20,7 @@ import (
 
 	"github.com/HMetcalfeW/mcp-hub/hub"
 	"github.com/HMetcalfeW/mcp-hub/hubtest"
+	"github.com/HMetcalfeW/mcp-hub/internal/netutil"
 )
 
 // withoutSessions is a server that speaks protocol 2026-07-28: beside its requests the hub keeps an
@@ -155,6 +156,41 @@ func TestAFailedListNamesItsOwnAnswer(t *testing.T) {
 			assert.Equal(t, tc.status, now.HTTPStatus)
 		})
 	}
+}
+
+// The answer that opens the event stream can come after a call was refused. The refusal stays in the status.
+func TestAStreamOpenedLateDoesNotHideARefusedCall(t *testing.T) {
+	refused, opened := make(chan struct{}), make(chan struct{})
+	sayRefused, sayOpened := closeOnce(refused), closeOnce(opened)
+	next := withoutSessions(t)
+	h := newHub(t, hub.Options{Policy: allow}, hub.Server{Name: "s", URL: "http://localhost/mcp", Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		switch netutil.MessageMethod(r) {
+		case "tools/call":
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Request: r, Body: closeFunc(sayRefused)}, nil
+		case "subscriptions/listen":
+			select {
+			case <-refused:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Request: r,
+				Header: http.Header{"Content-Type": {"text/event-stream"}},
+				Body:   &silent{ctx: r.Context(), read: sayOpened, closed: make(chan struct{})}}, nil
+		}
+		return next.RoundTrip(r)
+	})})
+
+	_, err := call(t, h, "s__a", "")
+	require.ErrorIs(t, err, hub.ErrSignInRequired)
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event stream was not opened")
+	}
+
+	now := h.Status()[0]
+	assert.Equal(t, hub.CauseSignIn, now.Cause)
+	assert.Equal(t, http.StatusUnauthorized, now.HTTPStatus)
 }
 
 // The same for a list read again on a connection made before.
