@@ -395,6 +395,7 @@ func (d *Daemon) resolvePassthroughUpstream(
 	handle.mu.Lock()
 	handle.upstream = fresh
 	handle.mu.Unlock()
+	d.offerListed(fresh) // the server may have been started again with other tools
 	return view, srvCfg, fresh, "", nil
 }
 
