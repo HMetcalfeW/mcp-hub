@@ -2,10 +2,14 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,12 +24,19 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
+// lostAnswer is what a request of a forgotten session gets.
+type lostAnswer struct {
+	status int
+	body   string
+}
+
 // forgetfulServer is a countedServer whose sessions forget drops, as a server
 // that closes idle ones does. It has no event stream, so the next request is
 // the first to hear of it.
 type forgetfulServer struct {
 	*countedServer
 	forget func()
+	lost   atomic.Pointer[lostAnswer] // if set, in place of go-sdk's 404
 	// lists counts tools/list, and gets prompts/get and resources/read.
 	lists, gets atomic.Int32
 	listStatus  atomic.Int32 // answer tools/list with this status
@@ -35,7 +46,10 @@ type forgetfulServer struct {
 
 func startForgetfulServer(t *testing.T) *forgetfulServer {
 	t.Helper()
-	server := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, nil)
+	var forgotten atomic.Int32 // and so what the id of a session kept begins with
+	server := mcp.NewServer(&mcp.Implementation{Name: "up", Version: "1"}, &mcp.ServerOptions{
+		GetSessionID: func() string { return fmt.Sprintf("%d.%s", forgotten.Load(), rand.Text()) },
+	})
 	addTool(server, "read")
 	addPrompt(server, "greet")
 	server.AddResource(&mcp.Resource{Name: "note", URI: "file:///note"},
@@ -47,6 +61,7 @@ func startForgetfulServer(t *testing.T) *forgetfulServer {
 		listed   sync.Map // session ids that have listed
 	)
 	up := &forgetfulServer{forget: func() {
+		forgotten.Add(1)
 		sessions.Store(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	}}
 	up.forget()
@@ -68,6 +83,12 @@ func startForgetfulServer(t *testing.T) *forgetfulServer {
 		}
 		if r.Method == http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
+		}
+		id, lost := r.Header.Get("Mcp-Session-Id"), up.lost.Load()
+		if id != "" && lost != nil && !strings.HasPrefix(id, fmt.Sprintf("%d.", forgotten.Load())) {
+			w.WriteHeader(lost.status)
+			_, _ = io.WriteString(w, lost.body)
 			return true
 		}
 		sessions.Load().ServeHTTP(w, r)
@@ -172,24 +193,70 @@ func forEachRequest(t *testing.T, test func(t *testing.T, ctx context.Context, s
 }
 
 // A server drops an idle session. The list read again before the next request is
-// the first to hear of it, so the request is sent on a new connection.
+// the first to hear of it, so the request is sent on a new connection. The
+// protocol has the server answer 404; some answer 400 or 410.
 func TestARequestAfterAServerForgotTheSessionWorks(t *testing.T) {
 	t.Parallel()
-	forEachRequest(t, func(t *testing.T, ctx context.Context, scope string, r upRequest) {
-		t.Helper()
-		up, clock := startForgetfulServer(t), &testClock{}
-		sock, _ := forgetfulDaemon(t, config.ServerConfig{Transport: config.TransportHTTP, URL: up.url, Scope: scope}, clock.now)
-		send := r.dial(t, sock, "read")
-		require.NoError(t, send(ctx))
+	for name, answer := range map[string]lostAnswer{
+		"404": {http.StatusNotFound, "session not found"},
+		"400": {http.StatusBadRequest, "no valid session ID"},
+		"410": {http.StatusGone, "session gone"},
+		// An error that names no request is an answer to none.
+		"400 with an error for no request": {
+			http.StatusBadRequest,
+			`{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			forEachRequest(t, func(t *testing.T, ctx context.Context, scope string, r upRequest) {
+				t.Helper()
+				up, clock := startForgetfulServer(t), &testClock{}
+				up.lost.Store(&answer)
+				sock, _ := forgetfulDaemon(t, config.ServerConfig{Transport: config.TransportHTTP, URL: up.url, Scope: scope}, clock.now)
+				send := r.dial(t, sock, "read")
+				require.NoError(t, send(ctx))
 
-		up.forget()
-		clock.pass(pool.DefaultFresh)
-		connects, sent := up.connects.Load(), r.sent(up)
+				up.forget()
+				clock.pass(pool.DefaultFresh)
+				connects, sent := up.connects.Load(), r.sent(up)
 
-		require.NoError(t, send(ctx))
-		assert.Equal(t, connects+1, up.connects.Load(), "connects")
-		assert.Equal(t, sent+1, r.sent(up), "requests sent")
-	})
+				require.NoError(t, send(ctx))
+				assert.Equal(t, connects+1, up.connects.Load(), "connects")
+				assert.Equal(t, sent+1, r.sent(up), "requests sent")
+			})
+		})
+	}
+}
+
+// On the legacy SSE transport an error status to a POST ends the connection, also
+// one that passes, such as 503.
+func TestAListRefusedOnLegacySSEIsReadOnANewConnection(t *testing.T) {
+	t.Parallel()
+	for _, scope := range []string{config.ScopeShared, config.ScopeSession} {
+		for name, request := range upRequests() {
+			if !request.tool || scope == config.ScopeSession && request.mode == "" {
+				continue
+			}
+			t.Run(scope+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				up, clock := startPickyServer(t, true), &testClock{}
+				sock, _ := forgetfulDaemon(t, config.ServerConfig{Transport: config.TransportHTTP, URL: up.url, Scope: scope}, clock.now)
+				send := request.dial(t, sock, "ping")
+				require.NoError(t, send(ctx))
+
+				up.loseList.Store(http.StatusServiceUnavailable)
+				clock.pass(pool.DefaultFresh)
+				connects, calls := up.gets.Load(), up.calls.Load() // one GET is one connect
+
+				require.NoError(t, send(ctx))
+				assert.Equal(t, connects+1, up.gets.Load(), "connects")
+				assert.Equal(t, calls+1, up.calls.Load(), "calls sent")
+			})
+		}
+	}
 }
 
 // A request that was sent is not sent again, whatever its answer: the server may

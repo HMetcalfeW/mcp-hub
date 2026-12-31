@@ -319,10 +319,8 @@ func (d *Daemon) resolveForUse(
 	handle *passthroughServerHandle,
 ) (view effectiveView, srvCfg config.ServerConfig, u *pool.Upstream, errMsg string, err error) {
 	u, err = d.connectAndRelist(callCtx, handle.serverName, func() (effectiveView, config.ServerConfig, *pool.Upstream, error) {
-		var connected *pool.Upstream
-		var failed error
-		view, srvCfg, connected, errMsg, failed = d.resolvePassthroughUpstream(callCtx, handle)
-		return view, srvCfg, connected, failed
+		view, srvCfg, u, errMsg, err = d.resolvePassthroughUpstream(callCtx, handle)
+		return view, srvCfg, u, err
 	})
 	switch {
 	case u == nil:
