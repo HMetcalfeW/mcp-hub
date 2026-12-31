@@ -167,9 +167,9 @@ func TestCancelledDialDoesNotMarkTheServerGone(t *testing.T) {
 	_, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:1")
 	require.Error(t, err)
 	wire := &tokenTransport{}
-	wire.record(nil, err)
+	wire.record(1, nil, err)
 	assert.Empty(t, wire.unreached())
-	wire.record(nil, &net.OpError{Op: "dial", Err: io.ErrClosedPipe})
+	wire.record(2, nil, &net.OpError{Op: "dial", Err: io.ErrClosedPipe})
 	assert.Equal(t, "unreachable", wire.unreached())
 }
 

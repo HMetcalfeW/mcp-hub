@@ -43,11 +43,30 @@ func TestOnlyTheCallIsRecorded(t *testing.T) {
 	_, last := wire.signedOut()
 	assert.Equal(t, http.StatusOK, last)
 
+	post(`{"jsonrpc":"2.0","id":3,"method":"subscriptions/listen"}`, http.StatusUnauthorized)
+	_, last = wire.signedOut()
+	assert.Equal(t, http.StatusOK, last)
+
+	// The reply to a ping of the server's.
+	post(`{"jsonrpc":"2.0","id":4,"result":{}}`, http.StatusUnauthorized)
+	_, last = wire.signedOut()
+	assert.Equal(t, http.StatusOK, last)
+
 	// A read of the list is the server's, not the call's.
 	post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, http.StatusUnauthorized)
 	assert.Equal(t, http.StatusOK, a.status)
 	_, last = wire.signedOut()
 	assert.Equal(t, http.StatusUnauthorized, last)
+}
+
+// A call that was given up does not keep out the refusal of one sent before it.
+func TestACallGivenUpDoesNotHideAnEarlierRefusal(t *testing.T) {
+	wire := &tokenTransport{}
+	wire.record(2, nil, context.Canceled)
+	wire.record(1, &http.Response{StatusCode: http.StatusUnauthorized}, nil)
+	signedOut, status := wire.signedOut()
+	assert.True(t, signedOut)
+	assert.Equal(t, http.StatusUnauthorized, status)
 }
 
 // lockProbe is an error that notes whether mu was held while it was read.
@@ -115,7 +134,8 @@ func TestARefusalFromElsewhereIsNotASignIn(t *testing.T) {
 		testutil.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: http.NoBody}, nil
 		}))
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://elsewhere.example/messages", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://elsewhere.example/messages",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
 	require.NoError(t, err)
 	resp, err := wire.RoundTrip(req)
 	if resp != nil {
