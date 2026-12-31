@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
 	"github.com/HMetcalfeW/mcp-hub/internal/config"
+	"github.com/HMetcalfeW/mcp-hub/internal/failure"
 	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
@@ -299,9 +299,9 @@ func (d *Daemon) passthroughListSources(
 	sess *mcpSessionHandle,
 ) ([]listSource, error) {
 	names := sortedPassthroughHandleNames(sess.passthroughHandles)
-	sources := make([]listSource, 0, len(names))
-	var live []liveServer
-	for _, name := range names {
+	found := make([]*pool.Upstream, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
 		handle := sess.passthroughHandles[name]
 		if handle == nil {
 			continue
@@ -321,17 +321,30 @@ func (d *Daemon) passthroughListSources(
 		}
 		// Always route through resolvePassthroughUpstream so spec-changed ScopeSession
 		// upstreams roll over immediately while unchanged healthy specs hit its fast path.
-		_, srvCfg, u, errMsg, ctxErr := d.resolvePassthroughUpstream(ctx, handle)
-		if ctxErr != nil {
-			return nil, ctxErr
-		}
-		if errMsg != "" || u == nil || !u.Healthy() {
-			continue
-		}
-		sources = append(sources, listSource{serverName: name, live: u})
-		live = append(live, liveServer{name: name, cfg: srvCfg, u: u})
+		// All at once, and a server that cannot be connected to is left out.
+		wg.Go(func() {
+			_, srvCfg, u, errMsg, err := d.resolvePassthroughUpstream(ctx, handle)
+			if err != nil {
+				d.warnUnusable(ctx, "listing without a server that cannot be connected to", name, err, errMsg)
+				return
+			}
+			if u == nil || !u.Healthy() {
+				return
+			}
+			d.relistForListing(ctx, view, []liveServer{{name: name, cfg: srvCfg, u: u}}, everyList)
+			found[i] = u
+		})
 	}
-	d.relistForListing(ctx, view, live, everyList)
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sources := make([]listSource, 0, len(names))
+	for i, u := range found {
+		if u != nil {
+			sources = append(sources, listSource{serverName: names[i], live: u})
+		}
+	}
 	return sources, nil
 }
 
@@ -770,11 +783,13 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 ) (authorizedBridgeServer, error) {
 	if authz.handle != nil {
 		curView, curSrvCfg, u, errMsg, err := d.resolveForUse(ctx, authz.handle)
-		if errMsg != "" {
+		switch {
+		case ctx.Err() != nil:
+			return authorizedBridgeServer{}, ctx.Err()
+		case err != nil:
+			return authorizedBridgeServer{}, d.unsentRPCError(ctx, err, authz.srvName, errMsg)
+		case errMsg != "":
 			return authorizedBridgeServer{}, invalidParamsError(errMsg)
-		}
-		if err != nil {
-			return authorizedBridgeServer{}, err
 		}
 		authz.view = curView
 		authz.srvCfg = curSrvCfg
@@ -783,12 +798,18 @@ func (d *Daemon) acquireAuthorizedBridgeServer(
 		return authz, nil
 	}
 
-	u, err := d.acquireUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg)
+	u, err := d.connectUpstream(ctx, authz.view, sess.sessionID, sess.cwd, authz.srvName, authz.srvCfg)
+	doing := "connect to"
+	if err == nil {
+		doing, err = "refresh tools for", d.relist(ctx, authz.view, authz.srvName, authz.srvCfg, u, toolList(0))
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return authorizedBridgeServer{}, ctx.Err()
 		}
-		return authorizedBridgeServer{}, sanitizeBridgeRPCError(err, authz.poolKey, authz.srvName, authz.srvCfg)
+		lead := fmt.Sprintf("failed to %s server %q: ", doing, authz.srvName)
+		out := failureWords(authz.srvName, authz.srvCfg, lead, lead, false, err)
+		return authorizedBridgeServer{}, d.unsentRPCError(ctx, err, authz.srvName, out.msg)
 	}
 	authz.upstream = u
 	return authz, nil
@@ -850,6 +871,38 @@ func (d *Daemon) handleBridgeUpstreamError(
 	return sanitizeBridgeRPCError(err, target.poolKey, target.srvName, target.srvCfg)
 }
 
+// unsentRPCError is the error for a resource or prompt request that was not sent,
+// because its server could not be used, in msg's words. What answered the connect
+// did not answer the request, so its code is not passed on; a page to open is.
+func (d *Daemon) unsentRPCError(ctx context.Context, err error, srvName, msg string) error {
+	d.warnUnusable(ctx, "resource or prompt request could not use the server", srvName, err, msg)
+	if page, ok := sanitizeURLElicitationRequiredError(srvName, err); ok {
+		return page
+	}
+	return failedRPCError(err, msg)
+}
+
+// warnUnusable logs why a request could not use its server. One made in the pause
+// between two tries has nothing new to say.
+func (d *Daemon) warnUnusable(ctx context.Context, what, srvName string, err error, msg string) {
+	if ctx.Err() == nil && !errors.Is(err, pool.ErrBackingOff) {
+		d.logger.Warn(what, "func", "daemon.warnUnusable", "server", srvName, "error", msg)
+	}
+}
+
+// failedRPCError is msg as the error of a request, which unlike a tool call has no
+// result to say it in.
+func failedRPCError(err error, msg string) error {
+	if errors.Is(err, errRepoUntrusted) {
+		return invalidParamsError(msg)
+	}
+	code := int64(jsonrpc.CodeInternalError)
+	if cause, _ := failure.CauseOf(err, nil, 0); cause == "sign_in" {
+		code = jsonrpc.CodeInvalidRequest
+	}
+	return &jsonrpc.Error{Code: code, Message: msg}
+}
+
 func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.ServerConfig) error {
 	err = sanitizeRepoKeyError(err, poolKey, srvName)
 	if sanitized, isURLElicit := sanitizeURLElicitationRequiredError(srvName, err); isURLElicit {
@@ -858,17 +911,10 @@ func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.Se
 	// Nothing is recorded of a resource or a prompt. Both are reads, so asking
 	// again does no harm.
 	if out := failureWords(srvName, srvCfg, "", "", false, err); out != nil {
-		if errors.Is(err, errRepoUntrusted) {
-			return invalidParamsError(out.msg)
-		}
-		code := int64(jsonrpc.CodeInternalError)
-		if out.status == http.StatusUnauthorized {
-			code = jsonrpc.CodeInvalidRequest
-		}
-		return &jsonrpc.Error{Code: code, Message: out.msg}
+		return failedRPCError(err, out.msg)
 	}
 	var rpcErr *jsonrpc.Error
-	if errors.As(err, &rpcErr) && rpcErr != nil {
+	if errors.As(err, &rpcErr) && rpcErr != nil && rpcErr.Code != pool.RejectedCode {
 		return &jsonrpc.Error{
 			Code:    rpcErr.Code,
 			Message: redactServerErrorText(sanitizeRepoKeyMessage(rpcErr.Message, poolKey, srvName), srvCfg.URL),
@@ -877,7 +923,7 @@ func sanitizeBridgeRPCError(err error, poolKey, srvName string, srvCfg config.Se
 	}
 	return &jsonrpc.Error{
 		Code:    jsonrpc.CodeInternalError,
-		Message: redactServerError(err, srvCfg.URL),
+		Message: fmt.Sprintf("server %q: %s", srvName, redactServerError(err, srvCfg.URL)),
 	}
 }
 

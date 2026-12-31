@@ -150,10 +150,10 @@ func (o *httpStatusObserver) authHint() string {
 	}
 }
 
-// rejectedCode is the code of jsonrpc2.ErrRejected, which go-sdk does not
+// RejectedCode is the code of jsonrpc2.ErrRejected, which go-sdk does not
 // export: wire errors compare by code. A write failing with it leaves the
 // connection up.
-const rejectedCode = -32005
+const RejectedCode = -32005
 
 type keptError struct{ error }
 
@@ -161,7 +161,7 @@ func (e keptError) Unwrap() error { return e.error }
 
 func (keptError) Is(target error) bool {
 	wire, ok := target.(*jsonrpc.Error)
-	return ok && wire.Code == rejectedCode
+	return ok && wire.Code == RejectedCode
 }
 
 // keepSession stops a refused request from ending the connection. go-sdk's
