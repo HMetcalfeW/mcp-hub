@@ -177,9 +177,9 @@ func (r *Refresher) token(ctx context.Context, offered *seed, refused string) (C
 }
 
 // due says that the refresh token is to be spent: the access token has run out,
-// or it is the one refused, not a new one, and can be refreshed. The date of a credential is kept in
-// the store, so its age holds for every process. One dated later than now is
-// left alone. The caller holds the turn.
+// or it is the one refused, not a new one, and can be refreshed. The date of a
+// credential is kept in the store, so its age holds for every process. One dated
+// later than now is left alone. The caller holds the turn.
 func (r *Refresher) due(refused string) bool {
 	c := r.state.cred
 	if refused == "" {

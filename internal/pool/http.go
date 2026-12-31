@@ -477,16 +477,17 @@ type refusalRoundTripper struct {
 func (rt refusalRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	// No call waits for the end of a session, and the event stream is asked for
 	// again for as long as the connection lasts: neither spends a refresh token.
-	unawaited, hint := req.Method == http.MethodDelete || isStandaloneStream(req), rt.observer.authHint()
+	unawaited := req.Method == http.MethodDelete || isStandaloneStream(req)
 	if unawaited {
 		req = req.WithContext(auth.KeepRefreshToken(req.Context()))
-		if rt.observer.authMode == AuthOAuth {
-			hint = "the next call refreshes the token, or says to sign in"
-		}
 	}
 	resp, err := rt.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
+	}
+	hint := rt.observer.authHint()
+	if unawaited && rt.observer.authMode == AuthOAuth && resp.StatusCode == http.StatusUnauthorized {
+		hint = "the next call refreshes the token, or says to sign in"
 	}
 	if authErr := auth.ClassifyAuthResponse(rt.observer.label, rt.observer.endpoint, hint, resp); authErr != nil {
 		netutil.DrainAndClose(resp.Body, 0)

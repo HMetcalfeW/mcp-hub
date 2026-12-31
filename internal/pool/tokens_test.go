@@ -200,46 +200,60 @@ func TestErrorsNameAServerByItsLabel(t *testing.T) {
 // for as long as the connection lasts: a server that refuses their token spends
 // no refresh token.
 func TestARefusedStreamOrSessionEndSpendsNoRefreshToken(t *testing.T) {
-	defer requireNoLeak(t)
-	fastStream(t)
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return newTestHTTPMCPServer(nil) }, nil)
-	var asked, gets, deletes atomic.Int32
-	ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/token":
-			asked.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"access_token":"new","refresh_token":"r","token_type":"Bearer","expires_in":3600}`)
-		case r.Method == http.MethodGet:
-			gets.Add(1)
-			w.WriteHeader(http.StatusUnauthorized)
-		case r.Method == http.MethodDelete:
-			deletes.Add(1)
-			w.WriteHeader(http.StatusUnauthorized)
-		default:
-			handler.ServeHTTP(w, r)
-		}
-	}))
-	store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
-	require.NoError(t, store.Put(auth.TokenRecord{
-		Server: "srv", Endpoint: ts.URL + "/mcp", ClientID: "c", TokenURL: ts.URL + "/token",
-		Token:     &oauth2.Token{AccessToken: "first", RefreshToken: "r", Expiry: time.Now().Add(time.Hour)},
-		UpdatedAt: time.Now().Add(-2 * time.Minute), // old enough to be refreshed
-	}))
-	var logs lockedBuffer
-	p := New(Options{TokenStore: store, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
-	_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{
-		Name: "srv", Transport: TransportHTTP, URL: ts.URL + "/mcp", Auth: AuthOAuth,
-	})
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return gets.Load() >= 5 }, 5*time.Second, 10*time.Millisecond)
-	err = p.Close(context.Background())
-	require.ErrorIs(t, err, auth.ErrAuthRequired, "the DELETE is refused")
-	for _, said := range []string{logs.String(), err.Error()} {
-		assert.Contains(t, said, "HTTP 401 Unauthorized; the next call refreshes the token, or says to sign in")
-		assert.NotContains(t, said, "hub login", "the next call may do without")
-	}
+	const refreshes, signIn = "the next call refreshes the token, or says to sign in", "hub login"
+	for name, tc := range map[string]struct {
+		status               int
+		challenge, says, not string
+	}{
+		"401":                    {http.StatusUnauthorized, "", "HTTP 401 Unauthorized; " + refreshes, signIn},
+		"403 insufficient_scope": {http.StatusForbidden, `Bearer error="insufficient_scope"`, signIn, refreshes},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer requireNoLeak(t)
+			fastStream(t)
+			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return newTestHTTPMCPServer(nil) }, nil)
+			var asked, gets, deletes atomic.Int32
+			refuse := func(w http.ResponseWriter, seen *atomic.Int32) {
+				seen.Add(1)
+				w.Header().Set("WWW-Authenticate", tc.challenge)
+				w.WriteHeader(tc.status)
+			}
+			ts := newTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/token":
+					asked.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"access_token":"new","refresh_token":"r","token_type":"Bearer","expires_in":3600}`)
+				case r.Method == http.MethodGet:
+					refuse(w, &gets)
+				case r.Method == http.MethodDelete:
+					refuse(w, &deletes)
+				default:
+					handler.ServeHTTP(w, r)
+				}
+			}))
+			store := auth.NewFileStore(filepath.Join(t.TempDir(), "tokens.json"))
+			require.NoError(t, store.Put(auth.TokenRecord{
+				Server: "srv", Endpoint: ts.URL + "/mcp", ClientID: "c", TokenURL: ts.URL + "/token",
+				Token:     &oauth2.Token{AccessToken: "first", RefreshToken: "r", Expiry: time.Now().Add(time.Hour)},
+				UpdatedAt: time.Now().Add(-2 * time.Minute), // old enough to be refreshed
+			}))
+			var logs lockedBuffer
+			p := New(Options{TokenStore: store, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			_, err := p.Acquire(t.Context(), "", "", UpstreamSpec{
+				Name: "srv", Transport: TransportHTTP, URL: ts.URL + "/mcp", Auth: AuthOAuth,
+			})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return gets.Load() >= 5 }, 5*time.Second, 10*time.Millisecond)
+			err = p.Close(context.Background())
+			require.ErrorIs(t, err, auth.ErrAuthRequired, "the DELETE is refused")
+			for _, said := range []string{logs.String(), err.Error()} {
+				assert.Contains(t, said, tc.says)
+				assert.NotContains(t, said, tc.not)
+			}
 
-	assert.EqualValues(t, 1, deletes.Load())
-	assert.Zero(t, asked.Load(), "requests to the token endpoint")
+			assert.EqualValues(t, 1, deletes.Load())
+			assert.Zero(t, asked.Load(), "requests to the token endpoint")
+		})
+	}
 }
