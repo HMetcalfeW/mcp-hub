@@ -67,6 +67,20 @@ func (s *argsServer) hideUnlisted(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
+// endingWith ends a call the server still handles once end is done. A question the
+// server asked has no answer after its client left, and the server would wait for
+// one for ever before it closes.
+func endingWith(end context.Context) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(end, cancel)()
+			return next(ctx, method, req)
+		}
+	}
+}
+
 func (s *argsServer) received() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -76,7 +90,7 @@ func (s *argsServer) received() []string {
 func startArgsServer(t *testing.T) *argsServer {
 	t.Helper()
 	s := &argsServer{srv: mcp.NewServer(&mcp.Implementation{Name: "args", Version: "1"}, nil)}
-	s.srv.AddReceivingMiddleware(s.hideUnlisted)
+	s.srv.AddReceivingMiddleware(s.hideUnlisted, endingWith(t.Context()))
 	no, yes := false, true
 	for name, annotations := range map[string]*mcp.ToolAnnotations{
 		"read":    {ReadOnlyHint: true},
