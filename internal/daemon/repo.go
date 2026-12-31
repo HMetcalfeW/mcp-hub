@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/catalog"
@@ -29,14 +29,6 @@ type trackedRepoServer struct {
 	serverName string
 	srvCfg     config.ServerConfig
 	spec       pool.UpstreamSpec
-}
-
-type repoSessionEntry struct {
-	repoPath   string
-	sessionID  string
-	poolKey    string
-	serverName string
-	upstream   *pool.Upstream
 }
 
 type effectiveView struct {
@@ -207,6 +199,31 @@ func (d *Daemon) isRepoServerCurrent(repoPath, wantRepoHash, serverName string, 
 		serverConfigToSpec(serverName, activeSrv).Equal(serverConfigToSpec(serverName, srvCfg))
 }
 
+// stopUpstreams ends every connection that match accepts, running or starting.
+// repoPath and server are for the log; server is "" for all of a repository's.
+func (d *Daemon) stopUpstreams(
+	ctx context.Context,
+	repoPath, server string,
+	match func(pool.UpstreamSpec) bool,
+) {
+	// Close will not report this error again.
+	if err := d.pool.Evict(ctx, match); err != nil {
+		d.logger.Warn("failed to stop a server that changed, went or is no longer trusted",
+			"func", "daemon.stopUpstreams", "repo_path", repoPath, "server", server, "error", err)
+	}
+}
+
+// withPoolKey accepts one server's connections, whatever settings each was
+// started with.
+func withPoolKey(poolKey string) func(pool.UpstreamSpec) bool {
+	return func(s pool.UpstreamSpec) bool { return s.Name == poolKey }
+}
+
+// withPoolKeyPrefix accepts one repository's connections, and none for no prefix.
+func withPoolKeyPrefix(prefix string) func(pool.UpstreamSpec) bool {
+	return func(s pool.UpstreamSpec) bool { return prefix != "" && strings.HasPrefix(s.Name, prefix) }
+}
+
 func (d *Daemon) isRepoServerHashCurrent(repoPath, serverName, wantStaticHash string) bool {
 	trustedRepo, ok := d.loadTrustedRepo(repoPath)
 	if !ok {
@@ -233,6 +250,29 @@ func (d *Daemon) trackRepoServer(
 		return
 	}
 	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	d.trackRepoServerLocked(poolKey, repoPath, serverName, srvCfg, spec)
+}
+
+// trackRepoServerIfAbsent leaves a record as it is: it may be of newer settings.
+func (d *Daemon) trackRepoServerIfAbsent(
+	poolKey, repoPath, serverName string,
+	srvCfg config.ServerConfig,
+	spec pool.UpstreamSpec,
+) {
+	d.repoMu.Lock()
+	defer d.repoMu.Unlock()
+	if _, ok := d.trackedRepo[poolKey]; !ok && repoPath != "" {
+		d.trackRepoServerLocked(poolKey, repoPath, serverName, srvCfg, spec)
+	}
+}
+
+func (d *Daemon) trackRepoServerLocked(
+	poolKey, repoPath, serverName string,
+	srvCfg config.ServerConfig,
+	spec pool.UpstreamSpec,
+) {
+	d.knownRepos[repoPath] = struct{}{}
 	d.trackedRepo[poolKey] = trackedRepoServer{
 		poolKey:    poolKey,
 		repoPath:   repoPath,
@@ -240,7 +280,6 @@ func (d *Daemon) trackRepoServer(
 		srvCfg:     srvCfg,
 		spec:       spec.Normalized(),
 	}
-	d.repoMu.Unlock()
 }
 
 func (d *Daemon) updateTrackedRepoServer(poolKey string, srvCfg config.ServerConfig, spec pool.UpstreamSpec) {
@@ -333,132 +372,12 @@ func (d *Daemon) snapshotTrackedReposByPath() map[string][]trackedRepoServer {
 	return byRepo
 }
 
-func (d *Daemon) trackRepoSessionUpstream(
-	repoPath, sessionID, poolKey, serverName string,
-	u *pool.Upstream,
-) {
-	if repoPath == "" || sessionID == "" || u == nil {
-		return
-	}
+// collectKnownRepoPaths is every repository that a reload is to look at. It does
+// not go by the records alone: a session can run a server with older settings
+// after the record of the newer ones has gone.
+func (d *Daemon) collectKnownRepoPaths() []string {
 	d.repoMu.Lock()
-	bySess := d.repoSessions[repoPath]
-	if bySess == nil {
-		bySess = make(map[string]map[string]repoSessionEntry)
-		d.repoSessions[repoPath] = bySess
-	}
-	byKey := bySess[sessionID]
-	if byKey == nil {
-		byKey = make(map[string]repoSessionEntry)
-		bySess[sessionID] = byKey
-	}
-	byKey[poolKey] = repoSessionEntry{
-		repoPath:   repoPath,
-		sessionID:  sessionID,
-		poolKey:    poolKey,
-		serverName: serverName,
-		upstream:   u,
-	}
-	d.repoMu.Unlock()
-}
-
-func (d *Daemon) untrackRepoSession(sessionID string) {
-	if sessionID == "" {
-		return
-	}
-	d.repoMu.Lock()
-	for repoPath, bySess := range d.repoSessions {
-		delete(bySess, sessionID)
-		if len(bySess) == 0 {
-			delete(d.repoSessions, repoPath)
-		}
-	}
-	d.repoMu.Unlock()
-}
-
-func (d *Daemon) detachRepoSessionUpstreams(repoPath, poolKeyFilter string) []repoSessionEntry {
-	return d.detachRepoSessionUpstreamsWhere(repoPath, poolKeyFilter, nil)
-}
-
-func (d *Daemon) detachRepoSessionUpstreamsIfSpec(
-	repoPath, poolKeyFilter string,
-	spec pool.UpstreamSpec,
-) []repoSessionEntry {
-	return d.detachRepoSessionUpstreamsWhere(repoPath, poolKeyFilter, func(entry repoSessionEntry) bool {
-		return entry.upstream == nil || entry.upstream.SpecEqual(spec)
-	})
-}
-
-func (d *Daemon) detachRepoSessionUpstreamsWhere(
-	repoPath, poolKeyFilter string,
-	match func(repoSessionEntry) bool,
-) []repoSessionEntry {
-	if repoPath == "" {
-		return nil
-	}
-	d.repoMu.Lock()
-	defer d.repoMu.Unlock()
-
-	bySess := d.repoSessions[repoPath]
-	if len(bySess) == 0 {
-		return nil
-	}
-	var detached []repoSessionEntry
-	for sessionID, byKey := range bySess {
-		for key, entry := range byKey {
-			if poolKeyFilter != "" && key != poolKeyFilter {
-				continue
-			}
-			if match != nil && !match(entry) {
-				continue
-			}
-			detached = append(detached, entry)
-			delete(byKey, key)
-		}
-		if len(byKey) == 0 {
-			delete(bySess, sessionID)
-		}
-	}
-	if len(bySess) == 0 {
-		delete(d.repoSessions, repoPath)
-	}
-	return detached
-}
-
-func (d *Daemon) closeRepoSessionUpstreams(entries []repoSessionEntry) {
-	if len(entries) == 0 {
-		return
-	}
-	var wg sync.WaitGroup
-	for _, entry := range entries {
-		if entry.upstream == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(e repoSessionEntry) {
-			defer wg.Done()
-			if err := e.upstream.Close(); err != nil {
-				d.logger.Warn("failed to close untrusted or modified session repo upstream",
-					"func", "daemon.closeRepoSessionUpstreams",
-					"repo_path", e.repoPath,
-					"session_id", e.sessionID,
-					"server", e.serverName,
-					"error", err,
-				)
-			}
-		}(entry)
-	}
-	wg.Wait()
-}
-
-func (d *Daemon) collectKnownRepoPaths(trackedByRepo map[string][]trackedRepoServer) []string {
-	seen := make(map[string]struct{}, len(trackedByRepo))
-	for repoPath := range trackedByRepo {
-		seen[repoPath] = struct{}{}
-	}
-	d.repoMu.Lock()
-	for repoPath := range d.repoSessions {
-		seen[repoPath] = struct{}{}
-	}
+	seen := maps.Clone(d.knownRepos)
 	d.repoMu.Unlock()
 	d.catMu.RLock()
 	for repoPath := range d.repoCats {
@@ -470,63 +389,23 @@ func (d *Daemon) collectKnownRepoPaths(trackedByRepo map[string][]trackedRepoSer
 }
 
 func (d *Daemon) deleteRepoCatalog(repoPath string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-	d.catMu.Lock()
-	delete(d.repoCats, repoPath)
-	d.catMu.Unlock()
+	if repoPath == "" {
+		return // to dropFromCatalog this is the global catalog
+	}
+	d.dropFromCatalog(repoPath, func(string, catalog.ServerEntry) bool { return true })
 }
 
 func (d *Daemon) deleteRepoCatalogServerIfHash(repoPath, serverName, staleHash string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	cur := d.repoCats[repoPath]
-	if cur == nil {
-		return
-	}
-	entry, ok := cur.Servers[serverName]
-	if !ok || entry.StaticConfigHash != staleHash {
-		return
-	}
-	next := cur.Clone()
-	delete(next.Servers, serverName)
-	if len(next.Servers) == 0 {
-		delete(d.repoCats, repoPath)
-		return
-	}
-	d.repoCats[repoPath] = next
+	d.dropFromCatalog(repoPath, func(name string, entry catalog.ServerEntry) bool {
+		return name == serverName && entry.StaticConfigHash == staleHash
+	})
 }
 
 func (d *Daemon) pruneRepoCatalog(repoPath string, activeRepo map[string]config.ServerConfig) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	cur := d.repoCats[repoPath]
-	if cur == nil {
-		return
-	}
-	next := cur.Clone()
-	changed := false
-	for name, entry := range next.Servers {
+	d.dropFromCatalog(repoPath, func(name string, entry catalog.ServerEntry) bool {
 		srvCfg, ok := activeRepo[name]
-		if !ok || catalog.StaticConfigHash(srvCfg) != entry.StaticConfigHash {
-			delete(next.Servers, name)
-			changed = true
-		}
-	}
-	if !changed {
-		return
-	}
-	if len(next.Servers) == 0 {
-		delete(d.repoCats, repoPath)
-		return
-	}
-	d.repoCats[repoPath] = next
+		return !ok || catalog.StaticConfigHash(srvCfg) != entry.StaticConfigHash
+	})
 }
 
 func repoPoolKeyPrefix(repoPath string) string {

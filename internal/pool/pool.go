@@ -89,6 +89,7 @@ type resolvedOptions struct {
 	noInputRounds     bool
 	abort             context.Context // ends to cut requests and processes
 	closing           context.Context // ends when the pool begins to close
+	asking            context.Context // ends what a server has asked the client
 }
 
 // DefaultTokens is the source of spec's token where Options.Tokens gives none:
@@ -167,6 +168,7 @@ func resolveOptions(opts Options) resolvedOptions {
 		closeGrace:        cmp.Or(opts.CloseGrace, DefaultCloseGrace),
 		abort:             context.Background(),
 		closing:           context.Background(),
+		asking:            context.Background(),
 		now:               now,
 	}
 }
@@ -192,9 +194,14 @@ type pendingStart struct {
 }
 
 type pendingSessionStart struct {
+	spec     UpstreamSpec
 	done     chan struct{}
 	cancel   context.CancelFunc
 	released bool
+	waiting  int  // the calls that wait for it, the one that made it too
+	givenUp  bool // the last of them gave up, which ended it
+	u        *Upstream
+	err      error
 }
 
 // Pool manages session-scoped and shared-scoped stdio MCP upstream processes.
@@ -490,160 +497,171 @@ func (p *Pool) finishSharedStart(
 	)
 }
 
+// acquireSession starts spec for the session, or waits for the start that another
+// call of the session has made, so that calls that arrive together start one server.
 func (p *Pool) acquireSession(ctx context.Context, sessionID, cwd string, spec UpstreamSpec) (*Upstream, error) {
-	existing, stale, startCtx, ps, bridge, err := p.beginSessionStartLocked(ctx, sessionID, spec)
-	if stale != nil && (err != nil || existing != nil) {
-		stale.retire()
+	for {
+		existing, stale, ps, err := p.joinSessionStart(ctx, sessionID, cwd, spec)
+		if stale != nil {
+			stale.retire()
+		}
+		if err != nil || existing != nil {
+			return existing, err
+		}
+		if err := waitPending(ctx, ps.done); err != nil {
+			p.leaveSessionStart(ps)
+			return nil, err
+		}
+		if ps.err != nil && ps.givenUp && !ps.released {
+			continue // the start was ending for want of a call as this one came
+		}
+		return ps.u, ps.err
 	}
-	if err != nil || existing != nil {
-		return existing, err
-	}
-	defer p.startWG.Done()
-	defer ps.cancel()
-
-	if stale != nil {
-		stale.retire()
-	}
-
-	opts := p.opts
-	opts.bridge = bridge
-	u, err := connectUpstreamWithSession(startCtx, spec, sessionID, cwd, opts)
-	if err != nil {
-		return nil, p.finishFailedSessionStart(sessionID, ps, err)
-	}
-	return p.installSessionUpstream(ctx, sessionID, spec, ps, u)
 }
 
-func (p *Pool) beginSessionStartLocked(
+// joinSessionStart returns the connection of the session, or the start to wait
+// for, which it makes if there is none. The caller retires toRetire.
+func (p *Pool) joinSessionStart(
 	ctx context.Context,
-	sessionID string,
+	sessionID, cwd string,
 	spec UpstreamSpec,
-) (existing, stale *Upstream, startCtx context.Context, ps *pendingSessionStart, bridge *SessionBridge, err error) {
+) (existing, toRetire *Upstream, start *pendingSessionStart, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return nil, nil, nil, nil, nil, ErrPoolClosed
+		return nil, nil, nil, ErrPoolClosed
 	}
-	if sessMap := p.sessions[sessionID]; sessMap != nil {
-		if cur := sessMap[spec.Name]; cur != nil {
-			if cur.Healthy() && cur.SpecEqual(spec) {
-				return cur, nil, nil, nil, nil, nil
-			}
-			delete(sessMap, spec.Name)
-			stale = cur
+	var stale *Upstream
+	if cur := p.sessions[sessionID][spec.Name]; cur != nil {
+		if cur.Healthy() && cur.SpecEqual(spec) {
+			return cur, nil, nil, nil
 		}
+		delete(p.sessions[sessionID], spec.Name)
+		stale = cur
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, stale, nil, nil, nil, ctxErr
+		return nil, stale, nil, ctxErr
+	}
+	for ps := range p.sessionStarts[sessionID] {
+		if !ps.released && ps.u == nil && ps.spec.Equal(spec) {
+			ps.waiting++
+			return nil, stale, ps, nil
+		}
 	}
 
-	startCtx, cancel := p.withPoolCancel(ctx)
-	ps = &pendingSessionStart{
-		done:   make(chan struct{}),
-		cancel: cancel,
-	}
+	// The start is not the caller's alone, so it does not end with ctx.
+	startCtx, cancel := p.withPoolCancel(context.WithoutCancel(ctx))
+	ps := &pendingSessionStart{spec: spec, done: make(chan struct{}), cancel: cancel, waiting: 1}
 	if p.sessionStarts[sessionID] == nil {
 		p.sessionStarts[sessionID] = make(map[*pendingSessionStart]struct{})
 	}
 	p.sessionStarts[sessionID][ps] = struct{}{}
 	p.startWG.Add(1)
-	return nil, stale, startCtx, ps, p.sessionBridges[sessionID], nil
+	opts := p.opts
+	opts.bridge = p.sessionBridges[sessionID]
+	panicked := func() int { return p.countPanic(spec.Name) }
+	goSafe(p.opts.logger, spec.Name, "connect", panicked, func() {
+		p.runSessionStart(startCtx, sessionID, cwd, ps, stale, opts)
+	})
+	return nil, nil, ps, nil
 }
 
-func (p *Pool) finishFailedSessionStart(sessionID string, ps *pendingSessionStart, connectErr error) error {
+// leaveSessionStart is for a call that gives up. The last one ends the start, and
+// returns once its process is gone.
+func (p *Pool) leaveSessionStart(ps *pendingSessionStart) {
 	p.mu.Lock()
-	p.removeSessionStartLocked(sessionID, ps)
-	err := connectErr
-	switch {
-	case p.closed:
-		err = ErrPoolClosed
-	case ps.released:
-		err = ErrUpstreamClosed
+	ps.waiting--
+	last := ps.waiting == 0
+	if last {
+		ps.givenUp = true
+		ps.cancel()
 	}
 	p.mu.Unlock()
-	close(ps.done)
-	return err
+	if last {
+		<-ps.done
+	}
 }
 
-func (p *Pool) installSessionUpstream(
+func (p *Pool) runSessionStart(
 	ctx context.Context,
-	sessionID string,
-	spec UpstreamSpec,
+	sessionID, cwd string,
 	ps *pendingSessionStart,
-	u *Upstream,
-) (*Upstream, error) {
-	var (
-		result  *Upstream
-		toClose *Upstream
-		err     error
-	)
+	stale *Upstream,
+	opts resolvedOptions,
+) {
+	defer p.startWG.Done()
+	defer ps.cancel()
+	// What the server asks the client ends with a start that is given up, whose
+	// connection cannot close before. It outlives a start that goes well.
+	asking, endAsking := context.WithCancel(context.Background())
+	defer context.AfterFunc(ctx, endAsking)()
+	opts.asking = asking
+	var u *Upstream
+	err := errPanicked // unless the connect returns
+	defer func() { p.finishSessionStart(sessionID, ps, u, err) }()
 
+	if stale != nil {
+		stale.retire()
+	}
+	u, err = connectUpstreamWithSession(ctx, ps.spec, sessionID, cwd, opts)
+}
+
+func (p *Pool) finishSessionStart(sessionID string, ps *pendingSessionStart, u *Upstream, err error) {
+	toClose := u
 	p.mu.Lock()
-	p.removeSessionStartLocked(sessionID, ps)
 	switch {
 	case p.closed:
 		err = ErrPoolClosed
-		toClose = u
 	case ps.released:
 		err = ErrUpstreamClosed
-		toClose = u
-	case ctx.Err() != nil:
-		err = ctx.Err()
-		toClose = u
+	case err != nil:
+	case ps.waiting == 0:
+		err = context.Canceled
 	default:
-		result, toClose = p.storeSessionUpstreamLocked(sessionID, spec, u)
+		ps.u = u
+		toClose = p.storeSessionUpstreamLocked(sessionID, ps.spec, u)
 	}
+	ps.err = err
 	p.mu.Unlock()
 
+	// The start lasts until toClose is closed: see retire.
+	defer func() {
+		p.mu.Lock()
+		delete(p.sessionStarts[sessionID], ps)
+		if len(p.sessionStarts[sessionID]) == 0 {
+			delete(p.sessionStarts, sessionID)
+		}
+		p.mu.Unlock()
+		close(ps.done)
+	}()
 	if toClose != nil {
 		toClose.retire()
 	}
-	close(ps.done)
-
-	if err != nil {
-		return nil, err
-	}
-	if result == u {
+	if err == nil {
 		p.opts.logger.Info("started session upstream",
 			"func", "pool.Pool.acquireSession",
 			"session_id", sessionID,
-			"server", spec.Name,
+			"server", ps.spec.Name,
 			"tools", u.toolCount(),
 		)
 	}
-	return result, nil
 }
 
-func (p *Pool) storeSessionUpstreamLocked(sessionID string, spec UpstreamSpec, u *Upstream) (result, toClose *Upstream) {
+// storeSessionUpstreamLocked returns the connection that u replaces, if any.
+func (p *Pool) storeSessionUpstreamLocked(sessionID string, spec UpstreamSpec, u *Upstream) (replaced *Upstream) {
 	sessMap := p.sessions[sessionID]
 	if sessMap == nil {
 		sessMap = make(map[string]*Upstream)
 		p.sessions[sessionID] = sessMap
 	}
-	if existing := sessMap[spec.Name]; existing != nil {
-		if existing.Healthy() && existing.SpecEqual(spec) {
-			return existing, u
-		}
-		toClose = existing
-	}
+	replaced = sessMap[spec.Name]
 	sessMap[spec.Name] = u
 	p.trackLocked(u)
 	u.startMonitor(func(dead *Upstream) {
 		p.onSessionExit(sessionID, dead)
 	})
-	return u, toClose
-}
-
-func (p *Pool) removeSessionStartLocked(sessionID string, ps *pendingSessionStart) {
-	starts := p.sessionStarts[sessionID]
-	if starts == nil {
-		return
-	}
-	delete(starts, ps)
-	if len(starts) == 0 {
-		delete(p.sessionStarts, sessionID)
-	}
+	return replaced
 }
 
 func (p *Pool) onSharedExit(u *Upstream) {
@@ -712,63 +730,63 @@ func (p *Pool) detachSessionLocked(sessionID string) ([]*Upstream, []<-chan stru
 	return upstreams, dones
 }
 
-// EvictShared removes and closes the named shared upstream, if present, and
-// aborts and awaits teardown of any in-flight shared start for that server name.
+// EvictShared is Evict for the named shared upstream.
 func (p *Pool) EvictShared(ctx context.Context, serverName string) error {
-	p.mu.Lock()
-	u := p.shared[serverName]
-	delete(p.shared, serverName)
-	pending := p.starting[serverName]
-	if pending != nil {
-		pending.evicted = true
-		if pending.cancel != nil {
-			pending.cancel()
-		}
-	}
-	p.mu.Unlock()
-
-	var closeErr, waitErr error
-	if u != nil {
-		closeErr = closeUpstreams(ctx, []*Upstream{u})
-	}
-	if pending != nil {
-		waitErr = waitPending(ctx, pending.done)
-	}
-	return errors.Join(closeErr, waitErr)
+	return p.Evict(ctx, func(s UpstreamSpec) bool { return s.Scope == ScopeShared && s.Name == serverName })
 }
 
-// EvictSharedIfSpec removes and closes the running shared upstream and/or aborts
-// an in-flight shared start for serverName ONLY when its spec matches oldSpec.
-// A newly started replacement with a different spec (e.g., v2 during reload) is untouched.
+// EvictSharedIfSpec is EvictShared for one that runs or starts as oldSpec says.
+// A replacement with a different spec (v2 during a reload) is untouched.
 func (p *Pool) EvictSharedIfSpec(ctx context.Context, serverName string, oldSpec UpstreamSpec) error {
-	target := oldSpec.Normalized()
+	return p.Evict(ctx, func(s UpstreamSpec) bool {
+		return s.Scope == ScopeShared && s.Name == serverName && s.Equal(oldSpec)
+	})
+}
 
+// Evict removes and closes every upstream that match accepts, shared and of any
+// session, ends those that are starting, and waits for them until ctx ends. The
+// calls that wait for an ended start get ErrUpstreamClosed. match runs under the
+// pool's lock.
+func (p *Pool) Evict(ctx context.Context, match func(UpstreamSpec) bool) error {
 	var (
-		u       *Upstream
-		pending *pendingStart
+		upstreams []*Upstream
+		dones     []<-chan struct{}
 	)
 	p.mu.Lock()
-	if cur := p.shared[serverName]; cur != nil && cur.SpecEqual(target) {
-		u = cur
-		delete(p.shared, serverName)
-	}
-	if pend := p.starting[serverName]; pend != nil && pend.spec.Equal(target) {
-		pend.evicted = true
-		if pend.cancel != nil {
-			pend.cancel()
+	for name, u := range p.shared {
+		if match(u.spec) {
+			delete(p.shared, name)
+			upstreams = append(upstreams, u)
 		}
-		pending = pend
+	}
+	for _, pending := range p.starting {
+		if match(pending.spec) {
+			pending.evicted = true
+			pending.cancel()
+			dones = append(dones, pending.done)
+		}
+	}
+	for _, byName := range p.sessions {
+		for _, u := range byName {
+			if match(u.spec) {
+				// It leaves the list as its process ends, so that a session which
+				// starts the server again meanwhile waits for that: see retire.
+				u.closed.Store(true)
+				upstreams = append(upstreams, u)
+			}
+		}
+	}
+	for _, starts := range p.sessionStarts {
+		for ps := range starts {
+			if match(ps.spec) {
+				ps.released = true
+				ps.cancel()
+				dones = append(dones, ps.done)
+			}
+		}
 	}
 	p.mu.Unlock()
-
-	var closeErr, waitErr error
-	if u != nil {
-		closeErr = closeUpstreams(ctx, []*Upstream{u})
-	}
-	if pending != nil {
-		waitErr = waitPending(ctx, pending.done)
-	}
-	return errors.Join(closeErr, waitErr)
+	return errors.Join(closeUpstreams(ctx, upstreams), waitPending(ctx, dones...))
 }
 
 func waitPending(ctx context.Context, dones ...<-chan struct{}) error {

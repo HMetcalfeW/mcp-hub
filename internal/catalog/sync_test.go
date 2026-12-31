@@ -510,6 +510,36 @@ func TestSyncServer(t *testing.T) {
 	})
 }
 
+// A sync that fails keeps the lists read before, marked stale.
+func TestSyncAllKeepsTheListsOfAServerItCannotRead(t *testing.T) {
+	for name, fail := range map[string]func(t *testing.T, ts *httptest.Server){
+		"gone": func(_ *testing.T, ts *httptest.Server) { ts.Close() },
+		"token refused": func(t *testing.T, _ *httptest.Server) {
+			t.Helper()
+			t.Setenv("CATALOG_TEST_TOKEN", "another")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("CATALOG_TEST_TOKEN", "token")
+			ts := newStreamableTestServer(t, "v1", "token")
+			cfg := servercfg.Default()
+			cfg.Servers["s"] = servercfg.ServerConfig{Transport: servercfg.TransportHTTP, URL: ts.URL,
+				Scope: servercfg.ScopeShared, Auth: servercfg.AuthBearer, AuthEnv: "CATALOG_TEST_TOKEN"}
+			before, report, err := SyncAll(t.Context(), cfg, nil, "", "", fastPoolOpts())
+			require.NoError(t, err)
+			require.Zero(t, report.Failed)
+			require.NotEmpty(t, before.Servers["s"].Tools)
+
+			fail(t, ts)
+			after, report, err := SyncAll(t.Context(), cfg, before, "", "", fastPoolOpts())
+			require.NoError(t, err)
+			require.Equal(t, 1, report.Failed)
+			assert.Len(t, after.Servers["s"].Tools, len(before.Servers["s"].Tools))
+			assert.True(t, after.Servers["s"].ToolsStale)
+		})
+	}
+}
+
 func TestSyncAll(t *testing.T) {
 	ctx := context.Background()
 

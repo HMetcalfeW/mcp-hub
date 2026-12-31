@@ -286,7 +286,7 @@ func TestAServersAddressKeepsItsKeyOutOfErrors(t *testing.T) {
 					assert.NotContains(t, line, "K3y", where)
 				}
 			}
-			if !c.syncs {
+			if !c.syncs && !c.connected { // a server that was listed keeps its lists
 				assert.Contains(t, files.String(), "last_error")
 			}
 			assert.Contains(t, logged.String(), "keyed")
@@ -365,6 +365,6 @@ func TestAFailedEvictionOfAnUntrustedServerIsLogged(t *testing.T) {
 
 	d.discardUntrustedUpstream(d.resolveEffectiveView(""), "gone", srvCfg, "gone", spec, u)
 
-	assert.Contains(t, logged.String(), "failed to evict an untrusted shared repo upstream")
+	assert.Contains(t, logged.String(), "failed to stop a server that changed, went or is no longer trusted")
 	assert.NotContains(t, logged.String(), "K3y")
 }

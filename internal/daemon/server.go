@@ -101,9 +101,9 @@ type Daemon struct {
 	cat         *catalog.Catalog
 	repoCats    map[string]*catalog.Catalog // keyed by canonical repoPath; never persisted to global catalog.json
 
-	repoMu       sync.Mutex
-	trackedRepo  map[string]trackedRepoServer                      // keyed by poolKey
-	repoSessions map[string]map[string]map[string]repoSessionEntry // repoPath -> sessionID -> poolKey -> entry
+	repoMu      sync.Mutex
+	trackedRepo map[string]trackedRepoServer // keyed by poolKey
+	knownRepos  map[string]struct{}          // every repoPath that has had a record
 
 	syncMu           sync.Mutex
 	syncShuttingDown bool
@@ -188,7 +188,7 @@ func New(opts Options) (*Daemon, error) {
 		cat:                cat,
 		repoCats:           make(map[string]*catalog.Catalog),
 		trackedRepo:        make(map[string]trackedRepoServer),
-		repoSessions:       make(map[string]map[string]map[string]repoSessionEntry),
+		knownRepos:         make(map[string]struct{}),
 		syncInflight:       make(map[string]*inflightSync),
 		listReads:          make(map[*pool.Upstream]*listRead),
 		serverErrors:       make(map[string]string),
@@ -996,6 +996,10 @@ func buildServerStatus(
 		}
 		return st
 	}
+	// What was found before this daemon started is in the catalog alone.
+	if acquireErr == "" && catStatus == catalog.StatusError && catEntry != nil {
+		acquireErr = redactServerErrorText(catEntry.LastError, srvCfg.URL)
+	}
 	if acquireErr != "" {
 		st.State = pool.StateError
 		st.LastError = acquireErr
@@ -1046,6 +1050,22 @@ func (d *Daemon) setServerError(poolKey, msg string, authRequired bool) {
 		delete(d.serverAuthErrors, poolKey)
 	}
 	d.errMu.Unlock()
+}
+
+// failedLately reports that the server's last failure is less than listAgainAfter
+// old. One in the future, after a clock was set back, does not count.
+func (d *Daemon) failedLately(poolKey string) bool {
+	d.errMu.RLock()
+	defer d.errMu.RUnlock()
+	age := time.Since(d.serverErrorAt[poolKey])
+	return age >= 0 && age < listAgainAfter
+}
+
+// signInNeeded reports that the server's last failure was a refused sign-in.
+func (d *Daemon) signInNeeded(poolKey string) bool {
+	d.errMu.RLock()
+	defer d.errMu.RUnlock()
+	return d.serverAuthErrors[poolKey]
 }
 
 func (d *Daemon) clearServerError(poolKey string) {

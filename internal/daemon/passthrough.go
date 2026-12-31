@@ -43,7 +43,6 @@ type passthroughServerHandle struct {
 	sessionID  string
 
 	mu       sync.Mutex
-	srvCfg   config.ServerConfig
 	upstream *pool.Upstream
 
 	toolsMu sync.Mutex
@@ -193,7 +192,6 @@ func (d *Daemon) runPassthroughSession(
 func (d *Daemon) releaseSessionUpstreams(sessionID string) {
 	bridge := d.bridges.detach(sessionID)
 	d.subHub.unregisterSession(sessionID)
-	d.untrackRepoSession(sessionID)
 
 	// Use a fresh background context so session subprocess teardown always completes
 	// even when the parent session context was canceled.
@@ -249,6 +247,7 @@ func (d *Daemon) acquireSessionUpstreams(
 		wg.Add(1)
 		go func(idx int, serverName string, cfg config.ServerConfig) {
 			defer wg.Done()
+			asked := time.Now()
 			// A session keeps the servers it starts with, so it asks for another try.
 			d.pool.RetryNow(poolServerKey(view, serverName))
 			// A starting session makes no request yet, so it does not wait.
@@ -263,6 +262,7 @@ func (d *Daemon) acquireSessionUpstreams(
 				return
 			}
 			d.relistForListing(ctx, view, []liveServer{{name: serverName, cfg: cfg, u: u}}, toolList(pool.SessionListAge))
+			d.keepSessionTools(view, serverName, cfg, u, asked)
 			results[idx] = u
 		}(i, name, srvCfg)
 	}
@@ -279,12 +279,21 @@ func (d *Daemon) acquireSessionUpstreams(
 				cwd:        params.cwd,
 				profile:    params.profile,
 				sessionID:  sessionID,
-				srvCfg:     view.cfg.Servers[name],
 				upstream:   u,
 			})
 		}
 	}
 	return out
+}
+
+// keepSessionTools gives a server's tools to the catalog where its lists could
+// not be read and a session that asked for it at asked has read its tools since.
+func (d *Daemon) keepSessionTools(view effectiveView, name string, srvCfg config.ServerConfig, u *pool.Upstream, asked time.Time) {
+	// A connection that listed before says nothing about the failure.
+	if u.Lists().ToolsReadAt().Before(asked) || !listFailed(d.catalogForView(view), name, srvCfg) {
+		return
+	}
+	d.updateServerCatalogTools(view, name, srvCfg, u.Tools())
 }
 
 func matchingServerNames(cfg *config.Config, profile string) []string {
@@ -368,10 +377,9 @@ func (d *Daemon) resolvePassthroughUpstream(
 
 	handle.mu.Lock()
 	cur := handle.upstream
-	specMatches := serverConfigToSpec(poolKey, handle.srvCfg).Equal(wantSpec)
 	handle.mu.Unlock()
 
-	if cur != nil && cur.Healthy() && specMatches {
+	if cur != nil && cur.Healthy() && cur.SpecEqual(wantSpec) {
 		return view, srvCfg, cur, "", nil
 	}
 
@@ -386,8 +394,8 @@ func (d *Daemon) resolvePassthroughUpstream(
 
 	handle.mu.Lock()
 	handle.upstream = fresh
-	handle.srvCfg = srvCfg
 	handle.mu.Unlock()
+	d.offerListed(fresh) // the server may have been started again with other tools
 	return view, srvCfg, fresh, "", nil
 }
 

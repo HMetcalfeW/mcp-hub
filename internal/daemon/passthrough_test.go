@@ -93,7 +93,14 @@ func runMockUpstream(mode string, extra []string) int {
 		return runMetaMockUpstream(extra)
 	case "progress":
 		return runProgressMockUpstream(extra)
-	case "fail":
+	case "silent": // counts its start in the file named, and answers nothing
+		appendCounterLine(extra[0], "start")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return 0
+	case "fail": // counts its start where a file is named
+		if len(extra) > 0 {
+			appendCounterLine(extra[0], "start")
+		}
 		fmt.Fprintln(os.Stderr, "intentional upstream startup failure")
 		return 1
 	default:

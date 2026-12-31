@@ -1149,6 +1149,10 @@ func TestLoopbackHTTPStartupHealthTokenAndShutdown(t *testing.T) {
 		assert.Equal(t, tokenPath, health.HTTPTokenPath)
 
 		// Verify startup logs contain addr + token path and NEVER leak the token value.
+		// The daemon answers before it writes this line.
+		require.Eventually(t, func() bool {
+			return strings.Contains(logBuf.String(), "daemon listening")
+		}, 10*time.Second, 5*time.Millisecond)
 		logs := logBuf.String()
 		assert.Contains(t, logs, boundAddr)
 		assert.Contains(t, logs, tokenPath)

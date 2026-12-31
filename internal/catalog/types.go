@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/guard"
+	"github.com/HMetcalfeW/mcp-hub/internal/pool"
 )
 
 const (
@@ -28,7 +29,8 @@ const (
 	StatusIndexed = "indexed"
 	// StatusUnindexed indicates a server has no matching catalog snapshot for its current static configuration.
 	StatusUnindexed = "unindexed"
-	// StatusError indicates the most recent sync for a server failed with a non-auth error.
+	// StatusError indicates a server could not be listed, for another reason than a
+	// sign-in, and no lists of it read before are held.
 	StatusError = "error"
 	// StatusAuthRequired indicates the server requires authentication before tools can be indexed or invoked.
 	StatusAuthRequired = "auth_required"
@@ -85,8 +87,8 @@ type ServerEntry struct {
 	Resources         []*mcp.Resource           `json:"resources,omitempty"`
 	ResourceTemplates []*mcp.ResourceTemplate   `json:"resource_templates,omitempty"`
 	Prompts           []*mcp.Prompt             `json:"prompts,omitempty"`
-	// ToolsStale is set when the token was rejected since the tools were listed.
-	// They may be searched for, but are listed again before anything is decided.
+	// ToolsStale is set when the server could not be listed since these lists were
+	// read. They may be searched for, but are listed again before anything is decided.
 	ToolsStale bool `json:"tools_stale,omitempty"`
 }
 
@@ -141,6 +143,8 @@ type ServerSyncReport struct {
 	Error                 string              `json:"error,omitempty"`
 	// Err is what Error words, unredacted, for a caller in the same process.
 	Err error `json:"-"`
+	// Lists are what was found, for a caller in the same process. Only an ok report has them.
+	Lists *pool.Lists `json:"-"`
 	// Unmatched are the only_tools and hide_tools patterns that match no tool.
 	Unmatched []string `json:"unmatched_patterns,omitempty"`
 }

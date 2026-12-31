@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
 	"github.com/HMetcalfeW/mcp-hub/internal/failure"
@@ -23,18 +24,21 @@ func newTransport(s Server, base http.RoundTripper) *tokenTransport {
 type tokenTransport struct {
 	tokens auth.TokenLayer // the zero value adds nothing
 	next   http.RoundTripper
+	posts  atomic.Uint64 // sent so far
 
-	// What became of the last POST, for Status to say of a connection at rest that
+	// What became of the newest POST, for Status to say of a connection at rest that
 	// it is signed out or cannot be reached. Why a connect or a list failed is
-	// taken from its own requests. The notice that a request was cancelled does not
-	// count.
+	// taken from its own requests. What go-sdk posts beside the requests does not
+	// count: the notice that one was cancelled, the ask for the event stream, and
+	// the reply to a request of the server's, such as a ping.
 	mu       sync.Mutex
+	newest   uint64 // of those that said something; an answer to an earlier one comes too late to count
 	gone     string // why it did not get to the server; see goneBy
 	status   int
 	unsigned bool // the last answer asked for a sign-in
 }
 
-// unreached is goneBy of the last POST.
+// unreached is goneBy of the newest POST.
 func (t *tokenTransport) unreached() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -60,13 +64,19 @@ func (t *tokenTransport) signedOut() (bool, int) {
 	return t.unsigned, t.status
 }
 
-func (t *tokenTransport) record(resp *http.Response, err error) {
+func (t *tokenTransport) record(post uint64, resp *http.Response, err error) {
 	// Before the lock: errors.Is and As run the methods of the program's errors,
 	// which may ask for the status.
 	signIn := auth.NeedsSignIn(err)
 	gone := goneBy(err)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if post < t.newest {
+		return
+	}
+	if err == nil || signIn || gone != "" { // one given up says nothing
+		t.newest = post
+	}
 	t.gone, t.status = gone, 0
 	switch {
 	case err == nil:
@@ -157,9 +167,12 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if method == "tools/call" {
 		a, _ = req.Context().Value(attemptKey{}).(*Attempt)
 	}
+	post := t.posts.Add(1)
 	resp, err := t.send(req, a)
-	if method != netutil.CancelledNotice {
-		t.record(resp, err)
+	switch method {
+	case "", netutil.CancelledNotice, "subscriptions/listen": // "" is a reply to the server
+	default:
+		t.record(post, resp, err)
 	}
 	return resp, err
 }

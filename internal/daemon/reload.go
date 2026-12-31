@@ -91,13 +91,17 @@ func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 }
 
 // warnUnmatched says which patterns match no tool of a server already indexed.
-// A sync says it of the others.
+// A sync, or a call that lists the server first, says it of the others.
 func (d *Daemon) warnUnmatched(cfg *config.Config) {
 	cat := d.catalogSnapshot()
 	for _, name := range cfg.SortedServerNames() {
-		if patterns := catalog.UnmatchedPatterns(cat, name, cfg.Servers[name]); len(patterns) > 0 {
-			d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnUnmatched", "server", name, "patterns", patterns)
-		}
+		d.warnUnmatchedOf(cat, name, cfg.Servers[name])
+	}
+}
+
+func (d *Daemon) warnUnmatchedOf(cat *catalog.Catalog, name string, srv config.ServerConfig) {
+	if patterns := catalog.UnmatchedPatterns(cat, name, srv); len(patterns) > 0 {
+		d.logger.Warn(catalog.UnmatchedWarning, "func", "daemon.warnUnmatched", "server", name, "patterns", patterns)
 	}
 }
 
@@ -220,7 +224,7 @@ func (d *Daemon) evictSharedServers(evictions []sharedEviction) {
 
 func (d *Daemon) reconcileReposOnReload(newCfg *config.Config) []string {
 	trackedByRepo := d.snapshotTrackedReposByPath()
-	repoPaths := d.collectKnownRepoPaths(trackedByRepo)
+	repoPaths := d.collectKnownRepoPaths()
 	if len(repoPaths) == 0 {
 		return nil
 	}
@@ -251,23 +255,19 @@ func (d *Daemon) reconcileReposOnReload(newCfg *config.Config) []string {
 func (d *Daemon) evictInvalidRepo(ctx context.Context, repoPath string, records []trackedRepoServer) []string {
 	var evicted []string
 	for _, rec := range records {
-		d.subHub.detachPoolKey(rec.poolKey)
+		// Before it is stopped, which can take seconds: a server that is trusted again
+		// and started meanwhile has a new record, which must stay.
+		d.untrackRepoServer(rec.poolKey)
 		if rec.spec.Scope == config.ScopeShared {
-			if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
-				d.logger.Warn("failed to evict untrusted or removed shared repo upstream",
-					"func", "daemon.evictInvalidRepo",
-					"repo_path", repoPath,
-					"server", rec.serverName,
-					"error", err,
-				)
-			}
 			evicted = append(evicted, rec.poolKey)
 		}
-		d.untrackRepoServer(rec.poolKey)
+	}
+	prefix := repoPoolKeyPrefix(repoPath)
+	d.subHub.detachPoolKeyPrefix(prefix)
+	d.stopUpstreams(ctx, repoPath, "", withPoolKeyPrefix(prefix))
+	for _, rec := range records {
 		d.clearServerError(rec.poolKey)
 	}
-	d.subHub.detachPoolKeyPrefix(repoPoolKeyPrefix(repoPath))
-	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, ""))
 	d.deleteRepoCatalog(repoPath)
 	return evicted
 }
@@ -286,7 +286,7 @@ func (d *Daemon) reconcileTrustedRepo(
 
 	var evicted []string
 	for _, rec := range records {
-		if ev := d.reconcileTrackedRepoRecord(ctx, repo.Path, rec, activeRepo); ev != "" {
+		if ev := d.reconcileTrackedRepoRecord(ctx, rec, activeRepo); ev != "" {
 			evicted = append(evicted, ev)
 		}
 	}
@@ -297,65 +297,47 @@ func (d *Daemon) reconcileTrustedRepo(
 
 func (d *Daemon) reconcileTrackedRepoRecord(
 	ctx context.Context,
-	repoPath string,
 	rec trackedRepoServer,
 	activeRepo map[string]config.ServerConfig,
 ) string {
 	newSrv, stillActive := activeRepo[rec.serverName]
 	if !stillActive {
-		return d.evictRemovedRepoRecord(ctx, repoPath, rec)
+		return d.evictRemovedRepoRecord(ctx, rec)
 	}
 	newSpec := serverConfigToSpec(rec.poolKey, newSrv)
 	if rec.spec.Equal(newSpec) {
 		d.updateTrackedRepoServer(rec.poolKey, newSrv, newSpec)
-		d.subHub.updateLiveUpstreamConfig(rec.poolKey, newSrv)
 		if !slices.Equal(rec.srvCfg.Profiles, newSrv.Profiles) {
 			d.subHub.dropIneligibleProfileSubscriptions(rec.poolKey, newSrv)
 		}
 		return ""
 	}
-	return d.evictModifiedRepoRecord(ctx, repoPath, rec)
+	return d.evictModifiedRepoRecord(ctx, rec)
 }
 
-func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+func (d *Daemon) evictRemovedRepoRecord(ctx context.Context, rec trackedRepoServer) string {
 	d.subHub.detachPoolKey(rec.poolKey)
-	var evictedKey string
-	if rec.spec.Scope == config.ScopeShared {
-		if err := d.pool.EvictShared(ctx, rec.poolKey); err != nil {
-			d.logger.Warn("failed to evict removed or shadowed shared repo upstream",
-				"func", "daemon.evictRemovedRepoRecord",
-				"repo_path", repoPath,
-				"server", rec.serverName,
-				"error", err,
-			)
-		}
-		evictedKey = rec.poolKey
-	}
-	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreams(repoPath, rec.poolKey))
-	d.untrackRepoServer(rec.poolKey)
+	d.untrackRepoServer(rec.poolKey) // first, as in evictInvalidRepo
+	d.stopUpstreams(ctx, rec.repoPath, rec.serverName, withPoolKey(rec.poolKey))
 	d.clearServerError(rec.poolKey)
-	return evictedKey
+	if rec.spec.Scope == config.ScopeShared {
+		return rec.poolKey
+	}
+	return ""
 }
 
-func (d *Daemon) evictModifiedRepoRecord(ctx context.Context, repoPath string, rec trackedRepoServer) string {
+func (d *Daemon) evictModifiedRepoRecord(ctx context.Context, rec trackedRepoServer) string {
 	d.subHub.detachPoolKey(rec.poolKey)
-	var evictedKey string
-	if rec.spec.Scope == config.ScopeShared {
-		if err := d.pool.EvictSharedIfSpec(ctx, rec.poolKey, rec.spec); err != nil {
-			d.logger.Warn("failed to evict modified shared repo upstream",
-				"func", "daemon.evictModifiedRepoRecord",
-				"repo_path", repoPath,
-				"server", rec.serverName,
-				"error", err,
-			)
-		}
-		evictedKey = rec.poolKey
-	}
-	d.closeRepoSessionUpstreams(d.detachRepoSessionUpstreamsIfSpec(repoPath, rec.poolKey, rec.spec))
-	if d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) {
+	untracked := d.untrackRepoServerIfSpec(rec.poolKey, rec.spec) // first, as in evictInvalidRepo
+	// The noted settings alone, not what the new ones have started since.
+	d.stopUpstreams(ctx, rec.repoPath, rec.serverName, rec.spec.Equal)
+	if untracked {
 		d.clearServerError(rec.poolKey)
 	}
-	return evictedKey
+	if rec.spec.Scope == config.ScopeShared {
+		return rec.poolKey
+	}
+	return ""
 }
 
 func (d *Daemon) reconcileOAuthOnReload(newCfg *config.Config) []string {
@@ -404,9 +386,7 @@ func (d *Daemon) reconcileGlobalOAuthOnReload(
 			}
 		}
 	}
-	if len(clearGlobalAuth) > 0 {
-		d.clearCatalogAuthRequired(clearGlobalAuth)
-	}
+	d.forgetSignInNeeded("", clearGlobalAuth)
 	return evicted
 }
 
@@ -442,7 +422,7 @@ func (d *Daemon) reconcileRepoOAuthOnReload(
 		}
 	}
 	for repoPath, names := range clearRepoAuthByRP {
-		d.clearRepoCatalogAuthRequired(repoPath, names)
+		d.forgetSignInNeeded(repoPath, names)
 	}
 	return evicted
 }
@@ -493,61 +473,10 @@ func (d *Daemon) checkOAuthToken(tokenKey, endpoint string) (oauthTokenState, er
 	return oauthTokenPresent, nil
 }
 
-func (d *Daemon) clearCatalogAuthRequired(serverNames []string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	cur := d.catalogSnapshot()
-	if cur == nil {
-		return
-	}
-	changed := false
-	for _, name := range serverNames {
-		if entry, ok := cur.Servers[name]; ok && entry.AuthRequired {
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		return
-	}
-
-	next := cur.Clone()
-	for _, name := range serverNames {
-		if entry, ok := next.Servers[name]; ok && entry.AuthRequired {
-			delete(next.Servers, name)
-		}
-	}
-	if err := catalog.Save(config.CatalogPath(d.cacheDir), next); err != nil {
-		d.logger.Warn("failed to persist catalog after clearing auth_required entries",
-			"func", "daemon.clearCatalogAuthRequired",
-			"error", err,
-		)
-	}
-	d.catMu.Lock()
-	d.cat = next
-	d.catMu.Unlock()
-}
-
-func (d *Daemon) clearRepoCatalogAuthRequired(repoPath string, serverNames []string) {
-	d.catUpdateMu.Lock()
-	defer d.catUpdateMu.Unlock()
-
-	d.catMu.Lock()
-	defer d.catMu.Unlock()
-	cur := d.repoCats[repoPath]
-	if cur == nil {
-		return
-	}
-	next := cur.Clone()
-	changed := false
-	for _, name := range serverNames {
-		if entry, ok := next.Servers[name]; ok && entry.AuthRequired {
-			delete(next.Servers, name)
-			changed = true
-		}
-	}
-	if changed {
-		d.repoCats[repoPath] = next
-	}
+// forgetSignInNeeded drops those entries of names that ask for a sign-in, so
+// that these servers are listed again.
+func (d *Daemon) forgetSignInNeeded(repoPath string, names []string) {
+	d.dropFromCatalog(repoPath, func(name string, entry catalog.ServerEntry) bool {
+		return entry.AuthRequired && slices.Contains(names, name)
+	})
 }
