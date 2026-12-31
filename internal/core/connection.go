@@ -420,12 +420,12 @@ func (l *Conn) Status() Status {
 		s.Cause, s.HTTPStatus = l.cause, l.code
 		s.State, s.Reason = describe(l.cause, l.code)
 		s.NextTry = l.Pool.NextTry(l.Name)
+	case gone != "": // of the last POST, so newer than an answer that asked for a sign-in
+		s.Cause = gone
+		s.State, s.Reason = describe(gone, 0)
 	case signedOut:
 		s.Cause, s.HTTPStatus = "sign_in", code
 		s.State, s.Reason = describe(s.Cause, code)
-	case gone != "":
-		s.Cause = gone
-		s.State, s.Reason = describe(gone, 0)
 	case l.up != nil && l.up.Healthy():
 		s.State = StateReady
 	}
