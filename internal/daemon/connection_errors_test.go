@@ -477,3 +477,47 @@ func TestHungServersDoNotAddUpInAListing(t *testing.T) {
 		})
 	}
 }
+
+// faultyServer is a countedServer that a test turns bad.
+type faultyServer struct {
+	*countedServer
+	status atomic.Int32                  // when set, every request is answered with it
+	hold   atomic.Pointer[chan struct{}] // when set, tools/list waits until it is closed
+}
+
+func startFaultyServer(t *testing.T) *faultyServer {
+	t.Helper()
+	f, done := &faultyServer{}, make(chan struct{})
+	f.countedServer = startCountedServer(t, func(w http.ResponseWriter, r *http.Request, method string) bool {
+		if status := f.status.Load(); status != 0 {
+			w.WriteHeader(int(status))
+			return true
+		}
+		if hold := f.hold.Load(); hold != nil && method == "tools/list" {
+			select {
+			case <-*hold:
+			case <-r.Context().Done():
+			case <-done:
+			}
+		}
+		return false
+	})
+	t.Cleanup(func() { close(done) })
+	return f
+}
+
+func (f *faultyServer) config() config.ServerConfig {
+	return config.ServerConfig{Transport: config.TransportHTTP, URL: f.url, Scope: config.ScopeShared}
+}
+
+// sameFiles is options for daemons that follow each other over the same files.
+func sameFiles(t *testing.T, servers map[string]config.ServerConfig) Options {
+	t.Helper()
+	dir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers = servers
+	return Options{
+		RuntimeDir: dir, ConfigPath: writeTestConfig(t, dir, cfg), TrustPath: config.TrustedPath(dir),
+		CacheDir: filepath.Join(dir, "cache"), AuthDir: filepath.Join(dir, "auth"),
+	}
+}
