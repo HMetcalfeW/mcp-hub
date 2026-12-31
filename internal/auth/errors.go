@@ -4,12 +4,14 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -232,17 +234,42 @@ func redactErrorURLs(err error, endpoints ...string) error {
 	}
 	msg = mismatch.ReplaceAllStringFunc(msg, func(found string) string {
 		parts := mismatch.FindStringSubmatch(found)
-		if parts[1] != parts[2] {
+		if parts[2] != parts[3] {
 			return found
 		}
-		return "metadata issuer " + parts[1] + " differs from the expected one after the host"
+		return "metadata " + parts[1] + " " + parts[2] + " differs from the expected one after the host"
 	})
 	return netutil.Reword(err, msg)
 }
 
-// mismatch is go-sdk naming two issuers that differ. Cut to their hosts, they
-// can read the same.
-var mismatch = regexp.MustCompile(`metadata issuer ("[^"]*") does not match issuer URL ("[^"]*")`)
+// mismatch is go-sdk naming two issuers, or two resources, that differ. Cut to
+// their hosts, they can read the same.
+var mismatch = regexp.MustCompile(`(?:got )?metadata (issuer|resource) ("[^"]*")(?: does not match issuer URL|, want) ("[^"]*")`)
+
+// quotedAddress is an address in a reason go-sdk gives for not using a
+// document. netutil.QuoteText cuts those of requests and of parse errors.
+var quotedAddress = regexp.MustCompile(`((?:URL|resource|want) )"((?:[^"\\]|\\.)*)"`)
+
+// contentTypeRest is what follows the media type in a document's Content-Type.
+var contentTypeRest = regexp.MustCompile(`(bad content type "[^";]*)(?:[^"\\]|\\.)*"`)
+
+// metadataReason is err, from reading resource metadata, without what in it can
+// hold the server's key: each address it quotes is cut to its origin, and what
+// the JSON decoder says is left out, as it quotes the start of what it could
+// not read. It is cut before it stands in front of another error, because
+// QuoteText can cut past the end of an address it cannot parse.
+func metadataReason(err error) error {
+	var syntax *json.SyntaxError
+	var mistyped *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &mistyped) {
+		return errors.New("it is not the JSON expected")
+	}
+	reason := contentTypeRest.ReplaceAllString(netutil.QuoteText(err.Error()), `$1"`)
+	return netutil.Reword(err, quotedAddress.ReplaceAllStringFunc(reason, func(found string) string {
+		parts := quotedAddress.FindStringSubmatch(found)
+		return parts[1] + strconv.Quote(originURL(parts[2]))
+	}))
+}
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,
 // whose text may quote a secret.

@@ -25,10 +25,11 @@ import (
 var loginOpenBrowser func(ctx context.Context, rawURL string) error
 
 type loginArgs struct {
-	server       string
-	noBrowser    bool
-	clientID     string
-	clientSecret string
+	server          string
+	noBrowser       bool
+	noConsentPrompt bool
+	clientID        string
+	clientSecret    string
 }
 
 func runLogin(ctx context.Context, args []string, streams appIO) int {
@@ -55,17 +56,18 @@ func runLogin(ctx context.Context, args []string, streams appIO) int {
 	defer stop()
 
 	res, err := auth.Login(sigCtx, auth.LoginOptions{
-		Server:       parsed.server,
-		TokenKey:     storeKey,
-		Endpoint:     srv.URL,
-		Store:        store,
-		ClientID:     parsed.clientID,
-		ClientSecret: parsed.clientSecret,
-		NoBrowser:    parsed.noBrowser,
-		OpenBrowser:  loginOpenBrowser,
-		PromptOut:    streams.stderr,
-		Logger:       slog.New(slog.DiscardHandler),
-		ErrorLog:     log.Default(),
+		Server:          parsed.server,
+		TokenKey:        storeKey,
+		Endpoint:        srv.URL,
+		Store:           store,
+		ClientID:        parsed.clientID,
+		ClientSecret:    parsed.clientSecret,
+		NoBrowser:       parsed.noBrowser,
+		NoConsentPrompt: parsed.noConsentPrompt,
+		OpenBrowser:     loginOpenBrowser,
+		PromptOut:       streams.stderr,
+		Logger:          slog.New(slog.DiscardHandler),
+		ErrorLog:        log.Default(),
 	})
 	if err != nil {
 		writef(streams.stderr, "error: login failed for %q: %v\n", parsed.server, err)
@@ -84,6 +86,7 @@ func runLogin(ctx context.Context, args []string, streams appIO) int {
 func parseLoginArgs(args []string, streams appIO) (loginArgs, int, bool) {
 	fs := newFlagSet("login")
 	noBrowser := fs.Bool("no-browser", false, "do not launch a browser automatically; print the login URL")
+	noConsentPrompt := fs.Bool("no-consent-prompt", false, "do not add prompt=consent to a request for offline_access")
 	clientIDFlag := fs.String("client-id", "", "optional preregistered OAuth client_id")
 	clientSecretEnvFlag := fs.String("client-secret-env", "", "environment variable name holding preregistered OAuth client_secret")
 
@@ -116,10 +119,11 @@ func parseLoginArgs(args []string, streams appIO) (loginArgs, int, bool) {
 	}
 
 	return loginArgs{
-		server:       positionals[0],
-		noBrowser:    *noBrowser,
-		clientID:     clientID,
-		clientSecret: clientSecret,
+		server:          positionals[0],
+		noBrowser:       *noBrowser,
+		noConsentPrompt: *noConsentPrompt,
+		clientID:        clientID,
+		clientSecret:    clientSecret,
 	}, exitOK, false
 }
 
@@ -277,10 +281,11 @@ func resolveLogoutRepoPath(serverName string) string {
 }
 
 func printLoginUsage(w io.Writer) {
-	writeString(w, `Usage: hub login <server> [--no-browser] [--client-id <id>] [--client-secret-env <VAR>]
+	writeString(w, `Usage: hub login <server> [--no-browser] [--no-consent-prompt] [--client-id <id>] [--client-secret-env <VAR>]
 
 Options:
   --no-browser           Print the authorization URL without opening a browser
+  --no-consent-prompt    Do not add prompt=consent to a request for offline_access
   --client-id            Optional preregistered OAuth client ID
   --client-secret-env    Environment variable name holding preregistered client secret (requires --client-id)
 `)
