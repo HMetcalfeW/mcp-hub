@@ -224,8 +224,8 @@ type StoredTokensOptions struct {
 
 // StoredTokens is the token that a sign-in left in the token store. The store is
 // read for every request, so a sign-in or sign-out elsewhere counts at once, and
-// a token that has run out is refreshed. The value holds nothing that needs
-// closing.
+// a token that has run out, or that the server refuses, is refreshed. The value
+// holds nothing that needs closing.
 type StoredTokens struct {
 	secretive
 	server, key, endpoint string
@@ -261,6 +261,30 @@ func NewStoredTokens(opts StoredTokensOptions) *StoredTokens {
 // Token is the stored access token, refreshed first if it has run out. A wait for
 // another caller or process ends with ctx; a token request, once made, does not.
 func (s *StoredTokens) Token(ctx context.Context) (string, error) {
+	return s.current(ctx, "")
+}
+
+// Rejected refreshes a token that the server answered 401, unless it was saved
+// less than a minute ago or has been replaced since. A 403 asks for more scopes,
+// which a new token would not have.
+func (s *StoredTokens) Rejected(ctx context.Context, token string, r Rejection) error {
+	if r.Status != http.StatusUnauthorized || ctx.Value(keepRefreshTokenKey{}) != nil {
+		return nil
+	}
+	_, err := s.current(ctx, token)
+	return err
+}
+
+type keepRefreshTokenKey struct{}
+
+// KeepRefreshToken marks a request that no call waits for: StoredTokens spends
+// no refresh token when the server refuses it.
+func KeepRefreshToken(ctx context.Context) context.Context {
+	return context.WithValue(ctx, keepRefreshTokenKey{}, true)
+}
+
+// current is the access token to send. refused is one the server would not take.
+func (s *StoredTokens) current(ctx context.Context, refused string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -270,7 +294,7 @@ func (s *StoredTokens) Token(ctx context.Context) (string, error) {
 	// The store is read inside the credential's turn. A record read before
 	// another caller's refresh was saved holds the refresh token that refresh
 	// spent.
-	cred, err := s.refresher.token(ctx, &seed{read: s.read})
+	cred, err := s.refresher.token(ctx, &seed{read: s.read}, refused)
 	switch {
 	case err == nil:
 		return cred.AccessToken, nil
@@ -282,11 +306,6 @@ func (s *StoredTokens) Token(ctx context.Context) (string, error) {
 		return "", &opaqueError{msg: err.Error(), cause: errors.Join(ErrLater, err)}
 	}
 }
-
-// Rejected changes nothing: the next Token reads the store again, which has a
-// newer token if another process has just saved one. A token with time left is
-// not refreshed because it was refused.
-func (s *StoredTokens) Rejected(context.Context, string, Rejection) error { return nil }
 
 // read is the stored sign-in, if there is one for this server.
 func (s *StoredTokens) read() (Credential, error) {

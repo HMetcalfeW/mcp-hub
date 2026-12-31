@@ -327,7 +327,7 @@ func TestRefresherIgnoresAnOlderRead(t *testing.T) {
 		require.NoError(t, err)
 
 		time.Sleep(2 * time.Hour)
-		_, err = r.token(context.Background(), &seed{cred: older})
+		_, err = r.token(context.Background(), &seed{cred: older}, "")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"refresh-current", "refresh-1"}, issuer.requests())
 		store.set(func() { store.saveErr = nil })
@@ -649,7 +649,7 @@ func TestNoSecretInErrorsOrLogs(t *testing.T) {
 			var log bytes.Buffer
 			r := testRefresher(store, issuer, &log)
 			// The refresher knows the secrets once it has been offered them.
-			_, err := r.token(context.Background(), &seed{cred: start})
+			_, err := r.token(context.Background(), &seed{cred: start}, "")
 			said := log.String()
 			if err != nil {
 				said += fmt.Sprintf("%v %+v", err, err)
@@ -805,7 +805,7 @@ func TestRefresherTakesANewSignInDatedBeforeItsLastWrite(t *testing.T) {
 		login.Expiry, login.Saved = time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
 		store.set(func() { store.creds[testKey] = login })
 
-		c, err := r.token(context.Background(), &seed{cred: login})
+		c, err := r.token(context.Background(), &seed{cred: login}, "")
 		require.NoError(t, err)
 		assert.Equal(t, "access-login", c.AccessToken)
 	})

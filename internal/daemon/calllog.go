@@ -182,6 +182,9 @@ func (r *callRecord) failed(ctx context.Context, err error, unready bool) {
 		trace = r.call
 	}
 	posted, status, wire := pool.TraceOf(err, trace).Result()
+	if errors.Is(err, auth.ErrLater) {
+		status = 0 // of a refused token: that it cannot be refreshed now is why
+	}
 	cause, status := failure.CauseOf(err, wire, status)
 	switch {
 	case cause == "protocol" && !unready: // the server's own answer to the call
