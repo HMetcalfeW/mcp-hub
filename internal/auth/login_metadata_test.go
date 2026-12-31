@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -29,6 +30,8 @@ type namingServer struct {
 	resource string   // in the document; a leading "/" is on this server
 	issuers  []string // the document's authorization_servers; nil is this server's /as
 	body     string   // the whole document, in place of one made of the two above
+	// contentType is that of body; "" is JSON.
+	contentType string
 
 	answer    string // the origin is a sign-in server too, and sends this error back
 	interrupt bool   // the person interrupts while the document is read again
@@ -74,7 +77,7 @@ func (s namingServer) signIn(t *testing.T) (base string, err error) {
 				return
 			}
 			if s.body != "" {
-				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Type", cmp.Or(s.contentType, "application/json"))
 				_, _ = io.WriteString(w, s.body)
 				return
 			}
@@ -178,6 +181,10 @@ func TestLoginKeepsTheKeyOutOfWhatItSaysAboutResourceMetadata(t *testing.T) {
 		},
 		"an address where a list is due": {namingServer{body: `{"authorization_servers":"https://mcp.example/p-K3yPath"}`}, notJSON},
 		"a document that is not JSON":    {namingServer{body: `{"resource" "https://mcp.example/p-K3yPath"}`}, notJSON},
+		"an address in the content type": {
+			namingServer{body: "x", contentType: `text/html; url="https://mcp.example/p-K3yPath"`}, `bad content type "text/html"; `,
+		},
+		"a document address that cannot be parsed": {namingServer{document: "https://{K3yHost}/prm"}, "metadataURL: parse: not a valid URL; "},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := tc.server
@@ -191,6 +198,7 @@ func TestLoginKeepsTheKeyOutOfWhatItSaysAboutResourceMetadata(t *testing.T) {
 			require.ErrorContains(t, err, "cannot be used: ")
 			assert.NotContains(t, err.Error(), "K3y")
 			require.ErrorContains(t, err, tc.says)
+			assert.ErrorContains(t, err, "failed to register client", "the login's own error")
 		})
 	}
 }

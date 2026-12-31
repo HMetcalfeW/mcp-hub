@@ -247,20 +247,25 @@ func redactErrorURLs(err error, endpoints ...string) error {
 var mismatch = regexp.MustCompile(`(?:got )?metadata (issuer|resource) ("[^"]*")(?: does not match issuer URL|, want) ("[^"]*")`)
 
 // quotedAddress is an address in a reason go-sdk gives for not using a
-// document. redactErrorURLs already cuts those of requests and of parse errors.
+// document. netutil.QuoteText cuts those of requests and of parse errors.
 var quotedAddress = regexp.MustCompile(`((?:URL|resource|want) )"((?:[^"\\]|\\.)*)"`)
+
+// contentTypeRest is what follows the media type in a document's Content-Type.
+var contentTypeRest = regexp.MustCompile(`(bad content type "[^";]*)(?:[^"\\]|\\.)*"`)
 
 // metadataReason is err, from reading resource metadata, without what in it can
 // hold the server's key: each address it quotes is cut to its origin, and what
 // the JSON decoder says is left out, as it quotes the start of what it could
-// not read.
+// not read. It is cut before it stands in front of another error, because
+// QuoteText can cut past the end of an address it cannot parse.
 func metadataReason(err error) error {
 	var syntax *json.SyntaxError
 	var mistyped *json.UnmarshalTypeError
 	if errors.As(err, &syntax) || errors.As(err, &mistyped) {
 		return errors.New("it is not the JSON expected")
 	}
-	return netutil.Reword(err, quotedAddress.ReplaceAllStringFunc(err.Error(), func(found string) string {
+	reason := contentTypeRest.ReplaceAllString(netutil.QuoteText(err.Error()), `$1"`)
+	return netutil.Reword(err, quotedAddress.ReplaceAllStringFunc(reason, func(found string) string {
 		parts := quotedAddress.FindStringSubmatch(found)
 		return parts[1] + strconv.Quote(originURL(parts[2]))
 	}))
