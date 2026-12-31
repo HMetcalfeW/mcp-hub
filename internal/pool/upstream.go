@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/HMetcalfeW/mcp-hub/internal/auth"
@@ -564,6 +565,7 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 	tools, err := listTools(ctx, u.session, u.listToolsTimeout, u.maxTools)
 	if err != nil {
 		err = u.gate.explain(u.classifyCallError(ctx, err))
+		u.awaitEnd(ctx, err)
 		return nil, tracedError{fmt.Errorf("refresh tools for upstream %q: %w", u.spec.label(), err), met}
 	}
 	// A read that began earlier and finished later has the older list.
@@ -576,6 +578,26 @@ func (u *Upstream) RefreshTools(ctx context.Context) ([]*mcp.Tool, error) {
 		}
 	})
 	return slices.Clone(tools), nil
+}
+
+// endWait is how long awaitEnd waits at most. The end is mostly there at once,
+// but with another call on the connection go-sdk gets to it only after the server
+// has answered the DELETE of the session.
+const endWait = time.Second
+
+// awaitEnd follows a request that failed with err. go-sdk ends a connection over
+// some failures, such as an HTTP status that is no answer to the request, and may
+// not be done with that when the request returns: u still reads as healthy then.
+func (u *Upstream) awaitEnd(ctx context.Context, err error) {
+	var answer *jsonrpc.Error // the server's own, or go-sdk's for a failure that ends nothing
+	if errors.As(err, &answer) || isAuthError(err) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	select {
+	case <-u.done:
+	case <-ctx.Done():
+	case <-time.After(endWait):
+	}
 }
 
 // CallTool invokes toolName once with bounded concurrency and zero automatic retries.
@@ -682,7 +704,7 @@ func (u *Upstream) reportLost() {
 		return
 	}
 	u.lossLogged.Do(func() {
-		u.logger.Warn("HTTP session lost; the next call connects again",
+		u.logger.Warn("HTTP session lost; a new one is made when needed",
 			"func", "pool.Upstream.reportLost",
 			"server", u.spec.Name,
 			"scope", u.spec.Scope,

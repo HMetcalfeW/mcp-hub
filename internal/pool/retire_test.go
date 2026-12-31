@@ -242,7 +242,7 @@ func TestALostHTTPSessionIsLoggedOnce(t *testing.T) {
 						if finder == "a call" {
 							inFlight++
 						}
-						lost := fmt.Sprintf("WARN HTTP session lost; the next call connects again calls_in_flight=%d", inFlight)
+						lost := fmt.Sprintf("WARN HTTP session lost; a new one is made when needed calls_in_flight=%d", inFlight)
 						assert.Equal(t, []string{started, lost, started}, poolLines(logs.String()))
 					})
 				}
@@ -293,7 +293,7 @@ func TestASessionLostWithNoCallIsLogged(t *testing.T) {
 	s.CloseClientConnections() // the stream is asked for again, and refused
 
 	within(t, old.monDone, "the connection to end")
-	assert.Equal(t, []string{"INFO started shared upstream", "WARN HTTP session lost; the next call connects again calls_in_flight=0"},
+	assert.Equal(t, []string{"INFO started shared upstream", "WARN HTTP session lost; a new one is made when needed calls_in_flight=0"},
 		poolLines(logs.String()))
 }
 

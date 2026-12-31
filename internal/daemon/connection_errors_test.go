@@ -40,7 +40,11 @@ type pickyServer struct {
 	// refuses tools/list.
 	offline  atomic.Bool
 	failList atomic.Bool
+	// loseList, once set, is the status the next tools/list gets.
+	loseList atomic.Int32
 	gets     atomic.Int32
+	posts    atomic.Int32
+	calls    atomic.Int32 // tools/call
 }
 
 func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
@@ -70,6 +74,9 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 	p := &pickyServer{mcp: server}
 	p.status.Store(http.StatusForbidden)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			p.posts.Add(1)
+		}
 		if p.offline.Load() {
 			if r.Method == http.MethodGet {
 				p.gets.Add(1)
@@ -89,11 +96,11 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 				return
 			}
 		}
-		if p.failList.Load() && r.Method == http.MethodPost {
+		if r.Method == http.MethodPost && (p.failList.Load() || p.loseList.Load() != 0) {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			if bytes.Contains(body, []byte(`"method":"tools/list"`)) {
-				w.WriteHeader(http.StatusForbidden)
+				w.WriteHeader(cmp.Or(int(p.loseList.Swap(0)), http.StatusForbidden))
 				return
 			}
 		}
@@ -104,6 +111,9 @@ func startPickyServer(t *testing.T, legacySSE bool) *pickyServer {
 		if r.Method == http.MethodPost {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte(`"method":"tools/call"`)) {
+				p.calls.Add(1)
+			}
 			if bytes.Contains(body, []byte(`"name":"refused"`)) || bytes.Contains(body, []byte(`"uri":"test://refused"`)) {
 				w.WriteHeader(int(p.status.Load()))
 				return

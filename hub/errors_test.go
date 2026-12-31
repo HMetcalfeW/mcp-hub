@@ -239,7 +239,7 @@ func TestALostSessionDoesNotWaitForARunningCall(t *testing.T) {
 	h := newHub(t, hub.Options{Policy: allow, Log: func(_ hub.Level, msg string, kv ...any) {
 		mu.Lock()
 		defer mu.Unlock()
-		if msg == "HTTP session lost; the next call connects again" {
+		if msg == "HTTP session lost; a new one is made when needed" {
 			lost = append(lost, kv)
 		}
 	}}, fake(server))
