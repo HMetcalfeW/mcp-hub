@@ -52,6 +52,7 @@ type LoginOptions struct {
 	ClientID        string
 	ClientSecret    string
 	NoBrowser       bool
+	NoConsentPrompt bool                                           // add no prompt=consent to a request for offline_access
 	OpenBrowser     func(ctx context.Context, rawURL string) error // optional override; default OS open/xdg-open
 	PromptOut       io.Writer                                      // default io.Discard
 	HTTPClient      *http.Client
@@ -118,6 +119,7 @@ func probeStreamableLogin(
 
 	wrappedHandler := &loginOAuthHandler{
 		inner:       acHandler,
+		client:      resolved.oauthClient,
 		server:      resolved.displayServer,
 		hasSaved:    state.hasSavedRecord,
 		cancelProbe: cancelProbe,
@@ -180,6 +182,7 @@ type resolvedLoginOpts struct {
 	clientID        string
 	clientSecret    string
 	noBrowser       bool
+	noConsentPrompt bool
 	openBrowser     func(ctx context.Context, rawURL string) error
 	promptOut       io.Writer
 	oauthClient     *http.Client
@@ -229,6 +232,7 @@ func resolveLoginOptions(opts LoginOptions) (*resolvedLoginOpts, error) {
 		clientID:        clientID,
 		clientSecret:    opts.ClientSecret,
 		noBrowser:       opts.NoBrowser,
+		noConsentPrompt: opts.NoConsentPrompt,
 		openBrowser:     openBrowser,
 		promptOut:       promptOut,
 		oauthClient:     cloneLoginHTTPClient(opts.HTTPClient),
@@ -364,9 +368,18 @@ func fetchAuthorizationCode(
 	// would replace the checks go-sdk makes on a discovery redirect.
 	opts.oauthClient.CheckRedirect = followWithinOrigin
 
-	_, _ = fmt.Fprintf(opts.promptOut, "Open the following URL to authenticate %q:\n%s\n", opts.displayServer, args.URL)
+	// An OpenID Connect provider may drop offline_access, and with it the refresh
+	// token, unless the request asks for consent (Core 1.0, section 11).
+	authURL := args.URL
+	askConsent := !opts.noConsentPrompt && !q.Has("prompt") &&
+		slices.Contains(strings.Fields(q.Get("scope")), "offline_access")
+	if askConsent {
+		authURL += "&prompt=consent"
+	}
+
+	_, _ = fmt.Fprintf(opts.promptOut, "Open the following URL to authenticate %q:\n%s\n", opts.displayServer, authURL)
 	if !opts.noBrowser {
-		if err := opts.openBrowser(ctx, args.URL); err != nil {
+		if err := opts.openBrowser(ctx, authURL); err != nil {
 			opts.logger.Warn("failed to open browser automatically; open printed URL manually",
 				"func", "auth.fetchAuthorizationCode",
 				"server", opts.displayServer,
@@ -376,7 +389,12 @@ func fetchAuthorizationCode(
 		}
 	}
 
-	return cbServer.Wait(ctx, opts.callbackTimeout)
+	result, err := cbServer.Wait(ctx, opts.callbackTimeout)
+	// access_denied too: a server may send it when the person may not consent.
+	if askConsent && errors.Is(err, errServerReturnedError) {
+		err = fmt.Errorf("%w; hub added prompt=consent to the request: if that is the problem, try --no-consent-prompt", err)
+	}
+	return result, err
 }
 
 func persistLoginToken(
@@ -435,7 +453,7 @@ func probeSSELogin(
 
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		err := acHandler.Authorize(ctx, req, resp)
+		err := authorizeSignIn(ctx, acHandler, opts.oauthClient, req, resp)
 		netutil.DrainAndClose(resp.Body, 0)
 		if err != nil {
 			return nil, redactErrorURLs(err, opts.endpoint)
@@ -445,7 +463,7 @@ func probeSSELogin(
 			netutil.DrainAndClose(resp.Body, 0)
 			return nil, fmt.Errorf("%w: server %q returned HTTP 403 Forbidden", ErrForbidden, opts.displayServer)
 		}
-		err := acHandler.Authorize(ctx, req, resp)
+		err := authorizeSignIn(ctx, acHandler, opts.oauthClient, req, resp)
 		netutil.DrainAndClose(resp.Body, 0)
 		if err != nil {
 			return nil, redactErrorURLs(err, opts.endpoint)
@@ -492,6 +510,41 @@ func loginResultFromRecord(server string, rec *TokenRecord) *LoginResult {
 	return res
 }
 
+// authorizeSignIn is go-sdk's Authorize. go-sdk does not say why it passed over
+// the resource metadata the server named, so after a failure that document is
+// read again and its error is put in front.
+func authorizeSignIn(
+	ctx context.Context,
+	handler *mcpauth.AuthorizationCodeHandler,
+	client *http.Client,
+	req *http.Request,
+	resp *http.Response,
+) error {
+	discovery := *client // the sign-in changes the redirect rule of client
+	err := handler.Authorize(ctx, req, resp)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	var named string
+	challenges, _ := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate"))
+	for _, c := range challenges {
+		if u := c.Params["resource_metadata"]; u != "" && (named == "" || c.Scheme == "bearer") {
+			named = u
+		}
+	}
+	if named == "" {
+		return err
+	}
+	_, readErr := oauthex.GetProtectedResourceMetadata(ctx, named, req.URL.String(), &discovery)
+	// go-sdk's error starts with the address of the document, whose path can hold
+	// the server's key. What it wraps does not.
+	cause := errors.Unwrap(readErr)
+	if cause == nil {
+		return err
+	}
+	return fmt.Errorf("the resource metadata the server named cannot be used: %w; %w", cause, err)
+}
+
 type loginProbeRoundTripper struct {
 	base              http.RoundTripper
 	sawFallbackStatus atomic.Bool
@@ -520,6 +573,7 @@ var errSignedIn = errors.New("signed in")
 
 type loginOAuthHandler struct {
 	inner       *mcpauth.AuthorizationCodeHandler
+	client      *http.Client
 	server      string
 	hasSaved    func() bool
 	cancelProbe context.CancelFunc
@@ -542,7 +596,7 @@ func (h *loginOAuthHandler) Authorize(ctx context.Context, req *http.Request, re
 	}
 
 	if !h.hasSaved() {
-		if err := h.inner.Authorize(ctx, req, resp); err != nil {
+		if err := authorizeSignIn(ctx, h.inner, h.client, req, resp); err != nil {
 			h.recordErr(err)
 			h.cancelProbe()
 			return err
@@ -571,6 +625,10 @@ func (h *loginOAuthHandler) authErr() error {
 	defer h.mu.Unlock()
 	return h.err
 }
+
+// errServerReturnedError marks what the authorization server sent to the
+// callback, as opposed to a failure to wait for it.
+var errServerReturnedError = errors.New("authorization server returned error")
 
 type callbackPayload struct {
 	secretive
@@ -685,9 +743,9 @@ func (cb *callbackServer) handleCallback(w http.ResponseWriter, r *http.Request)
 			oauthErr = "unknown_error"
 		}
 		desc := sanitizeCallbackText(q.Get("error_description"), maxCallbackErrorDescBytes)
-		err := fmt.Errorf("authorization server returned error %q", oauthErr)
+		err := fmt.Errorf("%w %q", errServerReturnedError, oauthErr)
 		if desc != "" {
-			err = fmt.Errorf("authorization server returned error %q: %s", oauthErr, desc)
+			err = fmt.Errorf("%w %q: %s", errServerReturnedError, oauthErr, desc)
 		}
 		cb.deliver(callbackPayload{err: err})
 		writeCallbackHTML(w, http.StatusBadRequest, "Authentication failed", oauthErr, desc)

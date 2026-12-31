@@ -232,17 +232,17 @@ func redactErrorURLs(err error, endpoints ...string) error {
 	}
 	msg = mismatch.ReplaceAllStringFunc(msg, func(found string) string {
 		parts := mismatch.FindStringSubmatch(found)
-		if parts[1] != parts[2] {
+		if parts[2] != parts[3] {
 			return found
 		}
-		return "metadata issuer " + parts[1] + " differs from the expected one after the host"
+		return "metadata " + parts[1] + " " + parts[2] + " differs from the expected one after the host"
 	})
 	return netutil.Reword(err, msg)
 }
 
-// mismatch is go-sdk naming two issuers that differ. Cut to their hosts, they
-// can read the same.
-var mismatch = regexp.MustCompile(`metadata issuer ("[^"]*") does not match issuer URL ("[^"]*")`)
+// mismatch is go-sdk naming two issuers, or two resources, that differ. Cut to
+// their hosts, they can read the same.
+var mismatch = regexp.MustCompile(`(?:got )?metadata (issuer|resource) ("[^"]*")(?: does not match issuer URL|, want) ("[^"]*")`)
 
 // opaqueError answers errors.Is for its cause and hands out nothing else of it,
 // whose text may quote a secret.
