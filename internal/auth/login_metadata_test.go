@@ -189,8 +189,8 @@ func TestLoginKeepsTheKeyOutOfWhatItSaysAboutResourceMetadata(t *testing.T) {
 			_, err := s.signIn(t)
 
 			require.ErrorContains(t, err, "cannot be used: ")
-			assert.ErrorContains(t, err, tc.says)
 			assert.NotContains(t, err.Error(), "K3y")
+			require.ErrorContains(t, err, tc.says)
 		})
 	}
 }
