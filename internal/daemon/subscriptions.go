@@ -403,7 +403,7 @@ func (h *subscriptionHub) liveUpstream(poolKey, sessionID string, wantSpec pool.
 		ok = false
 	}
 	h.mu.Unlock()
-	if !ok || !ref.upstream.SpecEqual(wantNorm) {
+	if !ok || ref.upstream == nil || !ref.upstream.SpecEqual(wantNorm) {
 		return nil
 	}
 	return ref.upstream

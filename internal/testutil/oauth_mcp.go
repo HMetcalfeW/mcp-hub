@@ -719,7 +719,7 @@ func cloneURLValues(in url.Values) url.Values {
 
 func fetchURL(client *http.Client, rawURL string) (int, string, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -113,6 +113,21 @@ func TestCleanErrorOfACommandChangesNothing(t *testing.T) {
 	require.NoError(t, cleanError(nil, keyedAddress))
 }
 
+func TestCleanErrorWithoutJSONRPCError(t *testing.T) {
+	t.Run("strips address from non-JSON-RPC error", func(t *testing.T) {
+		err := errors.New("dial failed: " + keyedAddress)
+		clean := cleanError(err, keyedAddress)
+		require.EqualError(t, clean, "dial failed: http://h")
+		var rpc *jsonrpc.Error
+		assert.NotErrorAs(t, clean, &rpc)
+	})
+
+	t.Run("leaves clean non-JSON-RPC error intact", func(t *testing.T) {
+		err := errors.New("plain failure")
+		assert.Same(t, err, cleanError(err, keyedAddress))
+	})
+}
+
 func TestQuotingHandlerCleansWhatIsLogged(t *testing.T) {
 	var out bytes.Buffer
 	logger := slog.New(quotingHandler{slog.NewTextHandler(&out, nil), keyedAddress})

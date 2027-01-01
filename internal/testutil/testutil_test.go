@@ -166,6 +166,20 @@ func TestBrowserHelpers(t *testing.T) {
 		assert.Equal(t, body1, body2)
 		assert.Equal(t, int32(1), calls.Load())
 	})
+	t.Run("sim/nil client uses default http client", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "default-ok")
+		}))
+		t.Cleanup(srv.Close)
+
+		recTB := &recordingTB{TB: t}
+		open, wait := testutil.SimulateBrowser(recTB, nil)
+		require.NoError(t, open(t.Context(), srv.URL))
+		status, body := wait()
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "default-ok", body)
+		assert.Empty(t, recTB.joinedLogs())
+	})
 	for _, tc := range []struct {
 		name, prompt, wantErr string
 		client                *http.Client

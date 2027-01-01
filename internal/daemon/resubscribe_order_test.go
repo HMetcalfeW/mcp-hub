@@ -134,6 +134,33 @@ func TestAwaitResubscribeIsForStdioOnly(t *testing.T) {
 	assert.False(t, h.awaitResubscribe(t.Context(), pool.TransportHTTP, make(chan struct{})))
 }
 
+func TestLiveUpstreamNilGuards(t *testing.T) {
+	t.Parallel()
+
+	spec := pool.UpstreamSpec{Name: "alpha", Command: "echo", Scope: pool.ScopeShared}
+
+	t.Run("nil hub returns nil", func(t *testing.T) {
+		var h *subscriptionHub
+		assert.Nil(t, h.liveUpstream("alpha", "", spec))
+	})
+
+	t.Run("empty pool key returns nil", func(t *testing.T) {
+		h := &subscriptionHub{liveUpstreams: make(map[upstreamInstanceKey]liveUpstreamRef)}
+		assert.Nil(t, h.liveUpstream("", "", spec))
+	})
+
+	t.Run("nil upstream entry is evicted and returns nil", func(t *testing.T) {
+		key := upstreamInstanceKey{poolKey: "alpha"}
+		h := &subscriptionHub{
+			liveUpstreams: map[upstreamInstanceKey]liveUpstreamRef{
+				key: {upstream: nil},
+			},
+		}
+		assert.Nil(t, h.liveUpstream("alpha", "", spec))
+		assert.NotContains(t, h.liveUpstreams, key)
+	})
+}
+
 // The wait counts from the restart: a server that never answers holds its
 // callers once, not one after the other.
 func TestCallersOfAHangingServerWaitOnce(t *testing.T) {

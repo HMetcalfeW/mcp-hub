@@ -30,7 +30,7 @@ func cleanError(err error, address string) error {
 	}
 	clean := netutil.Reword(err, netutil.CutAddress(quoteAround(err.Error(), said), address))
 	message := netutil.CutAddress(said, address)
-	if message == said {
+	if rpc == nil || message == said {
 		return clean
 	}
 	answer := *rpc
