@@ -21,8 +21,9 @@
 //  6. The call waits for one of the server's Limits.Inflight slots.
 //  7. With the slot held, the server, its settings and the definition must still
 //     be what the Policy saw.
-//  8. The request is sent once, and again only if the server said it did not run
-//     it: a refused token, or a lost session.
+//  8. The request is sent once, and again only if the server did not run it: a
+//     refused token, a lost session, or a connection that was over before
+//     anything of the call left.
 //  9. Observe gets one CallRecord, whatever happened.
 //
 // # Sign-in

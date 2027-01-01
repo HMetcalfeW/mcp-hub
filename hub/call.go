@@ -92,10 +92,11 @@ func (h *Hub) Call(ctx context.Context, r CallRequest) (out *CallResult, err err
 	c.record.ProtocolVersion = ld.Up.ProtocolVersion()
 
 	reply, err := core.Run(ctx, c, core.Request{
-		Tool:    s.settings.Target(name),
-		Args:    args,
-		Confirm: c.confirm,
-		Send:    c.send,
+		Tool:      s.settings.Target(name),
+		Args:      args,
+		Confirm:   c.confirm,
+		Send:      c.send,
+		Reconnect: c.reconnect,
 	})
 	if err != nil {
 		return nil, c.explain(ctx, err)
@@ -118,6 +119,8 @@ type call struct {
 	asked    bool // the policy has answered
 	decision guard.Decision
 	changed  bool // the definition changed after the policy saw it
+
+	reconnected bool // the one new connection a call may have was asked for
 }
 
 var _ core.Host = (*call)(nil)
@@ -298,8 +301,9 @@ func (c *call) unchanged(ctx context.Context, up *pool.Upstream, a core.Allowed)
 	return nil
 }
 
-// send makes the request. It makes it again only when the server said it did
-// not run it, because the session was gone.
+// send makes the request. It makes it once more, on a new connection, only where
+// the server did not run it: the session was gone, or the connection was over
+// before anything of the call left.
 func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mcp.CallToolResult, bool, error) {
 	args, err := c.canonical(a.Args)
 	if err != nil {
@@ -317,14 +321,15 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 			progress(&mcp.ProgressNotificationParams{Progress: u.Progress, Total: u.Total, Message: u.Message})
 		}
 	}
-	for try := 0; ; try++ {
+	for {
 		recorded, at := core.WithAttempt(ctx)
 		var res *mcp.CallToolResult
 		goroutine.Do(recorded, func(ctx context.Context) {
 			res, err = up.CallToolWithOptions(ctx, c.record.Tool, args, opts)
 		})
-		if err != nil && try == 0 && at.SessionLost() && ctx.Err() == nil {
-			if fresh, connectErr := c.server.link.Connect(ctx); connectErr == nil {
+		// Posted is false where nothing of the call can have left.
+		if err != nil && ctx.Err() == nil && (at.SessionLost() || (!at.State().Posted && !up.Healthy())) {
+			if fresh := c.reconnect(ctx, up); fresh != nil {
 				up = fresh
 				continue
 			}
@@ -350,6 +355,25 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 		}
 		return res, false, nil
 	}
+}
+
+// reconnect returns a connection in place of the lost one, once in a call, or
+// nil where there is none to give.
+func (c *call) reconnect(ctx context.Context, lost *pool.Upstream) *pool.Upstream {
+	if c.reconnected {
+		return nil
+	}
+	c.reconnected = true
+	for range 2 { // a load that began before the loss gives the lost one back
+		up, err := c.server.link.Connect(ctx)
+		if err != nil {
+			break
+		}
+		if up != lost {
+			return up
+		}
+	}
+	return nil
 }
 
 // sendFailure says whether the server may have run the call, and why it failed.

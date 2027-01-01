@@ -588,9 +588,12 @@ const endWait = time.Second
 // awaitEnd follows a request that failed with err. go-sdk ends a connection over
 // some failures, such as an HTTP status that is no answer to the request, and may
 // not be done with that when the request returns: u still reads as healthy then.
+// It does not wait where err says that the connection stays.
 func (u *Upstream) awaitEnd(ctx context.Context, err error) {
-	var answer *jsonrpc.Error // the server's own, or go-sdk's for a failure that ends nothing
-	if errors.As(err, &answer) || isAuthError(err) || errors.Is(err, context.DeadlineExceeded) {
+	var answer *jsonrpc.Error           // the server's own, or go-sdk's for a failure that ends nothing
+	var unread *json.UnmarshalTypeError // an answer that arrived, with a result of another shape
+	if errors.As(err, &answer) || errors.As(err, &unread) || errors.Is(err, errCanceledOverLimit) ||
+		isAuthError(err) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	select {

@@ -164,6 +164,9 @@ type Request struct {
 	// Send makes the request on u, once. needsInput marks a result that is a
 	// question from the server.
 	Send func(ctx context.Context, u *pool.Upstream, a Allowed) (res *mcp.CallToolResult, needsInput bool, err error)
+	// Reconnect, when set, gives a connection in place of one that was lost
+	// before anything of the call was sent on it, or nil.
+	Reconnect func(ctx context.Context, lost *pool.Upstream) *pool.Upstream
 }
 
 // Reply is the answer to a call.
@@ -417,6 +420,12 @@ func (c *call) open(ctx context.Context, p Prepared, approved bool) (*pool.Upstr
 	// caller whose Send has no check of its own this is the only comparison of
 	// the definition that was decided on with the one that will be called.
 	tools, err := u.FreshTools(ctx)
+	if err != nil && c.Reconnect != nil && !u.Healthy() && ctx.Err() == nil {
+		if fresh := c.Reconnect(ctx, u); fresh != nil {
+			u = fresh
+			tools, err = u.FreshTools(ctx)
+		}
+	}
 	switch {
 	case errors.Is(err, pool.ErrListChanged):
 		// A change was reported during every read: what was read last is compared.
