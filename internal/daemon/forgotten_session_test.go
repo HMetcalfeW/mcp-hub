@@ -206,6 +206,11 @@ func TestARequestAfterAServerForgotTheSessionWorks(t *testing.T) {
 			http.StatusBadRequest,
 			`{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}`,
 		},
+		// Nor one that names another request, where a ping on the session is answered the same.
+		"400 with an error for another request": {
+			http.StatusBadRequest,
+			`{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":"server-error"}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

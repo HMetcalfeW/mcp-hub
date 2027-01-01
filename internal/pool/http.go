@@ -238,6 +238,9 @@ func (rt *observingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			(req.Method != http.MethodDelete && req.Header.Get(mcpSessionIDHeader) != "")) {
 		rt.observer.markSessionReset()
 	}
+	if resp.StatusCode == http.StatusBadRequest && rt.forgotSession(req, resp) {
+		rt.observer.markSessionReset()
+	}
 	return resp, nil
 }
 

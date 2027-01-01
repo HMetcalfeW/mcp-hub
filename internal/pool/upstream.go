@@ -588,9 +588,13 @@ const endWait = time.Second
 // awaitEnd follows a request that failed with err. go-sdk ends a connection over
 // some failures, such as an HTTP status that is no answer to the request, and may
 // not be done with that when the request returns: u still reads as healthy then.
+// It does not wait where the connection stays: err says so, or the protocol
+// version does, which from 2026-07-28 lets no one request end it.
 func (u *Upstream) awaitEnd(ctx context.Context, err error) {
-	var answer *jsonrpc.Error // the server's own, or go-sdk's for a failure that ends nothing
-	if errors.As(err, &answer) || isAuthError(err) || errors.Is(err, context.DeadlineExceeded) {
+	var answer *jsonrpc.Error           // the server's own, or go-sdk's for a failure that ends nothing
+	var unread *json.UnmarshalTypeError // an answer that arrived, with a result of another shape
+	if errors.As(err, &answer) || errors.As(err, &unread) || errors.Is(err, errCanceledOverLimit) ||
+		isAuthError(err) || errors.Is(err, context.DeadlineExceeded) || u.usesSEP2575() {
 		return
 	}
 	select {
@@ -655,9 +659,20 @@ func (u *Upstream) CallToolWithOptions(
 		defer cleanup()
 	}
 
+	sent, ok := ctx.Value(traceKey{}).(*Trace)
+	if !ok {
+		ctx, sent = WithTrace(ctx)
+	}
 	res, err := u.session.CallTool(ctx, params)
 	if err != nil {
-		return nil, u.gate.explain(u.classifyCallError(ctx, err))
+		err = u.gate.explain(u.classifyCallError(ctx, err))
+		// go-sdk keeps the failure that ends a connection and hands it to a call
+		// it has still to write, maybe before u reads as over. Nothing of such a
+		// call left, and a caller makes it again only where u is over.
+		if posted, _, _ := sent.Result(); !posted && u.spec.Transport == TransportHTTP {
+			u.awaitEnd(ctx, err)
+		}
+		return nil, err
 	}
 	return res, nil
 }

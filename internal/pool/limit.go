@@ -21,6 +21,10 @@ type sizeWatch struct {
 
 type sizeWatchKey struct{}
 
+// errCanceledOverLimit is ErrResponseTooLarge where our own cancel ended the
+// request and nothing else, so the connection stays.
+var errCanceledOverLimit = fmt.Errorf("%w", ErrResponseTooLarge)
+
 // explainErrors makes a request whose answer passed the limit fail with
 // ErrResponseTooLarge. A legacy SSE connection answers everything on one stream,
 // so there the limit ends every request that is waiting.
@@ -37,7 +41,7 @@ func explainErrors(client *mcp.Client, observer *httpStatusObserver, legacy bool
 			case ctx.Err() != nil: // the caller gave up
 			case watch.exceeded.Load() && errors.Is(err, context.Canceled):
 				// Our own cancel.
-				err = fmt.Errorf("%s: %w", method, ErrResponseTooLarge)
+				err = fmt.Errorf("%s: %w", method, errCanceledOverLimit)
 			case watch.exceeded.Load() || (legacy && observer.tooLarge.Load()):
 				err = fmt.Errorf("%s: %w: %w", method, ErrResponseTooLarge, err)
 			}
