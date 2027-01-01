@@ -180,11 +180,11 @@ func runToolsEdit(ctx context.Context, verb string, args []string, streams appIO
 // reportPatterns says which patterns match nothing in the catalog, and which
 // shown ones another setting still hides.
 func reportPatterns(w io.Writer, verb, name string, srv config.ServerConfig, patterns []string) {
-	cat := loadCatalogBestEffort()
-	if cat == nil {
-		cat = catalog.NewCatalog()
+	var entry catalog.ServerEntry
+	var indexed bool
+	if cat := loadCatalogBestEffort(); cat != nil {
+		entry, indexed = cat.Servers[name]
 	}
-	entry, indexed := cat.Servers[name]
 	if !indexed || len(entry.Tools) == 0 {
 		writef(w, "its tools are not known yet; 'hub tools %s' lists them\n", name)
 		return

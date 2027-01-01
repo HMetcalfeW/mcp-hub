@@ -12,6 +12,7 @@ linters:
     - gosec # security smells
     - govet # vet with every analyzer except the two disabled below
     - misspell # typos in comments and strings
+    - nilguard # enforce nil-check policy before pointer dereferences
     - noctx # HTTP requests must carry a context
     - nolintlint # nolint needs a linter name and a reason
     - perfsprint # fmt.Sprintf where strconv or concatenation is cheaper
@@ -23,6 +24,14 @@ linters:
     - unparam # unused params and constant returns
     - usestdlibvars # http.MethodGet over "GET"
   settings:
+    custom:
+      nilguard:
+        type: module
+        description: "Enforces defensive nil-check policy before pointer dereferences"
+        original-url: "https://github.com/HMetcalfeW/nilguard"
+        settings:
+          strict: false
+          exclude-tests: true
     depguard:
       rules:
         package: # tests too: what they import lands in the go.sum of every program that uses the package

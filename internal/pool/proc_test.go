@@ -275,6 +275,13 @@ func TestStderrCollector(t *testing.T) {
 		assert.Len(t, col.Tail(), stderrTailLimit)
 		assert.True(t, strings.HasSuffix(col.Tail(), strings.Repeat("b", 10)))
 	})
+
+	t.Run("nil collector Flush is a safe no-op", func(t *testing.T) {
+		var col *stderrCollector
+		assert.NotPanics(t, func() {
+			col.Flush()
+		})
+	})
 }
 
 func TestKillProcessGroup(t *testing.T) {

@@ -17,10 +17,25 @@ fmt: ## Rewrite Go files with the formatters from .golangci.yml
 	@command -v golangci-lint >/dev/null 2>&1 || { echo "missing tool: golangci-lint; install: brew install golangci-lint" >&2; exit 1; }
 	golangci-lint fmt
 
-lint: ## Run go mod tidy check and golangci-lint
+bin/custom-gcl: .custom-gcl.yml
 	@command -v golangci-lint >/dev/null 2>&1 || { echo "missing tool: golangci-lint; install: brew install golangci-lint" >&2; exit 1; }
+	mkdir -p bin
+	@set -e; \
+	tmp="$$(mktemp -d bin/.custom-gcl.XXXXXX)"; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	golangci-lint custom --destination "$$tmp"; \
+	if [ ! -f "$$tmp/custom-gcl" ] || [ ! -s "$$tmp/custom-gcl" ] || [ ! -x "$$tmp/custom-gcl" ]; then \
+		echo "lint: golangci-lint custom did not produce a non-empty executable binary" >&2; \
+		exit 1; \
+	fi; \
+	mv -f "$$tmp/custom-gcl" "$@"
+
+lint: bin/custom-gcl ## Run go mod tidy check and golangci-lint
+	@test -s ./bin/custom-gcl && test -x ./bin/custom-gcl || { echo "missing or empty bin/custom-gcl; run: make clean && make lint" >&2; exit 1; }
 	go mod tidy -diff
-	golangci-lint run
+	./bin/custom-gcl run
 
 test: ## Run all tests with race detector and fail under 85.0% total coverage
 	go test -race -count=1 -coverprofile=coverage.out ./...

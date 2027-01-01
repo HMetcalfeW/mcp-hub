@@ -782,6 +782,8 @@ func (b *mrtrBroker) evaluateNativeInputRequests(
 		if confirmReq != nil {
 			if confirmReqs == nil {
 				confirmReqs = make(mcp.InputRequestMap)
+			}
+			if confirmKeys == nil {
 				confirmKeys = make(map[string]string)
 			}
 			ck := mrtrConfirmKeyPrefix + id

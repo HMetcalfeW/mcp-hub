@@ -208,6 +208,9 @@ func (c *stderrCollector) consumeLines(p []byte) {
 }
 
 func (c *stderrCollector) Flush() {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

@@ -398,12 +398,15 @@ func (h *subscriptionHub) liveUpstream(poolKey, sessionID string, wantSpec pool.
 
 	h.mu.Lock()
 	ref, ok := h.liveUpstreams[key]
-	if ok && (ref.upstream == nil || !ref.upstream.Healthy()) {
-		delete(h.liveUpstreams, key)
-		ok = false
+	if !ok || ref.upstream == nil || !ref.upstream.Healthy() {
+		if ok {
+			delete(h.liveUpstreams, key)
+		}
+		h.mu.Unlock()
+		return nil
 	}
 	h.mu.Unlock()
-	if !ok || !ref.upstream.SpecEqual(wantNorm) {
+	if !ref.upstream.SpecEqual(wantNorm) {
 		return nil
 	}
 	return ref.upstream

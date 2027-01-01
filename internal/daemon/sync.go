@@ -189,7 +189,10 @@ func (d *Daemon) changeCatalogLocked(repoPath string, change func(next *catalog.
 	}
 	d.catMu.RUnlock()
 
-	next := held.Clone()
+	var next *catalog.Catalog
+	if held != nil {
+		next = held.Clone()
+	}
 	if next == nil {
 		next = catalog.NewCatalog()
 	}
@@ -206,7 +209,7 @@ func (d *Daemon) changeCatalogLocked(repoPath string, change func(next *catalog.
 	switch {
 	case repoPath == "":
 		d.cat = next
-	case len(next.Servers) == 0:
+	case len(next.Servers) == 0: //nolint:nilguard // catalog.NewCatalog always returns non-nil
 		delete(d.repoCats, repoPath)
 	default:
 		d.repoCats[repoPath] = next

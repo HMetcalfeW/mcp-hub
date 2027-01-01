@@ -170,10 +170,10 @@ func (d *Daemon) catalogForView(view effectiveView) *catalog.Catalog {
 	repoCat := d.repoCats[view.repoPath]
 	for name := range view.repoServers {
 		// Never let stale global catalog entries bleed into a repo-local server.
-		delete(base.Servers, name)
+		delete(base.Servers, name) //nolint:nilguard // catalog.NewCatalog always returns non-nil
 		if repoCat != nil {
 			if entry, ok := repoCat.Servers[name]; ok {
-				base.Servers[name] = entry
+				base.Servers[name] = entry //nolint:nilguard // catalog.NewCatalog always returns non-nil
 			}
 		}
 	}

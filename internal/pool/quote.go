@@ -23,14 +23,17 @@ func cleanError(err error, address string) error {
 	if err == nil || address == "" {
 		return err
 	}
+	if direct, ok := err.(*jsonrpc.Error); ok && direct == nil { //nolint:errorlint // direct typed-nil *jsonrpc.Error panics in Error()
+		return err
+	}
 	var rpc *jsonrpc.Error
 	said := ""
-	if errors.As(err, &rpc) {
+	if errors.As(err, &rpc) && rpc != nil {
 		said = rpc.Message
 	}
 	clean := netutil.Reword(err, netutil.CutAddress(quoteAround(err.Error(), said), address))
 	message := netutil.CutAddress(said, address)
-	if message == said {
+	if rpc == nil || message == said {
 		return clean
 	}
 	answer := *rpc

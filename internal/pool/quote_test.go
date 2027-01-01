@@ -113,6 +113,46 @@ func TestCleanErrorOfACommandChangesNothing(t *testing.T) {
 	require.NoError(t, cleanError(nil, keyedAddress))
 }
 
+func TestCleanErrorWithoutJSONRPCError(t *testing.T) {
+	t.Run("strips address from non-JSON-RPC error", func(t *testing.T) {
+		err := errors.New("dial failed: " + keyedAddress)
+		clean := cleanError(err, keyedAddress)
+		require.EqualError(t, clean, "dial failed: http://h")
+		var rpc *jsonrpc.Error
+		assert.NotErrorAs(t, clean, &rpc)
+	})
+
+	t.Run("leaves clean non-JSON-RPC error intact", func(t *testing.T) {
+		err := errors.New("plain failure")
+		assert.Same(t, err, cleanError(err, keyedAddress))
+	})
+}
+
+func TestCleanErrorTypedNilJSONRPCError(t *testing.T) {
+	t.Run("direct typed-nil JSON-RPC error does not panic", func(t *testing.T) {
+		var typedNil *jsonrpc.Error
+		assert.Same(t, typedNil, cleanError(typedNil, keyedAddress))
+	})
+
+	t.Run("wrapped typed-nil JSON-RPC error does not panic", func(t *testing.T) {
+		var typedNil *jsonrpc.Error
+		err := fmt.Errorf("wrap: %w", typedNil)
+		clean := cleanError(err, keyedAddress)
+		assert.Same(t, err, clean)
+		assert.EqualError(t, clean, "wrap: <nil>")
+	})
+
+	t.Run("wrapped typed-nil JSON-RPC error still strips address", func(t *testing.T) {
+		var typedNil *jsonrpc.Error
+		err := fmt.Errorf("wrap %s: %w", keyedAddress, typedNil)
+		clean := cleanError(err, keyedAddress)
+		require.EqualError(t, clean, "wrap http://h: <nil>")
+		var rpc *jsonrpc.Error
+		require.ErrorAs(t, clean, &rpc)
+		assert.Nil(t, rpc)
+	})
+}
+
 func TestQuotingHandlerCleansWhatIsLogged(t *testing.T) {
 	var out bytes.Buffer
 	logger := slog.New(quotingHandler{slog.NewTextHandler(&out, nil), keyedAddress})

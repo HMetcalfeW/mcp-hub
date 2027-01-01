@@ -582,11 +582,6 @@ func (d *Daemon) execPassthroughToolCall(
 	// what the first round recorded must not stand for the second.
 	rec.outcome, rec.reason = "", ""
 	curView, curSrvCfg, upstream, errMsg, err := d.resolveForUse(callCtx, handle)
-	if errMsg == "" && err != nil {
-		rec.failed(callCtx, err, true)
-		abortMRTR()
-		return nil, err
-	}
 	if errMsg != "" {
 		rec.failed(callCtx, err, true)
 		if curView.cfg == nil {
@@ -594,6 +589,11 @@ func (d *Daemon) execPassthroughToolCall(
 		}
 		abortMRTR()
 		return toolErrorResult(errMsg), nil
+	}
+	if err != nil {
+		rec.failed(callCtx, err, true)
+		abortMRTR()
+		return nil, err
 	}
 
 	poolKey := poolServerKey(curView, handle.serverName)
