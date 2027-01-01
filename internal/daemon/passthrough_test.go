@@ -1435,3 +1435,63 @@ func TestUntrustReloadTerminatesSessionScopeRepoUpstreams(t *testing.T) {
 	assert.True(t, metaAfter.IsError)
 	assert.Contains(t, extractResultText(t, metaAfter), "hub trust")
 }
+
+func TestExecPassthroughToolCallReconnectCanceled(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Servers["srv"] = mockUpstreamConfig(config.ScopeShared, "rich")
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	d := newTestDaemonDirect(t, Options{RuntimeDir: runtimeDir, ConfigPath: cfgPath})
+
+	t.Run("canceled context during reconnect returns error and aborts pending MRTR", func(t *testing.T) {
+		b := d.bridges.ensure("sess-cancel")
+		t.Cleanup(func() { d.releaseSessionUpstreams("sess-cancel") })
+
+		meta := mrtrCallMeta{
+			method:     mcpMethodCallTool,
+			poolKey:    "srv",
+			serverName: "srv",
+			targetKey:  "srv__valid_tool",
+		}
+		token, err := b.mrtr.storeNativeEntry(meta, false, nativePhaseForwardUpstream, "up-state", nil, nil, nil)
+		require.NoError(t, err)
+
+		callCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		callCtx, rec := newCallRecord(callCtx, doorPassthrough, "srv__valid_tool", nil)
+		callCtx = context.WithValue(callCtx, callRecordKey{}, rec)
+
+		handle := &passthroughServerHandle{
+			serverName: "srv",
+			sessionID:  "sess-cancel",
+		}
+		req := &mcp.CallToolRequest{
+			Params: &mcp.CallToolParamsRaw{
+				Name:         "srv__valid_tool",
+				RequestState: token,
+			},
+		}
+
+		res, callErr := d.execPassthroughToolCall(callCtx, req, handle, "valid_tool", "srv__valid_tool", false, func() int { return 1024 })
+		assert.Nil(t, res)
+		require.ErrorIs(t, callErr, context.Canceled)
+		assert.Equal(t, outcomeCancelled, rec.outcome)
+
+		_, _, consumeErr := b.mrtr.consumeToken(token, meta)
+		assert.Error(t, consumeErr, "pending MRTR token should be aborted on reconnect cancellation")
+	})
+
+	t.Run("unconfigured server returns tool error without transport error", func(t *testing.T) {
+		handle := &passthroughServerHandle{
+			serverName: "missing",
+			sessionID:  "sess-missing",
+		}
+		res, callErr := d.execPassthroughToolCall(t.Context(), nil, handle, "tool", "missing__tool", false, func() int { return 1024 })
+		require.NoError(t, callErr)
+		require.NotNil(t, res)
+		assert.True(t, res.IsError)
+		assert.Contains(t, extractResultText(t, res), "no longer configured")
+	})
+}

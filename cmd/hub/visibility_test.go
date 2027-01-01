@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -111,5 +114,33 @@ func TestToolsCommand(t *testing.T) {
 		assert.Equal(t, exitOK, code)
 		assert.Contains(t, out, "Usage: hub tools")
 		assert.Contains(t, out, "drop its comments")
+	}
+}
+
+func TestReportPatternsNilCatalogFallback(t *testing.T) {
+	tests := []struct {
+		name    string
+		corrupt bool
+	}{
+		{name: "corrupt catalog returns nil and falls back", corrupt: true},
+		{name: "missing catalog returns empty catalog and falls back", corrupt: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runtimeDir, _ := setupIsolatedEnv(t)
+			cacheDir := filepath.Join(runtimeDir, "cache")
+			if tc.corrupt {
+				require.NoError(t, os.MkdirAll(cacheDir, 0o700))
+				require.NoError(t, os.WriteFile(config.CatalogPath(cacheDir), []byte("{invalid"), 0o600))
+				require.Nil(t, loadCatalogBestEffort())
+			} else {
+				require.NotNil(t, loadCatalogBestEffort())
+			}
+
+			var out bytes.Buffer
+			reportPatterns(&out, "hide", "gh", config.ServerConfig{HideTools: []string{"delete_*"}}, []string{"delete_*"})
+			assert.Equal(t, "its tools are not known yet; 'hub tools gh' lists them\n", out.String())
+		})
 	}
 }

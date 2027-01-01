@@ -159,6 +159,24 @@ func TestLiveUpstreamNilGuards(t *testing.T) {
 		assert.Nil(t, h.liveUpstream("alpha", "", spec))
 		assert.NotContains(t, h.liveUpstreams, key)
 	})
+
+	t.Run("healthy upstream returns nil on spec mismatch without evicting", func(t *testing.T) {
+		cfg := config.Default()
+		srvCfg := bridgeMockServerConfig(config.ScopeShared, "--tag", "spec-check", "--legacy-only")
+		cfg.Servers["alpha"] = srvCfg
+		d, _ := newDirectBridgeDaemon(t, cfg)
+
+		u, err := d.acquireUpstream(t.Context(), d.resolveEffectiveView(""), "spec-sess", "", "alpha", srvCfg)
+		require.NoError(t, err)
+		require.NotNil(t, u)
+
+		wantSpec := serverConfigToSpec("alpha", srvCfg)
+		assert.Same(t, u, d.subHub.liveUpstream("alpha", "", wantSpec))
+
+		otherSpec := pool.UpstreamSpec{Name: "alpha", Command: "other", Scope: pool.ScopeShared}
+		assert.Nil(t, d.subHub.liveUpstream("alpha", "", otherSpec))
+		assert.Same(t, u, d.subHub.liveUpstream("alpha", "", wantSpec))
+	})
 }
 
 // The wait counts from the restart: a server that never answers holds its

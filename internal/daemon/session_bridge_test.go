@@ -2592,6 +2592,74 @@ func TestSessionBridgeHelpersUnit(t *testing.T) {
 	})
 }
 
+func TestEvaluateNativeInputRequestsMultipleConfirmKeys(t *testing.T) {
+	t.Parallel()
+
+	runtimeDir := shortTempDir(t)
+	cfg := config.Default()
+	cfg.Policy.DefaultSampling = config.PolicyAsk
+	cfgPath := writeTestConfig(t, runtimeDir, cfg)
+	d := newTestDaemonDirect(t, Options{RuntimeDir: runtimeDir, ConfigPath: cfgPath})
+
+	b := d.bridges.ensure("sess-multi-confirm")
+	t.Cleanup(func() { d.releaseSessionUpstreams("sess-multi-confirm") })
+
+	fullCaps := &mcp.ClientCapabilities{
+		//nolint:staticcheck // SA1019: test native MRTR sampling evaluation
+		Sampling:    &mcp.SamplingCapabilities{},
+		Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}},
+	}
+	makeSamplingReq := func(text string) mcp.InputRequest {
+		//nolint:staticcheck // SA1019: test legacy CreateMessageParams in native MRTR
+		return &mcp.CreateMessageParams{
+			MaxTokens: 32,
+			//nolint:staticcheck // SA1019: test legacy SamplingMessage in native MRTR
+			Messages: []*mcp.SamplingMessage{{Role: "user", Content: &mcp.TextContent{Text: text}}},
+		}
+	}
+
+	t.Run("multiple sampling requests reuse confirmKeys and confirmReqs maps", func(t *testing.T) {
+		sanitized, confirmReqs, confirmKeys, expectedKinds, err := b.mrtr.evaluateNativeInputRequests(
+			"srv",
+			mcp.InputRequestMap{
+				"e1": &mcp.ElicitParams{Mode: elicitModeForm, Message: "confirm field"},
+				"s1": makeSamplingReq("first"),
+				"s2": makeSamplingReq("second"),
+			},
+			fullCaps,
+		)
+		require.NoError(t, err)
+		assert.Len(t, sanitized, 3)
+		assert.Len(t, confirmReqs, 2)
+		assert.Contains(t, confirmReqs, mrtrConfirmKeyPrefix+"s1")
+		assert.Contains(t, confirmReqs, mrtrConfirmKeyPrefix+"s2")
+		assert.Equal(t, map[string]string{
+			mrtrConfirmKeyPrefix + "s1": "s1",
+			mrtrConfirmKeyPrefix + "s2": "s2",
+		}, confirmKeys)
+		assert.Equal(t, map[string]mrtrInputKind{
+			"e1": mrtrInputElicit,
+			"s1": mrtrInputSampling,
+			"s2": mrtrInputSampling,
+		}, expectedKinds)
+	})
+
+	t.Run("evaluation failure returns error and nil maps", func(t *testing.T) {
+		sanitized, confirmReqs, confirmKeys, expectedKinds, err := b.mrtr.evaluateNativeInputRequests(
+			"srv",
+			mcp.InputRequestMap{
+				"s1": makeSamplingReq("first"),
+			},
+			&mcp.ClientCapabilities{},
+		)
+		require.Error(t, err)
+		assert.Nil(t, sanitized)
+		assert.Nil(t, confirmReqs)
+		assert.Nil(t, confirmKeys)
+		assert.Nil(t, expectedKinds)
+	})
+}
+
 func TestSessionBridgeConcurrencyAndLifecycleSafety(t *testing.T) {
 	t.Parallel()
 
