@@ -311,6 +311,7 @@ func TestNothingIsMadeAgainWhileTheConnectionStays(t *testing.T) {
 				switch {
 				case bytes.Contains(body, []byte(`"tools/call"`)):
 					calls.Add(1)
+					nextTick() // or a connection taken now reads no list
 					return nil, &net.OpError{Op: "dial", Err: errors.New("unreachable")}
 				case bytes.Contains(body, []byte(`"tools/list"`)) && calls.Load() > 0:
 					readsAfter.Add(1)
@@ -335,9 +336,13 @@ func TestNothingIsMadeAgainWhileTheConnectionStays(t *testing.T) {
 			Intercept: func(w http.ResponseWriter, r *http.Request) bool {
 				body, _ := io.ReadAll(r.Body)
 				r.Body = io.NopCloser(bytes.NewReader(body))
+				if !bytes.Contains(body, []byte(`"tools/list"`)) {
+					return false
+				}
+				nextTick() // or the list is not old at its next use
 				// A call reads the list as it looks the tool up and as it takes the connection, and then
 				// once more before the request: that one is refused.
-				if !refusing.Load() || !bytes.Contains(body, []byte(`"tools/list"`)) || reads.Add(1) < 3 {
+				if !refusing.Load() || reads.Add(1) < 3 {
 					return false
 				}
 				var msg struct{ ID json.RawMessage }
@@ -351,6 +356,7 @@ func TestNothingIsMadeAgainWhileTheConnectionStays(t *testing.T) {
 		_, err := call(t, h, "fake__t", "")
 		require.NoError(t, err)
 		refusing.Store(true)
+		nextTick()
 
 		_, err = call(t, h, "fake__t", "")
 
@@ -389,6 +395,7 @@ func TestASessionRefusedToAListReadIsStartedAgain(t *testing.T) {
 	h := newHub(t, hub.Options{Policy: allow, Limits: hub.Limits{Fresh: time.Nanosecond}}, fake(f.Server))
 	require.NoError(t, runTool(t, h, "t"))
 	f.forget()
+	nextTick()
 
 	require.NoError(t, runTool(t, h, "t"))
 	require.EqualValues(t, 2, f.runs.Load())
