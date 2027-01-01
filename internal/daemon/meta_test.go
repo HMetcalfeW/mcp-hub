@@ -33,7 +33,7 @@ import (
 )
 
 func runMetaMockUpstream(extra []string) int {
-	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile, onlyOne, exitOnList string
+	var stateFile, callCounter, listCounter, startCounter, listStartedFile, listReleaseFile, pidFile, onlyOne, exitOnList, exitOnCall string
 	for i := 0; i < len(extra)-1; i++ {
 		switch extra[i] {
 		case "--state-file":
@@ -54,6 +54,8 @@ func runMetaMockUpstream(extra []string) int {
 			onlyOne = extra[i+1]
 		case "--exit-on-list": // ends at a tools/list once this file exists
 			exitOnList = extra[i+1]
+		case "--exit-on-call": // ends at a call of get_items once this file exists
+			exitOnCall = extra[i+1]
 		}
 	}
 	if pidFile != "" {
@@ -120,6 +122,9 @@ func runMetaMockUpstream(extra []string) int {
 		},
 	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		appendCounterLine(callCounter, "get_items")
+		if exitOnCall != "" && os.Remove(exitOnCall) == nil {
+			os.Exit(1)
+		}
 		var args struct {
 			Count      int  `json:"count"`
 			PlainSize  int  `json:"plain_size"`

@@ -368,11 +368,28 @@ func TestRejectedArguments(t *testing.T) {
 	assert.Contains(t, text, "bad n")
 	assert.Contains(t, text, "Refreshed input_schema")
 	assert.Equal(t, 1, sends, "a rejected call is not sent again")
+	assert.Equal(t, 1, h.connects, "a connection that works is not asked for again")
 
 	// A relayed error is the caller's to read, whatever its code.
 	h.relay = true
 	_, err = Run(t.Context(), h, r)
 	assert.Same(t, rejected, err)
+}
+
+// The tool is described from a connection that works, also where the one the
+// call was to go on is over.
+func TestRejectedArgumentsOfACallSentOnAnotherConnection(t *testing.T) {
+	h := newHost(t)
+	r := request()
+	r.Send = func(_ context.Context, u *pool.Upstream, _ Allowed) (*mcp.CallToolResult, bool, error) {
+		require.NoError(t, u.Close())
+		return nil, false, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
+	}
+
+	reply, err := Run(t.Context(), h, r)
+
+	require.NoError(t, err)
+	assert.Contains(t, reply.Result.Content[0].(*mcp.TextContent).Text, "Refreshed input_schema")
 }
 
 func TestNoTOMLOrJQDependency(t *testing.T) {

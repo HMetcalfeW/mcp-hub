@@ -490,6 +490,12 @@ func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, er
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
+		// Send may have made the call on a new connection, and u is over then.
+		if !u.Healthy() {
+			if fresh, failed := c.host.Connect(ctx, c.Tool); failed == nil {
+				u = fresh
+			}
+		}
 		return Reply{Result: correct(ctx, c.host, c.Tool, u, rpcErr), Tier: a.Tier}, nil
 	}
 	return Reply{}, &Failure{Stage: StageCall, Err: err}

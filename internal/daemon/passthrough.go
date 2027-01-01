@@ -627,13 +627,25 @@ func (d *Daemon) execPassthroughToolCall(
 	}
 
 	rec.stdio = curSrvCfg.Transport != config.TransportHTTP
-	host := &daemonHost{d: d, view: curView, cwd: handle.cwd, srvCfg: curSrvCfg}
+	host := &daemonHost{d: d, view: curView, cwd: handle.cwd, srvCfg: curSrvCfg, rec: rec}
 	target := serverTarget(curView.cfg, curSrvCfg, toolID, handle.serverName, origName)
-	res, needsInput, err := d.execToolCallWithMRTRConfirmed(
-		rec.sending(callCtx), handle.sessionID, upstream, meta, approved, origName, rawArgs,
-		reqState, inResp, sink, metaLogLevel, clientCaps,
-		host.beforeSend(callCtx, target, upstream, core.AllowedAs(target, tools)),
-	)
+	allowed := core.AllowedAs(target, tools)
+	// The session's connection to the server is its handle's to make again.
+	reconnect := func(ctx context.Context, _ *pool.Upstream) *pool.Upstream {
+		_, _, fresh, errMsg, err := d.resolveForUse(ctx, handle)
+		if errMsg != "" || err != nil {
+			return nil
+		}
+		return fresh
+	}
+	res, needsInput, err := host.send(callCtx, upstream, reqState != "" || len(inResp) > 0, reconnect,
+		func(traced context.Context, u *pool.Upstream) (*mcp.CallToolResult, bool, error) {
+			return d.execToolCallWithMRTRConfirmed(
+				traced, handle.sessionID, u, meta, approved, origName, rawArgs,
+				reqState, inResp, sink, metaLogLevel, clientCaps,
+				host.beforeSend(callCtx, target, u, allowed),
+			)
+		})
 	if err != nil {
 		rec.engineError(callCtx, err)
 		return d.handlePassthroughToolError(curView, curSrvCfg, handle, upstream, rec.wasSent(), err)
