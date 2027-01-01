@@ -630,7 +630,8 @@ func (d *Daemon) execPassthroughToolCall(
 	host := &daemonHost{d: d, view: curView, cwd: handle.cwd, srvCfg: curSrvCfg, rec: rec}
 	target := serverTarget(curView.cfg, curSrvCfg, toolID, handle.serverName, origName)
 	allowed := core.AllowedAs(target, tools)
-	// The session's connection to the server is its handle's to make again.
+	// Through the handle, which then keeps the new connection and offers the
+	// session its tools.
 	reconnect := func(ctx context.Context, _ *pool.Upstream) *pool.Upstream {
 		_, _, fresh, errMsg, err := d.resolveForUse(ctx, handle)
 		if errMsg != "" || err != nil {

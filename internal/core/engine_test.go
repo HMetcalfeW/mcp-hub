@@ -376,20 +376,42 @@ func TestRejectedArguments(t *testing.T) {
 	assert.Same(t, rejected, err)
 }
 
-// The tool is described from a connection that works, also where the one the
-// call was to go on is over.
+// A refusal is described from the connection that refused the call, which need
+// not be the one the call was to go on, and no connection is made for it.
 func TestRejectedArgumentsOfACallSentOnAnotherConnection(t *testing.T) {
-	h := newHost(t)
-	r := request()
-	r.Send = func(_ context.Context, u *pool.Upstream, _ Allowed) (*mcp.CallToolResult, bool, error) {
-		require.NoError(t, u.Close())
-		return nil, false, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
+	for name, c := range map[string]struct {
+		again    bool // the call was sent on another connection
+		says     string
+		connects int
+	}{
+		"sent again":     {true, "Refreshed input_schema", 2},
+		"not sent again": {false, "tool schema refresh also failed", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			r := request()
+			var sentOn *pool.Upstream
+			r.Send = func(ctx context.Context, u *pool.Upstream, _ Allowed) (*mcp.CallToolResult, bool, error) {
+				require.NoError(t, u.Close())
+				sentOn = u
+				if c.again {
+					fresh, err := h.Connect(ctx, r.Tool)
+					require.NoError(t, err)
+					sentOn = fresh
+				}
+				return nil, false, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad n"}
+			}
+			r.SentOn = func() *pool.Upstream { return sentOn }
+
+			reply, err := Run(t.Context(), h, r)
+
+			require.NoError(t, err)
+			text := reply.Result.Content[0].(*mcp.TextContent).Text
+			assert.Contains(t, text, "bad n")
+			assert.Contains(t, text, c.says)
+			assert.Equal(t, c.connects, h.connects, "connects")
+		})
 	}
-
-	reply, err := Run(t.Context(), h, r)
-
-	require.NoError(t, err)
-	assert.Contains(t, reply.Result.Content[0].(*mcp.TextContent).Text, "Refreshed input_schema")
 }
 
 func TestNoTOMLOrJQDependency(t *testing.T) {

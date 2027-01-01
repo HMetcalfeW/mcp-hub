@@ -99,6 +99,7 @@ func (d *Daemon) execMetaToolCall(
 					)
 				})
 		},
+		SentOn: func() *pool.Upstream { return host.sentOn },
 	})
 	if err != nil {
 		rec.engineError(callCtx, err)
@@ -260,6 +261,7 @@ type daemonHost struct {
 	cwd       string
 	srvCfg    config.ServerConfig
 	rec       *callRecord
+	sentOn    *pool.Upstream // the connection send used last
 }
 
 // callTarget resolves a tool id against the servers this call may see.
@@ -354,6 +356,7 @@ func (h *daemonHost) send(ctx context.Context, u *pool.Upstream, answers bool,
 	try func(traced context.Context, u *pool.Upstream) (*mcp.CallToolResult, bool, error),
 ) (res *mcp.CallToolResult, asks bool, err error) {
 	core.ResendIfUnrun(ctx, u, reconnect, func(u *pool.Upstream) (bool, error) {
+		h.sentOn = u
 		res, asks, err = try(h.rec.sending(ctx), u)
 		posted, _, _ := h.rec.call.Result()
 		// A command has no requests to tell by. A 404 is an answer to a call that left.

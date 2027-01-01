@@ -429,6 +429,7 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 					)
 				})
 		},
+		SentOn: func() *pool.Upstream { return host.sentOn },
 	})
 	if err != nil {
 		rec.engineError(ctx, err)
