@@ -545,6 +545,7 @@ func waitSuspendedMRTR[R any](
 		}
 		return typed, false, nil
 	case step := <-sc.stepCh:
+		pool.MarkSent(callCtx) // a server that asks has the call, kept or not
 		token, err := broker.parkSuspended(sc, step)
 		if err != nil {
 			step.respCh <- mrtrStepResponse{err: err}

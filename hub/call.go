@@ -321,40 +321,40 @@ func (c *call) send(ctx context.Context, up *pool.Upstream, a core.Allowed) (*mc
 			progress(&mcp.ProgressNotificationParams{Progress: u.Progress, Total: u.Total, Message: u.Message})
 		}
 	}
-	for {
-		recorded, at := core.WithAttempt(ctx)
-		var res *mcp.CallToolResult
+	var (
+		res *mcp.CallToolResult
+		at  *core.Attempt
+	)
+	core.ResendIfUnrun(ctx, up, c.reconnect, func(on *pool.Upstream) (bool, error) {
+		up = on // the connection unchanged looks at
+		var recorded context.Context
+		recorded, at = core.WithAttempt(ctx)
 		goroutine.Do(recorded, func(ctx context.Context) {
 			res, err = up.CallToolWithOptions(ctx, c.record.Tool, args, opts)
 		})
 		// Posted is false where nothing of the call can have left.
-		if err != nil && ctx.Err() == nil && (at.SessionLost() || (!at.State().Posted && !up.Healthy())) {
-			if fresh := c.reconnect(ctx, up); fresh != nil {
-				up = fresh
-				continue
-			}
-		}
-		var unsent *ServerError
-		if errors.As(err, &unsent) { // from unchanged: the hub's own, never go-sdk's
-			return nil, false, c.callError(false, unsent)
-		}
-		if err != nil {
-			sent, cause := c.sendFailure(ctx, at.State(), err)
-			if !sent && c.h.ctx.Err() == nil && ctx.Err() == nil {
-				if gone := c.server.gone(c.h.server(c.server.cfg.Name), err); gone != nil {
-					cause = gone
-				}
-			}
-			c.record.Sent = sent
-			return nil, false, c.callError(sent, cause)
-		}
-		c.record.Sent = true
-		if res.NeedsInput() || res.InputRequests != nil || res.RequestState != "" {
-			return nil, false, c.callError(true, failed(c.server.cfg.Name,
-				"it asked for input, which the hub cannot relay", "use a tool that needs none", ErrNeedsInput))
-		}
-		return res, false, nil
+		return at.State().Posted && !at.SessionLost(), err
+	})
+	var unsent *ServerError
+	if errors.As(err, &unsent) { // from unchanged: the hub's own, never go-sdk's
+		return nil, false, c.callError(false, unsent)
 	}
+	if err != nil {
+		sent, cause := c.sendFailure(ctx, at.State(), err)
+		if !sent && c.h.ctx.Err() == nil && ctx.Err() == nil {
+			if gone := c.server.gone(c.h.server(c.server.cfg.Name), err); gone != nil {
+				cause = gone
+			}
+		}
+		c.record.Sent = sent
+		return nil, false, c.callError(sent, cause)
+	}
+	c.record.Sent = true
+	if res.NeedsInput() || res.InputRequests != nil || res.RequestState != "" {
+		return nil, false, c.callError(true, failed(c.server.cfg.Name,
+			"it asked for input, which the hub cannot relay", "use a tool that needs none", ErrNeedsInput))
+	}
+	return res, false, nil
 }
 
 // reconnect returns a connection in place of the lost one, once in a call, or

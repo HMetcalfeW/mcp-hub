@@ -91,11 +91,15 @@ func (d *Daemon) execMetaToolCall(
 			if req != nil {
 				clientCaps = req.ClientCapabilities()
 			}
-			return d.execToolCallWithMRTRConfirmed(
-				rec.sending(ctx), sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
-				host.beforeSend(ctx, target, u, a),
-			)
+			return host.send(ctx, u, mrtrState != "", host.reconnect(target),
+				func(traced context.Context, u *pool.Upstream) (*mcp.CallToolResult, bool, error) {
+					return d.execToolCallWithMRTRConfirmed(
+						traced, sessionID, u, mrtrMeta, a.Approved, target.Name, a.Args, mrtrState, mrtrResp, sink, metaLogLevel, clientCaps,
+						host.beforeSend(ctx, target, u, a),
+					)
+				})
 		},
+		SentOn: func() *pool.Upstream { return host.sentOn },
 	})
 	if err != nil {
 		rec.engineError(callCtx, err)
@@ -257,6 +261,7 @@ type daemonHost struct {
 	cwd       string
 	srvCfg    config.ServerConfig
 	rec       *callRecord
+	sentOn    *pool.Upstream // the connection send used last
 }
 
 // callTarget resolves a tool id against the servers this call may see.
@@ -341,6 +346,34 @@ func (h *daemonHost) beforeSend(ctx context.Context, t core.Target, u *pool.Upst
 func serverChanged(server string) *core.Refusal {
 	return &core.Refusal{Kind: core.ServerChanged, Reason: fmt.Sprintf(
 		"the configuration of server %q changed or is no longer trusted, so the call was not sent", server)}
+}
+
+// send makes a tool call with try on u, and once more on the connection
+// reconnect gives where the server cannot have run it. answers says that the
+// call answers a question the server asked on u, which no other connection takes.
+func (h *daemonHost) send(ctx context.Context, u *pool.Upstream, answers bool,
+	reconnect func(context.Context, *pool.Upstream) *pool.Upstream,
+	try func(traced context.Context, u *pool.Upstream) (*mcp.CallToolResult, bool, error),
+) (res *mcp.CallToolResult, asks bool, err error) {
+	core.ResendIfUnrun(ctx, u, reconnect, func(u *pool.Upstream) (bool, error) {
+		h.sentOn = u
+		res, asks, err = try(h.rec.sending(ctx), u)
+		posted, _, _ := h.rec.call.Result()
+		// A command has no requests to tell by. A 404 is an answer to a call that left.
+		return h.rec.stdio || answers || posted, err
+	})
+	return res, asks, err
+}
+
+// reconnect gives a connection to t's server in place of a lost one, or nil.
+func (h *daemonHost) reconnect(t core.Target) func(context.Context, *pool.Upstream) *pool.Upstream {
+	return func(ctx context.Context, _ *pool.Upstream) *pool.Upstream {
+		u, err := h.Connect(ctx, t)
+		if err != nil {
+			return nil
+		}
+		return u
+	}
 }
 
 // Cached reads the catalog. What is not there the core lists on the connection

@@ -35,6 +35,7 @@ type lostAnswer struct {
 // the first to hear of it.
 type forgetfulServer struct {
 	*countedServer
+	server *mcp.Server
 	forget func()
 	lost   atomic.Pointer[lostAnswer] // if set, in place of go-sdk's 404
 	// lists counts tools/list, and gets prompts/get and resources/read.
@@ -42,6 +43,18 @@ type forgetfulServer struct {
 	listStatus  atomic.Int32 // answer tools/list with this status
 	listDelay   atomic.Int64 // and after this long
 	listsOnce   atomic.Bool  // forget a session at its second tools/list
+	// held, if set, holds the answer to a call of a forgotten session until closed.
+	held atomic.Pointer[chan struct{}]
+}
+
+// holdLostCalls holds back what such a call is answered until release.
+func (s *forgetfulServer) holdLostCalls(t *testing.T) (release func()) {
+	t.Helper()
+	held := make(chan struct{})
+	release = sync.OnceFunc(func() { close(held) })
+	s.held.Store(&held)
+	t.Cleanup(release) // or the server does not close
+	return release
 }
 
 func startForgetfulServer(t *testing.T) *forgetfulServer {
@@ -60,7 +73,7 @@ func startForgetfulServer(t *testing.T) *forgetfulServer {
 		sessions atomic.Pointer[mcp.StreamableHTTPHandler]
 		listed   sync.Map // session ids that have listed
 	)
-	up := &forgetfulServer{forget: func() {
+	up := &forgetfulServer{server: server, forget: func() {
 		forgotten.Add(1)
 		sessions.Store(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	}}
@@ -86,7 +99,11 @@ func startForgetfulServer(t *testing.T) *forgetfulServer {
 			return true
 		}
 		id, lost := r.Header.Get("Mcp-Session-Id"), up.lost.Load()
-		if id != "" && lost != nil && !strings.HasPrefix(id, fmt.Sprintf("%d.", forgotten.Load())) {
+		stale := id != "" && !strings.HasPrefix(id, fmt.Sprintf("%d.", forgotten.Load()))
+		if held := up.held.Load(); held != nil && stale && method == "tools/call" {
+			<-*held
+		}
+		if stale && lost != nil {
 			w.WriteHeader(lost.status)
 			_, _ = io.WriteString(w, lost.body)
 			return true
@@ -138,7 +155,7 @@ func upRequests() map[string]upRequest {
 		"http, a tool": {tool: true, send: func(ctx context.Context, sock string, _ *mcp.ClientSession, tool string) error {
 			res, err := NewClient(sock).CallTool(ctx, ToolCallRequest{ID: "up__" + tool})
 			if err == nil && res.IsError {
-				return errors.New("the tool answered an error")
+				return fmt.Errorf("the tool answered an error: %v", res.Content)
 			}
 			return err
 		}},

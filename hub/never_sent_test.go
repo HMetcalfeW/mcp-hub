@@ -274,6 +274,35 @@ func TestACallHasOneMoreTry(t *testing.T) {
 	require.EqualValues(t, 2, calls.Load())
 }
 
+// What the caller is told of a call that was sent again is what became of the second try.
+func TestACallSentAgainIsReportedByItsSecondTry(t *testing.T) {
+	var calls atomic.Int64
+	server := hubtest.NewServer(t, hubtest.ServerOptions{
+		Tools: []hubtest.Tool{named("t", "")},
+		Intercept: func(w http.ResponseWriter, r *http.Request) bool {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if !bytes.Contains(body, []byte(`"tools/call"`)) {
+				return false
+			}
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound) // the session is lost: nothing ran
+			} else {
+				w.WriteHeader(http.StatusInternalServerError) // it may have run
+			}
+			return true
+		},
+	})
+	h := newHub(t, hub.Options{Policy: allow}, fake(server))
+
+	_, err := call(t, h, "fake__t", "")
+
+	var failed *hub.CallError
+	require.ErrorAs(t, err, &failed)
+	require.True(t, failed.Sent)
+	require.EqualValues(t, 2, calls.Load())
+}
+
 // Some servers refuse a session they forgot with an error whose ID is no request's.
 func TestASessionRefusedWithAnErrorForNoRequestIsStartedAgain(t *testing.T) {
 	for name, id := range map[string]string{

@@ -161,9 +161,12 @@ type Request struct {
 	// Confirm sees every call the policy has not refused, before anything is
 	// sent for it. Nil approves nothing.
 	Confirm func(Prepared) (Confirmation, error)
-	// Send makes the request on u, once. needsInput marks a result that is a
-	// question from the server.
+	// Send makes the request on u, and may make it once more on another
+	// connection where nothing of it can have run. needsInput marks a result that
+	// is a question from the server.
 	Send func(ctx context.Context, u *pool.Upstream, a Allowed) (res *mcp.CallToolResult, needsInput bool, err error)
+	// SentOn, when set, is the connection Send used last.
+	SentOn func() *pool.Upstream
 	// Reconnect, when set, gives a connection in place of one that was lost
 	// before anything of the call was sent on it, or nil.
 	Reconnect func(ctx context.Context, lost *pool.Upstream) *pool.Upstream
@@ -490,6 +493,11 @@ func (c *call) send(ctx context.Context, u *pool.Upstream, a Allowed) (Reply, er
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams {
+		// The connection that refused the call describes the tool. None is made for
+		// that: it could start a command server again, and wait for it.
+		if c.SentOn != nil {
+			u = c.SentOn()
+		}
 		return Reply{Result: correct(ctx, c.host, c.Tool, u, rpcErr), Tier: a.Tier}, nil
 	}
 	return Reply{}, &Failure{Stage: StageCall, Err: err}

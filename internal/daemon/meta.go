@@ -422,10 +422,14 @@ func (d *Daemon) execHTTPToolCall(ctx context.Context, req ToolCallRequest) (*To
 				targetKey:  target.ID,
 				argsHash:   canonicalJSONHash(a.Args),
 			}
-			return d.execToolCallWithMRTRConfirmed(
-				rec.sending(ctx), "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil, host.beforeSend(ctx, target, u, a),
-			)
+			return host.send(ctx, u, false, host.reconnect(target),
+				func(traced context.Context, u *pool.Upstream) (*mcp.CallToolResult, bool, error) {
+					return d.execToolCallWithMRTRConfirmed(
+						traced, "", u, meta, false, target.Name, a.Args, "", nil, nil, "", nil, host.beforeSend(ctx, target, u, a),
+					)
+				})
 		},
+		SentOn: func() *pool.Upstream { return host.sentOn },
 	})
 	if err != nil {
 		rec.engineError(ctx, err)
