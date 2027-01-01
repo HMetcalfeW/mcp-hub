@@ -46,7 +46,8 @@ func (rt *observingRoundTripper) forgotSession(req *http.Request, resp *http.Res
 	if err != nil {
 		return false
 	}
-	defer func() { netutil.DrainAndClose(answer.Body, 0) }()
+	// Not drained: a server may leave a stream it answers on open.
+	defer func() { _ = answer.Body.Close() }()
 	id, _ := jsonrpc.MakeID(sessionCheckID)
 	return answer.StatusCode == http.StatusBadRequest && answersAnotherID(answer, id)
 }
